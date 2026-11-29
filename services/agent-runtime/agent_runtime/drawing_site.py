@@ -67,7 +67,7 @@ def route(prompt: str) -> dict:
 
 
 def is_sheet_job(prompt: str) -> bool:
-    return route(prompt)["type"] in ("site", "interior", "structure")
+    return route(prompt)["type"] in ("site", "interior", "structure", "facade")
 
 
 def uploads(prompt: str) -> tuple:

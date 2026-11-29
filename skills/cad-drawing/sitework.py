@@ -44,6 +44,19 @@ _INTERIOR = re.compile(r"装修|吊顶|天花|立面|墙面|地面|木作|柜体
                        r"卧室|客厅|展厅|门店|店面|办公室|乳胶漆|墙纸|石膏板|踢脚")
 _STRUCT = re.compile(r"钢结构|雨棚|车棚|凉亭|廊架|基础|独立基础|条形基础|梁|柱|混凝土结构|砌体|小品|岗亭|门楼|构筑物")
 _FLOOR_HINT = re.compile(r"户型|平面图|房间|卧室|客厅")
+_EXT = None
+
+
+def _ext():
+    """v3.9.98 室外装修: exterior.py (外立面/门头 -> facade.py, 院子/场地铺装 without a plaza -> yard.py), next to this file."""
+    global _EXT
+    if _EXT is None:
+        import importlib
+        d = str(Path(__file__).resolve().parent)
+        if d not in sys.path:
+            sys.path.insert(0, d)
+        _EXT = importlib.import_module("exterior")
+    return _EXT
 
 
 def classify(prompt: str, attachments=None) -> dict:
@@ -52,6 +65,9 @@ def classify(prompt: str, attachments=None) -> dict:
     p = prompt or ""
     s = {"site": len(_SITE.findall(p)), "interior": len(_INTERIOR.findall(p)), "structure": len(_STRUCT.findall(p))}
     floor = bool(_FLOOR.search(p))
+    s["site"] += _ext().yard_count(p)                                                    # v3.9.98 院子/车道/园路/花池
+    if _ext().facade_vote(p, s, floor):                                                  # v3.9.98 外立面/门头
+        return {"type": "facade", "label": "外立面及门头装修施工图", "reasons": [f"{k}={v}" for k, v in s.items() if v] + ["facade words"]}
     reasons = [f"{k}={v}" for k, v in s.items() if v]
     if floor and s["site"] < 2 and not (s["interior"] >= 2 and re.search(r"装修施工图|装修图纸|装修设计图", p)):   # 3.9.97
         return {"type": "floor_plan", "label": "房屋平面描图", "reasons": reasons + ["floor-plan words"]}
@@ -68,7 +84,7 @@ def classify(prompt: str, attachments=None) -> dict:
 
 
 def is_sheet_job(prompt: str) -> bool:
-    return classify(prompt)["type"] in ("site", "interior", "structure")
+    return classify(prompt)["type"] in ("site", "interior", "structure", "facade")
 
 
 # ============================================================================================ templates
@@ -109,6 +125,12 @@ TEMPLATES = {
         ("found", "基础平面及详图"), ("detail", "节点大样图"), ("qty", "工程量表"),
     ],
 }
+
+# v3.9.98 室外装修 (sheets drawn by facade.py / yard.py through exterior.py)
+TEMPLATES["facade"] = [("cover", "图纸目录及设计说明"), ("existing", "外立面现状及拆改图"), ("elev", "外立面装修立面图"), ("plan", "门头平面图"),
+                       ("section", "门头剖面图"), ("doors", "门窗表及门窗大样图"), ("detail", "节点大样图"), ("qty", "工程量表")]
+TEMPLATES["yard"] = [("cover", "图纸目录及设计说明"), ("site_plan", "总平面及拆除平面图"), ("paving", "铺装平面图"), ("grading", "竖向及排水平面图"),
+                     ("section", "铺装剖面及做法图"), ("detail", "路缘石、花池、围墙大样图"), ("drain", "排水沟节点大样图"), ("qty", "工程量表")]
 
 # which brief element makes a site sheet necessary (a template sheet with nothing to show is left out)
 _SITE_NEEDS = {"platform": ("flag_platform",), "steps": ("steps", "railing"), "drain": ("drainage",),
@@ -505,7 +527,9 @@ def build_brief(prompt: str, images=None, quotes=None, task: str = "", plan=None
                          "blocking": blocking, "value": value})
 
     ib = _interior().build(prompt, plan) if route["type"] == "interior" else None   # 3.9.97: parametric 装修 (interior.py)
-    if route["type"] == "site":
+    if _ext().handles(route["type"], site, prompt):                                      # v3.9.98 外立面/门头, 院子/场地铺装
+        tx["project"] = _ext().defaults(route["type"], prompt, site, facts, unknowns, derived, conflicts, tx["project"])
+    elif route["type"] == "site":
         _site_defaults(site, unknown, derived, conflicts, imgs)
     elif ib:
         unknowns += ib["unknowns"]; derived += ib["derived"]; conflicts += ib["conflicts"]; facts += ib["facts"]
@@ -617,6 +641,8 @@ def quantities(brief: dict) -> list:
         return _interior().quantities(brief["interior"])
     site = brief.get("site") or {}
     rows = []
+    if _ext().kind_of(site):                                                             # v3.9.98 外立面/门头, 院子
+        return _ext().quantities(brief)
 
     def row(key, name, spec, unit, qty, calc):
         rows.append({"key": key, "name": name, "spec": spec, "unit": unit, "qty": _r2(qty), "calc": calc})
@@ -670,6 +696,8 @@ def plan_sheets(brief: dict) -> list:
     t = brief.get("type") or "site"
     tpl = TEMPLATES.get(t) or TEMPLATES["site"]
     site = brief.get("site") or {}
+    if _ext().kind_of(site):                                                             # v3.9.98 外立面/门头, 院子
+        return _ext().plan_sheets(brief)
     out = []
     prefix = {"site": "JS", "interior": "ZS", "structure": "JG"}.get(t, "S")
     for key, title in tpl:
@@ -694,6 +722,8 @@ def requirements(brief: dict) -> list:
     if brief.get("interior"):   # 3.9.97
         return _interior().requirements(brief["interior"])
     site = brief.get("site") or {}
+    if _ext().kind_of(site):                                                             # v3.9.98 外立面/门头, 院子
+        return _ext().requirements(brief)
     req = []
     pl = site.get("plaza") or {}
     if pl.get("L"):
@@ -731,6 +761,9 @@ def spec_from_brief(brief: dict) -> dict:
     cover + quantity sheets and empty sheet slots with their template titles: the model fills their views."""
     if brief.get("interior"):   # 3.9.97: an interior job with geometry (rooms / a traced plan): every sheet parametric
         return _interior().spec_from_brief(brief)
+    ext = _ext().spec_from_brief(brief)                                                  # v3.9.98 外立面/门头, 院子
+    if ext:
+        return ext
     sheets = plan_sheets(brief)
     site = brief.get("site") or {}
     G = _SiteGeom(site) if (brief.get("type") == "site" and (site.get("plaza") or {}).get("L")) else None

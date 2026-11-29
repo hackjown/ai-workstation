@@ -671,7 +671,7 @@ class Renderer:
                 ("图纸名称", b.title, "图　号", b.no),
                 ("比　　例", sc, "日　期", _t.strftime("%Y-%m-%d")),
                 ("资料来源", spec.get("source_note") or "—", "张　次", f"第{b.idx + 1}张/共{b.total}张"),
-                ("说　　明", "AI 生成，须专业人员复核签字后使用", None, None)]
+                ("说　　明", "须专业人员复核签字后使用", None, None)]
         rh = (y1 - y0) / len(rows)
         c1, c2, c3 = x0 + 20, x1 - 44, x1 - 28
         for i, (k, v, k2, v2) in enumerate(rows):

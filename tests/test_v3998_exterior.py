@@ -255,6 +255,10 @@ def test_plaza_png_byte_identical_to_main(sw, tmp_path):
     r = subprocess.run(f"git -C {ROOT} archive 3c847d6 skills/cad-drawing | tar -x -C {base}", shell=True)
     if r.returncode:
         pytest.skip("main @3c847d6 not available")
+    # 3.9.97: the title block's 说明 no longer says "AI 生成" (user request); apply the same text change to main's copy
+    for f in ("sheetset.py", "sheetstyle.py"):
+        q = base / "skills/cad-drawing" / f
+        q.write_text(q.read_text(encoding="utf-8").replace("AI 生成，须专业人员", "须专业人员"), encoding="utf-8")
     code = ("import sys,json,os;sys.path.insert(0,sys.argv[1]);os.environ['DRAWKIT_DWG']='0';import sitework as sw,sheetset as ss;"
             "b=sw.build_brief(open(sys.argv[3],encoding='utf-8').read(),[]);s=sw.spec_from_brief(b);"
             "json.dump(s,open(sys.argv[2]+'/spec.json','w'),ensure_ascii=False,sort_keys=True);"
@@ -307,3 +311,10 @@ def test_sitework_loads_by_path_like_the_server(tmp_path):
     assert b["type"] == "facade" and len(m.spec_from_brief(b)["sheets"]) == 8
     (tmp_path / "brief.json").write_text(json.dumps(b, ensure_ascii=False), encoding="utf-8")
     assert m._cmd(["spec", str(tmp_path / "brief.json"), "--out", str(tmp_path / "spec.json")]) == 0
+
+
+def test_title_block_has_no_ai_wording():
+    for f in ("sheetset.py", "sheetstyle.py"):
+        t = (KIT / f).read_text(encoding="utf-8")
+        assert "AI 生成" not in t and "AI生成" not in t
+        assert "须专业人员复核签字后使用" in t

@@ -908,7 +908,7 @@ class SheetBuild:
                 ("图名", self.title, "图号", self.no),
                 ("比例", sc, "日期", time.strftime("%Y-%m-%d")),
                 ("资料来源", src, None, None),
-                ("说明", "AI 生成，须专业人员复核签字后使用", "张次", f"{self.idx + 1}/{self.total}")]
+                ("说明", "须专业人员复核签字后使用", "张次", f"{self.idx + 1}/{self.total}")]
         rh = TB_H / len(rows)
         for i, (k, v, k2, v2) in enumerate(rows):
             yy = y1 - (i + 1) * rh

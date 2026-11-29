@@ -140,6 +140,24 @@ class SessionManager:
         if not pick and task.id:   # a continuation keeps the first run's pick
             root = (self.store.task(task.id) or {}).get("continues")
             pick = self.store.kv_get(f"task_model:{root}") or {} if root else {}
+        if not pick and os.environ.get("AIW_KEEP_TASK_MODEL", "1") != "0":
+            kept = self._earlier_run_route(task)
+            if kept is not None:   # v3.9.99: a 修改 / 继续 inside the same task keeps the model the task already ran on
+                route = kept.get("route")
+                if not route:
+                    return llm, None
+                route = {**route, "reason": "沿用本任务之前的模型（" + str(route.get("reason") or "")[:40] + "）",
+                         "kept": True}
+                m = self.model_settings()
+                name = route.get("resolved_model") or route.get("model") or m.get("model")
+                back = m.get("model") if name != m.get("model") else m.get("fallback")
+                eff = route.get("effort") if route.get("effort") in ("low", "medium", "high") else None
+                thinking = route.get("thinking") or m.get("thinking")
+                from . import providers as _pv
+                return _pv.router(self.store, self.secrets,
+                                  [(name, "model" if name == m.get("model") else "", route.get("provider") or ""),
+                                   (back, "model" if back == m.get("model") else "fallback")],
+                                  self._tool_choices(), thinking, effort=eff, role="main", m=m), route
         try:
             from . import autoroute
             if video and not pick:   # the video model stays for video production
@@ -166,6 +184,22 @@ class SessionManager:
                           [(name, "model" if name == m.get("model") else "", route.get("provider") or ""),
                            (back, "model" if back == m.get("model") else "fallback")],
                           self._tool_choices(), thinking, effort=eff, role="main", m=m), route
+
+    def _earlier_run_route(self, task: Task) -> Optional[dict]:
+        """v3.9.99: the newest earlier run of this task that started: {"route": its stored route or None (main model)}.
+        None = no earlier run (a new task routes as before)."""
+        try:
+            root = getattr(task, "continues", None) or (self.store.task(task.id) or {}).get("continues")
+            if not root:
+                return None
+            runs = [r for r in (self.store.continuations(root) or []) if r.get("id") != task.id and r.get("session_id")]
+            if not runs:
+                return None
+            prev = runs[-1]
+            return {"route": self.store.kv_get(f"task_route:{prev['id']}") or None}
+        except Exception as e:  # noqa: BLE001
+            log.warning("earlier run route: %s", e)
+            return None
 
     def _long_run(self, task: Task) -> bool:
         """v3.9.26: a 继续 / 重试 of a task that already ran many steps (AIW_DEV_LONG_STEPS, 40) gets the dev route too."""

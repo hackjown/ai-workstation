@@ -21,6 +21,7 @@ from pathlib import Path
 
 KIT_DIR = Path(os.environ.get("AIW_DRAWKIT_DIR") or Path(__file__).resolve().parents[3] / "skills" / "cad-drawing")
 KIT_FILES = ("drawkit.py", "drawauto.py", "drawtrace.py", "sitework.py", "sheetset.py", "sheetstyle.py", "SKILL.md",
+             "exterior.py", "facade.py", "yard.py",   # 3.9.98 室外装修: 外立面/门头, 院子/场地铺装 (called by sitework.py)
              "examples/xinda-g-108.spec.json",
              # 3.9.96 精排: Render a House hatch patterns (CC0 1.0) used by sheetstyle.py
              "hatches/RAH_CONCRETE.pat", "hatches/RAH_GRAVEL.pat", "hatches/RAH_EARTH.pat", "hatches/architectural-metric.pat",
@@ -53,7 +54,7 @@ def version_probe() -> str:
 def install_command(version: str) -> str:
     """after the files are written: mirror them as a skill folder and make sure the dependencies are there."""
     return (f"cd {ROOT}/{REMOTE} && echo {version} > VERSION && mkdir -p \"$HOME/.claude/skills/cad-drawing/examples\" \"$HOME/.claude/skills/cad-drawing/hatches\" && "
-            f"cp -f drawkit.py drawauto.py drawtrace.py sitework.py sheetset.py sheetstyle.py SKILL.md \"$HOME/.claude/skills/cad-drawing/\" && "
+            f"cp -f drawkit.py drawauto.py drawtrace.py sitework.py sheetset.py sheetstyle.py exterior.py facade.py yard.py SKILL.md \"$HOME/.claude/skills/cad-drawing/\" && "
             f"cp -f examples/*.json \"$HOME/.claude/skills/cad-drawing/examples/\" 2>/dev/null; "
             f"cp -f hatches/* \"$HOME/.claude/skills/cad-drawing/hatches/\" 2>/dev/null; "
             f"M=\"$HOME/.config/aiw/drawkit-ready-v3\"; if [ ! -f \"$M\" ]; then "

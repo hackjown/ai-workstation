@@ -67,6 +67,20 @@ ZONE_TINT = [(("泳池", "水池", "水体", "水面"), "#cdeafb"), (("篮球场
 TAG_TINT = {"plaza": "#f8efdc", "paving": "#f8efdc", "platform": "#f6e3b8", "slope": "#dcefcb", "lawn": "#dcefcb",
             "pool": "#cdeafb", "court": "#f8dcd6", "road": "#e6e7ea"}
 
+# 3.9.98 室外装修: a hatch's material names the tint (外墙饰面 / 铺装), before the pattern's own tint
+MATERIAL_TINT = [(("真石漆",), "#efe6d6"), (("外墙涂料", "涂料"), "#f4f1ea"), (("外墙砖", "面砖"), "#f1d9c8"),
+                 (("石材干挂", "花岗岩", "石材"), "#f5ecd9"), (("铝塑板", "铝板"), "#e3e9f0"), (("玻璃幕墙", "玻璃"), "#d9ecf7"),
+                 (("透水砖",), "#f3e2cc"), (("植草砖",), "#e2f0d3"), (("汀步",), "#ecebe7"), (("拆除",), None)]
+
+
+def material_tint(material):
+    m = str(material or "")
+    for keys, col in MATERIAL_TINT:
+        if any(k in m for k in keys):
+            return col or "none"
+    return None
+
+
 LS_MM = {"dashed": (3.0, 1.5), "dashdot": (6.0, 1.2, 0.6, 1.2), "center": (8.0, 1.2, 1.5, 1.2)}
 
 
@@ -373,8 +387,8 @@ class Renderer:
         for r in hatch_recs:
             pat = r["pattern"]
             rah = material_pattern(r.get("material")) or PLAIN_TO_RAH.get(pat)
-            col = PAT_TINT.get(rah) if rah else PAT_TINT.get(pat)
-            if col:
+            col = material_tint(r.get("material")) or (PAT_TINT.get(rah) if rah else PAT_TINT.get(pat))
+            if col and col != "none":
                 ax.add_patch(MPoly(r["poly"], closed=True, facecolor=col, edgecolor="none", zorder=1))
         closed = []
         for it in sh.items:

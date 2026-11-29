@@ -1736,6 +1736,16 @@ class AgentLoop:
         prev = meta.get("parent_contract") or {}
         c = _dc.build(self.task.prompt or "", self.task.context or "", self.dev.book, self.dev.baselines,
                       str(meta.get("old_instructions") or ""), script_runs=runs, prev=prev)
+        if not c.get("source_of_truth") and not c.get("project_root"):
+            # v3.9.98: a cloned project / web app has no generator script: its git repo is the source
+            dirs = _dc.project_dirs((self.task.context or "") + "\n" + (self.task.prompt or ""))
+            if dirs:
+                r = await self._sys_shell(_dc.find_root_command(dirs), 20)
+                root = (str((r or {}).get("stdout") or "").strip().splitlines() or [""])[-1].strip()
+                if root.startswith("/"):
+                    c = _dc.build(self.task.prompt or "", self.task.context or "", self.dev.book, self.dev.baselines,
+                                  str(meta.get("old_instructions") or ""), script_runs=runs, prev=prev,
+                                  project_root=root)
         if c.get("source_of_truth") and c.get("generator_cmd") and re.search(r"\.(py|js|mjs|ts|sh)$", c["source_of_truth"]):
             # v3.9.29: does the generator support a cache/fast flag? (grep its source on the computer)
             flags = "|".join(_dc.FAST_FLAGS)
@@ -1768,9 +1778,9 @@ class AgentLoop:
             c2 = _dc.build(self.task.prompt or "", self.task.context or "", self.dev.book, self.dev.baselines,
                            str(meta.get("old_instructions") or ""))
             c.update(must_keep=c2["must_keep"], checks=c2["checks"])
-        if c.get("source_of_truth") and os.environ.get("AIW_DEV_GIT", "1") != "0":
+        if (c.get("source_of_truth") or c.get("project_root")) and os.environ.get("AIW_DEV_GIT", "1") != "0":
             prev = meta.get("git") or {}
-            r = await self._sys_shell(_git.command("start", {"path": c["source_of_truth"], "task": self._root_id or self.task.id,
+            r = await self._sys_shell(_git.command("start", {"path": c.get("source_of_truth") or c["project_root"], "task": self._root_id or self.task.id,
                                                              "prev": meta.get("git") or {},
                                                              "files": [x for x in c.get("allowed_paths") or []
                                                                        if _pv.SOURCE_EXT.search(x)]}), 60)
@@ -1785,6 +1795,8 @@ class AgentLoop:
         if c.get("source_of_truth"):
             lines.append(f"源头：{c['source_of_truth']}" + {"named": "（你在请求里点名的脚本）", "parent": "（沿用上一轮的契约）",
                                                               "provenance": "（生成交付物的脚本）"}.get(c.get("source_how") or "", ""))
+        elif c.get("project_root"):
+            lines.append(f"项目：{c['project_root']}（直接按你的要求改源码）")
         if c.get("generator_cmd_fast"):
             lines.append(f"迭代用快速生成：{c['generator_cmd_fast']}（done 前完整跑一次）")
         if c.get("req_checks"):
@@ -1807,7 +1819,8 @@ class AgentLoop:
             reply = await self._ask(q, opts)
             self.add_wait(time.monotonic() - t0)
             await self.emit(EventType.INPUT_ANSWERED, answer=reply)
-            if reply is not None and re.search(r"停止|取消|算了", str(reply)):
+            # v3.9.98: only the stop button (or a bare 停止/取消) stops; a reply that merely contains 取消 is a note
+            if reply is not None and (reply == opts[-1] or str(reply).strip() in ("停止", "停止任务", "取消", "算了")):
                 self._finish(TaskStatus.STOPPED, "stopped by user: 任务契约没有确认")
                 return False
             if reply and reply not in opts:
@@ -1905,7 +1918,7 @@ class AgentLoop:
     def _dev_default_dir(self) -> str:
         c = self.dev.contract or {}
         sot = c.get("source_of_truth")
-        return os.path.dirname(sot) if sot else "~/workspace"
+        return os.path.dirname(sot) if sot else (c.get("project_root") or "~/workspace")
 
     async def _dev_compact(self) -> None:
         """v3.9.30: fold steps that left the 25-line window into the working memory (cheap model when set)."""

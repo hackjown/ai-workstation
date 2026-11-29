@@ -232,9 +232,9 @@ def test_bare_source_name_resolved_from_thread_runs():
     assert c["generator_cmd"] == "cd ~/ai-workstation/news && python3 aiw_news.py" and not c["confirm"]
 
 
-def test_bare_source_name_unresolved_asks_with_reason():
+def test_bare_source_name_unresolved_no_card():
     c = DC.build("这些都做进 aiw_news.py", "", PV.ProvenanceBook(), {}, script_runs=[])
-    assert c["source_of_truth"] is None and c["confirm"] and "aiw_news.py" in c["confirm_reason"]
+    assert c["source_of_truth"] is None and not c["confirm"]   # v3.9.98: the agent finds it itself
     assert c["unresolved_sources"] == ["aiw_news.py"]
 
 

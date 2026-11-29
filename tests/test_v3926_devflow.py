@@ -192,9 +192,10 @@ def test_contract_task830_points_at_the_generator():
     assert "【任务契约】" in blk and "aiw_news.py" in blk and "已失效" in blk
 
 
-def test_contract_without_source_asks():
+def test_contract_without_source_does_not_ask():
+    # v3.9.98: no generator script found is not a reason for a card; the user's request is the instruction
     c = DC.build("页面点不进去了，修复一下", "", PV.ProvenanceBook(), {})
-    assert c["confirm"] and c["source_of_truth"] is None
+    assert not c["confirm"] and c["source_of_truth"] is None
     q, opts = DC.card(c)
     assert "源头" in q and len(opts) == 3
 

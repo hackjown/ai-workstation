@@ -88,6 +88,30 @@ def source_paths(text: str, known: Optional[list] = None) -> list[str]:
     return out[:20]
 
 
+_ANY_PATH = re.compile(r"(?<![\w:/.])(?:~|/(?:home|Users|root|opt|srv|mnt|data|var/www)\b)(?:/[\w.\-\u4e00-\u9fff]+)+")
+
+
+def project_dirs(text: str) -> list[str]:
+    """Directories named in the thread (newest last in the text -> first here) that may be the project's git repo."""
+    out: list[str] = []
+    for m in _ANY_PATH.finditer(text or ""):
+        p = m.group(0).rstrip(".")
+        if "/workspace/" in p or "/.aiw/" in p or "node_modules" in p:
+            continue
+        d = os.path.dirname(p) if re.search(r"\.[A-Za-z0-9]{1,5}$", os.path.basename(p)) else p
+        if d and d not in ("~", "/") and d not in out:
+            out.append(d)
+    return list(reversed(out))[:12]
+
+
+def find_root_command(dirs: list[str]) -> str:
+    """One shell line for the computer: the first candidate inside a git repo that is not the platform's own checkout."""
+    import shlex
+    qs = " ".join(shlex.quote(d) if not d.startswith("~") else '"$HOME"' + shlex.quote(d[1:]) for d in dirs)
+    return ("for d in " + qs + "; do [ -d \"$d\" ] || d=$(dirname \"$d\"); r=$(git -C \"$d\" rev-parse --show-toplevel 2>/dev/null) "
+            "|| continue; [ -d \"$r/services/agent-runtime/agent_runtime\" ] && continue; echo \"$r\"; break; done")
+
+
 def resolve_bare(name: str, known: Optional[list]) -> Optional[str]:
     """aiw_news.py -> ~/ai-workstation/news/aiw_news.py when the thread ran it (newest run wins, workspace scratch last)."""
     hits = [norm(k) for k in (known or []) if os.path.basename(norm(k)) == name]
@@ -193,9 +217,10 @@ def requirement_checks(goal: str) -> list[dict]:
 
 def build(prompt: str, context: str = "", book: Optional[ProvenanceBook] = None, baselines: Optional[dict] = None,
           old_instructions: str = "", script_runs: Optional[list] = None, prev: Optional[dict] = None,
-          fast_flags: Optional[list] = None) -> dict:
+          fast_flags: Optional[list] = None, project_root: Optional[str] = None) -> dict:
     """script_runs: scripts the thread ran (bare-name resolution); prev: the parent run's contract (continuations);
-    fast_flags: cache flags the generator source supports (the loop greps it)."""
+    fast_flags: cache flags the generator source supports (the loop greps it); project_root: the git repo the
+    thread works in (a cloned project / web app with no generator script), found on the computer by the loop."""
     book = book or ProvenanceBook()
     baselines = baselines or {}
     prev = prev or {}
@@ -217,6 +242,7 @@ def build(prompt: str, context: str = "", book: Optional[ProvenanceBook] = None,
             sot, how = gens[0], "mentioned"
     if not sot and prev.get("source_of_truth"):
         sot, how = prev["source_of_truth"], "parent"
+    project_root = project_root or (prev.get("project_root") if not sot else None) or None
     unresolved = [p for p in mentioned if "/" not in p]
     deliverables = [p for p in book.artifacts() if sot and book.generator(p) == sot] or \
                    [p for p in book.artifacts() if book.generator(p)][-1:]
@@ -230,6 +256,8 @@ def build(prompt: str, context: str = "", book: Optional[ProvenanceBook] = None,
     allowed: list[str] = []
     if sot:
         allowed += [sot, os.path.dirname(sot)]
+    elif project_root:
+        allowed.append(project_root)
     gen_known = bool(sot and re.search(r"\.(py|js|mjs|ts|sh)$", sot))
     for p in mentioned:
         if "/" not in p:
@@ -272,15 +300,16 @@ def build(prompt: str, context: str = "", book: Optional[ProvenanceBook] = None,
     for r in req:
         acceptance.append(f"[{r['id']}] {r['label']}（verify_html 自动检查，done 总结里写明每项结果）")
     voided = _in.voided_constraints(old_instructions or prompt.replace(goal, ""), _in.DEV_FIX)
-    confirm = (not sot) or len(allowed) > CONFIRM_FILES
+    # v3.9.98: no card just because no generator script was found (a cloned repo / web app has none: the user's request
+    # is the instruction, edit the project directly); only a change spread over many paths asks first
+    confirm = len(allowed) > CONFIRM_FILES
     return {"goal": goal, "source_of_truth": sot, "source_how": how, "generator_cmd": gen_cmd,
             "generator_cmd_fast": fast_cmd(gen_cmd, fast_flags), "deliverables": deliverables,
             "allowed_paths": allowed[:20], "must_keep": must[:20], "acceptance": acceptance, "checks": checks,
             "req_checks": req, "unresolved_sources": unresolved,
             "voided_constraints": voided, "allow_remove": allow_remove, "confirm": confirm,
-            "confirm_reason": ("没有找到生成交付物的源头脚本" + (f"（{'、'.join(unresolved[:3])} 没有在之前的运行记录里找到路径）"
-                                                         if unresolved else "") if not sot else
-                               f"涉及 {len(allowed)} 个文件/目录，改动面较大" if confirm else "")}
+            "project_root": project_root if not sot else None,
+            "confirm_reason": (f"涉及 {len(allowed)} 个文件/目录，改动面较大" if confirm else "")}
 
 
 def block(c: Optional[dict]) -> str:
@@ -290,8 +319,11 @@ def block(c: Optional[dict]) -> str:
              f"目标：{c.get('goal')}"]
     if c.get("source_of_truth"):
         lines.append(f"源头（source of truth）：{c['source_of_truth']} —— 只改这里（及允许的路径），不要直接改生成的产物")
+    elif c.get("project_root"):
+        lines.append(f"项目目录：{c['project_root']} —— 这是一个代码项目，按用户的要求直接修改项目源码"
+                     "（先读相关文件定位问题，再用 files_patch 改），改完重启/刷新验证")
     else:
-        lines.append("源头：未确定 —— 先找到生成交付物的脚本/源码再改，不要直接改产物")
+        lines.append("源头：未确定 —— 按用户的要求直接修改相关源码；如果交付物是脚本生成的，改脚本再重新生成，不要直接改产物")
     if c.get("generator_cmd"):
         lines.append(f"改完源头后必须重新生成：{c['generator_cmd'][:300]}")
     if c.get("generator_cmd_fast"):

@@ -48,7 +48,13 @@ LAYER_COL = {"构造": "#1b1b1b", "图框": "#1b1b1b", "尺寸": "#3d4451", "现
 PAT_TINT = {"tile": "#f7eedb", "tile_section": "#f3e6cc", "stone": "#ecebe7", "grass": "#dcefcb", "grass_section": "#dcefcb",
             "water": "#c9e8fb", "grate": "#d5e6fa", "concrete": "#e8ebf0", "mortar": "#f3efe6", "gravel": "#eeeadf",
             "earth": "#f1dccf", "ansi": "#f0f0f0", "ansi31": "#f0f0f0", "solid": None,
-            "RAH_CONCRETE": "#e8ebf0", "RAH_GRAVEL": "#eeeadf", "RAH_EARTH": "#f1dccf"}
+            "RAH_CONCRETE": "#e8ebf0", "RAH_GRAVEL": "#eeeadf", "RAH_EARTH": "#f1dccf",
+            "parquet": "#f2e3c9"}
+
+# 3.9.97 装修: tint of a "zone" entity by its material key (rooms on the layout / ceiling / elevation sheets)
+ZONE_MAT_TINT = {"wood": "#f4e7d0", "tile": "#f6f0e2", "wet": "#e2eef7", "stone": "#efede8", "terrazzo": "#eeeeea",
+                 "carpet": "#efe6ef", "paint": "#fafaf7", "public": "#f7f1e4", "feature": "#ece4d6", "new_wall": "#f6d7c3",
+                 "demolish": "#fde3e1", "ceiling_drop": "#eef3fa", "alu": "#eef1f4", "glass": "#e3f1f8"}
 
 # material words -> RAH pattern (order matters: 垫层 is concrete even when 碎石 is mentioned later)
 MATERIAL_PAT = [(("混凝土", "砼", "垫层", "C15", "C20", "C25", "C30"), "RAH_CONCRETE"),
@@ -376,6 +382,11 @@ class Renderer:
             col = PAT_TINT.get(rah) if rah else PAT_TINT.get(pat)
             if col:
                 ax.add_patch(MPoly(r["poly"], closed=True, facecolor=col, edgecolor="none", zorder=1))
+        for r in meta:
+            if r["k"] == "zone":
+                col = ZONE_MAT_TINT.get(str(r.get("material") or ""))
+                if col:
+                    ax.add_patch(MPoly(r["poly"], closed=True, facecolor=col, edgecolor="none", zorder=0.7))
         closed = []
         for it in sh.items:
             if it["t"] == "poly" and it.get("closed") and it["layer"] != "图框" and len(it["pts"]) >= 3 and it.get("_v"):
@@ -472,7 +483,7 @@ class Renderer:
             col = LAYER_COL.get(it["layer"], "#1b1b1b")
             if hz is not None:
                 pat = hz["pattern"]
-                col = {"tile": "#c2ad86", "grass": "#4f9a45", "grass_section": "#4f9a45", "water": "#5aa7d8",
+                col = {"tile": "#c2ad86", "parquet": "#b9925f", "grass": "#4f9a45", "grass_section": "#4f9a45", "water": "#5aa7d8",
                        "grate": "#2f6fc4", "stone": "#8f939a", "mortar": "#8f939a"}.get(pat, col)
             if it.get("_lab") is not None:
                 col = "#333a45"

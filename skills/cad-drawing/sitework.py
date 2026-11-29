@@ -53,7 +53,7 @@ def classify(prompt: str, attachments=None) -> dict:
     s = {"site": len(_SITE.findall(p)), "interior": len(_INTERIOR.findall(p)), "structure": len(_STRUCT.findall(p))}
     floor = bool(_FLOOR.search(p))
     reasons = [f"{k}={v}" for k, v in s.items() if v]
-    if floor and s["site"] < 2:
+    if floor and s["site"] < 2 and not (s["interior"] >= 2 and re.search(r"装修施工图|装修图纸|装修设计图", p)):   # 3.9.97
         return {"type": "floor_plan", "label": "房屋平面描图", "reasons": reasons + ["floor-plan words"]}
     best = max(s, key=lambda k: (s[k], k == "site"))
     if s[best] == 0:
@@ -465,10 +465,12 @@ def _r2(x):
     return round(float(x) + 1e-9, 2)
 
 
-def build_brief(prompt: str, images=None, quotes=None, task: str = "") -> dict:
+def build_brief(prompt: str, images=None, quotes=None, task: str = "", plan=None) -> dict:
     """images: [{"index": 1, "path": ..., "read": <vision text or dict>}], quotes: [{"path": ..., "rows": [...]}]
     or [{"path", "items"}]. Returns brief.json (facts with sources, derived quantities, conflicts, unknowns)."""
     route = classify(prompt)
+    if plan and route["type"] != "interior":   # 3.9.97: a traced floor plan attached = an interior renovation set
+        route = {"type": "interior", "label": "装修施工图", "reasons": route.get("reasons", []) + ["floor-plan spec attached"]}
     tx = parse_text(prompt)
     site = tx["site"]
     facts = list(tx["facts"])
@@ -502,13 +504,16 @@ def build_brief(prompt: str, images=None, quotes=None, task: str = "") -> dict:
         unknowns.append({"key": key, "topic": TOPICS.get(key, key.split(".")[0]), "question": q, "assumption": assume,
                          "blocking": blocking, "value": value})
 
+    ib = _interior().build(prompt, plan) if route["type"] == "interior" else None   # 3.9.97: parametric 装修 (interior.py)
     if route["type"] == "site":
         _site_defaults(site, unknown, derived, conflicts, imgs)
+    elif ib:
+        unknowns += ib["unknowns"]; derived += ib["derived"]; conflicts += ib["conflicts"]; facts += ib["facts"]
     elif route["type"] in ("interior", "structure"):
         if not any(f["key"].startswith("dims:") for f in facts) and not any(i.get("dimensions") for i in imgs):
             unknown("main_dims", "主要尺寸（房间/构件的长、宽、高）是多少？图片和文字里都没有。", "无", blocking=True)
     # quote vs computed
-    qty = quantities({"site": site, "type": route["type"]})
+    qty = quantities({"site": site, "type": route["type"], "interior": ib and ib["interior"]})
     for row in qty:
         qs = [it for it in q_items if it.get("key") == row["key"] and it.get("qty") is not None]
         if qs:
@@ -519,10 +524,10 @@ def build_brief(prompt: str, images=None, quotes=None, task: str = "") -> dict:
                                                                           f"{row['qty']}{row['unit']}（{row.get('calc', '')}）",
                                   "sources": [row["quote_row"], "图纸计算"]})
     return {"schema": "aiw-brief/1", "version": VERSION, "task": task, "made": time.strftime("%Y-%m-%d %H:%M"),
-            "type": route["type"], "type_label": route["label"], "project": tx["project"] or "施工图",
+            "type": route["type"], "type_label": route["label"], "project": tx["project"] or (ib or {}).get("project") or "施工图",
             "prompt": prompt, "facts": facts, "images": imgs, "quote": q_items, "site": site,
             "derived": derived, "conflicts": conflicts, "unknowns": unknowns, "quantities": qty,
-            "sources": _sources(imgs, quotes)}
+            "sources": _sources(imgs, quotes) + ("＋户型平面图" if plan else ""), **({"interior": ib["interior"]} if ib else {})}
 
 
 def _sources(imgs, quotes) -> str:
@@ -608,6 +613,8 @@ TOPICS = {"steps.riser": "台阶尺寸", "raise.h": "抬高高度", "paving.tile
 # ============================================================================================ quantities
 
 def quantities(brief: dict) -> list:
+    if brief.get("interior"):   # 3.9.97
+        return _interior().quantities(brief["interior"])
     site = brief.get("site") or {}
     rows = []
 
@@ -658,6 +665,8 @@ def quantities(brief: dict) -> list:
 # ============================================================================================ sheet list
 
 def plan_sheets(brief: dict) -> list:
+    if brief.get("interior"):   # 3.9.97: the interior set (elevations split over two sheets when there are many)
+        return _interior().plan_sheets(brief)
     t = brief.get("type") or "site"
     tpl = TEMPLATES.get(t) or TEMPLATES["site"]
     site = brief.get("site") or {}
@@ -682,6 +691,8 @@ def plan_sheets(brief: dict) -> list:
 def requirements(brief: dict) -> list:
     """what each sheet must visibly carry; checked on the built set (tags / dims / texts) and asked of the vision
     model per sheet."""
+    if brief.get("interior"):   # 3.9.97
+        return _interior().requirements(brief["interior"])
     site = brief.get("site") or {}
     req = []
     pl = site.get("plaza") or {}
@@ -718,6 +729,8 @@ def requirements(brief: dict) -> list:
 def spec_from_brief(brief: dict) -> dict:
     """a drawkit `sheet_set` spec drawn parametrically from the brief (site jobs). Interior / structure jobs get the
     cover + quantity sheets and empty sheet slots with their template titles: the model fills their views."""
+    if brief.get("interior"):   # 3.9.97: an interior job with geometry (rooms / a traced plan): every sheet parametric
+        return _interior().spec_from_brief(brief)
     sheets = plan_sheets(brief)
     site = brief.get("site") or {}
     G = _SiteGeom(site) if (brief.get("type") == "site" and (site.get("plaza") or {}).get("L")) else None
@@ -1321,6 +1334,18 @@ class _SiteGeom:
                           "节点构造为通用做法，排水沟规格、出水位置待确认。"]}
 
 
+def _interior():
+    """skills/cad-drawing/interior.py (3.9.97), next to this file; loaded by path so the server's copy finds it too."""
+    mod = sys.modules.get("aiw_interior")
+    if mod is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("aiw_interior", Path(__file__).resolve().parent / "interior.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["aiw_interior"] = mod
+        spec.loader.exec_module(mod)
+    return mod
+
+
 # ============================================================================================ CLI
 
 def _cmd(argv) -> int:
@@ -1329,7 +1354,7 @@ def _cmd(argv) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("classify"); p.add_argument("prompt")
     p = sub.add_parser("brief"); p.add_argument("--prompt-file", required=True); p.add_argument("--images"); p.add_argument("--quotes")
-    p.add_argument("--task", default=""); p.add_argument("--out", required=True)
+    p.add_argument("--task", default=""); p.add_argument("--out", required=True); p.add_argument("--plan")
     p = sub.add_parser("spec"); p.add_argument("brief"); p.add_argument("--out", required=True)
     p = sub.add_parser("quote"); p.add_argument("file")
     a = ap.parse_args(argv)
@@ -1343,7 +1368,7 @@ def _cmd(argv) -> int:
         prompt = Path(a.prompt_file).read_text(encoding="utf-8")
         imgs = json.loads(Path(a.images).read_text(encoding="utf-8")) if a.images else []
         qs = json.loads(Path(a.quotes).read_text(encoding="utf-8")) if a.quotes else []
-        b = build_brief(prompt, imgs, qs, a.task)
+        b = build_brief(prompt, imgs, qs, a.task, json.loads(Path(a.plan).read_text(encoding="utf-8")) if a.plan else None)
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
         Path(a.out).write_text(json.dumps(b, ensure_ascii=False, indent=1), encoding="utf-8")
         print("SITEWORK_BRIEF " + json.dumps({"type": b["type"], "unknowns": b["unknowns"], "conflicts": b["conflicts"],

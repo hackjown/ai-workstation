@@ -184,7 +184,14 @@ async def brief_tool(L, a: dict) -> str:
         st["reads"] = await read_inputs(L, imgs, quotes, qimgs)
     images, qs, notes = st["reads"]
     text = user_text(prompt) + (("\n用户补充：" + st["extra"]) if st.get("extra") else "")
-    brief = K.build_brief(text, images, qs, task=getattr(L, "_root_id", "") or "")
+    if a.get("plan") and st.get("plan") is None:   # 3.9.97: a traced floor-plan spec as the geometry of an interior set
+        pr = await L.tools.run("files_read", {"path": re.sub(r"^(~/workspace/|/workspace/)", "", str(a["plan"]))}, intent="read the floor-plan spec")
+        try:
+            st["plan"] = json.loads((pr.result or {}).get("content") or "") if pr.success and isinstance(pr.result, dict) else None
+        except ValueError:
+            st["plan"] = None
+    plan = st.get("plan")
+    brief = K.build_brief(text, images, qs, task=getattr(L, "_root_id", "") or "", plan=plan)
     blocking = [u for u in brief["unknowns"] if u.get("blocking")]
     if blocking and not st.get("asked"):
         st["asked"] = True
@@ -194,7 +201,7 @@ async def brief_tool(L, a: dict) -> str:
         await L.emit(EventType.INPUT_ANSWERED, answer=reply)
         if reply and not re.search(r"先按|假定|常规", str(reply)):
             st["extra"] = str(reply)
-            brief = K.build_brief(user_text(prompt) + "\n用户补充：" + str(reply), images, qs, task=getattr(L, "_root_id", "") or "")
+            brief = K.build_brief(user_text(prompt) + "\n用户补充：" + str(reply), images, qs, task=getattr(L, "_root_id", "") or "", plan=plan)
     st["brief"] = brief
     sheets = K.plan_sheets(brief)
     w = await L.tools.run("files_write", {"path": "cad/brief.json", "content": json.dumps(brief, ensure_ascii=False, indent=1)},

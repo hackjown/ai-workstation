@@ -214,6 +214,7 @@ TOOLS: list[ToolSpec] = [
              "cad/spec.json (kind sheet_set). Then drawing_build spec=cad/spec.json. It runs by itself at the start of such "
              "a task; call it again with again=true after the user adds material.",
              {"images": {"type": "array", "items": {"type": "string"}, "description": "optional: images to read (default: every uploaded image)"},
+              "plan": {"type": "string", "description": "optional (装修): path of a traced floor-plan spec (drawkit kind floor_plan, e.g. cad/spec.json of a 户型描图) used as the walls / rooms / doors of the interior set"},
               "quotes": {"type": "array", "items": {"type": "string"}, "description": "optional: quote / BOQ files (xlsx, xls, csv, pdf)"},
               "again": {"type": "boolean", "description": "re-read the inputs (new material)"},
               "regen": {"type": "boolean", "description": "rewrite cad/spec.json from the brief (default true)"}}, []),

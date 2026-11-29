@@ -302,6 +302,11 @@ class View:
             a, b = P(e["a"]), P(e["b"])
             m = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
             sh.poly([a, (m[0] - 1.2, m[1]), (m[0] - 0.6, m[1] + 2.0), (m[0] + 0.6, m[1] - 2.0), (m[0] + 1.2, m[1]), b], False, "构造", 0.18)
+        elif t == "zone":
+            # 3.9.97: a material zone for the 精排 renderer only (tint by material key); the plain PNG / DXF draw nothing
+            _meta(sh).append({"k": "zone", "poly": [P(p) for p in (e.get("points") or [[e["box"][0], e["box"][1]], [e["box"][2], e["box"][1]],
+                                                                       [e["box"][2], e["box"][3]], [e["box"][0], e["box"][3]]])],
+                              "material": e.get("material") or "", "layer": e.get("layer", "填充")})
         elif t == "baluster":
             x = float(e["x"]); y0, y1 = float(e["y0"]), float(e["y1"]); w = float(e.get("w", 100))
             H = y1 - y0
@@ -448,11 +453,40 @@ class View:
         elif pat == "grate":
             long_x = (bx[2] - bx[0]) > (bx[3] - bx[1])
             family(90 if long_x else 0, 0.9, 0, 0.09)
+        elif pat == "parquet":
+            # 3.9.97: wood planks (strip width x length in model mm) along the long side, staggered end joints
+            pw, pl = (e.get("size") or [1210, 165])
+            pl, pw = max(pw, pl) / self.s, min(pw, pl) / self.s
+            along_x = e.get("dir", "x" if (bx[2] - bx[0]) >= (bx[3] - bx[1]) else "y") == "x"
+            ox, oy = [v / self.s for v in (e.get("origin") or [0, 0])]
+            if along_x:
+                k0, k1 = int(math.floor((bx[1] - oy) / pw)), int(math.ceil((bx[3] - oy) / pw))
+            else:
+                k0, k1 = int(math.floor((bx[0] - ox) / pw)), int(math.ceil((bx[2] - ox) / pw))
+            for k in range(k0, k1 + 1):
+                v = (oy if along_x else ox) + k * pw
+                p = (bx[0] - 1, v) if along_x else (v, bx[1] - 1)
+                d = (1, 0) if along_x else (0, 1)
+                for t0, t1 in _clip_line(p, d, poly):
+                    if t1 - t0 > 0.05:
+                        sh.line((p[0] + d[0] * t0, p[1] + d[1] * t0), (p[0] + d[0] * t1, p[1] + d[1] * t1), layer, 0.09)
+                # end joints of this strip, offset by a third of a plank per row
+                off = ((k % 3) / 3.0) * pl
+                lo = (bx[0] if along_x else bx[1]) - pl
+                hi = bx[2] if along_x else bx[3]
+                j = lo + ((off - lo + (ox if along_x else oy)) % pl)
+                while j < hi:
+                    a_ = (j, v) if along_x else (v, j)
+                    b_ = (j, v + pw) if along_x else (v + pw, j)
+                    m_ = ((a_[0] + b_[0]) / 2, (a_[1] + b_[1]) / 2)
+                    if _pip(m_[0], m_[1], poly) and not any(hb[0] <= m_[0] <= hb[2] and hb[1] <= m_[1] <= hb[3] for hb in holes):
+                        sh.line(a_, b_, layer, 0.09)
+                    j += pl
         elif pat in ("solid", "tile_section"):
             sh.fill(poly, layer, float(e.get("shade", 0.45 if pat == "tile_section" else 0.3)))
         else:
             self.errors.append(f"[{self.no} {self.title}] unknown hatch pattern '{pat}' (tile, stone, earth, concrete, mortar, gravel, "
-                               "grass, grass_section, water, grate, solid, ansi)")
+                               "grass, grass_section, water, grate, solid, ansi, parquet)")
 
     # ---------------------------------------------------------------- dims
     def _dim(self, d):
@@ -759,6 +793,13 @@ class SheetBuild:
                  ("绿化" if sym == "grass" else "排水" if sym == "grate" else "填充")}
             tmp._hatch(e)
             tmp.sh.poly(poly, True, "构造", 0.25)
+        elif sym == "entities":
+            # 3.9.97: any symbol drawn from entities in paper mm around the legend cell centre (6, 0)
+            for en in it.get("entities") or []:
+                tmp._entity(_shift_entity(en, x + 6, y))
+        elif sym == "parquet":
+            tmp._hatch({"type": "hatch", "pattern": "parquet", "points": [list(p) for p in poly], "size": [4.0, 1.2], "layer": "铺装"})
+            tmp.sh.poly(poly, True, "构造", 0.25)
         elif sym == "tree_remove":
             tmp._entity({"type": "tree", "c": [x + 6, y], "r": 2.6, "remove": True})
         elif sym in ("dashed", "joint"):
@@ -930,6 +971,20 @@ class SheetBuild:
                      (f" ({self.s.get('todo')})" if self.s.get("todo") else ""))
         self.counts = {"items": len(sh.items), "texts": len(T), "geometry": geom}
         return self
+
+
+def _shift_entity(e, dx, dy):
+    """a copy of an entity moved by (dx, dy) (legend symbols drawn at scale 1)."""
+    e = dict(e)
+    for k in ("a", "b", "c", "at"):
+        if k in e:
+            e[k] = [e[k][0] + dx, e[k][1] + dy]
+    if "points" in e:
+        e["points"] = [[p[0] + dx, p[1] + dy] for p in e["points"]]
+    if "box" in e:
+        b = e["box"]
+        e["box"] = [b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy]
+    return e
 
 
 def _item_box(it):

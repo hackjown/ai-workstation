@@ -561,6 +561,9 @@ struct TaskBlock: View {
             Menu {
                 Button { textSheet = TaskTextAsk(kind: .edit, text: t.s("continues").isEmpty ? t.s("prompt") : "") } label: { Label("修改任务", systemImage: "pencil") }
                 Button { textSheet = TaskTextAsk(kind: .instruct, text: "") } label: { Label("补充要求后接着做", systemImage: "text.badge.plus") }
+                if live.status == "succeeded" && t.s("source") != "routine" {   // v4.0.0 任务变自动化 (daily 08:00, secrets in the vault)
+                    Button { Task { _ = try? await API.shared.obj("POST", "/api/tasks/\(t.s("continues").isEmpty ? t.s("id") : t.s("continues"))/automate", [String: Any]()); await reload() } } label: { Label("设为自动化（每天 08:00）", systemImage: "clock.arrow.circlepath") }
+                }
             } label: { Image(systemName: "ellipsis.circle").font(.system(size: 17)) }
                 .accessibilityLabel("修改任务")
         }

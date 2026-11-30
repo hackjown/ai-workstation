@@ -61,6 +61,7 @@ class Scheduler:
     def __init__(self, store, sessions, notifier, tick: float = 20.0):
         self.store, self.sessions, self.notifier, self.tick = store, sessions, notifier, tick
         self.bots = None
+        self.automation = None   # v4.0.0 automation.Automation: direct replay of a one-command recipe
         self._task: asyncio.Task | None = None
         self.extra_ticks: list = []   # v3.9.24: async fn(now) run each tick (自动签到)
         try:
@@ -125,6 +126,15 @@ class Scheduler:
             m = self.bots.send(c["id"], r["prompt"], "user")
             self.store.update("routines", r["id"], last_task_id=m["id"], thread_id=c["id"])
             return {"bot": bot, "conv_id": c["id"], "thread_id": c["id"], "task": {"id": m["id"], "thread_id": c["id"]}}
+        auto = getattr(self, "automation", None)
+        if auto is not None and r.get("automation_id"):   # v4.0.0: a one-command recipe runs without the model
+            try:
+                res = await auto.fire(r)
+            except Exception as e:  # noqa: BLE001
+                log.warning("automation direct run: %s", e)
+                res = None
+            if res is not None:
+                return res
         res = await self.sessions.submit(r["prompt"], r.get("machine_id") or None, thread_id=r.get("thread_id"),
                                          source="routine", title=f"⏰ {r['name']}")
         self.store.update("routines", r["id"], last_task_id=res["task"]["id"], thread_id=res["task"]["thread_id"])

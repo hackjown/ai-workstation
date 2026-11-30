@@ -79,7 +79,7 @@ function avatarSVG() {
 
 /* ---------------------------------------------------------------- state */
 const S = { view: "chat", threadId: localStorage.getItem("aiw_thread") || null, thread: null, threads: [], archived: false,
-  evs: {}, evSt: {}, sock: {}, think: {}, profile: {}, notes: [], attach: [], take: false, agentFails: 0, actFilter: "all", tasks: [] };
+  evs: {}, evSt: {}, sock: {}, think: {}, profile: {}, notes: [], attach: [], take: false, agentFails: 0, actFilter: "all", tasks: [], automated: {} };
 const TOOL_CN = { screenshot: "截图", click: "点击", double_click: "双击", right_click: "右键", move: "移动鼠标", drag: "拖动", type: "输入文字",
   keypress: "按键", scroll: "滚动", open_app: "打开应用", close_app: "关闭应用", shell: "执行命令", browser_open: "打开浏览器",
   browser_navigate: "打开网址", browser_back: "后退", browser_forward: "前进", files_list: "列文件", files_read: "读文件", files_write: "写文件",
@@ -253,7 +253,7 @@ function renderTask(t) {
   if (t.status === "queued") return user + `<div class="a"><div class="small" style="margin-left:8px">排队中，前面的任务完成后自动开始</div></div>`;
   let plan = t.plan && t.plan.steps && t.plan.steps.length ? t.plan : null;
   const steps = [], files = [];
-  let cur = null, last = null, startTs = null, endTs = null;
+  let cur = null, last = null, startTs = null, endTs = null, offer = null;
   for (const e of evs) {
     const d = e.data || {};
     if (e.type === "task.started") startTs = e.ts;
@@ -263,6 +263,7 @@ function renderTask(t) {
     if (e.type === "agent.action_result" && cur && cur.tool === d.tool) { cur.ok = d.success; cur.err = d.error; cur.tms = d.tool_ms; cur.wms = d.wait_ms; if (cur.tool !== "screenshot") steps.push(cur); cur = null; }
     if (e.type === "agent.subagent" && d.phase === "step") steps.push({ tool: d.tool, args: d.args, sub: true, ok: true });
     if (e.type === "agent.file") files.push(d);
+    if (e.type === "agent.message" && d.automation_offer) { offer = d.automation_offer; continue; }   // v4.0.0
     if (e.type === "agent.message") steps.push({ tool: "message", thought: d.text, ok: true });
     if (e.type === "agent.observation" && d.vision) steps.push({ tool: "vision", thought: d.vision, ok: true });
     if (e.type === "agent.error" && d.raw) steps.push({ tool: "message", thought: d.error + "：" + d.raw, ok: false });
@@ -323,11 +324,16 @@ function renderTask(t) {
     html += `<a class="filecard" href="${artUrl(f.artifact, true)}" download="${esc(f.name)}"><span class="iconbox">${icon("file")}</span><span class="grow"><b>${esc(f.name)}</b><div class="small">${size(f.size)}${f.truncated ? " · 超过 40MB 已截断" : ""} · 点击下载</div></span></a>`;
     if (zip) html += `<div class="zipgal" data-art="${esc(f.artifact)}"></div>`;
   }
+  if (offer && !liveNow && t.status === "succeeded" && !S.automated[offer.task_id || t.id]) {   // v4.0.0 设为自动化 one tap
+    html += `<div class="actcard"><div class="ac-ic">${icon("retry")}</div><div class="ac-b"><div class="ac-k">可以自动化</div><b>${esc(offer.name || "这个任务")}</b>
+      <p>每天 08:00（北京时间）自动执行${offer.direct ? "，直接跑跑通的命令，不用模型" : "，按跑通的做法重放"}；密码等保密值存进保险箱。</p><button class="btn primary ac-go" onclick="automateTask('${esc(offer.task_id || t.id)}')">设为自动化</button></div></div>`;
+  }
   if (t.result && !liveNow) html += `<div class="bubble result ${t.status === "succeeded" ? "ok" : "bad"}" style="max-width:100%">${esc(t.result)}</div>`;
   html += `<div class="foot">`;
   if (liveNow) html += `<button class="btn sm" onclick="go('computer')">${icon("monitor")}看桌面</button><button class="btn sm" onclick="taskInstruct('${t.id}')">补充要求</button><button class="btn sm danger" onclick="ctl('${t.session_id}','stop')">${icon("stop")}停止</button>`;
   if (t.session_id) html += `<button class="btn sm" onclick="replay('${t.session_id}')">${icon("play")}回放</button><button class="btn sm" onclick="receipts('${t.id}')">${icon("receipt")}收据</button><button class="btn sm" onclick="exportTask('${t.id}')">导出</button>`;
   if (["failed", "stopped", "interrupted"].includes(t.status)) html += `<button class="btn sm primary" onclick="retry('${t.id}')">${icon("retry")}继续</button>`;
+  if (t.status === "succeeded" && t.source !== "routine") html += `<button class="btn sm" title="把跑通的做法存成自动化：定时自动执行，以后同样的任务直接重放" onclick="automateTask('${t.continues || t.id}')">${S.automated[t.continues || t.id] ? "已设为自动化" : "设为自动化"}</button>`;
   if (!["queued", "sending"].includes(t.status)) html += `<button class="btn sm" onclick="taskEdit('${t.id}')">修改任务</button>`;
   if (!liveNow && t.result && ("speechSynthesis" in window || NATIVE)) html += `<button class="btn sm" onclick="speak(${esc(JSON.stringify(t.result))})">${icon("speaker")}朗读</button>`;
   html += `</div></div></div>`;
@@ -516,6 +522,18 @@ async function takeoverDone(sid) {
 }
 async function answerQ(sid, text) { clearPend(sid, "question"); await api("POST", "/api/agent/answer", { session_id: sid, text }); refreshThread(); }
 function answerQForm(e, sid) { e.preventDefault(); const v = e.target.a.value.trim(); if (v) answerQ(sid, v); }
+/* v4.0.0 任务变自动化: recipe from the task's successful run -> a daily routine (secrets stay in the vault) */
+async function automateTask(id) {
+  const sched = prompt("多久自动执行一次？（daily 08:00 / cron / every 2h；填 none 只存配方，以后同样的任务直接重放）", "daily 08:00");
+  if (sched === null) return;
+  try {
+    const r = await api("POST", `/api/tasks/${id}/automate`, { schedule: sched.trim() || "daily 08:00" });
+    S.automated[id] = r.automation && r.automation.id;
+    const a = r.automation || {};
+    toast(`已设为自动化「${a.name || ""}」${r.routine ? "：" + r.routine.schedule : "（只存配方）"}${(r.warnings || []).length ? " · " + r.warnings[0] : ""}`);
+    renderChat(false);
+  } catch (e) { toast("没有建成：" + (e.message || e)); }
+}
 async function retry(id) { const r = await api("POST", `/api/tasks/${id}/retry`); S.threadId = r.thread_id; await refreshThread(true); }
 /* 3.8.5 修改任务: change the task's instructions and re-run the SAME task (history, files, attachments kept) */
 function taskEdit(id) {
@@ -685,7 +703,7 @@ async function delRow(kind, id, after) { if (!confirm("确定删除？")) return
 async function loadRoutines() {
   const rs = await api("GET", "/api/routines");
   $("routineList").innerHTML = rs.map((r) => `<div class="item"><div class="iconbox sm">${icon("clock")}</div><div class="grow">
-    <div><b>${esc(r.name)}</b> <span class="chip">${esc(r.schedule)}</span> ${r.bot ? `<span class="chip ok">${esc(BOT_LABELS[r.bot] || r.bot)}</span>` : ""} ${r.enabled ? "" : '<span class="chip">已暂停</span>'}</div>
+    <div><b>${esc(r.name)}</b> <span class="chip">${esc(r.schedule)}</span> ${r.bot ? `<span class="chip ok">${esc(BOT_LABELS[r.bot] || r.bot)}</span>` : ""} ${r.automation_id ? '<span class="chip ok" title="来自跑通的任务：先直接重放，失败才让 Agent 探索">自动化</span>' : ""} ${r.enabled ? "" : '<span class="chip">已暂停</span>'}</div>
     <div class="muted">${esc(r.prompt)}</div><div class="small">下次 ${when(r.next_run)} · 上次 ${when(r.last_run)}</div></div>
     <div class="acts"><button class="btn sm primary" onclick="runRoutine('${r.id}')">现在运行</button>
     ${r.thread_id ? `<button class="btn sm" onclick="openBotResult('${esc(r.thread_id)}')">结果</button>` : ""}

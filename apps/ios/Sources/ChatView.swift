@@ -713,6 +713,11 @@ struct TaskBlock: View {
                 }
                 if let q = live.question {
                     if q.o("form").s("kind") == "takeover" { TakeoverCard(form: q.o("form"), session: t.s("session_id")) }
+                    else if q.o("form").s("kind") == "form" && !q.o("form").a("fields").isEmpty {
+                        // ask_user with fields (e.g. 服务密码确认): filled natively, same answer as the web form
+                        FormCard(form: q.o("form"), session: t.s("session_id")) { live.question = nil; live.status = "running" }
+                            .id(formID(q))
+                    }
                     else { questionCard(q) }
                 }
                 if !live.approvals.isEmpty && (running || showSteps) { ApprovalLog(items: live.approvals) }
@@ -787,15 +792,17 @@ struct TaskBlock: View {
     }
 
 
+    /// a new form in the same session gets a fresh card (no values carried over from the previous one)
+    func formID(_ q: JSON) -> String {
+        let f = q.o("form")
+        return t.s("session_id") + "|" + f.s("title") + "|" + f.a("fields").map { $0.s("key") }.joined(separator: ",")
+    }
+
     func questionCard(_ q: JSON) -> some View {
         let opts = (q["options"] as? [String]) ?? []
         return VStack(alignment: .leading, spacing: 8) {
             Label("Aiw 想问你", systemImage: "questionmark.bubble.fill").font(.subheadline.bold()).foregroundColor(amber)
             Text(q.s("question")).font(.subheadline)
-            if q["form"] != nil {
-                Text("这一步要填表或接管桌面，请在网页里完成。").font(.caption).foregroundColor(.secondary)
-                if let u = API.shared.url("/") { Link("打开网页", destination: u).font(.caption.bold()) }
-            }
             if !opts.isEmpty {
                 FlowButtons(options: opts) { o in Task { await reply(o) } }
             }

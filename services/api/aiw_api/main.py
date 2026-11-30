@@ -393,6 +393,8 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
     from . import automation as _auto   # v4.0.0 任务变自动化: /api/tasks/{id}/automate, /api/automations, make_automation
     automation = _auto.Automation(store, sessions, scheduler, secrets, notifier)
     automation.chat = chat
+    # v4.0.3: the one-step repair model (a test's scripted llm_factory has none: repair is then skipped)
+    automation.llm = None if llm_factory else (lambda: chat.llm("small"))
     sessions.automation = automation
     scheduler.automation = automation
     sessions.listeners.append(automation.on_task_event)

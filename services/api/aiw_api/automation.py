@@ -28,6 +28,17 @@ How a user gets one
   GET /api/automations · PUT/DELETE /api/automations/{id} · POST /api/automations/{id}/run
   GET /api/tasks/{id}/automation (preview: the recipe this task would give, nothing saved)
 AIW_AUTOMATION=0 turns matching, the suggestion and the tools off (the API still works).
+
+v4.0.3 分步重放 + 单步修复 (idea from FreeComputerUse, MIT; see automation_steps.py)
+  recipe["plan"]  the ordered steps (the replay command; browser open / click / fill and desktop type / keypress steps
+              when the task had them). A plan whose steps all have a direct path replays without the model; a step
+              that fails gets ONE narrow model call per attempt (AIW_AUTOMATION_REPAIR_TRIES, default 2; at most
+              AIW_AUTOMATION_REPAIR_STEPS broken steps per run, default 2) with only that step, its neighbours, the
+              error and the page text, never a secret value. A repaired run that succeeds is saved as the next version
+              (「第 N 步失败，已自动修复并保存为 v3」 in the result and the push); a repair that fails falls back to the
+              full agent task as before.
+  versions    automation_versions keeps every version (newest 20); automations.version is the current one.
+              GET /api/automations/{id}/versions · POST /api/automations/{id}/rollback {version}
 """
 from __future__ import annotations
 
@@ -41,6 +52,7 @@ import uuid
 from types import SimpleNamespace
 from typing import Optional
 
+from . import automation_steps as ST
 from . import cron
 
 log = logging.getLogger("aiw.automation")
@@ -48,6 +60,8 @@ log = logging.getLogger("aiw.automation")
 SCHEMA = """CREATE TABLE IF NOT EXISTS automations (id TEXT PRIMARY KEY, name TEXT, goal TEXT, keywords TEXT, recipe TEXT,
   machine_id TEXT, source_task TEXT, routine_id TEXT, direct INTEGER DEFAULT 0, enabled INTEGER DEFAULT 1,
   uses INTEGER DEFAULT 0, last_used REAL, created_at REAL, updated_at REAL)"""
+VERSIONS_SCHEMA = """CREATE TABLE IF NOT EXISTS automation_versions (automation_id TEXT, version INTEGER, recipe TEXT, note TEXT,
+  source TEXT, created_at REAL, PRIMARY KEY (automation_id, version))"""
 DEFAULT_SCHEDULE = "daily 08:00"
 MARK_RE = re.compile(r"【自动化\s+(auto-[0-9a-f]{6,16})】")
 REPEAT_RE = re.compile(r"签到|打卡|每日|每天|定时|每周|领(金豆|积分|奖励|豆)|金豆|积分|check-?in|checkin|daily|\bsign(-?in)?\b|"
@@ -65,7 +79,7 @@ RUN_RE = re.compile(r"(\bpython3?\b|\bnode\b|\bbash\b|\bsh\b|\bdeno\b|\bbun\b|\b
 SCRIPT_RE = re.compile(r"((?:~|\$HOME|\.{0,2})?/?[\w./~$-]*?[\w-]+\.(?:py|sh|js|mjs|ts|rb|php))\b")
 CD_RE = re.compile(r"\bcd\s+([^\s;&|]+)")
 SECRET_NAME_RE = re.compile(r"pass|pwd|密码|token|secret|cookie|key|口令|验证码|pin", re.I)
-FAIL_TEXT_RE = re.compile(r"Traceback \(most recent call last\)|签到失败|登录失败|登陆失败|密码错误|账号或密码|Error:|FAILED|异常退出", re.I)
+FAIL_TEXT_RE = ST.FAIL_TEXT_RE
 STOP = set("帮我 一下 这个 那个 运行 执行 脚本 任务 请 把 给 的 了 吗 吧 run the a an this that script please do".split())
 SHELL_TOOLS = ("shell", "shell.exec")
 NOTE_TOOLS = {"browser_open": "url", "browser_navigate": "url", "bos_navigate": "url", "click_element": "text",
@@ -78,6 +92,9 @@ def enabled() -> bool:
 
 def ensure_tables(store) -> None:
     store._x(SCHEMA)
+    store._x(VERSIONS_SCHEMA)
+    with contextlib.suppress(Exception):
+        store._x("ALTER TABLE automations ADD COLUMN version INTEGER DEFAULT 1")
 
 
 def norm(text: str) -> str:
@@ -164,9 +181,12 @@ def extract_recipe(store, task_id: str) -> dict:
     form_fields: dict = {}
     form_answers: dict = {}
     placeholders: set = set()
+    ui: list[dict] = []   # v4.0.3: browser / desktop steps in event order (plan steps)
+    seq = 0
     for run in runs:
         pending = None
         for e in _events(store, run):
+            seq += 1
             d = e.get("data") or {}
             typ = e.get("type")
             if typ == "agent.decision":
@@ -195,16 +215,22 @@ def extract_recipe(store, task_id: str) -> dict:
                 cmd = str(args.get("command") or "").strip()
                 if cmd:
                     placeholders.update(re.findall(r"\{\{(\w+)\}\}", cmd))
-                    commands.append({"command": cmd, "run": run["id"], "stdout": str(res.get("stdout") or "")[-300:]})
+                    commands.append({"command": cmd, "run": run["id"], "stdout": str(res.get("stdout") or "")[-300:],
+                                     "seq": seq})
             elif tool in ("files_write", "files_patch", "write_file") and args.get("path"):
                 p = str(args["path"])
                 if p not in files:
                     files.append(p)
-            elif tool == "type" and "{{" in str(args.get("text") or ""):
-                placeholders.update(re.findall(r"\{\{(\w+)\}\}", str(args.get("text"))))
-                notes.append(f"type {args.get('text')}")
-            elif tool in NOTE_TOOLS and args.get(NOTE_TOOLS[tool]):
-                notes.append(f"{tool} {str(args.get(NOTE_TOOLS[tool]))[:160]}")
+            else:
+                if tool == "type" and "{{" in str(args.get("text") or ""):
+                    placeholders.update(re.findall(r"\{\{(\w+)\}\}", str(args.get("text"))))
+                    notes.append(f"type {args.get('text')}")
+                elif tool in NOTE_TOOLS and args.get(NOTE_TOOLS[tool]):
+                    notes.append(f"{tool} {str(args.get(NOTE_TOOLS[tool]))[:160]}")
+                st = ST.ui_step(tool, args)
+                if st:
+                    placeholders.update(ST.placeholders_of([st]))
+                    ui.append({"step": st, "seq": seq})
     run_cmd, setup = None, []
     for c in reversed(commands):
         cmd = c["command"]
@@ -248,7 +274,7 @@ def extract_recipe(store, task_id: str) -> dict:
     spath = script if "/" in script else (f"{workdir.rstrip('/')}/{script}" if workdir and script else (script or workdir))
     name = guess_name(goal, result, spath)
     recipe = {
-        "version": 1, "goal": goal[:1500], "name": name, "machine_id": last.get("machine_id") or root.get("machine_id"),
+        "format": 2, "goal": goal[:1500], "name": name, "machine_id": last.get("machine_id") or root.get("machine_id"),
         "source_task": root["id"], "status": last.get("status"), "result": result[:600],
         "run": run_cmd["command"] if run_cmd else "", "workdir": workdir, "script": script, "setup": setup[-4:],
         "commands": [c["command"] for c in commands if not EXPLORE_RE.match(c["command"])][-8:],
@@ -258,9 +284,9 @@ def extract_recipe(store, task_id: str) -> dict:
                            "missing": bool(f.get("missing") or not f.get("vault"))} for f in fv if f.get("secret")],
         "placeholders": sorted(placeholders),
     }
-    recipe["direct"] = bool(recipe["run"]) and not any("type " in s for s in recipe["steps"]) and \
-        all(p in {f["key"] for f in recipe["secret_fields"] if not f["missing"]} | set(recipe["inputs"])
-            for p in recipe["placeholders"])
+    recipe["plan"] = ST.build_plan(run_cmd, ui)
+    recipe["direct"] = ST.directly_runnable(
+        recipe["plan"], {f["key"] for f in recipe["secret_fields"] if not f["missing"]} | set(recipe["inputs"]))
     recipe["keywords"] = keywords_of(name, script, workdir, goal if len(norm(goal)) >= 6 else "")
     return recipe
 
@@ -281,6 +307,9 @@ def recipe_text(recipe: dict, aid: str = "", for_routine: bool = False) -> str:
                  "error, fix it and continue as usual; after a fix, call make_automation to update the recipe.")
     if recipe.get("setup"):
         lines.append("依赖缺失时先跑（平时不用）：" + " ; ".join(recipe["setup"]))
+    plan = ST.plan_of(recipe)
+    if len(plan) > 1 or (plan and plan[0]["kind"] != "shell"):   # v4.0.3: the ordered steps
+        lines.append("按顺序的步骤：" + " → ".join(f"{i + 1}. {ST.describe(st)}" for i, st in enumerate(plan[:15])))
     if recipe.get("run"):
         lines.append(f"重放命令（shell）：{recipe['run']}")
     elif recipe.get("commands"):
@@ -389,9 +418,16 @@ class Automation:
         self.secrets = secrets if secrets is not None else getattr(sessions, "secrets", None)
         self.notifier = notifier
         self.chat = None
+        self.llm = None   # v4.0.3: () -> router with .complete(system, user, max_tokens), for the one-step repair
         ensure_tables(store)
         with contextlib.suppress(Exception):
             store._x("ALTER TABLE routines ADD COLUMN automation_id TEXT")
+        with contextlib.suppress(Exception):   # automations saved before v4.0.3: their recipe is v1
+            for r in store._x("SELECT a.id, a.recipe, a.created_at FROM automations a WHERE NOT EXISTS "
+                              "(SELECT 1 FROM automation_versions v WHERE v.automation_id=a.id)"):
+                store._x("INSERT OR IGNORE INTO automation_versions (automation_id, version, recipe, note, source, created_at)"
+                         " VALUES (?,?,?,?,?,?)", (r["id"], 1, r["recipe"], "最初的配方", "task", r.get("created_at") or time.time()))
+                store._x("UPDATE automations SET version=1 WHERE id=?", (r["id"],))
 
     # ------------------------------------------------------------ rows
     def _row(self, r: Optional[dict]) -> Optional[dict]:
@@ -403,6 +439,7 @@ class Automation:
         with contextlib.suppress(Exception):
             out["keywords"] = json.loads(r.get("keywords") or "[]")
         out["direct"] = bool(r.get("direct"))
+        out["version"] = int(r.get("version") or 1)
         out["enabled"] = bool(r.get("enabled"))
         out["routine"] = self.store.get("routines", r["routine_id"]) if r.get("routine_id") else None
         return out
@@ -469,8 +506,7 @@ class Automation:
                 self.secrets.put(vname, live_secrets[k])
                 recipe["secret_fields"].append({"key": k, "label": k, "vault": vname, "missing": False})
         have = {f["key"] for f in recipe["secret_fields"] if not f.get("missing")} | set(recipe["inputs"])
-        recipe["direct"] = bool(recipe["run"]) and not any("type " in s for s in recipe["steps"]) and \
-            all(p in have for p in recipe["placeholders"])
+        recipe["direct"] = ST.directly_runnable(ST.plan_of(recipe), have)
         is_direct = recipe["direct"] if direct is None else (bool(direct) and recipe["direct"])
         now = time.time()
         fields = dict(name=recipe["name"], goal=recipe["goal"], keywords=json.dumps(recipe["keywords"], ensure_ascii=False),
@@ -480,6 +516,7 @@ class Automation:
             self.store.update("automations", aid, **fields)
         else:
             self.store.insert("automations", {"id": aid, "enabled": 1, "uses": 0, **fields})
+        self._add_version(aid, recipe, "从跑通的任务建立" if not old else "从任务重新生成（修好后更新）", "task")
         routine = self._ensure_routine(aid, recipe, schedule, old)
         return {"automation": self.get(aid), "routine": routine, "warnings": warnings}
 
@@ -542,6 +579,7 @@ class Automation:
                 with contextlib.suppress(Exception):
                     self.secrets.delete(f["vault"])
         self.store.delete("automations", aid)
+        self.store._x("DELETE FROM automation_versions WHERE automation_id=?", (aid,))
 
     # ------------------------------------------------------------ matching a new request
     def match(self, prompt: str) -> Optional[dict]:
@@ -617,64 +655,146 @@ class Automation:
                       "check the script exists here first (ls); if it does not, do the task the usual way.")
         return block, self.vault_values(a)
 
+    # ------------------------------------------------------------ v4.0.3: versions
+    def _add_version(self, aid: str, recipe: dict, note: str, source: str) -> int:
+        """Save recipe as the next version of aid and make it current. -> the new version number."""
+        r = self.store._x("SELECT MAX(version) AS v FROM automation_versions WHERE automation_id=?", (aid,))
+        v = int((r[0].get("v") if r else 0) or 0) + 1
+        body = json.dumps(recipe, ensure_ascii=False)
+        self.store._x("INSERT INTO automation_versions (automation_id, version, recipe, note, source, created_at) "
+                      "VALUES (?,?,?,?,?,?)", (aid, v, body, (note or "")[:1000], source, time.time()))
+        self.store.update("automations", aid, version=v, recipe=body, updated_at=time.time())
+        keep = int(os.environ.get("AIW_AUTOMATION_KEEP_VERSIONS", "20") or 20)
+        if keep > 0:
+            self.store._x("DELETE FROM automation_versions WHERE automation_id=? AND version<=? AND version<>?",
+                          (aid, v - keep, v))
+        return v
+
+    def versions(self, aid: str) -> Optional[dict]:
+        a = self.get(aid)
+        if not a:
+            return None
+        out = []
+        for r in self.store._x("SELECT * FROM automation_versions WHERE automation_id=? ORDER BY version DESC", (aid,)):
+            rec = {}
+            with contextlib.suppress(Exception):
+                rec = json.loads(r.get("recipe") or "{}")
+            plan = ST.plan_of(rec)
+            out.append({"version": r["version"], "note": r.get("note") or "", "source": r.get("source") or "",
+                        "created_at": r.get("created_at"), "current": r["version"] == a["version"],
+                        "run": rec.get("run") or "", "steps": [ST.describe(st) for st in plan], "plan": plan})
+        return {"id": aid, "name": a.get("name"), "current": a["version"], "versions": out}
+
+    def rollback(self, aid: str, version: int) -> Optional[dict]:
+        """Make an older (or newer) saved version current again; every version stays in the history."""
+        a = self.get(aid)
+        if not a:
+            return None
+        r = self.store._x("SELECT * FROM automation_versions WHERE automation_id=? AND version=?", (aid, int(version)))
+        if not r:
+            raise ValueError(f"没有 v{version}")
+        rec = json.loads(r[0].get("recipe") or "{}")
+        rec["name"] = a.get("name") or rec.get("name")
+        have = {f["key"] for f in rec.get("secret_fields") or [] if not f.get("missing")} | set(rec.get("inputs") or {})
+        rec["direct"] = ST.directly_runnable(ST.plan_of(rec), have)
+        self.store.update("automations", aid, recipe=json.dumps(rec, ensure_ascii=False), version=int(version),
+                          direct=1 if rec["direct"] else 0, updated_at=time.time())
+        self._sync_routine(aid, rec)
+        return self.get(aid)
+
+    def _sync_routine(self, aid: str, rec: dict) -> None:
+        a = self.store.get("automations", aid) or {}
+        if a.get("routine_id") and self.store.get("routines", a["routine_id"]):
+            self.store.update("routines", a["routine_id"], prompt=recipe_text(rec, aid, for_routine=True))
+
     # ------------------------------------------------------------ the routine run: direct (no model) or agent
     async def fire(self, r: dict) -> Optional[dict]:
-        """Scheduler hook for a routine made here. A direct recipe runs its one command on the computer; success is
-        the result. None = run the routine the normal way (agent task)."""
+        """Scheduler hook for a routine made here. A direct recipe replays its steps on the computer in order (no model);
+        a step that fails gets one narrow model call per repair attempt (v4.0.3) and a run that then succeeds is saved
+        as a new version. None = run the routine the normal way (agent task)."""
         a = self.get(r.get("automation_id") or "")
         if not a or not a.get("direct") or not a.get("enabled"):
             return None
         rec = a.get("recipe") or {}
-        cmd = rec.get("run") or ""
-        if not cmd:
+        plan = ST.plan_of(rec)
+        if not plan:
             return None
-        vals = {**{k: str(v) for k, v in (rec.get("inputs") or {}).items()}, **self.vault_values(a)}
-        if any(p not in vals for p in rec.get("placeholders") or []):
+        secret_vals = self.vault_values(a)
+        vals = {**{k: str(v) for k, v in (rec.get("inputs") or {}).items()}, **secret_vals}
+        if not ST.placeholders_of(plan) <= set(vals) or not ST.directly_runnable(plan, set(vals)):
             return None
-        filled = cmd
-        for k, v in vals.items():
-            filled = filled.replace("{{" + k + "}}", v)
         mid = r.get("machine_id") or a.get("machine_id")
+        if any(st["kind"] != "shell" for st in plan):
+            busy = getattr(self.sessions, "busy_session", None)
+            with contextlib.suppress(Exception):
+                if busy is not None and busy(mid):
+                    return None   # the computer's screen is in use: the agent task queues behind it
         from agent_runtime import redact as _rd
-        secrets_v = list(self.vault_values(a).values())
-        ok, out, code = False, "", None
+        secrets_v = list(secret_vals.values())
+        rp = None
         try:
             cloud = getattr(self.sessions, "cloud", None)
             if cloud and cloud.is_cloud(mid):
                 await cloud.wake(mid)
             comp = self.sessions.computer(mid)
-            res = await comp.execute("shell.exec", {"command": filled, "timeout": 300}, observe=False, timeout=320)
-            rr = getattr(res, "result", None) or {}
-            code = rr.get("exit_code")
-            out = (str(rr.get("stdout") or "") + ("\n" + str(rr.get("stderr")) if rr.get("stderr") else "")).strip()
-            ok = bool(getattr(res, "success", False)) and code in (0, None) and not FAIL_TEXT_RE.search(out)
-            if not out and not getattr(res, "success", False):
-                out = str(getattr(res, "error", "") or "")
+            rp = ST.Replayer(comp, vals, secret_vals, llm=self.llm, name=a.get("name") or "", setup=rec.get("setup"))
+            out = await rp.run(plan)
         except Exception as e:  # noqa: BLE001
-            out = f"{type(e).__name__}: {e}"
-        out = _rd.mask(out, secrets_v)
-        tail = "\n".join([ln for ln in out.splitlines() if ln.strip()][-6:])[-800:]
+            out = {"ok": False, "plan": plan, "changes": [], "failed_step": 1, "error": f"{type(e).__name__}: {e}",
+                   "attempts": 0, "outputs": []}
+        self.last_replay = {"result": out, "prompts": list(rp.prompts) if rp else []}
+        ok = bool(out.get("ok"))
+        raw = (out.get("outputs") or [""])[-1] if ok else out.get("error") or ""
+        raw = _rd.mask(str(raw or ""), secrets_v)
+        tail = "\n".join([ln for ln in raw.splitlines() if ln.strip()][-6:])[-800:]
         self.store.update("automations", a["id"], uses=int(a.get("uses") or 0) + 1, last_used=time.time())
         if not ok:   # the agent does it this time, with the error in hand
-            prompt = (r["prompt"] + f"\n\n直接重放刚刚失败了（exit {code}）：\n{tail or '(没有输出)'}\n"
+            n = int(out.get("failed_step") or 1)
+            cur = ST.plan_of({"plan": out.get("plan")}) or plan
+            idx = min(len(cur) - 1, max(0, n - 1 + sum(len(c["new"]) - 1 for c in out.get("changes") or [])))
+            what = ST.describe(cur[idx]) if cur else ""
+            tried = f"自动修复试了 {out['attempts']} 次没有成功。" if out.get("attempts") else ""
+            prompt = (r["prompt"] + f"\n\n直接重放刚刚失败了（第 {n} 步：{what}）：\n{tail or '(没有输出)'}\n{tried}"
                       "看错误修好后再完成任务；修好后调用 make_automation 更新配方。")
             res = await self.sessions.submit(prompt, mid or None, thread_id=r.get("thread_id"), source="routine",
                                              title=f"⏰ {r['name']}")
-            self.store.update("routines", r["id"], last_task_id=res["task"]["id"], thread_id=res["task"]["thread_id"])
-            return {**res, "direct": False, "replay_error": tail}
+            if r.get("id"):
+                self.store.update("routines", r["id"], last_task_id=res["task"]["id"], thread_id=res["task"]["thread_id"])
+            return {**res, "direct": False, "replay_error": tail, "failed_step": n}
+        repaired = ""
+        version = a.get("version") or 1
+        if out.get("changes"):   # the run went through only because a step was repaired: save it as the next version
+            new = json.loads(json.dumps(rec))
+            new["plan"] = out["plan"]
+            run_st = next((st for st in out["plan"] if st.get("role") == "run"), None) or \
+                next((st for st in reversed(out["plan"]) if st["kind"] == "shell"), None)
+            if run_st and rec.get("run"):
+                new["run"] = run_st["command"]
+            note = "；".join(f"第 {c['step']} 步：{ST.describe(c['old'])} → {' + '.join(ST.describe(x) for x in c['new'])}"
+                            + (f"（{c['reason']}）" if c.get("reason") else "") for c in out["changes"])
+            version = self._add_version(a["id"], new, note, "repair")
+            self._sync_routine(a["id"], new)
+            nums = "、".join(str(c["step"]) for c in out["changes"])
+            repaired = f"第 {nums} 步失败，已自动修复并保存为 v{version}"
+            log.info("automation %s repaired: %s", a["id"], note)
         tid = r.get("thread_id")
         if not tid or not self.store.thread(tid):
             tid = self.store.create_thread(f"⏰ {r['name']}")["id"]
         task_id = f"task-{uuid.uuid4().hex[:12]}"
-        result = f"✅ {a['name']}：直接重放成功（没有用模型）\n{tail}".strip()
+        head = f"✅ {a['name']}：{repaired}" if repaired else f"✅ {a['name']}：直接重放成功（没有用模型）"
+        result = f"{head}\n{tail}".strip()
         self.store.create_task({"id": task_id, "prompt": r["prompt"], "machine_id": mid or "", "status": "succeeded",
                                 "thread_id": tid, "source": "routine"})
         self.store.update_task(task_id, "succeeded", result)
         self.store.kv_set(f"task_automation:{task_id}", a["id"])
-        self.store.update("routines", r["id"], last_task_id=task_id, thread_id=tid)
+        if repaired:
+            self.store.kv_set(f"automation_repair:{task_id}", {"automation_id": a["id"], "version": version,
+                                                               "changes": out["changes"], "text": repaired})
+        if r.get("id"):
+            self.store.update("routines", r["id"], last_task_id=task_id, thread_id=tid)
         with contextlib.suppress(Exception):
             if self.notifier is not None:
-                await self.notifier.notify("done", f"自动化完成：{a['name']}", tail[:300] or "成功")
+                await self.notifier.notify("done", f"自动化完成：{a['name']}", repaired or tail[:300] or "成功")
         with contextlib.suppress(Exception):
             if self.chat is not None and os.environ.get("AIW_ROUTINE_TO_CHAT", "1") != "0":
                 await self.chat.post_routine_result(SimpleNamespace(id=task_id, thread_id=tid, prompt=r["prompt"],
@@ -682,7 +802,8 @@ class Automation:
                                                     {"status": "succeeded", "result": result, "files": []})
         with contextlib.suppress(Exception):
             await self.sessions._event_all({"kind": "task", "task": self.store.task(task_id)})
-        return {"task": self.store.task(task_id), "thread_id": tid, "direct": True, "queued": False, "session_id": None}
+        return {"task": self.store.task(task_id), "thread_id": tid, "direct": True, "queued": False, "session_id": None,
+                "repaired": repaired, "version": version}
 
     # ------------------------------------------------------------ tools
     def task_tool(self, task, live=None):
@@ -949,6 +1070,23 @@ def mount(app, auto: Automation, auth) -> None:
     async def automation_delete(aid: str):
         auto.delete(aid)
         return {"ok": True}
+
+    @app.get("/api/automations/{aid}/versions", dependencies=[Depends(auth)])
+    async def automation_versions(aid: str):
+        v = auto.versions(aid)
+        if v is None:
+            raise HTTPException(404)
+        return v
+
+    @app.post("/api/automations/{aid}/rollback", dependencies=[Depends(auth)])
+    async def automation_rollback(aid: str, body: dict = Body(...)):
+        try:
+            a = auto.rollback(aid, int((body or {}).get("version")))
+        except (TypeError, ValueError) as e:
+            raise HTTPException(400, str(e) if "没有" in str(e) else "version 需要是数字")
+        if not a:
+            raise HTTPException(404)
+        return a
 
     @app.post("/api/automations/{aid}/run", dependencies=[Depends(auth)])
     async def automation_run(aid: str):

@@ -702,13 +702,27 @@ async function delRow(kind, id, after) { if (!confirm("确定删除？")) return
 /* ---------------------------------------------------------------- routines */
 async function loadRoutines() {
   const rs = await api("GET", "/api/routines");
+  const av = {};   // v4.0.3: automation id -> current recipe version
+  if (rs.some((r) => r.automation_id)) { try { (await api("GET", "/api/automations")).forEach((a) => { av[a.id] = a.version || 1; }); } catch (e) { /* older server */ } }
   $("routineList").innerHTML = rs.map((r) => `<div class="item"><div class="iconbox sm">${icon("clock")}</div><div class="grow">
-    <div><b>${esc(r.name)}</b> <span class="chip">${esc(r.schedule)}</span> ${r.bot ? `<span class="chip ok">${esc(BOT_LABELS[r.bot] || r.bot)}</span>` : ""} ${r.automation_id ? '<span class="chip ok" title="来自跑通的任务：先直接重放，失败才让 Agent 探索">自动化</span>' : ""} ${r.enabled ? "" : '<span class="chip">已暂停</span>'}</div>
+    <div><b>${esc(r.name)}</b> <span class="chip">${esc(r.schedule)}</span> ${r.bot ? `<span class="chip ok">${esc(BOT_LABELS[r.bot] || r.bot)}</span>` : ""} ${r.automation_id ? `<span class="chip ok" title="来自跑通的任务：按步骤直接重放，某一步坏了先自动修这一步（存成新版本），修不好才让 Agent 探索">自动化${av[r.automation_id] ? " v" + av[r.automation_id] : ""}</span>` : ""} ${r.enabled ? "" : '<span class="chip">已暂停</span>'}</div>
     <div class="muted">${esc(r.prompt)}</div><div class="small">下次 ${when(r.next_run)} · 上次 ${when(r.last_run)}</div></div>
     <div class="acts"><button class="btn sm primary" onclick="runRoutine('${r.id}')">现在运行</button>
     ${r.thread_id ? `<button class="btn sm" onclick="openBotResult('${esc(r.thread_id)}')">结果</button>` : ""}
+    ${r.automation_id ? `<button class="btn sm" onclick="automationVersions('${esc(r.automation_id)}')">版本</button>` : ""}
     <button class="btn sm" onclick="toggleRoutine(${esc(JSON.stringify(r))})">${r.enabled ? "暂停" : "启用"}</button>
     <button class="btn sm danger" onclick="delRow('routines','${r.id}',loadRoutines)">删除</button></div></div>`).join("") || `<div class="empty">还没有例程</div>`;
+}
+/* v4.0.3 自动化配方版本: every repair is a new version; pick one to make it current again */
+async function automationVersions(aid) {
+  try {
+    const v = await api("GET", `/api/automations/${aid}/versions`);
+    const lines = v.versions.map((x) => `v${x.version}${x.current ? "（当前）" : ""} ${when(x.created_at)}：${x.note || ""}\n   ${(x.steps || []).join(" → ")}`);
+    const pick = prompt(`「${v.name}」的配方版本：\n\n${lines.join("\n")}\n\n要恢复到哪个版本？输入数字（取消 = 不变）`, "");
+    if (!pick || !pick.trim()) return;
+    const a = await api("POST", `/api/automations/${aid}/rollback`, { version: +pick.trim().replace(/^v/i, "") });
+    toast(`已恢复到 v${a.version}`); loadRoutines();
+  } catch (e) { toast("没有恢复：" + (e.message || e)); }
 }
 async function addRoutine(e) {
   e.preventDefault(); const f = e.target;

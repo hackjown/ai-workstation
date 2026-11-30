@@ -123,7 +123,11 @@ def task_intent(store, row: dict, signals: Optional[dict] = None) -> dict:
                     info = dict(prev)
                     store.kv_set(f"task_intent:{row['id']}", info)
                     return info
-    info = _in.classify(words, signals or {})
+    from .automation import SCRIPT_MARK   # v4.0.0: setting up an uploaded script = run it, never a code fix
+    if SCRIPT_MARK in words:
+        info = {"intent": _in.RUN, "forced": False, "reasons": ["聊天上传的脚本设成自动化（装依赖、试运行，不是改代码）"]}
+    else:
+        info = _in.classify(words, signals or {})
     try:
         store.kv_set(f"task_intent:{row['id']}", info)
     except Exception as e:  # noqa: BLE001

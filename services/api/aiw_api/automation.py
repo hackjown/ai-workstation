@@ -16,6 +16,10 @@ A task that worked once (「运行这个脚本」 that signed in to 中国电信
               recipe in its system prompt and the vault values for its placeholders, so it runs straight through.
 
 How a user gets one
+  script      v4.0.0: a script uploaded in the chat + 「每天 8 点运行这个脚本，自动签到」 (no earlier task): a normal agent
+              task copies it to the computer, works out how to run it, asks for missing credentials (form, secret
+              fields -> vault), does one trial run and then calls make_automation with the schedule from the words
+              (cron.from_text). kv script_automation:<task> keeps the clean goal / name / schedule for the recipe.
   POST /api/tasks/{id}/automate {schedule?, name?, machine_id?, direct?}   (web: 设为自动化 on a finished task)
   in the task: 「把刚刚跑通的建成自动签到」 -> the agent calls make_automation (runtime tool)
   in the main chat: 「把刚才的电信签到设成每天自动」 -> make_automation (chat tool, latest succeeded task by default)
@@ -301,6 +305,83 @@ def recipe_text(recipe: dict, aid: str = "", for_routine: bool = False) -> str:
     return "\n".join(lines)
 
 
+
+# ------------------------------------------------------------------ v4.0.0: a script uploaded in the chat
+SCRIPT_MARK = "把用户在聊天里上传的脚本设成自动化"   # the setup task's prompt: never matched against saved recipes
+SCRIPT_EXT_RE = re.compile(r"\.(py|sh|bash|zsh|js|mjs|cjs|ts|rb|php|pl|ps1|bat|cmd|command|lua|go)$", re.I)
+SCRIPT_WANT_RE = re.compile(r"自动化|定时|自动(签到|执行|运行|打卡|跑|领)|例程|routine|automat|\bcron\b|"
+                            r"(建|设|做|变|弄)成.{0,6}(自动|定时)", re.I)
+SCRIPT_NOT_RE = re.compile(r"(为什么|怎么|是不是).{0,8}(报错|失败|出错|不行)|帮我(看看|改|修)|解释|什么意思|总结|翻译|review", re.I)
+
+
+def is_script(att: dict) -> bool:
+    n = str(att.get("name") or att.get("vm_path") or att.get("artifact") or att.get("path") or "")
+    return bool(SCRIPT_EXT_RE.search(n.strip()))
+
+
+def schedule_of(value: Optional[str], words: str = "") -> Optional[str]:
+    """A schedule the model or the user gave: as is when it is valid ('daily 08:00', 'every 2h', cron), else read from
+    words (「每天 8 点」); None when neither says one. 'none' / '' pass through (recipe only)."""
+    v = str(value or "").strip()
+    if value is not None and v.lower() in ("", "none", "off", "no", "不定时"):
+        return v
+    if v:
+        with contextlib.suppress(ValueError, IndexError):
+            return cron.validate(v)
+        got = cron.from_text(v, default_daily=True)
+        if got:
+            return got
+        raise ValueError(f"看不懂这个时间：{v}（可以写「每天 8 点」、'daily 08:00'、'every 2h' 或 cron）")
+    return cron.from_text(words, default_daily=True) if words else None
+
+
+def wants_script_automation(text: str, attachments: Optional[list]) -> bool:
+    """「每天 8 点运行这个脚本，自动签到」 + an uploaded .py/.sh/...: set it up as an automation (not a one-off run)."""
+    t = (text or "").strip()
+    if not t or not attachments or not enabled() or os.environ.get("AIW_SCRIPT_AUTOMATION", "1") == "0":
+        return False
+    if not any(isinstance(a, dict) and is_script(a) for a in attachments):
+        return False
+    if SCRIPT_NOT_RE.search(t) and not SCRIPT_WANT_RE.search(t):
+        return False
+    return bool(SCRIPT_WANT_RE.search(t) or cron.from_text(t))
+
+
+def script_name(words: str, filename: str, name: Optional[str] = None) -> str:
+    if name and str(name).strip():
+        return str(name).strip()[:40]
+    m = re.search(r"签到|打卡|领(金豆|积分|奖励|豆)|金豆|积分|备份|同步|提醒|抢购|上报|巡检", words or "")
+    return (f"{m.group(0)}（{filename}）" if m else f"定时运行 {filename}")[:40]
+
+
+def script_task_prompt(name: str, schedule: str, vm_path: str, filename: str, words: str = "", args: str = "") -> str:
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", os.path.splitext(filename)[0]).strip("-").lower()[:30] or "script"
+    when = cron.describe(schedule)
+    lines = [
+        f"{SCRIPT_MARK}「{name}」：{when}（北京时间，schedule={schedule!r}）自动运行。",
+        f"脚本（已放到这台电脑上）：{vm_path}",
+    ]
+    if words:
+        lines.append(f"用户原话：{words.strip()[:500]}")
+    if args:
+        lines.append(f"运行参数：{str(args).strip()[:300]}")
+    lines += [
+        "步骤：",
+        f"1. 把脚本复制到固定目录 ~/workspace/automations/{slug}/（不要直接用 uploads 里的路径），读一遍脚本，判断怎么运行："
+        "解释器（python3 / node / bash …）和依赖（import、requirements.txt、package.json）；缺依赖就先装"
+        "（pip install --user / npm install …）。",
+        "2. 脚本要的账号、密码、token、cookie 等：先看它从哪里读（环境变量、命令行参数、配置文件）。缺的用 ask_user 表单一次问齐"
+        "（fields，密码 / token / cookie 设 secret: true）。保密值在命令里只写 {{key}}，例如 "
+        f"`cd ~/workspace/automations/{slug} && PHONE={{{{phone}}}} PASSWORD={{{{password}}}} python3 {filename}`，"
+        "执行时会自动填入；不要把真实值写进文件，也不要打印出来。",
+        "3. 试运行一次：用一条完整的 shell 命令（cd 到目录 && 环境变量 / 参数 && 运行脚本），这条命令就是以后定时重放的命令。"
+        "看输出判断是不是真的成功；没成功就按输出找原因（装依赖、换参数、再问用户）再跑，直到跑通。",
+        f"4. 跑通后调用 make_automation(name={name!r}, schedule={schedule!r})，把这个做法设成定时自动化。不要用系统 crontab / 计划任务。",
+        f"5. 最后一句话告诉用户：试运行的结果，以及已设为{when}自动运行。实在跑不通就说明原因和需要用户做什么，不要调用 make_automation。",
+    ]
+    return "\n".join(lines)
+
+
 # ------------------------------------------------------------------ the engine
 class Automation:
     def __init__(self, store, sessions, scheduler=None, secrets=None, notifier=None):
@@ -345,6 +426,14 @@ class Automation:
         """-> {automation, routine, warnings}. schedule '' / 'none' = recipe only (matching, no routine).
         live_secrets: the running task's form values ({key: value}) when the tool is called inside the task."""
         recipe = extract_recipe(self.store, task_id)
+        spec = self.store.kv_get(f"script_automation:{recipe['source_task']}") or {}
+        if spec:   # v4.0.0: set up from a script uploaded in the chat: the user's goal, not the setup instructions
+            recipe["goal"] = str(spec.get("goal") or recipe["goal"])[:1500]
+            name = name or spec.get("name")
+            recipe["keywords"] = keywords_of(spec.get("name") or "", recipe.get("script") or "", spec.get("filename") or "")
+        schedule = schedule_of(schedule)
+        if schedule is None and spec.get("schedule") and not self.for_task(task_id):
+            schedule = spec["schedule"]
         warnings = []
         if recipe.get("status") != "succeeded" and not live_secrets:
             warnings.append("这个任务最后一次没有成功，配方取自其中跑通（exit 0）的命令")
@@ -432,7 +521,7 @@ class Automation:
         fields["recipe"] = json.dumps(a["recipe"], ensure_ascii=False)
         self.store.update("automations", aid, **fields)
         if "schedule" in body:
-            self._ensure_routine(aid, a["recipe"], body.get("schedule"), a)
+            self._ensure_routine(aid, a["recipe"], schedule_of(body.get("schedule")), a)
         elif a.get("routine_id") and ("name" in body or "enabled" in body):
             r = self.store.get("routines", a["routine_id"])
             if r:
@@ -462,7 +551,7 @@ class Automation:
         if m:
             a = self.get(m.group(1))
             return a if a and a.get("enabled") else None
-        if not enabled():
+        if not enabled() or SCRIPT_MARK in text:
             return None
         n = norm(text)
         if len(n) < 2:
@@ -622,16 +711,36 @@ class Automation:
 
     def chat_tool(self):
         schema = {"name": "make_automation",
-                  "description": ("把用户做过、已经跑通的一个任务变成自动化（定时自动执行，例如自动签到）。task_id 不填 = 最近一个成功的任务。"
-                                  "保密值进保险箱。默认每天 08:00（北京时间）；schedule='none' 只存配方。"),
+                  "description": ("建自动化（定时自动执行，例如自动签到）。两种用法："
+                                  "①把用户做过、已经跑通的任务变成自动化：task_id 不填 = 最近一个成功的任务；"
+                                  "②用户在聊天里上传了脚本并说「每天 8 点运行这个脚本，自动签到」：填 file（附件文件名）和 schedule，"
+                                  "AIW 会开一个任务把脚本放到电脑上、装依赖、缺账号密码时弹表单问、试运行一次，跑通后按 schedule 定时运行。"
+                                  "保密值进保险箱。schedule 可写用户原话里的时间（「每天 8 点」「每 2 小时」）、'daily 08:00'、'every 2h' 或 cron；"
+                                  "不填默认每天 08:00（北京时间）；'none' 只存配方。"),
                   "parameters": {"type": "object", "properties": {
-                      "task_id": {"type": "string"}, "name": {"type": "string"}, "schedule": {"type": "string"},
-                      "query": {"type": "string", "description": "按任务内容找（不填 task_id 时）"}}}}
+                      "task_id": {"type": "string"}, "name": {"type": "string", "description": "短名字，如「电信金豆签到」"},
+                      "schedule": {"type": "string"},
+                      "query": {"type": "string", "description": "按任务内容找（不填 task_id 时）"},
+                      "file": {"type": "string", "description": "用户在聊天里上传的脚本（文件名）；不填时用用户这条消息带的脚本附件"},
+                      "args": {"type": "string", "description": "运行脚本时要带的参数（可选）"},
+                      "machine": {"type": "string", "description": "在哪台电脑上跑（名字或 id，可选，默认自动选）"}}}}
 
         async def call(a: dict) -> str:
             a = a or {}
             tid = str(a.get("task_id") or "").strip()
-            if not tid:
+            if not tid:   # v4.0.0: a script uploaded in the chat, no earlier task
+                atts, words = self._chat_attachments(str(a.get("file") or "").strip())
+                if a.get("file") and not atts:
+                    return f"没有找到附件「{a.get('file')}」：请让用户把脚本发到聊天里。"
+                if atts:
+                    try:
+                        out = await self.start_script_task(atts[0], schedule=a.get("schedule"), name=a.get("name"),
+                                                           args=a.get("args"), machine=a.get("machine"), words=words)
+                    except ValueError as e:
+                        return f"没有开始：{e}"
+                    except Exception as e:  # noqa: BLE001
+                        return f"没有开始：{type(e).__name__}: {e}"
+                    return out["text"]
                 rows = [t for t in self.store.recent_tasks(60, status="succeeded") if not t.get("parent_id")
                         and (t.get("source") or "") != "routine"]
                 q = str(a.get("query") or "").strip()
@@ -648,6 +757,73 @@ class Automation:
                 return f"没有建成：{e}"
             return summary_line(out)
         return schema, call
+
+    # ------------------------------------------------------------ v4.0.0: a script uploaded in the chat
+    def _chat_attachments(self, file: str = "") -> tuple[list, str]:
+        """-> (attachments, the words of the user message they came with). file='' = the script(s) on the user's
+        latest message; a name = that attachment among the last few user messages (or an upload of that name)."""
+        chat = self.chat
+        if chat is None:
+            return [], ""
+        try:
+            users = [r for r in chat._recent_rows(40) if r.get("role") == "user"][-6:]
+        except Exception:  # noqa: BLE001
+            users = []
+        if not file:
+            if not users:
+                return [], ""
+            last = users[-1]
+            atts = [x for x in ((last.get("data") or {}).get("attachments") or []) if isinstance(x, dict)]
+            scripts = [x for x in atts if is_script(x)] or (atts if len(atts) == 1 else [])
+            return scripts, str(last.get("text") or "")
+        base = os.path.basename(file)
+        for r in reversed(users):
+            for x in (r.get("data") or {}).get("attachments") or []:
+                if not isinstance(x, dict):
+                    continue
+                names = [str(x.get(k) or "") for k in ("name", "artifact", "vm_path", "path")]
+                if any(n and (n == file or os.path.basename(n) == base or n.endswith("-" + base)) for n in names):
+                    return [x], str(r.get("text") or "")
+        with contextlib.suppress(Exception):
+            local = chat._allowed(file)
+            if local:
+                return [{"name": base, "artifact": local}], str((users[-1] if users else {}).get("text") or "")
+        return [], ""
+
+    async def start_script_task(self, att: dict, schedule: Optional[str] = None, name: Optional[str] = None,
+                                args: Optional[str] = None, machine: Optional[str] = None, words: str = "",
+                                origin: Optional[str] = None) -> dict:
+        """Start the agent task that sets an uploaded script up as an automation.
+        -> {card, schedule, name, text}; raises ValueError for a schedule it cannot read or a computer it cannot find."""
+        if self.chat is None:
+            raise RuntimeError("chat unavailable")
+        sched = schedule_of(schedule, words) or DEFAULT_SCHEDULE
+        if sched.lower() in ("", "none", "off", "no", "不定时"):
+            sched = DEFAULT_SCHEDULE
+        cron.validate(sched)
+        filename = str(att.get("name") or os.path.basename(str(att.get("artifact") or att.get("vm_path") or "script"))).strip()
+        filename = re.sub(r"^\d{6,}-", "", filename) or "script"
+        name = script_name(words, filename, name)
+        mid = None
+        if machine and str(machine).strip():
+            from .shopwatch import resolve_machine
+            mid = resolve_machine(self.store, machine)
+            if not mid:
+                raise ValueError(f"没有叫「{machine}」的电脑")
+        vm_hint = att.get("vm_path") if str(att.get("vm_path") or "").startswith("~") else f"~/workspace/uploads/{filename}"
+        prompt = script_task_prompt(name, sched, vm_hint, filename, words, args or "")
+        card = await self.chat.start_task(prompt, f"设自动化：{name}", mid, [att], origin=origin)
+        tid = (card.get("data") or {}).get("task_id")
+        when = cron.describe(sched)
+        if tid:
+            goal = f"定时运行用户上传的脚本 {filename}" + (f"：{words.strip()[:300]}" if words.strip() else "")
+            self.store.kv_set(f"script_automation:{tid}", {"goal": goal, "name": name, "schedule": sched,
+                                                           "filename": filename, "args": args or ""})
+            text = (f"已开始任务「{name}」：把 {filename} 放到电脑上、装好依赖、试运行一次；跑通后设为{when}（北京时间）"
+                    f"自动运行。需要账号密码时会在任务卡片里弹表单问你，密码存进保险箱。")
+        else:
+            text = str(card.get("text") or "没能把任务交给电脑")
+        return {"card": card, "task_id": tid, "schedule": sched, "name": name, "text": text}
 
     # ------------------------------------------------------------ the suggestion at a successful end
     async def on_task_event(self, task, sid: str, msg: dict) -> None:

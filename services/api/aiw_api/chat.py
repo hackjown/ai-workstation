@@ -716,7 +716,9 @@ class Chat:
         if getattr(self, "search", None) is not None:
             tools.append("搜以前的聊天、任务和文件（session_search，用户说「上次/之前/那个…」时先搜）")
         if getattr(self.sessions, "automation", None) is not None:   # v4.0.0
-            tools.append("把跑通的任务变成自动化（make_automation：用户说「把刚才的签到设成每天自动」时用，默认每天 08:00）")
+            tools.append("建自动化（make_automation）：用户说「把刚才的签到设成每天自动」时，把跑通的任务变成自动化；"
+                         "用户上传了脚本并说「每天 8 点运行这个脚本，自动签到」时，填 file=附件名、schedule=用户说的时间，"
+                         "AIW 会开任务把脚本放到电脑上、试运行一次，跑通后定时运行。没说时间默认每天 08:00（北京时间）")
         if getattr(self, "_search_names", None):
             tools.insert(0, "联网搜索（web_search 有的话优先用它）" if "web_search" in self._search_names else "联网搜索")
         if getattr(self, "_doc_on", False):
@@ -910,6 +912,8 @@ class Chat:
                 route = {"route": "task", "title": "", "skill": True}
             elif (wants_image_gen(text, attachments) or wants_image_edit(text, attachments)) and self._image_cfg():
                 route = {"route": "chat", "title": "", "image": True}   # v3.9.15: the image model, right in the chat
+            elif mode == "auto" and self._script_automation(text, attachments):   # v4.0.0: 上传脚本 + 每天 8 点运行
+                route = {"route": "task", "title": "", "script_automation": True}
             elif attachments_want_task(text, attachments):   # v3.9.3: shared files + "帮我转成…" go straight to the computer
                 route = {"route": "task", "title": ""}
             elif not attachments and wants_travel(text):   # v3.9.40: 机票比价 / 订餐厅 need the computer's browser
@@ -934,7 +938,12 @@ class Chat:
                 self.background(self.after_exchange(user, msgs))
                 return {"route": "continue", "user": user, "messages": msgs}
             await say("route", route)
-            if route["route"] == "task":
+            if route["route"] == "task" and route.get("script_automation"):
+                msgs = await self.start_script_automation(text, attachments, user)
+                for m in msgs:
+                    await say("task" if m["kind"] == "task" else "message", m)
+                out = {"route": "task", "user": user, "messages": msgs}
+            elif route["route"] == "task":
                 self.last_notice = None
                 card = await self.start_task(text, route.get("title") or "", machine_id, attachments, origin=user["id"],
                                              fast=route.get("fast"))
@@ -1907,6 +1916,36 @@ class Chat:
             "prompt": one_line(SKILL_RE.sub("", prompt), 120), "started_at": time.time() if st != "queued" else None,
             "actions": [], **({"backup_vm": notice} if notice else {})}, task_id=t["id"])
         return self._catch_up_sync(card)
+
+    def _script_automation(self, text: str, attachments: Optional[list]) -> bool:
+        """v4.0.0: a script sent in the chat with 「每天 8 点运行这个脚本，自动签到」 is set up as an automation."""
+        if getattr(self.sessions, "automation", None) is None:
+            return False
+        try:
+            from . import automation as _au
+            return _au.wants_script_automation(text, attachments)
+        except Exception as e:  # noqa: BLE001
+            log.warning("script automation check: %s", e)
+            return False
+
+    async def start_script_automation(self, text: str, attachments: list, user: Optional[dict]) -> list[dict]:
+        """The task that copies the script to the computer, trial-runs it and schedules it; then one line saying when."""
+        from . import automation as _au
+        au = self.sessions.automation
+        att = next((a for a in attachments if _au.is_script(a)), attachments[0])
+        self.last_notice = None
+        try:
+            out = await au.start_script_task(att, words=text, origin=(user or {}).get("id"))
+        except Exception as e:  # noqa: BLE001  never silent
+            log.warning("script automation: %s", e)
+            return [self.add("assistant", "text", f"没能开始设置自动化：{str(e)[:200]}", {"error": True})]
+        note, self.last_notice = self.last_notice, None
+        card = out["card"]
+        msgs = ([note] if note else []) + [card]
+        if out.get("task_id"):
+            msgs.append(self.add("assistant", "text", out["text"], {"script_automation": {
+                "task_id": out["task_id"], "schedule": out["schedule"], "name": out["name"]}}))
+        return msgs
 
     def _home_request(self, text: str) -> bool:
         """v3.9.94: 「关掉客厅的灯」 with Home Assistant connected stays in the chat (ha_control), never a task."""

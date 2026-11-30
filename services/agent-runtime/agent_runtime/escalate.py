@@ -18,6 +18,8 @@ import os
 import re
 from typing import Optional
 
+from . import captcha as _cap
+
 
 def step_cap() -> int:
     """Hard step budget for a task. 0 (the default since 3.8.2) = none: a task runs until it is done or the user
@@ -109,6 +111,7 @@ KIND_TEXT = {
     "noargs": "模型连续几次没给出操作参数",
     "stall": "模型连续好几步只在看页面、没有往前推进",
     "blocked": "页面出现了需要真人处理的验证",
+    "blocked_api": "脚本/接口一直返回需要真人验证，换方法也没过去",
     "error": "运行中出现了错误",
     "vision_down": "读图服务（视觉模型）不可用",
     "drawing_loop": "模型反复分析同一件事，没有动手写 spec、生成图纸",
@@ -123,7 +126,7 @@ OPT_RETRY, OPT_TAKEOVER, OPT_STOP = "继续，换个方法再试", "我来接管
 # check stays quiet for a while (AIW_STUCK_SNOOZE steps, default 30)
 OPT_GO = "继续执行（没卡住）"
 OPTIONS = [OPT_GO, OPT_RETRY, OPT_TAKEOVER, OPT_STOP]
-NO_SNOOZE = {"blocked", "vision_down", "fail", "max_steps", "time"}
+NO_SNOOZE = {"blocked", "blocked_api", "vision_down", "fail", "max_steps", "time"}
 
 
 def rabbit_steps() -> int:
@@ -212,7 +215,7 @@ OPT_FIXED = "修好后继续"   # 3.8.8 vision_down: the user fixed the vision s
 def options(kind: str) -> list:
     if kind == "vision_down":
         return [OPT_FIXED, OPT_TAKEOVER, OPT_STOP]
-    if kind in ("blocked", "fail"):   # a wall / the model gave up: going on unchanged makes no sense
+    if kind in ("blocked", "blocked_api", "fail"):   # a wall / the model gave up: going on unchanged makes no sense
         return [OPT_RETRY, OPT_TAKEOVER, OPT_STOP]
     return list(OPTIONS)
 
@@ -259,16 +262,102 @@ class Stall:
         self.blocked_looks = 0
         self.nudged = False
         self.handled = set()     # aiw-fix-1: walls the user already cleared on this page
+        self.evidence = ""       # v4.0.02: widget | label | risk | text | vision (what showed the wall)
+        # task-long memory (kept across reset): see _cap / loop._wall_visible
+        self.api_walls = {}      # shell/API wall words -> times the agent was told
+        self.api_note = ""       # the note for the agent after a shell/API wall (read by the loop)
+        self.pushed = set()      # (word, url) auto-takeovers already pushed: never a second Bark for the same thing
+        self.suppress = False    # a takeover / re-check found nothing visible: keyword-only triggers stay quiet
 
     def reset(self, handled: bool = False):
         keep = set(getattr(self, "handled", set()))
         if handled and self.blocked:
             keep.add(self.blocked.lower())
+        mem = (dict(getattr(self, "api_walls", {})), set(getattr(self, "pushed", set())), bool(getattr(self, "suppress", False)))
         self.__init__()
         self.handled = keep
+        self.api_walls, self.pushed, self.suppress = mem
 
-    def feed(self, tool: str, args: Optional[dict], result_text: str = "") -> Optional[str]:
-        """After each step: None, 'nudge' (tell the model) or 'blocked' / 'stall' (ask the user)."""
+    def false_alarm(self):
+        """The screen showed no captcha: drop the wall, keep it handled and stop keyword-only triggers for this task."""
+        if self.blocked:
+            self.handled.add(self.blocked.lower())
+        self.blocked, self.blocked_looks, self.evidence = "", 0, ""
+        self.suppress = True
+
+    def _api(self, word: str, kind: str) -> Optional[str]:
+        """A wall in shell / API / connector output: tell the agent; ask the user only when it keeps coming back."""
+        k = word.lower()
+        if k in self.handled:
+            return None
+        n = self.api_walls.get(k, 0) + 1
+        self.api_walls[k] = n
+        self.api_note = (f"The command/API answered with a verification wall 「{word}」 ({kind}). Nothing is shown on the "
+                         "desktop for it, so the user was NOT asked. Try another way first: the script's own retry / "
+                         "wait and retry once, a different API or endpoint, an existing login cookie/token, or open the "
+                         "site in the desktop browser (then the page shows the captcha and Aiw asks the user). "
+                         "If it truly needs a person, call request_takeover yourself with what_to_do.")
+        if n >= _cap.shell_repeats():
+            self.api_walls[k] = 0
+            return "gate_ask"
+        return "gate_note"
+
+    def feed(self, tool: str, args: Optional[dict], result_text: str = "", ok: bool = True,
+             screen: str = "") -> Optional[str]:
+        """After each step: None, 'nudge' / 'gate_note' (tell the model) or 'blocked' / 'stall' / 'gate_ask' (ask
+        the user). screen = the vision model's description of the screen (only a candidate, never a word match)."""
+        if not _cap.strict():
+            return self._feed_legacy(tool, args, (result_text or "") + (" " + screen if screen else ""))
+        if tool in NAV_TOOLS:          # a new page: a wall there is a new one
+            self.handled = set()
+        on_page = page_tool(tool)
+        word, kind, ev = ("", "", "")
+        if result_text and on_page:
+            word, kind, ev = _cap.page_wall(result_text)
+        elif result_text and not on_page:
+            cmd = str((args or {}).get("command") or "") if tool == "shell" else ""
+            readers = {"files_read", "read_file", "grep", "glob", "files_list", "bos_grep", "read_image"}
+            if tool not in readers and not tool.startswith("files_"):
+                w, k = _cap.shell_wall(result_text, ok, cmd)
+                if w:
+                    return self._api(w, k)
+        if not word and screen and is_look(tool, args) and not self.suppress:
+            vw = _cap.vision_candidate(screen)
+            if vw:
+                word, kind, ev = vw, _cap.kind_of(vw), "vision"
+        if word and (word.lower() in self.handled or (self.suppress and ev in ("text", "vision"))):
+            word = ""
+        if word:
+            if ev == "risk" and not self.blocked:   # v3.9.17: a punish / x5sec page asks at once (re-checked first)
+                self.blocked, self.evidence, self.blocked_looks = word, ev, BLOCKED_LOOKS
+                return "blocked"
+            self.blocked, self.evidence = word, ev
+        return self._count(tool, args, on_page, bool(word))
+
+    def _count(self, tool: str, args: Optional[dict], on_page: bool, hint: bool) -> Optional[str]:
+        if is_look(tool, args):
+            self.looks += 1
+            if self.blocked and on_page:
+                self.blocked_looks += 1
+        else:
+            if tool not in RELOAD_TOOLS or not self.blocked:
+                self.looks = 0
+                self.nudged = False
+            if tool == "bos_act" and not hint:
+                self.blocked, self.blocked_looks, self.evidence = "", 0, ""
+            elif self.blocked and tool in RELOAD_TOOLS:
+                self.blocked_looks += 1
+        if self.blocked and self.blocked_looks >= BLOCKED_LOOKS:
+            return "blocked"
+        if self.looks >= STALL_ESCALATE:
+            return "stall"
+        if self.looks >= STALL_NUDGE and not self.nudged:
+            self.nudged = True
+            return "nudge"
+        return None
+
+    def _feed_legacy(self, tool: str, args: Optional[dict], result_text: str = "") -> Optional[str]:
+        """The pre-4.0.02 keyword rule (AIW_CAPTCHA_STRICT=0)."""
         if tool in NAV_TOOLS:          # a new page: a wall there is a new one
             self.handled = set()
         on_page = page_tool(tool)

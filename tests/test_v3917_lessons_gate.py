@@ -33,7 +33,9 @@ def test_strong_gate_tokens_anywhere_but_not_in_code():
     assert E.human_gate("const BAXIA = /baxia|punish/")[0] == ""
 
 
-def test_stall_blocks_at_once_on_shell_output_and_says_what_to_do():
+def test_stall_blocks_at_once_on_shell_output_and_says_what_to_do(monkeypatch):
+    # the pre-4.0.02 rule (AIW_CAPTCHA_STRICT=0); strict mode tells the agent first (test_v4002_captcha_detect.py)
+    monkeypatch.setenv("AIW_CAPTCHA_STRICT", "0")
     s = E.Stall()
     assert s.feed("shell", {"command": "curl ..."}, 'HTTP/1.1 200\n{"ret":["RGV587_ERROR::SM"]}') == "blocked"
     assert "RGV587" in s.blocked
@@ -42,3 +44,9 @@ def test_stall_blocks_at_once_on_shell_output_and_says_what_to_do():
     assert "滑块" in E.gate_todo("拖动滑块")
     s.reset(handled=True)          # the user cleared it: the same wall is not raised again
     assert s.feed("shell", {}, 'RGV587_ERROR') is None
+
+
+def test_strict_shell_risk_token_tells_the_agent_then_asks():
+    s = E.Stall()
+    out = [s.feed("shell", {"command": "curl ..."}, 'HTTP/1.1 200\n{"ret":["RGV587_ERROR::SM"]}') for _ in range(3)]
+    assert out == ["gate_note", "gate_note", "gate_ask"] and not s.blocked and "RGV587" in s.api_note

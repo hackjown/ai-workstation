@@ -173,7 +173,9 @@ Rules:
 - LESSONS LEARNED lines are fixes that worked before on this computer/site/skill: use them directly.
 - NEVER give up and never end without telling the user. A captcha, slider, "刷新验证码", login, SMS code, QR scan or
   payment on the page: call `request_takeover` at once (action, url, what_to_do); do not take more screenshots of it or
-  reload the page. Stuck any other way (the page does not react, an error you cannot fix, no step budget left): call
+  reload the page. Only a widget you SEE on a web page counts: the words 滑块/验证码/captcha/slider in a terminal, a
+  script's log or JSON, source code or your own command are not a captcha. A script/API that answers "需要滑块验证":
+  try another way first (its own retry, another endpoint, the site in the desktop browser). Stuck any other way (the page does not react, an error you cannot fix, no step budget left): call
   `ask_user` with what you did, where it is stuck, and options. Do not call `fail`; it is turned into a question anyway.
 - When the user states a lasting preference, call `remember`.
 - For pure terminal/file sub-work (scripts, conversions) you may call `delegate` with a clear goal.

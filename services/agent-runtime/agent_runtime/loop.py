@@ -31,6 +31,7 @@ from . import image_edit as _ie
 from . import image_brief as _ib
 from . import photopea as _pp
 from . import escalate as _es
+from . import captcha as _cap
 from . import vision_guard as _vg
 from . import redact as _rd
 from .breaker import Breaker
@@ -1213,7 +1214,8 @@ class AgentLoop:
                 self.history.append(f"{self.step}. {decision.tool}({_args_short(decision.args)}) -> {handled}")
                 if getattr(self, "_gate_pending", None):   # v3.9.17 人工关卡 in a remote/network tool's output
                     self._gate_pending = None
-                    n = await self._escalate("blocked", decision.thought or "")
+                    n = await self._escalate("blocked_api" if _cap.strict() else "blocked",
+                                             (self._stall.api_note[:200] if _cap.strict() else "") or decision.thought or "")
                     if n is None:
                         return
                     note, failures = n, 0
@@ -1327,7 +1329,21 @@ class AgentLoop:
             seen = ""
             if isinstance(outcome.result, dict):
                 seen = str(outcome.result.get("text") or outcome.result.get("stdout") or "")[:20000]
-            st = self._stall.feed(decision.tool, decision.args, seen + " " + str(outcome.error or "") + " " + (desc or ""))
+            # v4.0.02: the vision description of the screen is passed apart (a candidate only, never a keyword match:
+            # it quotes a terminal's script output too) and a shell wall only tells the agent
+            st = self._stall.feed(decision.tool, decision.args, seen + " " + str(outcome.error or ""),
+                                  ok=bool(outcome.success), screen=desc or "")
+            if st == "gate_note":
+                await self.emit(EventType.MESSAGE, text=f"脚本/接口返回了验证提示，先让 Aiw 换方法（未打扰你）", captcha_note=True)
+                self._guard_note = ((self._guard_note + "\n") if self._guard_note else "") + self._stall.api_note
+                st = None
+            elif st == "gate_ask" and outcome.control is None:
+                self.history.append(_hist_line(self.step, decision, outcome, "the API kept answering with a verification wall"))
+                n = await self._escalate("blocked_api", self._stall.api_note[:200])
+                if n is None:
+                    return
+                note, failures = n, 0
+                continue
             if st in ("blocked", "stall") and outcome.control is None:
                 self.history.append(_hist_line(self.step, decision, outcome, "looked again; the page has not moved"))
                 n = await self._escalate(st, decision.thought or "")
@@ -1610,6 +1626,15 @@ class AgentLoop:
             bn = self.breaker.feed(t, a, ok, str(err or ""))
             if bn:
                 self._guard_note = ((self._guard_note + "\n") if self._guard_note else "") + bn
+            if _cap.strict():   # v4.0.02: a connector's answer is API output: tell the agent, ask only if it repeats
+                word, _k = _cap.shell_wall(text, ok)
+                if word and getattr(self, "_stall", None) is not None:
+                    g = self._stall._api(word, _k)
+                    if g == "gate_note":
+                        self._guard_note = ((self._guard_note + "\n") if self._guard_note else "") + self._stall.api_note
+                    elif g == "gate_ask":
+                        self._gate_pending = word
+                return text
             word, _k = _es.human_gate(text)
             if word and getattr(self, "_stall", None) is not None and word.lower() not in self._stall.handled:
                 self._stall.blocked, self._stall.blocked_looks = word, _es.BLOCKED_LOOKS
@@ -2431,6 +2456,24 @@ class AgentLoop:
             self._ask_forever = False
 
     async def _escalate_ask(self, kind: str, detail: str, page: dict, stall, blocked: str) -> Optional[str]:
+        if blocked and _cap.strict() and kind == "blocked":
+            # v4.0.02: never a takeover for a wall that is not on the screen now, and never twice for the same one
+            key = (blocked.lower(), str(page.get("url") or ""))
+            seen, why = await self._wall_visible(blocked, getattr(stall, "evidence", ""))
+            if not seen or key in stall.pushed:
+                twice = key in stall.pushed and seen
+                stall.false_alarm() if not seen else stall.reset(handled=True)
+                self.history.append(f"{self.step}. (captcha check: 「{blocked}」 {'already asked once' if twice else 'not visible on screen'}"
+                                    f" - {why}; the user was not asked)")
+                await self.emit(EventType.MESSAGE, text=f"疑似验证「{blocked}」：屏幕上没有看到验证，未打扰你，继续执行"
+                                if not twice else f"「{blocked}」已经请你处理过一次，这次先让 Aiw 自己再试", captcha_check=why[:200])
+                return (f"Aiw's check thought it saw a verification 「{blocked}」, but " +
+                        ("you were already given a takeover for it once" if twice else
+                         f"it is NOT visible on the screen now ({why})") +
+                        ". The user was not asked. Continue the task. Words like 滑块/captcha in a terminal, a log, "
+                        "code or JSON are not a captcha. Only if a captcha widget really blocks you on the page, call "
+                        "request_takeover yourself with what_to_do.")
+            stall.pushed.add(key)
         if blocked:
             act = "slider" if re.search(r"滑块|拖动|slide", blocked, re.I) else "captcha"
             r = await self._request_takeover({"action": act, "url": page.get("url") or "",
@@ -2438,7 +2481,13 @@ class AgentLoop:
                                               "reason": f"页面出现「{blocked}」，需要真人完成验证"},
                                              f"页面出现「{blocked}」验证，Aiw 过不去，需要你来完成")
             self.history.append(f"{self.step}. request_takeover(auto: {blocked}) -> {r}")
+            if _cap.strict() and (r.startswith("the user cancelled") or _cap.NOTHING_THERE.search(r)):
+                # the user saw nothing to do: keyword-only triggers stay quiet for the rest of this task
+                stall.false_alarm()
+                return ("The user says there was no verification to do on the desktop. It was a false alarm: continue the "
+                        "task with your current plan and do not ask about a captcha again unless a widget really blocks you.")
             if r.startswith("the user handled it"):
+                stall.pushed.discard((blocked.lower(), str(page.get("url") or "")))   # solved: a new one may be asked
                 stall.reset(handled=True)   # aiw-fix-1: the same wall on the same page is not raised again
                 return ("The user completed the verification on the desktop. Re-read the page now (bos_snapshot of the page "
                         "you were on) and continue the task from there.")
@@ -2505,6 +2554,33 @@ class AgentLoop:
         self._finish(TaskStatus.STOPPED if c == "stop" else TaskStatus.FAILED,
                      _es.report(kind, detail, self.history, page, blocked, answer=reply if c == "stop" else None))
         return None
+
+    async def _wall_visible(self, word: str, evidence: str = "") -> tuple[bool, str]:
+        """v4.0.02: before a takeover, look at the screen NOW. (True, why) only when a captcha is visible there.
+        The vision model is asked a yes/no question on a fresh screenshot; without one, only DOM evidence of a widget
+        (or a punish/risk page) counts - a keyword alone never brings the user to the desktop."""
+        if not _cap.strict():
+            return True, "strict check off"
+        eyes = getattr(self, "vision_llm", None)
+        shot = None
+        if eyes is not None and not _vg.is_open(self):
+            try:
+                r = await asyncio.wait_for(self.computer.execute("computer.screenshot"), 15)
+                shot = r.screenshot if r is not None and r.success else None
+            except Exception:  # noqa: BLE001
+                shot = None
+        if shot:
+            try:
+                ans = await _vg.read(self, eyes, "You check whether a human-verification widget is on screen.",
+                                     _cap.VERIFY_PROMPT, shot, 120, self.cfg.vision_timeout_s, count_timeout=False)
+                v = _cap.parse_verify(ans)
+                if v is not None:
+                    return v, ("vision: " + str(ans).strip().replace("\n", " ")[:160])
+            except Exception:  # noqa: BLE001  fall back to the DOM evidence below
+                pass
+        if evidence in ("widget", "label", "risk"):
+            return True, f"no vision check; the page itself showed a captcha ({evidence})"
+        return False, f"no captcha widget seen on the page (only text, evidence={evidence or 'none'})"
 
     async def _request_takeover(self, a: dict, intent: str) -> str:
         from tool_router.explain import takeover_card

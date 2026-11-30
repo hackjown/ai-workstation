@@ -390,6 +390,14 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
     if getattr(ext24, "checkin", None) is not None and getattr(app.state, "bots", None) is not None:
         ext24.checkin.bots = app.state.bots
         app.state.bots.listeners.append(ext24.checkin.on_bot_event)
+    from . import automation as _auto   # v4.0.0 任务变自动化: /api/tasks/{id}/automate, /api/automations, make_automation
+    automation = _auto.Automation(store, sessions, scheduler, secrets, notifier)
+    automation.chat = chat
+    sessions.automation = automation
+    scheduler.automation = automation
+    sessions.listeners.append(automation.on_task_event)
+    _auto.mount(app, automation, auth)
+    app.state.automation = automation
     from . import omni_call as _omni   # v3.9.31: 视频通话 (/ws/omni-call, /api/omni/status, /api/omni/probe)
     _omni.setup_logging()   # v3.9.35: the call's lifecycle (aiw.omni, INFO) shows in docker logs
     _omni.mount(app, store, secrets, chat, auth, lambda ws: _ok(ws_token(ws)))

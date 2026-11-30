@@ -825,6 +825,12 @@ class SessionManager:
                 v = self.secrets.get(c["key"]) if self.secrets else None
                 if v:
                     vals.append(v)
+        with contextlib.suppress(Exception):   # v4.0.0: a matched / routine automation's vault values
+            au = getattr(self, "automation", None)
+            aid = self.store.kv_get(f"task_automation:{task_id}")
+            a = au.get(aid) if (au is not None and aid) else None
+            if a:
+                vals.extend(v for v in au.vault_values(a).values() if v)
         with contextlib.suppress(Exception):   # the hosts the user authorised (运维主机) too
             from . import remote_hosts as _rh
             for h in _rh.hosts(self.store):
@@ -983,6 +989,16 @@ class SessionManager:
                                           data={"tool": tool, "approve": ok, "by": by, **brief, "summary": summary}))
 
         async def ask(question: str, options: list, extra: Optional[dict] = None) -> Optional[str]:
+            reply = await _ask0(question, options, extra)
+            if reply and isinstance(extra, dict) and extra.get("kind") == "form":
+                try:   # v4.0.0: what the user filled stays with the task (secret values in the vault) for 设为自动化
+                    from . import automation as _au
+                    _au.capture_form(self.store, self.secrets, task.id, extra, reply)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("form capture: %s", e)
+            return reply
+
+        async def _ask0(question: str, options: list, extra: Optional[dict] = None) -> Optional[str]:
             live.question = asyncio.get_running_loop().create_future()
             live.question_info = {"question": question, "options": options}
             if extra:  # a form card to fill, or a takeover request
@@ -1167,6 +1183,20 @@ class SessionManager:
                         sx += v24.prompt_extra(task)
                     except Exception as e:  # noqa: BLE001
                         log.warning("v3924 tools: %s", e)
+                auto_vals: dict = {}
+                au = getattr(self, "automation", None)
+                if au is not None:   # v4.0.0 任务变自动化: make_automation, and a saved recipe this request matches
+                    try:
+                        from . import automation as _au
+                        if _au.enabled() and (_au.wants_automation(task.prompt or "") or row_continues(self.store, task.id)):
+                            extra["make_automation"] = au.task_tool(task, live)
+                        blk, auto_vals = au.for_new_task(task)
+                        if blk:
+                            sx += blk
+                            await emit(AgentEvent(session_id=sid, type=EventType.MESSAGE,
+                                                  data={"text": "找到跑通过的自动化配方，先直接重放", "automation_replay": True}))
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("automation: %s", e)
                 async with hold:
                     home = None
                     try:   # 3.8.5: the task's attachments + earlier runs' files onto THIS computer, real paths in the prompt
@@ -1234,6 +1264,9 @@ class SessionManager:
                                 loop.guard.inherit()   # v3.9.20
                     except Exception as e:  # noqa: BLE001
                         log.warning("task secrets/findings: %s", e)
+                    if auto_vals:   # v4.0.0: the recipe's {{key}} placeholders, from the vault, masked in every output
+                        loop._secrets.update(auto_vals)
+                        live.secret_values = list(live.secret_values or []) + [v for v in auto_vals.values() if v]
                     loop.vision_missing = self.vision_missing()
                     loop.home = home
                     seed = self.store.kv_get(f"task_seed_plan:{task.id}")
@@ -1820,6 +1853,11 @@ class SessionManager:
             if s.task.id == task_id:
                 return s
         return None
+
+
+def row_continues(store, task_id: str) -> bool:
+    """A 继续 / 修改 run of an earlier task (the user talks to the same task again)."""
+    return bool((store.task(task_id) or {}).get("continues"))
 
 
 def _slug(s: str) -> str:

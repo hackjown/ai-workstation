@@ -735,6 +735,56 @@ def _extract_muse_text(payload: dict[str, Any]) -> str:
 
 
 # --------------------------------------------------------------------------------------------- Engine
+# --------------------------------------------------------------------------------------------- WS connect helpers
+_TRANSIENT_WS_STATUS = {408, 429, 500, 502, 503, 504}
+
+
+def _classify_ws_error(e: BaseException) -> tuple[str, int]:
+    """('transient' | 'auth' | 'fatal', http_status) for a failure while opening the Noise WebSocket."""
+    try:
+        from websockets import exceptions as wse
+    except Exception:  # noqa: BLE001
+        wse = None  # type: ignore[assignment]
+    status = 0
+    resp = getattr(e, "response", None)
+    if resp is not None:
+        status = int(getattr(resp, "status_code", 0) or getattr(resp, "status", 0) or 0)
+    if not status:
+        status = int(getattr(e, "status_code", 0) or 0)
+    if status:
+        if status in (401, 403):
+            return "auth", status
+        return ("transient" if status in _TRANSIENT_WS_STATUS else "fatal"), status
+    if isinstance(e, (asyncio.TimeoutError, TimeoutError, ConnectionError, EOFError)):
+        return "transient", 0
+    if wse is not None:
+        if isinstance(e, (wse.InvalidURI, wse.InvalidProxy)):
+            return "fatal", 0
+        if isinstance(e, (wse.ConnectionClosed, wse.InvalidMessage, wse.InvalidHandshake)):
+            return "transient", 0
+    if isinstance(e, OSError):
+        return "transient", 0
+    return "fatal", 0
+
+
+async def _quiet_close(ws: Any) -> None:
+    try:
+        await asyncio.wait_for(ws.close(), timeout=5.0)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+class _closing:
+    def __init__(self, ws: Any) -> None:
+        self.ws = ws
+
+    async def __aenter__(self) -> Any:
+        return self.ws
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await _quiet_close(self.ws)
+
+
 @dataclass
 class _MuseJob:
     job_id: str
@@ -766,6 +816,12 @@ class MuseEngine:
         self.default_machine = default_machine
         self.transport = transport
         self._jobs: dict[str, _MuseJob] = {}
+        self.noise_url = MUSE_NOISE_URL
+        self.ws_connect: Optional[Callable[[str], Any]] = None   # tests: async (url) -> ws
+        self.ws_retry_delays: tuple[float, ...] = (0.5, 1.5, 3.0)  # 4 attempts
+        self.ws_retry_budget_s = 15.0
+        self._warm_at = 0.0
+        self._warm_task: Optional[asyncio.Task] = None
 
     async def _ensure_auth(self, mid: str = "") -> dict[str, Any]:
         """Load saved Muse Cookie only. Never auto-read browser cookies without explicit user action."""
@@ -858,12 +914,83 @@ class MuseEngine:
             job.task.cancel()
         return {"ok": True}
 
-    async def _run_turn(self, job: _MuseJob, auth: dict[str, Any], prompt: str) -> None:
-        import websockets
+    # v4.0.4: the first message of a session used to fail with "server rejected WebSocket connection: HTTP 502".
+    # `credentials()` only *asks* muse.ai to wake the user's cloud VM (fire-and-forget) and the Noise gateway answers
+    # 502/503/504 until that VM has booted, so the first turn after an idle period hit a cold VM; the next turn found it
+    # warm. We now retry the WS open + Noise handshake (nothing of the user's message has been sent yet) with backoff,
+    # re-waking the VM and minting a fresh token each time, and pre-warm the VM when the Muse chat is opened.
+    async def prewarm(self, min_interval_s: float = 90.0) -> bool:
+        """Best-effort: wake + lease the user's Muse VM so the next turn finds it booted. Throttled; never raises."""
+        if self._warm_task is not None and not self._warm_task.done():
+            return False
+        if self._warm_at and time.monotonic() - self._warm_at < min_interval_s:
+            return False
+        self._warm_at = time.monotonic()
+        return await self._prewarm_now()
 
+    async def _prewarm_now(self) -> bool:
         try:
-            cp = MuseControlPlane(str(auth.get("cookie_header") or ""), str(auth.get("proxy_url") or ""), self.transport)
-            creds = await cp.credentials()
+            auth = self.auth_store.load("muse")
+            cookie = str(auth.get("cookie_header") or "").strip()
+            if not cookie:
+                return False
+            cp = MuseControlPlane(cookie, str(auth.get("proxy_url") or ""), self.transport)
+            await cp.wake()
+            await cp.lease_vm()
+            log.info("muse prewarm: VM woken / leased")
+            return True
+        except Exception as e:  # noqa: BLE001
+            log.info("muse prewarm failed: %r", e)
+            return False
+
+    def prewarm_soon(self, min_interval_s: float = 90.0) -> None:
+        """Fire-and-forget prewarm (called when the Muse chat screen opens / loads a conversation)."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._warm_task is not None and not self._warm_task.done():
+            return
+        if self._warm_at and time.monotonic() - self._warm_at < min_interval_s:
+            return
+        self._warm_at = time.monotonic()
+        self._warm_task = loop.create_task(self._prewarm_now())
+
+    async def _ws_connect(self, url: str) -> Any:
+        if self.ws_connect is not None:
+            return await self.ws_connect(url)
+        import websockets
+        return await websockets.connect(
+            url,
+            additional_headers={"Origin": MUSE_ORIGIN, "User-Agent": MUSE_UA},
+            open_timeout=15,
+            close_timeout=5,
+            max_size=16 * 1024 * 1024,
+        )
+
+    @staticmethod
+    async def _noise_handshake(ws: Any) -> "NoiseTransport":
+        hs = NoiseXXInitiator()
+        payload1 = PbWriter().bytes(1, os.urandom(32)).finish()
+        await ws.send(hs.write_message1(payload1))
+        msg2 = await asyncio.wait_for(ws.recv(), timeout=15.0)
+        if not isinstance(msg2, (bytes, bytearray)):
+            raise RuntimeError("Muse Noise handshake received non-binary frame")
+        payload2 = hs.read_message2(bytes(msg2))
+        if _is_owner_rv_challenge(payload2):
+            raise RuntimeError("该 Muse 账号绑定了 Confidential VM（Owner RV），请先在浏览器打开 muse.ai 完成设备验证或切换标准 VM。")
+        await ws.send(hs.write_message3(b""))
+        send_cs, recv_cs = hs.split()
+        return NoiseTransport(send_cs, recv_cs)
+
+    async def _open_noise(self, cp: "MuseControlPlane") -> tuple[Any, "NoiseTransport"]:
+        """Open the Noise WebSocket, retrying transient handshake failures. Runs before any user bytes are sent."""
+        delays = tuple(self.ws_retry_delays)
+        deadline = time.monotonic() + self.ws_retry_budget_s
+        attempt = 0
+        while True:
+            attempt += 1
+            creds = await cp.credentials()            # wakes the VM again (retry_count grows) + fresh token
             params = {
                 "vm_id": creds["vm_id"],
                 "auth_token": creds["auth_token"],
@@ -872,29 +999,44 @@ class MuseEngine:
             }
             if creds.get("notary_token"):
                 params["notary_token"] = creds["notary_token"]
-            ws_url = f"{MUSE_NOISE_URL}?{urlencode(params)}"
-            node_id = str(auth.get("node_id") or uuid.uuid4())
+            ws_url = f"{self.noise_url}?{urlencode(params)}"
+            ws = None
+            try:
+                ws = await self._ws_connect(ws_url)
+                nt = await self._noise_handshake(ws)
+                if attempt > 1:
+                    log.info("muse noise connected on attempt %d", attempt)
+                return ws, nt
+            except asyncio.CancelledError:
+                if ws is not None:
+                    await _quiet_close(ws)
+                raise
+            except Exception as e:  # noqa: BLE001
+                if ws is not None:
+                    await _quiet_close(ws)
+                kind, status = _classify_ws_error(e)
+                if kind == "auth":
+                    raise MuseAuthError(f"Muse 云端网关拒绝连接（HTTP {status}）：登录态可能已过期，请在引擎设置里重新「从浏览器读取」。") from e
+                delay = delays[attempt - 1] if attempt - 1 < len(delays) else None
+                if kind != "transient" or delay is None or time.monotonic() + delay > deadline:
+                    if kind != "transient":
+                        raise
+                    log.warning("muse noise connect failed after %d attempts: %r", attempt, e)
+                    what = f"HTTP {status}" if status else type(e).__name__
+                    raise RuntimeError(
+                        f"Muse 云端电脑没连上（{what}，已重试 {attempt} 次，可能还在启动）。你的消息还没发给 Muse，稍后再发一次即可。"
+                    ) from e
+                log.warning("muse noise connect attempt %d failed (%s); retrying in %.1fs",
+                            attempt, f"HTTP {status}" if status else repr(e), delay)
+                await asyncio.sleep(delay)
 
-            async with websockets.connect(
-                ws_url,
-                additional_headers={"Origin": MUSE_ORIGIN, "User-Agent": MUSE_UA},
-                open_timeout=15,
-                close_timeout=5,
-                max_size=16 * 1024 * 1024,
-            ) as ws:
-                # 1) Noise_XX handshake
-                hs = NoiseXXInitiator()
-                payload1 = PbWriter().bytes(1, os.urandom(32)).finish()
-                await ws.send(hs.write_message1(payload1))
-                msg2 = await asyncio.wait_for(ws.recv(), timeout=15.0)
-                if not isinstance(msg2, (bytes, bytearray)):
-                    raise RuntimeError("Muse Noise handshake received non-binary frame")
-                payload2 = hs.read_message2(bytes(msg2))
-                if _is_owner_rv_challenge(payload2):
-                    raise RuntimeError("该 Muse 账号绑定了 Confidential VM（Owner RV），请先在浏览器打开 muse.ai 完成设备验证或切换标准 VM。")
-                await ws.send(hs.write_message3(b""))
-                send_cs, recv_cs = hs.split()
-                nt = NoiseTransport(send_cs, recv_cs)
+    async def _run_turn(self, job: _MuseJob, auth: dict[str, Any], prompt: str) -> None:
+        try:
+            cp = MuseControlPlane(str(auth.get("cookie_header") or ""), str(auth.get("proxy_url") or ""), self.transport)
+            node_id = str(auth.get("node_id") or uuid.uuid4())
+            ws, nt = await self._open_noise(cp)
+
+            async with _closing(ws):
 
                 def _req_headers(json_body: bool = True) -> list[tuple[str, str]]:
                     hdrs = [

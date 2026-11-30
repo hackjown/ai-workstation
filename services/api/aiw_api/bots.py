@@ -1759,6 +1759,9 @@ def mount(app, bots: Bots, auth, chat=None) -> None:
     async def bots_dm(bot: str):
         if bot not in ENGINES:
             raise HTTPException(404, "没有这个引擎")
+        warm = getattr(bots.engines.get(bot), "prewarm_soon", None)
+        if warm:                                          # v4.0.4: opening the Muse DM wakes its cloud VM
+            warm()
         try:
             return bots.dm(bot)
         except ValueError as e:
@@ -1855,6 +1858,9 @@ def mount(app, bots: Bots, auth, chat=None) -> None:
     async def bots_conv(cid: str, after: int = 0):
         c = need(cid)
         if not bots.busy(cid) and is_cloud_engine(c.get("bot") or ""):
+            warm = getattr(bots.engines.get(c.get("bot") or ""), "prewarm_soon", None)
+            if warm:                                      # v4.0.4: wake Muse's cloud VM while the user types
+                warm()
             await bots.sync_cloud(cid)
             c = need(cid)
         bots.mark_read(cid)

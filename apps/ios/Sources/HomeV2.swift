@@ -650,6 +650,19 @@ final class BottomPin: ObservableObject {
     func metrics(_ mm: ScrollMetrics, live: Bool) {
         let grew = last.contentH > 0 && abs(mm.contentH - last.contentH) > 0.5
         last = mm
+        // v4.0.3 blank engine chat (still seen after 3.9.96): the whole content had scrolled above the visible area
+        // (its end near the top of the screen), and the empty-space fix below was capped at 3 per jump and skipped
+        // short content. When nothing of the content is visible, always go back to the end, pinned or not; the cap
+        // resets after a quiet second so a later blank is still fixed.
+        if Date().timeIntervalSince(lastFix) > 1.0 { fixes = 0 }
+        if bottom > 0, mm.contentH > 0, mm.endY < min(bottom * 0.3, 160), Date().timeIntervalSince(lastFix) > 0.3, fixes < 6 {
+            lastFix = Date(); fixes += 1
+            pinned = true; unseen = false
+            holdUntil = max(holdUntil, Date().addingTimeInterval(0.2))
+            publish()
+            DispatchQueue.main.async { self.jumpAction?(false) }
+            return
+        }
         // 3.9.0 blank chat after a new task: the lazy list shrank under a scroll position past its new end (the
         // "正在想…" row and the temporary message gave way to the task card), so the screen showed nothing until you
         // scrolled up. When the content's end is well above the visible bottom while the content is taller than the

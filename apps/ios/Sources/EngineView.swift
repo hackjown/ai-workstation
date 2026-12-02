@@ -617,7 +617,7 @@ struct EngineConvView: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 12) {   // v4.0.3: not lazy (blank screen while a reply streams)
                     if msgs.isEmpty && !conv.isEmpty {
                         Text(emptyHint)
                             .font(.footnote).foregroundColor(.secondary).frame(maxWidth: .infinity).padding(.top, 40)
@@ -1379,7 +1379,7 @@ struct EngineGroupView: View {
         let pausedKey = "\(paused.s("why"))|\(paused.s("bot"))|\(paused.s("msg"))"
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 12) {   // v4.0.3: not lazy (blank screen while a reply streams)
                     if hasMore {
                         HStack {
                             Spacer()

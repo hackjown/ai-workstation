@@ -190,7 +190,7 @@ function hTaskCard(m) {
   const plan = pct && live && !phone ? `<div class="hc-bar"><i style="width:${Math.max(3, Math.min(100, Math.round(pct)))}%"></i></div>` : "";
   const step = d.step ? `第 ${d.step}${d.max_steps ? "/" + d.max_steps : ""} 步` : "";
   const sub = [d.status_line && d.status_line !== (STATUS_CN[st] || [])[0] && d.status_line !== (HTC_CHIP[st] || [])[0] ? d.status_line : "",
-    d.plan_total ? `${d.plan_done || 0}/${d.plan_total} 项` : "", step, hElapsed(d, m), phone ? "📱 手机" : d.machine_name || ""].filter(Boolean);
+    d.plan_total ? `${d.plan_done || 0}/${d.plan_total} 项` : "", step, hElapsed(d, m), phone ? "📱 手机" : /^iphone:./.test(d.machine_id || "") ? "📱 " + (d.machine_name || "我的 iPhone") : d.machine_name || ""].filter(Boolean);
   const tid = esc(d.task_id || m.task_id || "");
   const head = `<div class="htc-head" role="button" tabindex="0" onclick="hOpenTask('${m.id}')" onkeydown="if(event.key==='Enter')hOpenTask('${m.id}')">
     <div class="hc-ic">${live && st === "running" ? '<span class="spin"></span>' : st === "succeeded" ? icon("check") : icon("monitor")}</div>
@@ -573,7 +573,7 @@ async function hSendNow(text, attachments, mode, undo, quote) {
   let gotReply = false;
   let openTaskAfterHandoff = null;   // 3.9.10: a phone opens the task the message was handed to
   try {
-    const res = await fetch("/api/chat/send", { method: "POST", headers: H(), body: JSON.stringify({ text, attachments, machine_id: MID, mode, stream: true, quote: quote || null }) });
+    const res = await fetch("/api/chat/send", { method: "POST", headers: H(), body: JSON.stringify({ text, attachments, machine_id: typeof taskMachine === "function" ? taskMachine() : MID, mode, stream: true, quote: quote || null }) });
     if (!res.ok) throw new Error((await res.text()).slice(0, 200) || res.status);
     const rd = res.body.getReader(), dec = new TextDecoder();
     let buf = "", acc = "";
@@ -1021,7 +1021,7 @@ async function hToEngine(mid, btn) {
 }
 async function hToTask(mid, btn) {
   if (btn) { btn.disabled = true; btn.textContent = "交给电脑…"; }
-  try { const card = await api("POST", `/api/chat/messages/${mid}/to_task`, { machine_id: MID }); hUpsert(card, { stick: true });
+  try { const card = await api("POST", `/api/chat/messages/${mid}/to_task`, { machine_id: typeof taskMachine === "function" ? taskMachine() : MID }); hUpsert(card, { stick: true });
     const m = hFind(mid); if (m) hUpsert({ ...m, data: { ...m.data, task_started: card.id } });
     if (card && card.kind === "task") hOpenAfterHandoff(card.id); }
   catch (e) { toast("没能交给电脑：" + e.message); if (btn) { btn.disabled = false; btn.innerHTML = icon("monitor") + "交给电脑去做"; } }

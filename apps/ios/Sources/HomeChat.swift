@@ -195,7 +195,7 @@ final class HomeChat: ObservableObject {
         r.setValue("Bearer \(API.shared.token)", forHTTPHeaderField: "Authorization")
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         r.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        let body: JSON = ["text": text, "attachments": attachments, "machine_id": API.shared.machine, "mode": mode, "stream": true]
+        let body: JSON = ["text": text, "attachments": attachments, "machine_id": API.shared.taskMachine, "mode": mode, "stream": true]
         r.httpBody = try? JSONSerialization.data(withJSONObject: body)
         // v3.9.20: leaving the app right after 发送 used to cut the stream and show 发送失败 although the server
         // already had the message (it finishes the reply on its own). Ask iOS for background time, and on a
@@ -285,7 +285,7 @@ final class HomeChat: ObservableObject {
     }
     @MainActor func toTask(_ id: String) async {
         do {
-            let card = try await API.shared.obj("POST", "/api/chat/messages/\(id)/to_task", ["machine_id": API.shared.machine])
+            let card = try await API.shared.obj("POST", "/api/chat/messages/\(id)/to_task", ["machine_id": API.shared.taskMachine])
             upsert(card, stick: true)
             if card.s("kind") == "task" { noteHandoff(card) }
             if let i = index(id) {

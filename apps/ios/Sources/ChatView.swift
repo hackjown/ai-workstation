@@ -186,7 +186,7 @@ final class ChatModel: ObservableObject {
                 let th = try await API.shared.obj("POST", "/api/threads", ["title": String(text.prefix(30))])
                 threadId = th.s("id")
             }
-            _ = try await API.shared.obj("POST", "/api/tasks", ["prompt": text, "machine_id": API.shared.machine, "thread_id": threadId ?? ""])
+            _ = try await API.shared.obj("POST", "/api/tasks", ["prompt": text, "machine_id": API.shared.taskMachine, "thread_id": threadId ?? ""])
             await load()
             return true
         } catch { err = error.localizedDescription; return false }

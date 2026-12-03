@@ -651,3 +651,6 @@ input:not([type=checkbox]):not([type=radio]):focus,select:focus,textarea:focus{b
   .grp-h .act{flex-wrap:wrap;justify-content:flex-end}
 }
 details.more > summary .cnt,.savebar .note{font-family:var(--sans);letter-spacing:0}   /* 中文说明不用等宽字体（字距被拉开） */
+/* v4.0.8 「我的 iPhone」: the composer's 在哪做 picker (only when a phone offers iPhone 界面控制) */
+.targetsel{display:flex;align-items:center;gap:6px;margin:0 6px 6px;font-size:12px}
+.targetsel .machinesel{margin-top:0;min-height:26px}

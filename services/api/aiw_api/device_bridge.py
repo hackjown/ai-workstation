@@ -385,10 +385,11 @@ class DeviceHub:
             log.info("device notify: %s", e)
 
     # ------------------------------------------------------------- agent tools
-    def tools(self, fast: bool = False) -> dict:
+    def tools(self, fast: bool = False, device_id: str = "") -> dict:
         """device_<tool> for every tool some registered device ever offered (offline devices included: queued).
-        fast: the phone fast path's copies (short wait, "手机 App 未连接/不在前台")."""
-        caps = {c for d in self.known() for c in (d.get("caps") or [])}
+        fast: the phone fast path's copies (short wait, "手机 App 未连接/不在前台").
+        device_id (v4.0.8 「我的 iPhone」 tasks): calls go to that phone only, and only its capabilities count."""
+        caps = {c for d in self.known() if not device_id or d.get("id") == device_id for c in (d.get("caps") or [])}
         ui = ui_settings(self.store)
         out = {}
         for tool, (cap, write, desc, props, req) in TOOLS.items():
@@ -401,7 +402,7 @@ class DeviceHub:
                       "parameters": {"type": "object", "properties": props, "required": req}}
 
             async def fn(a, _t=tool):
-                r = await self.call(_t, a or {}, fast=fast)
+                r = await self.call(_t, a or {}, fast=fast, device_id=device_id)
                 if _t == "ui_screenshot" and r.get("ok") and isinstance(r.get("result"), dict):
                     return ui_screenshot_result(r["result"])
                 return r.get("result") if r.get("ok") and isinstance(r.get("result"), dict) else r
@@ -471,6 +472,13 @@ def mount(app, hub: DeviceHub, auth, ws_ok) -> None:
     async def ui_control_status():
         """v4.0.7 设置 › 进阶 › iPhone 界面控制（巨魔）: switch, confirm mode, phones that offer it, last call."""
         return hub.ui_status()
+
+    @app.get("/api/task_targets", dependencies=[Depends(auth)])
+    async def task_targets():
+        """v4.0.8: the 「我的 iPhone」 entries for the new-task pickers (empty unless iPhone 界面控制 is on and a phone
+        announced ui.control; an offline phone is listed with online=false)."""
+        from . import phone_target
+        return {"targets": phone_target.targets(hub.store, hub)}
 
     @app.delete("/api/devices/{did}", dependencies=[Depends(auth)])
     async def forget_device(did: str):

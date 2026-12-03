@@ -130,6 +130,9 @@ struct TaskCardHead: View {
                 CardSubLine(msg: msg).foregroundColor(cardAccent(tone, cs))
                 if cardOnPhone(d) {   // v3.9.28
                     Label("手机", systemImage: "iphone").font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                } else if API.isPhoneTarget(d.s("machine_id")) {   // v4.0.8 「我的 iPhone」 task
+                    Label(d.s("machine_name").isEmpty ? "我的 iPhone" : d.s("machine_name"), systemImage: "iphone")
+                        .font(.caption2).foregroundColor(.secondary).lineLimit(1)
                 } else if !d.s("machine_name").isEmpty {   // aiw-roles-1: the computer (and its role) this task runs on
                     Label(d.s("machine_name"), systemImage: "desktopcomputer").font(.caption2).foregroundColor(.secondary).lineLimit(1)
                 }

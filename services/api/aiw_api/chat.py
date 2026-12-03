@@ -897,7 +897,9 @@ class Chat:
                 await say("route", {"route": "engine_offer"})
                 await say("message", m)
                 return {"route": "engine_offer", "user": user, "messages": [m]}
-            cands = self.recent_tasks() if mode == "auto" and not SKILL_RE.match(text) else []
+            from . import phone_target as _pt
+            phone = _pt.is_phone(machine_id)   # v4.0.8: the user picked 「我的 iPhone」 for new tasks
+            cands = self.recent_tasks() if mode == "auto" and not SKILL_RE.match(text) and not phone else []
             if cands:   # 3.8.5: a follow-up about an earlier task goes to THAT task, never to a new one
                 fu = await self.followup(text, attachments, user, cands)
                 if fu is not None:
@@ -908,6 +910,8 @@ class Chat:
                     return {"user": user, **fu}
             if mode in ("chat", "task"):
                 route = {"route": mode, "title": ""}
+            elif phone:   # a message with the iPhone picked is a task on the iPhone (chat mode still answers in chat)
+                route = {"route": "task", "title": ""}
             elif SKILL_RE.match(text):   # a skill picked with "/" (or the + menu) runs on the computer, like the old skills menu
                 route = {"route": "task", "title": "", "skill": True}
             elif (wants_image_gen(text, attachments) or wants_image_edit(text, attachments)) and self._image_cfg():
@@ -1876,9 +1880,11 @@ class Chat:
                          fast: Optional[str] = None) -> dict:
         prompt = (prompt or "").strip()
         notice = None
-        if fast:   # v3.9.28 手机快通道: the phone does it, no computer is picked, woken or queued
+        from . import phone_target as _pt
+        phone = _pt.is_phone(machine_id)   # v4.0.8 「我的 iPhone」: no fast path, no role routing, no file push
+        if fast and not phone:   # v3.9.28 手机快通道: the phone does it, no computer is picked, woken or queued
             return await self._start_fast_task(prompt, title, machine_id, origin, source, fast)
-        if source == "chat":   # aiw-roles-1: a new task goes to the computer whose role fits it
+        if source == "chat" and not phone:   # aiw-roles-1: a new task goes to the computer whose role fits it
             try:
                 from . import roles as _roles
                 names = " ".join(str(x.get("name") or "") for x in (attachments or []) if isinstance(x, dict))
@@ -1892,7 +1898,7 @@ class Chat:
                 self.last_notice = self.add("assistant", "text", _roles.notice_text(notice), {"backup_vm": notice})
             except Exception as e:  # noqa: BLE001
                 log.warning("backup notice: %s", e)
-        attachments = await self._push_files(attachments or [], machine_id)
+        attachments = [] if phone else await self._push_files(attachments or [], machine_id)
         vm = [a.get("vm_path") for a in attachments if a.get("vm_path")]
         if vm:
             prompt += "\n\n附件（已放到电脑上）：\n" + "\n".join("- " + p for p in vm)
@@ -2487,7 +2493,12 @@ def mount(app, chat: Chat, auth) -> None:
     async def chat_send(body: ChatIn):
         if not body.text.strip() and not body.attachments:
             raise HTTPException(400, "empty message")
-        if body.machine_id and not chat.store.machine(body.machine_id):
+        from . import phone_target as _pt
+        if body.machine_id and _pt.is_phone(body.machine_id):   # v4.0.8 「我的 iPhone」
+            err = _pt.check(chat.store, body.machine_id)
+            if err:
+                raise HTTPException(400, err)
+        elif body.machine_id and not chat.store.machine(body.machine_id):
             raise HTTPException(404, "machine not found")
         q: asyncio.Queue = asyncio.Queue()
         state = {"gone": False, "replies": []}   # v3.9.20: the app left before the reply was written

@@ -82,6 +82,9 @@ def label(sessions, mid: Optional[str]) -> str:
     """How a card names the computer a task runs on: its name, plus its role when it has one (云电脑 2 · 设计制图)."""
     if not mid:
         return ""
+    from . import phone_target as _pt
+    if _pt.is_phone(mid):   # v4.0.8
+        return _pt.LABEL
     m = sessions.store.machine(mid) or {}
     name = m.get("name") or mid
     try:

@@ -87,6 +87,14 @@ def _json_safe(o):
     return str(o)
 
 
+def _target_fields(row: dict) -> dict:
+    """v4.0.8: a task row says where it runs - target "iphone" + machine_name 「我的 iPhone」 for an iPhone task."""
+    from . import phone_target as _pt
+    if _pt.is_phone(row.get("machine_id")):
+        row["target"], row["machine_name"] = "iphone", _pt.LABEL
+    return row
+
+
 class TaskIn(BaseModel):
     prompt: str
     machine_id: str = "ai-linux-001"
@@ -415,11 +423,19 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
     async def create_task(body: TaskIn):
         if not body.prompt.strip():
             raise HTTPException(400, "empty prompt")
-        if not store.machine(body.machine_id):
+        from . import phone_target as _pt
+        phone = _pt.is_phone(body.machine_id)
+        if phone:   # v4.0.8 「我的 iPhone」: a reserved id (iphone:<device_id>), checked against the phone's ui.control
+            err = _pt.check(store, body.machine_id)
+            if err:
+                raise HTTPException(400, err)
+        elif not store.machine(body.machine_id):
             raise HTTPException(404, "machine not found")
         try:
             mid, notice = body.machine_id, None
-            if not body.thread_id or body.new_task:   # aiw-roles-1: a new task goes to the computer whose role fits it
+            if phone:
+                pass   # the user picked the phone: no role routing to a computer
+            elif not body.thread_id or body.new_task:   # aiw-roles-1: a new task goes to the computer whose role fits it
                 try:
                     from . import roles as _roles
                     mid, notice = await _roles.pick_live(sessions, body.prompt.strip(), mid)   # v3.9.3: cooldown -> backup
@@ -455,6 +471,7 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
                 threads[r["thread_id"]] = (store.thread(r["thread_id"]) or {}).get("title")
             r["thread_title"] = threads.get(r.get("thread_id"))
             r["plan"] = json.loads(r["plan"]) if r.get("plan") else None
+            _target_fields(r)
         return rows
 
     @app.get("/api/tasks/{task_id}", dependencies=[Depends(auth)])
@@ -463,6 +480,7 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
         if not t:
             raise HTTPException(404)
         t["plan"] = json.loads(t["plan"]) if t.get("plan") else None
+        _target_fields(t)
         t["route"] = store.kv_get(f"task_route:{task_id}")          # v3.9.24: model / effort this run used
         t["model_pick"] = store.kv_get(f"task_model:{task_id}")
         return t
@@ -478,7 +496,12 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
     async def continue_task(task_id: str, body: ContinueIn = Body(default=ContinueIn())):
         """继续 the SAME task (3.8.5): its plan, steps done, files and attachments go with it. While it runs, the
         words are an added instruction (or the answer to its open question)."""
-        if body.machine_id and not store.machine(body.machine_id):
+        from . import phone_target as _pt
+        if body.machine_id and _pt.is_phone(body.machine_id):
+            err = _pt.check(store, body.machine_id)
+            if err:
+                raise HTTPException(400, err)
+        elif body.machine_id and not store.machine(body.machine_id):
             raise HTTPException(404, "machine not found")
         try:
             return await sessions.continue_task(task_id, body.text, body.attachments, body.machine_id)

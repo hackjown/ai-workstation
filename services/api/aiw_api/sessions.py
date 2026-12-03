@@ -33,6 +33,7 @@ from computer_runtime import Computer, LinuxComputerProvider
 from llm_router import LLMRouter
 from tool_router import ToolExecutor
 
+from . import phone_target as _pt
 from .store import Store
 
 log = logging.getLogger("aiw.sessions")
@@ -41,6 +42,10 @@ LIVE_STATES = ("running", "paused", "takeover", "waiting_confirm", "waiting_inpu
 FINAL_STATES = ("succeeded", "failed", "stopped", "interrupted", "cancelled")
 CHAT_EVENTS = (EventType.TASK_STARTED, EventType.DECISION, EventType.PLAN, EventType.PLAN_UPDATE,
                EventType.INPUT_REQUIRED, EventType.INPUT_ANSWERED, EventType.CONFIRM_REQUIRED, EventType.CONFIRM_ANSWERED)
+
+
+class _NoComputerExtras(Exception):
+    """v4.0.8: skips a block of computer-only task tools for an iPhone task."""
 
 
 @dataclass
@@ -381,7 +386,13 @@ class SessionManager:
         continues: the root task this run continues (3.8.5). A message in a task's thread (source chat, the task
         view's composer, iOS ChatView) continues the thread's latest task unless link_thread=False."""
         machine_id = machine_id or (self.settings.machines[0].id if self.settings.machines else "ai-linux-001")
-        if not self.store.machine(machine_id):
+        if _pt.is_phone(machine_id):   # v4.0.8 「我的 iPhone」: a reserved id, not a computer row
+            err = _pt.check(self.store, machine_id)
+            if err:
+                raise _pt.PhoneTargetError(err)
+            fast = None   # the phone fast path is for device data tools; this task drives the phone's UI
+            isolated = False   # no computer at all, so no one-off isolated VM either
+        elif not self.store.machine(machine_id):
             raise KeyError(machine_id)
         if not thread_id or not self.store.thread(thread_id):
             thread_id = self.store.create_thread(title or _title(prompt))["id"]
@@ -711,7 +722,7 @@ class SessionManager:
             return {"task": self.store.task(last["id"]), "thread_id": last.get("thread_id"), "queued": True,
                     "session_id": None, "continued": root["id"]}
         mid = machine_id or last.get("machine_id") or root.get("machine_id")
-        if not self.store.machine(mid):
+        if not (self.store.machine(mid) or _pt.is_phone(mid)):   # v4.0.8: 继续 an iPhone task stays on the iPhone
             mid = None
         if mode == "edit" and text:
             self.store.kv_set(f"task_instructions:{root['id']}", text)
@@ -1073,6 +1084,9 @@ class SessionManager:
                 self.store.end_session(sid, "failed")
                 del self.live[sid]
                 raise RuntimeError(f"isolated VM failed: {e}")
+        phone = _pt.is_phone(task.machine_id)   # v4.0.8 「我的 iPhone」: no computer is picked, woken or connected
+        if phone:
+            computer = _pt.computer(task.machine_id)
         computer = computer or self.computer(task.machine_id)
         live.cleanup = cleanup
 
@@ -1090,6 +1104,8 @@ class SessionManager:
                     extra = await load_tools(self.store, self.secrets) if self.secrets else {}
                     from .integrations import gate_tools   # v3.9.41: Adobe tools only for creative requests
                     extra = gate_tools(extra, task.prompt or "")
+                    if phone:
+                        raise _NoComputerExtras()
                     try:   # v3.9.42: say on the task which connector tools rode along (or why Adobe did not)
                         from .integrations import adobe_route_note
                         _an = adobe_route_note(extra, task.prompt or "", self.store, self.secrets)
@@ -1097,12 +1113,14 @@ class SessionManager:
                             await emit(AgentEvent(session_id=sid, type=EventType.MESSAGE, data={"text": _an, "connector": "adobe"}))
                     except Exception as e:  # noqa: BLE001
                         log.warning("adobe route note: %s", e)
+                except _NoComputerExtras:
+                    pass
                 except Exception as e:  # noqa: BLE001
                     log.warning("integrations unavailable: %s", e)
                     extra = {}
                 try:  # the 开发 skill's way onto the user's deploy server (only when one is set up)
                     from . import deployer
-                    if self.secrets and deployer.cfg(self.store).get("host"):
+                    if self.secrets and deployer.cfg(self.store).get("host") and not phone:
                         sch, fn = deployer.tool(self.store, self.secrets, computer)
                         extra["deploy_server"] = (sch, fn)
                 except Exception as e:  # noqa: BLE001
@@ -1125,7 +1143,7 @@ class SessionManager:
                     log.warning("web tools unavailable: %s", e)
                 try:  # hosts the user authorised for ops work (设置 › 电脑 › 运维主机)
                     from . import remote_hosts
-                    if self.secrets and remote_hosts.hosts(self.store):
+                    if self.secrets and remote_hosts.hosts(self.store) and not phone:
                         extra["remote_exec"] = remote_hosts.tool(self.store, self.secrets)
                 except Exception as e:  # noqa: BLE001
                     log.warning("remote_exec unavailable: %s", e)
@@ -1135,51 +1153,59 @@ class SessionManager:
                     creds = self.task_creds(task.id)
                     hcreds = [{"key": f"remote_host_{h['id']}", "host": h.get("host") or "", "user": h.get("user") or "root"}
                               for h in remote_hosts.hosts(self.store)]
-                    if self.secrets and (creds or hcreds) and os.environ.get("AIW_SSH_EXEC", "1") != "0":
+                    if self.secrets and (creds or hcreds) and os.environ.get("AIW_SSH_EXEC", "1") != "0" and not phone:
                         ssh_pool = _sx.SSHPool()
                         extra["ssh_exec"] = _sx.tool(self.store, self.secrets, ssh_pool, creds + hcreds)
                 except Exception as e:  # noqa: BLE001
                     log.warning("ssh_exec unavailable: %s", e)
                 hold = contextlib.nullcontext()
                 cloud = getattr(self, "cloud", None)
-                if cloud and cloud.is_cloud(task.machine_id) and not cleanup:
+                if cloud and not phone and cloud.is_cloud(task.machine_id) and not cleanup:
                     # an InstaBox machine may be paused (30 idle minutes): wake it, and keep it awake till the end
                     await cloud.wake(task.machine_id)
                     hold = cloud.hold(task.machine_id)
                     computer = self.computer(task.machine_id)   # a restarted agent means a fresh connection
                 sx = system_extra + web_rules
-                if not cleanup:   # skills an earlier task installed on this computer (cached 5 min per computer)
+                if not cleanup and not phone:   # skills an earlier task installed on this computer (cached 5 min per computer)
                     try:
                         sx += await self._installed_skills(task, computer)
                     except Exception as e:  # noqa: BLE001
                         log.warning("installed skills: %s", e)
-                can_dispatch = not parent_id and not cleanup and len(self.store.machines()) > 1
+                can_dispatch = not parent_id and not cleanup and not phone and len(self.store.machines()) > 1
                 if can_dispatch:
                     try:
                         sx += "\n" + roster_text(await self.roster(probe_timeout=3), task.machine_id)
                     except Exception as e:  # noqa: BLE001
                         log.warning("roster unavailable: %s", e)
                 try:  # 京东/淘宝 price watches: price_watch (create from chat); order_confirm for a watch's order task
+                    if phone:
+                        raise _NoComputerExtras()
                     from . import shopwatch
                     extra.update(shopwatch.task_tools(self.store, self.notifier, task, computer, confirm))
+                except _NoComputerExtras:
+                    pass
                 except Exception as e:  # noqa: BLE001
                     log.warning("price watch tools unavailable: %s", e)
                 try:  # v3.9.40 出行: restaurant_booking (大众点评/美团 hand-off card) + flight_search (机票比价)
+                    if phone:
+                        raise _NoComputerExtras()
                     from . import travel
                     extra.update(travel.task_tools(self.store, task, computer))
                     sx += travel.prompt_extra(task.prompt)
+                except _NoComputerExtras:
+                    pass
                 except Exception as e:  # noqa: BLE001
                     log.warning("travel tools unavailable: %s", e)
                 xhs_task = False
                 try:  # 小红书运营: caps, the approval queue and the warning pause live in xhs.py
                     from . import xhs
-                    xhs_task = xhs.is_xhs_task(task)
+                    xhs_task = xhs.is_xhs_task(task) and not phone
                     if xhs_task:
                         extra.update(xhs.task_tools(self.store, self.notifier, task, computer, confirm, self))
                 except Exception as e:  # noqa: BLE001
                     log.warning("xhs tools unavailable: %s", e)
                 v24 = getattr(self, "v3924", None)
-                if v24 is not None:   # v3.9.24: apps (code / mcp), write_app, checkin_save_recipe
+                if v24 is not None and not phone:   # v3.9.24: apps (code / mcp), write_app, checkin_save_recipe
                     try:
                         extra.update(await v24.task_tools(task, computer))
                         sx += v24.prompt_extra(task)
@@ -1187,7 +1213,7 @@ class SessionManager:
                         log.warning("v3924 tools: %s", e)
                 auto_vals: dict = {}
                 au = getattr(self, "automation", None)
-                if au is not None:   # v4.0.0 任务变自动化: make_automation, and a saved recipe this request matches
+                if au is not None and not phone:   # v4.0.0 任务变自动化: make_automation, and a saved recipe this request matches
                     try:
                         from . import automation as _au
                         if _au.enabled() and (_au.wants_automation(task.prompt or "") or row_continues(self.store, task.id)):
@@ -1199,10 +1225,21 @@ class SessionManager:
                                                   data={"text": "找到跑通过的自动化配方，先直接重放", "automation_replay": True}))
                     except Exception as e:  # noqa: BLE001
                         log.warning("automation: %s", e)
+                if phone:   # v4.0.8: only device_ui_* (this phone) + side-effect free tools; a clear end when none
+                    extra, perr = _pt.task_tools(self.store, task.machine_id, extra, self._device_hub())
+                    if perr:
+                        await emit(AgentEvent(session_id=sid, type=EventType.MESSAGE, data={"text": f"没法在 iPhone 上做：{perr}", "target": "iphone"}))
+                        raise _pt.PhoneTargetError(perr)
+                    if not _pt.online(self.store, task.machine_id, self._device_hub()):
+                        await emit(AgentEvent(session_id=sid, type=EventType.MESSAGE, data={
+                            "text": "你的 iPhone 现在不在线：已发通知，请在 iPhone 上打开 aiw App 并保持前台；每一步最多等 "
+                                    f"{int(getattr(self._device_hub(), 'ttl', 300))} 秒", "target": "iphone", "offline": True}))
+                    else:
+                        await emit(AgentEvent(session_id=sid, type=EventType.MESSAGE, data={"text": "目标：我的 iPhone（不使用电脑）", "target": "iphone"}))
                 async with hold:
                     home = None
                     try:   # 3.8.5: the task's attachments + earlier runs' files onto THIS computer, real paths in the prompt
-                        block, home = await self._sync_task_files(task, computer)
+                        block, home = (None, None) if phone else await self._sync_task_files(task, computer)
                         if block:
                             task.context = (task.context + "\n\n" if task.context else "") + block
                     except Exception as e:  # noqa: BLE001
@@ -1212,7 +1249,8 @@ class SessionManager:
                                f"{home}/workspace/uploads). Write paths as ~/workspace/... or $HOME/workspace/... "
                                "(Python: os.path.expanduser). Never write /home/user/... or any other guessed home.")
                     try:   # 3.9.0: the skills this task uses are checked, and installed when missing, before it starts
-                        sx += await self._skill_preflight(task, computer, emit, sid)
+                        if not phone:
+                            sx += await self._skill_preflight(task, computer, emit, sid)
                     except Exception as e:  # noqa: BLE001
                         log.warning("skill preflight: %s", e)
                     llm, route = await self._routed_llm(task, v24.small_llm() if v24 is not None else None)
@@ -1283,7 +1321,7 @@ class SessionManager:
                     bos_on = False
                     try:   # BrowserOS neo on this computer (设置 › 电脑): element-level bos_* tools, one tab group per task
                         from . import browseros as _bos
-                        bos_on = not cleanup and await _bos.for_task(self.store, computer, task.machine_id)
+                        bos_on = not cleanup and not phone and await _bos.for_task(self.store, computer, task.machine_id)
                         if bos_on:
                             loop.bos_enabled = True
                             loop.system += "\n" + _bos.PROMPT

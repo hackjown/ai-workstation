@@ -4,6 +4,7 @@ struct SettingsView: View {
     @EnvironmentObject var api: API
     @Environment(\.dismiss) var dismiss
     @State private var machines: [JSON] = []
+    @State private var phoneTargets: [JSON] = []   // v4.0.8 「我的 iPhone」 (GET /api/task_targets)
     @AppStorage("appearance") private var appearance = "system"
     @AppStorage("mate") private var mate = true
     // 3.8.9: 主模型思考 = the server's models.thinking ("on" | "off"), the same setting as the web 深度思考 select
@@ -19,16 +20,29 @@ struct SettingsView: View {
                     LabeledContent("地址", value: api.server)
                     Button("退出登录", role: .destructive) { api.signOut(); dismiss() }
                 }
-                Section(header: Text("在哪台电脑上做"), footer: Text("新任务用这台电脑")) {
+                Section(header: Text("在哪台电脑上做"), footer: Text(phoneTargets.isEmpty ? "新任务用这台电脑"
+                        : "新任务用这台电脑；选「我的 iPhone」时由 Agent 直接操作这台 iPhone 的界面（iPhone 界面控制），不用电脑")) {
                     if machines.isEmpty { Text(api.machine).foregroundColor(.secondary) }
                     ForEach(machines.indices, id: \.self) { i in
                         let mm = machines[i]
-                        Button { api.setMachine(mm.s("id")) } label: {
+                        Button { api.setMachine(mm.s("id")); api.setTarget("") } label: {
                             HStack {
                                 Image(systemName: "desktopcomputer")
                                 Text(mm.s("name").isEmpty ? mm.s("id") : mm.s("name")).foregroundColor(.primary)
                                 Spacer()
-                                if api.machine == mm.s("id") { Image(systemName: "checkmark").foregroundColor(amber) }
+                                if api.machine == mm.s("id") && !API.isPhoneTarget(api.target) { Image(systemName: "checkmark").foregroundColor(amber) }
+                            }
+                        }
+                    }
+                    ForEach(phoneTargets.indices, id: \.self) { i in
+                        let t = phoneTargets[i]
+                        Button { api.setTarget(t.s("id")) } label: {
+                            HStack {
+                                Image(systemName: "iphone")
+                                Text(t.s("name").isEmpty ? "我的 iPhone" : t.s("name")).foregroundColor(.primary)
+                                if !t.b("online") { Text("离线").font(.caption).foregroundColor(.secondary) }
+                                Spacer()
+                                if api.target == t.s("id") { Image(systemName: "checkmark").foregroundColor(amber) }
                             }
                         }
                     }
@@ -91,6 +105,10 @@ struct SettingsView: View {
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
             .task {
                 machines = (try? await api.list("/api/machines")) ?? []
+                if let r = try? await api.obj("GET", "/api/task_targets") {
+                    phoneTargets = r.a("targets")
+                    if API.isPhoneTarget(api.target) && !phoneTargets.contains(where: { $0.s("id") == api.target }) { api.setTarget("") }
+                }
                 await loadThinking()
             }
         }

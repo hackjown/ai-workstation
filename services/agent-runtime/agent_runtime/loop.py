@@ -58,6 +58,7 @@ _LIBRECAD_PROC = re.compile(r"(?i)(nohup\s+librecad|(^|[;&|(]\s*)librecad\s*($|[
 from .control import AgentControl, StopRequested, stop_text
 from .grounding import convert_desc, coord_instruction, coord_mode, locate, model_name
 from .planner import SYSTEM_PROMPT, make_plan
+from . import phone as _ph
 from .recovery import Recovery
 from .validator import Validator
 
@@ -113,8 +114,15 @@ class AgentLoop:
         else:
             self._intent_info = _in.classify(task.prompt or "", meta.get("signals"), task.context)
         self._intent = self._intent_info["intent"]
+        # v4.0.8 「我的 iPhone」: the task's target is the user's phone (machine_id iphone:<device>), no computer at all
+        self._phone = _ph.is_phone_task(task)
+        if self._phone:
+            self._intent = _in.OTHER
+            self._intent_info = {"intent": _in.OTHER, "forced": True, "reasons": ["target: iphone"]}
         # v3.9.26: the thread's real CAD history (stored by the session manager), not CAD words in the context
         self._cad_mode = _cad.cad_mode(task.prompt, task.context, meta.get("cad_history"), getattr(task, "source", "") or "")
+        if self._phone:
+            self._cad_mode = None
         if self._cad_mode == "revise" and self._intent == _in.DEV_FIX and not _cad.is_cad_task(task.prompt or ""):
             self._cad_mode = None   # a code fix in a thread that once drew something is not a drawing revision
         self.dev = _df.DevFlow(self._intent, _pv.ProvenanceBook(meta.get("provenance")), meta.get("fingerprints"))
@@ -128,7 +136,7 @@ class AgentLoop:
         self._cad_file: Optional[str] = None  # the DXF this task saves to (a revision edits it in place)
         try:
             from .skills import is_designer_task as _is_designer
-            self._designer_task = _is_designer(task.prompt or "")
+            self._designer_task = _is_designer(task.prompt or "") and not self._phone
         except Exception:  # noqa: BLE001
             self._designer_task = False
         self._hpd_guard = None
@@ -145,10 +153,10 @@ class AgentLoop:
                 self.cfg.max_steps = max(self.cfg.max_steps, int(os.environ.get("AIW_CAD_MAX_STEPS", "400")))
             if self.cfg.timeout_s > 0:
                 self.cfg.timeout_s = max(self.cfg.timeout_s, float(os.environ.get("AIW_CAD_TIMEOUT", "10800")))
-        self._image_task = bool(_IMAGE_TASK.search(task.prompt or "")) and not self._cad_task
+        self._image_task = bool(_IMAGE_TASK.search(task.prompt or "")) and not self._cad_task and not self._phone
         if self._image_task and config is None and self.cfg.timeout_s > 0:  # task-4e2 ran out at 900 s
             self.cfg.timeout_s = max(self.cfg.timeout_s, float(os.environ.get("AIW_IMAGE_TIMEOUT", "2400")))
-        self._video_task = bool(_VIDEO_TASK.search(task.prompt or "")) and not self._cad_task
+        self._video_task = bool(_VIDEO_TASK.search(task.prompt or "")) and not self._cad_task and not self._phone
         if self._video_task and config is None:  # task-247: reading a 16-page deck alone took 15 min
             if self.cfg.max_steps > 0:
                 self.cfg.max_steps = max(self.cfg.max_steps, int(os.environ.get("AIW_VIDEO_MAX_STEPS", "200")))
@@ -180,10 +188,12 @@ class AgentLoop:
         self._web_lite = bool((extra_tools or {}).get("web_search")) and not self._cad_task and web_lite(task.prompt or "")
         if self._web_lite:
             self._desktop_free = True
+        if self._phone:   # v4.0.8: never a desktop look; the phone is seen through device_ui_tree / device_ui_screenshot
+            self._desktop_free, self._web_lite = True, False
         self._images_read: dict[str, tuple] = {}  # path -> (step, description, question): history keeps only ~25 steps
         self.step = 0
         self.ask, self.remember = ask, remember
-        self.extra_tools = extra_tools or {}
+        self.extra_tools = _ph.narrow(extra_tools) if self._phone else (extra_tools or {})
         self._secrets: dict[str, str] = {}  # form values the model only sees as {{key}}
         self.bos_enabled = False  # set by the session manager when this computer has BrowserOS switched on
         self._bos_hist: list[int] = []  # history indexes of BrowserOS results (older snapshots get trimmed)
@@ -197,6 +207,8 @@ class AgentLoop:
         self._seen_desc: Optional[str] = None
         from . import prompts as _prompts   # v3.9.24: the user's edited task prompt, when they made one
         self.system = _prompts.get("task_agent", SYSTEM_PROMPT) + (("\n" + system_extra) if system_extra else "")
+        if self._phone:   # v4.0.8: last, so it overrides the computer wording above
+            self.system += "\n" + _ph.PROMPT
         self._traced: Optional[tuple] = None   # v3.9.24: (system hash, tool names) last reported to the prompt trace
         self.plan_steps: list[str] = []
         self.plan_done: set[int] = set()
@@ -832,7 +844,11 @@ class AgentLoop:
                          and not (self._last_tool == "bos_tabs" and getattr(self, "_bos_front", False)))
             if bos_blind and not blind:
                 blind = True
-            if blind:  # a shell/file step does not change the screen: skip the screenshot and the vision call
+            if self._phone:   # v4.0.8: no computer screen; a device_ui_screenshot image comes in as _ext_image below
+                before, shown = None, self._last_shown
+                if self.step == 1:
+                    note = ((note + "\n") if note else "") + _ph.FIRST_NOTE
+            elif blind:  # a shell/file step does not change the screen: skip the screenshot and the vision call
                 before, shown = None, self._last_shown
                 note = ((note + "\n") if note else "") + (
                     "Screen not re-read: the last LibreCAD batch went through. Send the next batch from your plan; "
@@ -1122,6 +1138,14 @@ class AgentLoop:
             await self.emit(EventType.DECISION, thought=decision.thought, tool=decision.tool, args=decision.args, llm_ms=llm_ms,
                             out_tokens=u.get("out_tokens") or u.get("completion_tokens"), attempts=u.get("attempts"),
                             reasoning=(getattr(decision, "reasoning", "") or "")[-4000:] or None)
+            if self._phone and decision.tool and not _ph.allowed(decision.tool, self.extra_tools):
+                # v4.0.8: an iPhone task never runs a computer tool (the tool list hides them; this catches a guess)
+                msg = _ph.REFUSE.format(tool=decision.tool)
+                await self.emit(EventType.ACTION_RESULT, tool=decision.tool, success=False, error="本任务目标是 iPhone，没有电脑",
+                                result={})
+                self.history.append(f"{self.step}. {decision.tool} REFUSED: no computer in an iPhone task")
+                note = msg
+                continue
             gate = await self._progress_gate(decision)   # v3.9.17 速度与效率 / 卡住检测 / 工具熔断
             if gate == "ended":
                 return
@@ -2500,17 +2524,21 @@ class AgentLoop:
                         "you were on) and continue the task from there.")
         q = _es.question(kind, detail, page, blocked)
         stuck = _es.stuck_card(kind, detail, blocked)
+        opts = _es.options(kind)
+        if getattr(self, "_phone", False):   # v4.0.8: an iPhone task has no desktop to take over
+            opts = [o for o in opts if o != _es.OPT_TAKEOVER]
+            q = q.replace(" / 接管桌面自己处理", "")
         while True:
             self._stuck = stuck
-            await self.emit(EventType.INPUT_REQUIRED, question=q, options=_es.options(kind), stuck=stuck)
+            await self.emit(EventType.INPUT_REQUIRED, question=q, options=opts, stuck=stuck)
             t0 = time.monotonic()
-            reply = await self._ask(q, _es.options(kind))
+            reply = await self._ask(q, opts)
             tries = 0
             while reply is None and tries < int(os.environ.get("AIW_STUCK_REASK", "1000000")):
                 # an ask channel without "wait forever" timed out: keep the task paused and ask again
                 tries += 1
                 await asyncio.sleep(min(60.0, 2.0 * tries))
-                reply = await self._ask(q, _es.options(kind))
+                reply = await self._ask(q, opts)
             self.add_wait(time.monotonic() - t0)
             self._stuck = None
             await self.emit(EventType.INPUT_ANSWERED, answer=reply)
@@ -3712,6 +3740,8 @@ class AgentLoop:
         return text + nxt
 
     def _hidden_tools(self) -> tuple:
+        if getattr(self, "_phone", False):   # v4.0.8: an iPhone task: only plan / ask / remember / done / fail built in
+            return _ph.hidden_builtins()
         hide = [] if _cad.script_drawing_allowed(self.task.prompt) else ["cad_draw"]
         hide.extend(_dh.hidden(self))
         if not self.dispatcher:

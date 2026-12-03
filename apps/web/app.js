@@ -248,7 +248,7 @@ function renderTask(t) {
   const evs = S.evs[t.id] || [];
   // 3.8.5: a 继续 / 修改 run of the task above is the same task (tasks.continues), labelled as such
   const runTag = t.continues ? ({ edit: "修改后接着做", retry: "接着上次继续", resume: "自动接着做" }[t.run_mode] || "接着上次继续") : "";
-  const user = `<div class="u"><div><div class="bubble">${runTag ? `<span class="chip run-tag">↻ ${runTag}</span> ` : ""}${esc(t.prompt)}</div><div class="meta">${when(t.created_at)}${!t.continues && t.source && t.source !== "chat" ? " · " + ({ routine: "例程", retry: "重试", resume: "自动恢复", dispatch: "主任务分派" }[t.source] || t.source) : ""}</div></div></div>`;
+  const user = `<div class="u"><div><div class="bubble">${runTag ? `<span class="chip run-tag">↻ ${runTag}</span> ` : ""}${esc(t.prompt)}</div><div class="meta">${when(t.created_at)}${isPhoneTarget(t.machine_id) ? " · 📱 " + PHONE_LABEL : ""}${!t.continues && t.source && t.source !== "chat" ? " · " + ({ routine: "例程", retry: "重试", resume: "自动恢复", dispatch: "主任务分派" }[t.source] || t.source) : ""}</div></div></div>`;
   if (t.status === "sending") return user + `<div class="a"><div class="small" style="margin-left:8px">正在发送…</div></div>`;
   if (t.status === "queued") return user + `<div class="a"><div class="small" style="margin-left:8px">排队中，前面的任务完成后自动开始</div></div>`;
   let plan = t.plan && t.plan.steps && t.plan.steps.length ? t.plan : null;
@@ -423,7 +423,7 @@ async function submitPrompt(e) {
   S.thread.tasks.push(tmp); renderChat(true);
   $("sendBtn").classList.add("busy");
   try {
-    const r = await api("POST", "/api/tasks", { prompt: p, machine_id: MID, thread_id: S.threadId, isolated: iso });
+    const r = await api("POST", "/api/tasks", { prompt: p, machine_id: taskMachine(), thread_id: S.threadId, isolated: iso && !isPhoneTarget(taskMachine()) });
     localStorage.removeItem(draftKey());
     if (iso) { localStorage.removeItem("aiw_iso"); $("isoToggle").checked = false; }
     S.threadId = r.thread_id; localStorage.setItem("aiw_thread", r.thread_id);
@@ -876,12 +876,52 @@ async function loadMachines() {
     }
     sel.innerHTML = opts; sel.disabled = ms.length < 2;
   }
+  loadTargets();
 }
 function pickMachine(id) {
   MID = id; localStorage.setItem("aiw_machine", id);
   deskLoaded = { small: null, big: null }; S.agentFails = 0;
   for (const sid of ["machineSel", "machineSel2"]) { const s = $(sid); if (s) s.value = id; }
-  loadDesktop(); refreshMachine(); toast("已切换到 " + (((S.machines || []).find((m) => m.id === id) || {}).name || id));
+  loadDesktop(); refreshMachine(); renderTargetSel(); toast("已切换到 " + (((S.machines || []).find((m) => m.id === id) || {}).name || id));
+}
+
+/* ---------------------------------------------------------------- v4.0.8 「我的 iPhone」 as a new-task target
+   The composer's 「在哪做」 picker: the current computer (MID, also the desktop pane's computer) or 我的 iPhone, which the
+   server offers (GET /api/task_targets) only while 设置 › 进阶 › iPhone 界面控制 is on and a phone announced ui.control.
+   An offline phone is listed too (marked 离线: its steps wait for the app). MID stays the computer either way: the
+   desktop pane, uploads and 接管 never point at the phone. */
+const PHONE_LABEL = "我的 iPhone";
+let TARGET = localStorage.getItem("aiw_target") || "";
+let TARGETS = [];
+function isPhoneTarget(id) { return /^iphone:./.test(String(id || "")); }
+function taskMachine() { return TARGET && TARGETS.some((t) => t.id === TARGET) ? TARGET : MID; }
+async function loadTargets() {
+  try { TARGETS = (await api("GET", "/api/task_targets")).targets || []; } catch (e) { TARGETS = []; }
+  renderTargetSel();
+}
+function renderTargetSel() {
+  for (const [id, wrapSel] of [["targetSel", "#v-chat .composer-wrap"], ["targetSel2", "#v-home .composer-wrap"]]) {
+    const wrap = document.querySelector(wrapSel); if (!wrap) continue;
+    let sel = $(id);
+    if (!TARGETS.length) { if (sel) sel.parentElement.remove(); continue; }   // no phone offers it: no picker at all
+    if (!sel) {
+      const lab = document.createElement("label"); lab.className = "targetsel small muted"; lab.title = "新任务在哪做";
+      lab.append("在哪做 ");
+      sel = document.createElement("select"); sel.id = id; sel.className = "machinesel"; sel.onchange = () => pickTarget(sel.value);
+      lab.appendChild(sel); wrap.insertBefore(lab, wrap.firstChild);
+    }
+    const cur = (S.machines || []).find((m) => m.id === MID);
+    sel.innerHTML = `<option value="">电脑：${esc((cur && cur.name) || MID)}</option>` +
+      TARGETS.map((t) => `<option value="${esc(t.id)}">📱 ${esc(t.label || t.name || PHONE_LABEL)}</option>`).join("");
+    sel.value = taskMachine() === MID ? "" : TARGET;
+  }
+}
+function pickTarget(v) {
+  TARGET = isPhoneTarget(v) ? v : "";
+  if (TARGET) localStorage.setItem("aiw_target", TARGET); else localStorage.removeItem("aiw_target");
+  renderTargetSel();
+  const t = TARGETS.find((x) => x.id === TARGET);
+  toast(t ? `新任务交给 ${PHONE_LABEL}${t.online ? "" : "（现在离线：打开 iPhone 上的 aiw App 后才会执行）"}` : "新任务用电脑");
 }
 
 /* ---------------------------------------------------------------- cloud computers */

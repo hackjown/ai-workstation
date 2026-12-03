@@ -69,11 +69,35 @@ final class UIControl {
         return unsafeBitCast(p, to: T.self)
     }
 
+    /// Run synchronously on the main thread (re-entrant safe if already on main).
+    private func onMain<T>(_ body: () -> T) -> T {
+        if Thread.isMainThread { return body() }
+        return DispatchQueue.main.sync(execute: body)
+    }
+
+    /// Run `body` inside Objective-C `@try/@catch` (optionally on main thread), never letting an NSException abort the app.
+    private func safeObjC<T>(onMainThread: Bool = false, _ body: () -> T) -> (T?, String?) {
+        var result: T?
+        var nsErr: NSString?
+        if onMainThread && !Thread.isMainThread {
+            DispatchQueue.main.sync {
+                _ = AIWObjCTry({ result = body() }, &nsErr)
+            }
+        } else {
+            _ = AIWObjCTry({ result = body() }, &nsErr)
+        }
+        return (result, nsErr as String?)
+    }
+
     /// screen in points (what the AX frames and the tools use), portrait
     var screen: CGSize {
-        let b = UIScreen.main.bounds.size
-        return CGSize(width: min(b.width, b.height), height: max(b.width, b.height))
+        onMain {
+            let b = UIScreen.main.bounds.size
+            return CGSize(width: min(b.width, b.height), height: max(b.width, b.height))
+        }
     }
+    private var nativeScale: Double { onMain { Double(UIScreen.main.nativeScale) } }
+    private var nativeBoundsSize: CGSize { onMain { UIScreen.main.nativeBounds.size } }
 
     // ------------------------------------------------------------------ dispatch
     func run(_ tool: String, _ a: [String: Any]) async throws -> [String: Any] {
@@ -184,18 +208,25 @@ final class UIControl {
         return false
     }
     private func workspace() -> AnyObject? {
-        guard let cls = NSClassFromString("LSApplicationWorkspace") as AnyObject? else { return nil }
-        let dSel = NSSelectorFromString("defaultWorkspace")
-        guard cls.responds(to: dSel) else { return nil }
-        return cls.perform(dSel)?.takeUnretainedValue()
+        let (ws, _) = safeObjC { () -> AnyObject? in
+            guard let cls = NSClassFromString("LSApplicationWorkspace") as AnyObject? else { return nil }
+            let dSel = NSSelectorFromString("defaultWorkspace")
+            guard cls.responds(to: dSel) else { return nil }
+            return cls.perform(dSel)?.takeUnretainedValue()
+        }
+        return ws ?? nil
     }
     /// nil = the launcher took the call
     private func lsOpen(_ bid: String) -> String? {
-        guard let ws = workspace() as? NSObject else { return "LSApplicationWorkspace 不可用" }
-        let open = NSSelectorFromString("openApplicationWithBundleID:")
-        guard ws.responds(to: open) else { return "openApplicationWithBundleID: 不可用" }
-        typealias BoolObj = @convention(c) (AnyObject, Selector, NSString) -> Bool
-        return unsafeBitCast(ws.method(for: open), to: BoolObj.self)(ws, open, bid as NSString) ? nil : "返回 NO"
+        let (res, ex) = safeObjC { () -> String? in
+            guard let ws = self.workspace() as? NSObject else { return "LSApplicationWorkspace 不可用" }
+            let open = NSSelectorFromString("openApplicationWithBundleID:")
+            guard ws.responds(to: open) else { return "openApplicationWithBundleID: 不可用" }
+            typealias BoolObj = @convention(c) (AnyObject, Selector, NSString) -> Bool
+            return unsafeBitCast(ws.method(for: open), to: BoolObj.self)(ws, open, bid as NSString) ? nil : "返回 NO"
+        }
+        if let ex = ex { return "异常: \(ex)" }
+        return res ?? nil
     }
     private func sbsOpen(_ bid: String) -> String? {
         typealias Launch = @convention(c) (CFString, UInt8) -> Int32
@@ -209,16 +240,20 @@ final class UIControl {
         return "错误 \(rc)"
     }
     private func fbsOpen(_ bid: String) -> String? {
-        _ = dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_NOW)
-        guard let cls = NSClassFromString("FBSSystemService") as AnyObject? else { return "FBSSystemService 不可用" }
-        let shared = NSSelectorFromString("sharedService")
-        guard cls.responds(to: shared), let svc = cls.perform(shared)?.takeUnretainedValue() as? NSObject else { return "sharedService 不可用" }
-        let sel = NSSelectorFromString("openApplication:options:withResult:")
-        guard svc.responds(to: sel) else { return "openApplication:options:withResult: 不可用" }
-        typealias Open = @convention(c) (AnyObject, Selector, NSString, NSDictionary, AnyObject?) -> Void
-        let opts: NSDictionary = ["__UnlockDevice": true, "__ActivateSuspended": false]
-        unsafeBitCast(svc.method(for: sel), to: Open.self)(svc, sel, bid as NSString, opts, nil)
-        return nil
+        let (res, ex) = safeObjC { () -> String? in
+            _ = dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_NOW)
+            guard let cls = NSClassFromString("FBSSystemService") as AnyObject? else { return "FBSSystemService 不可用" }
+            let shared = NSSelectorFromString("sharedService")
+            guard cls.responds(to: shared), let svc = cls.perform(shared)?.takeUnretainedValue() as? NSObject else { return "sharedService 不可用" }
+            let sel = NSSelectorFromString("openApplication:options:withResult:")
+            guard svc.responds(to: sel) else { return "openApplication:options:withResult: 不可用" }
+            typealias Open = @convention(c) (AnyObject, Selector, NSString, NSDictionary, AnyObject?) -> Void
+            let opts: NSDictionary = ["__UnlockDevice": true, "__ActivateSuspended": false]
+            unsafeBitCast(svc.method(for: sel), to: Open.self)(svc, sel, bid as NSString, opts, nil)
+            return nil
+        }
+        if let ex = ex { return "异常: \(ex)" }
+        return res ?? nil
     }
     /// last resort, only for apps with a known URL scheme (设置: App-prefs: / prefs:root=)
     static let schemes: [String: [String]] = [
@@ -231,13 +266,17 @@ final class UIControl {
         guard let urls = Self.schemes[bid] else { return "没有已知的 URL scheme" }
         for s in urls {
             guard let u = URL(string: s) else { continue }
-            if let ws = workspace() as? NSObject {
-                let sel = NSSelectorFromString("openSensitiveURL:withOptions:")
-                if ws.responds(to: sel) {
-                    typealias Open = @convention(c) (AnyObject, Selector, NSURL, NSDictionary?) -> Bool
-                    if unsafeBitCast(ws.method(for: sel), to: Open.self)(ws, sel, u as NSURL, nil) { return nil }
+            let (opened, _) = safeObjC { () -> Bool in
+                if let ws = self.workspace() as? NSObject {
+                    let sel = NSSelectorFromString("openSensitiveURL:withOptions:")
+                    if ws.responds(to: sel) {
+                        typealias Open = @convention(c) (AnyObject, Selector, NSURL, NSDictionary?) -> Bool
+                        return unsafeBitCast(ws.method(for: sel), to: Open.self)(ws, sel, u as NSURL, nil)
+                    }
                 }
+                return false
             }
+            if opened == true { return nil }
             var ok = false
             let sem = DispatchSemaphore(value: 0)
             DispatchQueue.main.async { UIApplication.shared.open(u, options: [:]) { ok = $0; sem.signal() } }
@@ -246,15 +285,8 @@ final class UIControl {
         }
         return "URL scheme 打开失败"
     }
-    /// the foreground app: AXElement.primaryApp (what the tree reads), then SpringBoardServices
+    /// the foreground app: SpringBoardServices (thread-safe C RPC) -> self active check -> AXElement.primaryApp on main thread with @try/@catch
     func frontBundle() -> String? {
-        if let cls = NSClassFromString("AXElement") as AnyObject? {
-            let ps = NSSelectorFromString("primaryApp")
-            if cls.responds(to: ps), let app = cls.perform(ps)?.takeUnretainedValue() as? NSObject {
-                let b = str(kv(app, "bundleId"))
-                if !b.isEmpty { return b }
-            }
-        }
         typealias Front = @convention(c) () -> Unmanaged<CFString>?
         if let f: Front = Self.sym("SBSCopyFrontmostApplicationDisplayIdentifier",
                                    ["/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices"]),
@@ -262,6 +294,21 @@ final class UIControl {
             let s = cf as String
             if !s.isEmpty { return s }
         }
+        let selfActive = onMain { UIApplication.shared.applicationState == .active }
+        if selfActive, let own = Bundle.main.bundleIdentifier, !own.isEmpty {
+            return own
+        }
+        let (axBid, _) = safeObjC(onMainThread: true) { () -> String? in
+            if let cls = NSClassFromString("AXElement") as AnyObject? {
+                let ps = NSSelectorFromString("primaryApp")
+                if cls.responds(to: ps), let app = cls.perform(ps)?.takeUnretainedValue() as? NSObject {
+                    let b = self.str(self.kv(app, "bundleId"))
+                    if !b.isEmpty { return b }
+                }
+            }
+            return nil
+        }
+        if let b = axBid ?? nil, !b.isEmpty { return b }
         return nil
     }
 
@@ -271,13 +318,14 @@ final class UIControl {
         typealias SysWide = @convention(c) () -> UnsafeMutableRawPointer?
         typealias CopyAttr = @convention(c) (UnsafeMutableRawPointer, UnsafeRawPointer, UnsafeMutablePointer<UnsafeMutableRawPointer?>) -> Int32
         typealias SetAttr = @convention(c) (UnsafeMutableRawPointer, UnsafeRawPointer, CFTypeRef) -> Int32
+        typealias PerformAction = @convention(c) (UnsafeMutableRawPointer, Int32) -> Int32
         typealias AppAt = @convention(c) (UnsafeMutableRawPointer, UnsafeMutablePointer<UnsafeMutableRawPointer?>, Float, Float) -> Int32
         typealias GetPid = @convention(c) (UnsafeMutableRawPointer, UnsafeMutablePointer<Int32>) -> Int32
         typealias Timeout = @convention(c) (UnsafeMutableRawPointer, Float) -> Int32
         typealias ValType = @convention(c) (UnsafeRawPointer) -> Int32
         typealias ValGet = @convention(c) (UnsafeRawPointer, Int32, UnsafeMutableRawPointer) -> UInt8
         typealias ValTypeID = @convention(c) () -> UInt
-        var sysWide: SysWide?, copy: CopyAttr?, set: SetAttr?, appAt: AppAt?, pid: GetPid?, timeout: Timeout?
+        var sysWide: SysWide?, copy: CopyAttr?, set: SetAttr?, performAction: PerformAction?, appAt: AppAt?, pid: GetPid?, timeout: Timeout?
         var valType: ValType?, valGet: ValGet?, valTypeID: ValTypeID?
     }
     private lazy var ax: AX = {
@@ -287,6 +335,7 @@ final class UIControl {
         r.sysWide = Self.sym("AXUIElementCreateSystemWide", libs)
         r.copy = Self.sym("AXUIElementCopyAttributeValue")
         r.set = Self.sym("AXUIElementSetAttributeValue")
+        r.performAction = Self.sym("AXUIElementPerformAction")
         r.appAt = Self.sym("AXUIElementCopyApplicationAtPosition")
         r.pid = Self.sym("AXUIElementGetPid")
         r.timeout = Self.sym("AXUIElementSetMessagingTimeout")
@@ -385,34 +434,43 @@ final class UIControl {
     }
 
     /// the frontmost app's nodes (explorerElements → visibleElements → children walk → ObjC AXElement)
+    /// Runs AXRuntime / AXElement queries on the main thread inside Objective-C @try/@catch so
+    /// iOS 17's `_handleNonMainThreadCallback` never throws an uncaught NSException.
     private func readNodes(maxDepth: Int, maxNodes: Int) throws -> ([Node], String, Int32) {
         if !automationOn { prepareNow() }
-        var nodes: [Node] = []
-        var source = ""
-        let (app, p) = appElement()
-        var pid = p
-        if let app = app {
-            defer { Unmanaged<AnyObject>.fromOpaque(app).release() }
-            for (attr, name) in [(3022, "explorerElements"), (3015, "visibleElements")] {
-                let els = elements(copy(app, attr))
-                if !els.isEmpty {
-                    nodes = els.prefix(maxNodes).map { node($0, depth: 0) }
-                    source = name
-                    break
+        let (res, ex) = safeObjC(onMainThread: true) { () -> ([Node], String, Int32) in
+            var nodes: [Node] = []
+            var source = ""
+            let (app, p) = self.appElement()
+            var pid = p
+            if let app = app {
+                defer { Unmanaged<AnyObject>.fromOpaque(app).release() }
+                for (attr, name) in [(3022, "explorerElements"), (3015, "visibleElements")] {
+                    let els = self.elements(self.copy(app, attr))
+                    if !els.isEmpty {
+                        nodes = els.prefix(maxNodes).map { self.node($0, depth: 0) }
+                        source = name
+                        break
+                    }
+                }
+                if nodes.isEmpty {   // walk the children (5001) depth-first
+                    source = "children"
+                    self.walk(app, depth: 0, maxDepth: maxDepth, maxNodes: maxNodes, into: &nodes)
                 }
             }
-            if nodes.isEmpty {   // walk the children (5001) depth-first
-                source = "children"
-                walk(app, depth: 0, maxDepth: maxDepth, maxNodes: maxNodes, into: &nodes)
-            }
+            if nodes.isEmpty, let objc = self.objcElements(maxNodes) { nodes = objc.0; source = "AXElement"; if pid == 0 { pid = objc.1 } }
+            nodes = nodes.filter { !($0.label.isEmpty && $0.value.isEmpty && $0.frame == .zero) }
+            return (nodes, source, pid)
         }
-        if nodes.isEmpty, let objc = objcElements(maxNodes) { nodes = objc.0; source = "AXElement"; if pid == 0 { pid = objc.1 } }
+        if let ex = ex {
+            throw Fail(msg: "读取无障碍控件树异常（已安全兜底）：\(ex)")
+        }
+        let (nodes, source, pid) = res ?? ([], "", 0)
         if nodes.isEmpty {
             if ax.copy == nil && NSClassFromString("AXElement") == nil { throw Fail(msg: "AXRuntime 私有接口不可用（这台 iOS 上符号不存在）") }
             throw Fail(msg: hasAXEntitlement ? "读不到无障碍控件树（前台 App 没有暴露无障碍信息）：用 ui_screenshot 截图兜底"
                                              : "没有 com.apple.accessibility.api 权限，读不到控件树：用 ui_screenshot 截图兜底")
         }
-        nodes = nodes.filter { !($0.label.isEmpty && $0.value.isEmpty && $0.frame == .zero) }
         return (nodes, source, pid)
     }
     private func render(_ nodes: [Node]) -> ([String], [[String: Any]]) {
@@ -475,32 +533,65 @@ final class UIControl {
         return nodes.isEmpty ? nil : (nodes, pid)
     }
     private func kv(_ o: NSObject, _ k: String) -> AnyObject? {
-        o.responds(to: NSSelectorFromString(k)) ? o.value(forKey: k) as AnyObject? : nil
+        let (v, _) = safeObjC { () -> AnyObject? in
+            o.responds(to: NSSelectorFromString(k)) ? o.value(forKey: k) as AnyObject? : nil
+        }
+        return v ?? nil
     }
 
     // ------------------------------------------------------------------ AX actions (v4.0.9)
-    /// the AXRuntime ObjC wrapper of an element: the node's own AXElement, or AXElement elementWithAXUIElement:
+    /// Wrap a C AXUIElementRef into an ObjC AXUIElement via +[AXUIElement uiElementWithAXElement:] (must run on main thread).
+    private func axUIElementObj(_ ref: AnyObject) -> NSObject? {
+        if let cls = NSClassFromString("AXUIElement"), let o = ref as? NSObject, o.isKind(of: cls) { return o }
+        guard let cls = NSClassFromString("AXUIElement") as AnyObject? else { return nil }
+        let sel = NSSelectorFromString("uiElementWithAXElement:")
+        guard cls.responds(to: sel) else { return nil }
+        return cls.perform(sel, with: ref)?.takeUnretainedValue() as? NSObject
+    }
+    /// the AXRuntime ObjC wrapper of an element: the node's own AXElement, AXElement.elementWithAXUIElement:,
+    /// or AXElement.elementWithUIElement:(AXUIElement.uiElementWithAXElement:). Must run on main thread inside safeObjC.
     private func axObject(_ ref: AnyObject?) -> NSObject? {
         guard let ref = ref else { return nil }
         if let o = ref as? NSObject, let cls = NSClassFromString("AXElement"), o.isKind(of: cls) { return o }
         guard let cls = NSClassFromString("AXElement") as AnyObject? else { return nil }
-        for s in ["elementWithAXUIElement:", "elementWithUIElement:"] {
-            let sel = NSSelectorFromString(s)
-            if cls.responds(to: sel), let o = cls.perform(sel, with: ref)?.takeUnretainedValue() as? NSObject { return o }
-        }
+        let selAX = NSSelectorFromString("elementWithAXUIElement:")
+        if cls.responds(to: selAX), let o = cls.perform(selAX, with: ref)?.takeUnretainedValue() as? NSObject { return o }
+        let selUI = NSSelectorFromString("elementWithUIElement:")
+        if cls.responds(to: selUI), let uiEl = axUIElementObj(ref),
+           let o = cls.perform(selUI, with: uiEl)?.takeUnretainedValue() as? NSObject { return o }
         return nil
     }
-    /// press an element through accessibility (what XCTest / VoiceOver do): works without touch injection
+    /// press an element through accessibility (what XCTest / VoiceOver do): works without touch injection.
+    /// Runs on main thread with Objective-C @try/@catch; tries AXElement press/activate, then AXUIElement performAXAction:2010 / AXUIElementPerformAction(2010).
     private func axPress(_ n: Node) -> String? {
-        guard let o = axObject(n.ref) else { return nil }
-        typealias BoolNoArg = @convention(c) (AnyObject, Selector) -> Bool
-        for s in ["press", "activate"] {
-            let sel = NSSelectorFromString(s)
-            if o.responds(to: sel), unsafeBitCast(o.method(for: sel), to: BoolNoArg.self)(o, sel) { return "ax_" + s }
+        let (hit, _) = safeObjC(onMainThread: true) { () -> String? in
+            if let o = self.axObject(n.ref) {
+                typealias BoolNoArg = @convention(c) (AnyObject, Selector) -> Bool
+                for s in ["press", "activate"] {
+                    let sel = NSSelectorFromString(s)
+                    if o.responds(to: sel), unsafeBitCast(o.method(for: sel), to: BoolNoArg.self)(o, sel) { return "ax_" + s }
+                }
+            }
+            if let r = n.ref, !self.isObjC(r) {
+                if let uiEl = self.axUIElementObj(r) {
+                    let sel = NSSelectorFromString("performAXAction:")
+                    if uiEl.responds(to: sel) {
+                        typealias PerformInt = @convention(c) (AnyObject, Selector, Int32) -> Bool
+                        if unsafeBitCast(uiEl.method(for: sel), to: PerformInt.self)(uiEl, sel, 2010 /* kAXPressAction */) {
+                            return "ax_perform_2010"
+                        }
+                    }
+                }
+                if let perf = self.ax.performAction {
+                    let el = Unmanaged.passUnretained(r).toOpaque()
+                    if perf(el, 2010 /* kAXPressAction */) == 0 { return "ax_c_press" }
+                }
+            }
+            return nil
         }
-        return nil
+        return hit ?? nil
     }
-    /// the app's focused element, for ui_type without an index
+    /// the app's focused element, for ui_type without an index (must run on main thread inside safeObjC)
     private func focusedObject() -> NSObject? {
         guard let cls = NSClassFromString("AXElement") as AnyObject? else { return nil }
         let ps = NSSelectorFromString("primaryApp")
@@ -516,27 +607,42 @@ final class UIControl {
         return o.isKind(of: cls)
     }
     private func axValue(_ o: NSObject?, _ ref: AnyObject?) -> String {
-        if let o = o { let v = str(kv(o, "value")); if !v.isEmpty { return v } }
-        if let r = ref, !isObjC(r) { return str(copy(Unmanaged.passUnretained(r).toOpaque(), 2006)) }
-        return ""
+        let (val, _) = safeObjC(onMainThread: true) { () -> String in
+            if let o = o { let v = self.str(self.kv(o, "value")); if !v.isEmpty { return v } }
+            if let r = ref, !self.isObjC(r) { return self.str(self.copy(Unmanaged.passUnretained(r).toOpaque(), 2006)) }
+            return ""
+        }
+        return val ?? ""
     }
     /// insert text through accessibility; nil when it did not land (the caller pastes instead)
     private func axInsert(_ text: String, _ n: Node?) -> String? {
-        let o = n.flatMap { axObject($0.ref) } ?? focusedObject()
-        let before = axValue(o, n?.ref)
+        let (targetPair, _) = safeObjC(onMainThread: true) { () -> (NSObject?, String) in
+            let o = n.flatMap { self.axObject($0.ref) } ?? self.focusedObject()
+            let before = self.axValue(o, n?.ref)
+            return (o, before)
+        }
+        let o = targetPair?.0
+        let before = targetPair?.1 ?? ""
         if let o = o {
-            let sel = NSSelectorFromString("insertText:")
-            if o.responds(to: sel) {
+            let (sent, _) = safeObjC(onMainThread: true) { () -> Bool in
+                let sel = NSSelectorFromString("insertText:")
+                guard o.responds(to: sel) else { return false }
                 typealias Ins = @convention(c) (AnyObject, Selector, NSString) -> Void
                 unsafeBitCast(o.method(for: sel), to: Ins.self)(o, sel, text as NSString)
+                return true
+            }
+            if sent == true {
                 Thread.sleep(forTimeInterval: 0.25)
                 let v = axValue(o, n?.ref)
                 if v != before && v.contains(text.prefix(8)) { return "ax_insert" }
             }
         }
         if let r = n?.ref, !isObjC(r), let set = ax.set {
-            let el = Unmanaged.passUnretained(r).toOpaque()
-            if set(el, Self.attr(2006), (before + text) as CFString) == 0 {
+            let (setOK, _) = safeObjC(onMainThread: true) { () -> Bool in
+                let el = Unmanaged.passUnretained(r).toOpaque()
+                return set(el, Self.attr(2006), (before + text) as CFString) == 0
+            }
+            if setOK == true {
                 Thread.sleep(forTimeInterval: 0.25)
                 if axValue(nil, r).contains(text.prefix(8)) { return "ax_set_value" }
             }
@@ -653,24 +759,33 @@ final class UIControl {
         let s = screen
         var x = Double(min(max(p.x / s.width, 0), 1)), y = Double(min(max(p.y / s.height, 0), 1))
         if (coords ?? touchCoords) == "pixel" {
-            let sc = Double(UIScreen.main.nativeScale)
+            let sc = nativeScale
             x = Double(p.x) * sc; y = Double(p.y) * sc
         }
         let t = mach_absolute_time()
         let touching: UInt8 = phase == .up ? 0 : 1
-        let mask: UInt32 = phase == .move ? 0x4 : (0x1 | 0x2 | 0x20)   // Position | Range+Touch+Identity
+        let mask: UInt32
+        switch phase {
+        case .down: mask = 0x1 | 0x2 | 0x20    // Range | Touch | Identity
+        case .move: mask = 0x4                 // Position
+        case .up:   mask = 0x1 | 0x2           // Range | Touch (no Identity on lift)
+        }
         guard let hand = hid.digitizer?(kCFAllocatorDefault, t, 3 /* hand */, 0, 0, mask, 0, 0, 0, 0, 0, 0, touching, touching, 0)
         else { return }
+        let sid = sender ?? touchSender
         hid.setInt?(hand, 4, 1)          // kIOHIDEventFieldIsBuiltIn
         hid.setInt?(hand, 0xB0019, 1)    // kIOHIDEventFieldDigitizerIsDisplayIntegrated
         if let f = hid.finger?(kCFAllocatorDefault, t, 2, 2, mask, x, y, 0, touching == 1 ? 0.5 : 0, 0, touching, touching, 0) {
+            hid.setInt?(f, 4, 1)
+            hid.setInt?(f, 0xB0019, 1)
             hid.setFloat?(f, 0xB0014, touching == 1 ? 5 : 0)   // major radius
             hid.setFloat?(f, 0xB0015, touching == 1 ? 5 : 0)   // minor radius
+            hid.setSender?(f, sid)
             hid.append?(hand, f, 0)
             Unmanaged<AnyObject>.fromOpaque(f).release()
         }
         injecting = true
-        send(hand, sender: sender)
+        send(hand, sender: sid)
         injecting = false
     }
     private func touchTap(_ p: CGPoint, hold: Double = 0.08, sender: UInt64? = nil, coords: String? = nil) {
@@ -814,7 +929,7 @@ final class UIControl {
     typealias Render = @convention(c) (UInt32, CFString?, UnsafeMutableRawPointer, Int32, Int32) -> Void
     private lazy var renderFn: Render? = Self.sym("CARenderServerRenderDisplay", ["/System/Library/Frameworks/QuartzCore.framework/QuartzCore"])
     private func makeSurface() -> (IOSurfaceRef, Int, Int, Int)? {
-        let nb = UIScreen.main.nativeBounds.size
+        let nb = nativeBoundsSize
         let w = Int(min(nb.width, nb.height)), h = Int(max(nb.width, nb.height))
         let bpr = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, w * 4)
         let props: [CFString: Any] = [kIOSurfaceWidth: w, kIOSurfaceHeight: h, kIOSurfaceBytesPerElement: 4,
@@ -903,6 +1018,7 @@ final class UIControl {
         }
         let probe = SelfTestProbe.shared
         DispatchQueue.main.sync { SelfTestOverlay.shared.show() }
+        defer { DispatchQueue.main.async { SelfTestOverlay.shared.hide() } }
         Thread.sleep(forTimeInterval: 0.8)
         // 1. touch tap on our own button, calibrating sender id × coordinate mode
         t0 = Date()
@@ -1011,13 +1127,21 @@ struct SelfTestTargetsView: View {
                     .background(Color.accentColor.opacity(0.85)).foregroundColor(.white).cornerRadius(14)
             }
             .accessibilityLabel("aiw 自检按钮")
-            .background(GeometryReader { g in Color.clear.onAppear { probe.buttonFrame = g.frame(in: .global) } })
+            .background(GeometryReader { g in
+                Color.clear
+                    .onAppear { probe.buttonFrame = g.frame(in: .global) }
+                    .onChange(of: g.frame(in: .global)) { probe.buttonFrame = $0 }
+            })
             ZStack {
                 RoundedRectangle(cornerRadius: 14).fill(Color.gray.opacity(0.25))
                 Text("滑动区（\(Int(probe.drag)) pt）").foregroundColor(.secondary)
             }
             .frame(height: 140).padding(.horizontal, 24)
-            .background(GeometryReader { g in Color.clear.onAppear { probe.padFrame = g.frame(in: .global).insetBy(dx: 24, dy: 0) } })
+            .background(GeometryReader { g in
+                Color.clear
+                    .onAppear { probe.padFrame = g.frame(in: .global).insetBy(dx: 24, dy: 0) }
+                    .onChange(of: g.frame(in: .global)) { probe.padFrame = $0.insetBy(dx: 24, dy: 0) }
+            })
             .gesture(DragGesture(minimumDistance: 5).onChanged { v in probe.drag = max(probe.drag, abs(v.translation.width)) })
             Spacer()
         }
@@ -1035,7 +1159,7 @@ final class SelfTestOverlay {
         let w = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
         w.windowLevel = .alert + 1
         w.rootViewController = UIHostingController(rootView: SelfTestTargetsView())
-        w.isHidden = false
+        w.makeKeyAndVisible()
         window = w
     }
     func hide() { window?.isHidden = true; window = nil }

@@ -10,8 +10,10 @@ rm -rf $OUT AIWorkstation.ipa && mkdir -p $APP
 # v3.9.27: AIW_ALARMKIT=1 compiles the AlarmKit path (needs the iOS 26 SDK); HealthKit/EventKit/Contacts/CoreLocation
 # /AppIntents are autolinked. App Intents metadata (Shortcuts discovery) is only produced by an Xcode build.
 SWIFT_FLAGS=""; [ "${AIW_ALARMKIT:-0}" = "1" ] && SWIFT_FLAGS="-D AIW_ALARMKIT"
+xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$SDK" -fobjc-arc -O2 \
+  -c Sources/ObjCTry.m -o $OUT/ObjCTry.o
 xcrun --sdk iphoneos swiftc -target arm64-apple-ios16.0 -sdk "$SDK" -O -parse-as-library -module-name Aiw $SWIFT_FLAGS \
-  Sources/*.swift -o $APP/AIW
+  -import-objc-header Sources/ObjCTry.h Sources/*.swift $OUT/ObjCTry.o -o $APP/AIW
 cp Info.plist $APP/
 # 球球 page for the chat header (MateView.swift): same files the web app serves (+ the non-commercial LICENSE/NOTICE)
 mkdir -p $APP/mate/vendor/emotionball && cp ../web/mate.html ../web/mate-map.js $APP/mate/ && cp ../web/vendor/emotionball/*.js ../web/vendor/emotionball/LICENSE ../web/vendor/emotionball/NOTICE.md $APP/mate/vendor/emotionball/

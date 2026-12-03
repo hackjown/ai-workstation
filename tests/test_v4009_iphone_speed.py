@@ -278,3 +278,16 @@ def test_ios_touch_injection_and_selftest_wiring():
     assert "com.apple.private.hid.client.event-monitor" in ent and "com.apple.springboard.opensensitiveurl" in ent
     doc = (ROOT / "docs/ios-ui-control-research.md").read_text()
     assert "v4.0.9" in doc and "0xB0019" in doc
+
+
+def test_ios_ax_main_thread_objc_try_and_tap_fixes():
+    src = (ROOT / "apps/ios/Sources/UIControl.swift").read_text()
+    assert "AIWObjCTry" in src and "safeObjC(onMainThread: true)" in src
+    assert "SBSCopyFrontmostApplicationDisplayIdentifier" in src
+    assert "uiElementWithAXElement:" in src and "AXUIElementPerformAction" in src and "performAXAction:" in src
+    assert "case .up:   mask = 0x1 | 0x2" in src
+    assert "w.makeKeyAndVisible()" in src
+    assert (ROOT / "apps/ios/Sources/ObjCTry.h").exists()
+    assert "@catch (NSException" in (ROOT / "apps/ios/Sources/ObjCTry.m").read_text()
+    sh = (ROOT / "apps/ios/build-ipa.sh").read_text()
+    assert "ObjCTry.m" in sh and "-import-objc-header Sources/ObjCTry.h" in sh

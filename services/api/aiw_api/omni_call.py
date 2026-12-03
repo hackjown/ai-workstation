@@ -41,8 +41,11 @@ for AIW_OMNI_RT_SKIP seconds in auto mode.
 
 Settings (kv "models"): omni_model (empty = no realtime/turn), omni_voice (default Tina), omni_realtime_url,
 omni_realtime_model, omni_tts_model, omni_mode (auto | realtime | turn | gemini), omni_max_minutes (30),
-omni_gemini_model (gemini-3.8-live), omni_gemini_voice (Puck), omni_gemini_url (relay / reverse proxy base, optional),
+omni_gemini_model (gemini-4-live since v4.0.6; was gemini-3.8-live), omni_gemini_voice (Puck), omni_gemini_url (relay / reverse proxy base, optional),
 omni_proxy (http://, https://, socks5:// for the Gemini connection; else HTTPS_PROXY / ALL_PROXY from the environment).
+v4.0.6 Gemini 4 Live: default model gemini-4-live (fast mode: no thinkingLevel in setup); omni_gemini_proactive_video
+("" / auto = on for gemini-4* video calls, on, off) -> setup.proactivity {proactiveAudio, proactiveVideo}; the extended
+voice library (GET /v1beta/voices?type=prebuilt, cached 24 h, curated GEMINI_VOICES as fallback) at /api/omni/gemini/voices.
 Secrets omni_realtime_key (else the gateway key), omni_gemini_key (else env GEMINI_API_KEY / GOOGLE_API_KEY).
 Calls are on when omni_model is set, or when a Gemini key is set and the mode is auto or gemini.
 v3.9.34 routing of the call slot (omni_model + omni_model_provider):
@@ -101,8 +104,13 @@ IN_RATE, OUT_RATE = 16000, 24000
 # v3.9.32 Gemini Live (ai.google.dev/api/live, aistudio.google.com/docs/live-api)
 GEMINI_HOST = "wss://generativelanguage.googleapis.com"
 GEMINI_PATH = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
-DEFAULT_GEMINI_MODEL = "gemini-3.8-live"
+# v4.0.6: Gemini 4 Live (aistudio.google.com/docs/models/gemini-4-live) replaces gemini-3.8-live and
+# gemini-3.8-live-extended-thinking. thinkingLevel is left out of setup = the fast default mode (same turnComplete
+# lifecycle, NON_BLOCKING tools + function response scheduling as 3.8). A saved explicit omni_gemini_model is kept.
+DEFAULT_GEMINI_MODEL = "gemini-4-live"
 DEFAULT_GEMINI_VOICE = "Puck"
+# the curated 30 preset voices (every Live model); gemini-4* also has the extended library (2000+ presets), listed by
+# GET /v1beta/voices?type=prebuilt (gemini_voice_list below, cached; this list is its fallback)
 GEMINI_VOICES = ["Puck", "Kore", "Zephyr", "Charon", "Fenrir", "Leda", "Orus", "Aoede", "Callirrhoe", "Autonoe", "Enceladus",
                  "Iapetus", "Umbriel", "Algieba", "Despina", "Erinome", "Algenib", "Rasalgethi", "Laomedeia", "Achernar",
                  "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Achird", "Zubenelgenubi", "Vindemiatrix", "Sadachbia",
@@ -403,6 +411,121 @@ def gemini_url_for(base: str) -> str:
     return b.rstrip("/") + GEMINI_PATH
 
 
+# ---------------------------------------------------------------------------------------------------------- voices
+# v4.0.6: the extended voice library of Gemini 4 Live, GET /v1beta/voices?type=prebuilt (api-reference/voices/list-voices)
+# on the same host as the Live endpoint (or the relay), through the same proxy. Cached VOICES_TTL (24 h) per host + key;
+# a failure falls back to the curated GEMINI_VOICES without a word and is retried after VOICES_FAIL_TTL.
+VOICES_TTL = 24 * 3600.0
+VOICES_FAIL_TTL = 600.0
+VOICES_MAX_PAGES = 5            # page_size 1000: up to 5000 voices
+_VOICES: dict = {}              # (rest base, key hash) -> {"t": time, "ok": bool, "voices": [names], "labels": {...}}
+_KNOWN_VOICES: set = set()      # every name any fetch returned (a per-call voice choice is accepted from here too)
+
+
+def voices_base(gemini_url: str) -> str:
+    """The REST base (https://host[/prefix]) for the voices list, from the Live endpoint / relay URL."""
+    u = gemini_url_for(gemini_url)
+    if u.startswith("ws"):
+        u = "http" + u[2:]
+    p = urlsplit(u)
+    path = p.path
+    i = path.find("/ws/google.ai.generativelanguage")
+    prefix = path[:i] if i >= 0 else ""
+    return f"{p.scheme}://{p.netloc}{prefix}".rstrip("/")
+
+
+def _voice_label(v: dict) -> str:
+    bits = []
+    for k in ("language_code", "languageCode", "gender", "accent"):
+        x = v.get(k)
+        if isinstance(x, list):
+            x = ",".join(str(y) for y in x[:2])
+        if x and str(x) not in bits:
+            bits.append(str(x))
+    d = str(v.get("description") or "").strip()
+    if d:
+        bits.append(d[:60])
+    return " · ".join(bits)
+
+
+def _voice_key(cfg: dict) -> tuple:
+    import hashlib
+    k = str(cfg.get("gemini_key") or "")
+    return (voices_base(str(cfg.get("gemini_url") or "")), hashlib.sha256(k.encode()).hexdigest()[:12])
+
+
+async def fetch_gemini_voices(cfg: dict, timeout: float = 8.0) -> tuple:
+    """(names, labels) of the prebuilt voices, every page. Raises on any failure (the caller falls back)."""
+    base = voices_base(str(cfg.get("gemini_url") or ""))
+    hdr = {"x-goog-api-key": cfg["gemini_key"]} if cfg.get("gemini_key") else {}
+    kw: dict = {"timeout": httpx.Timeout(timeout, connect=min(timeout, 6.0))}
+    if TRANSPORT is not None:
+        kw["transport"] = TRANSPORT
+    elif cfg.get("proxy"):
+        kw["proxy"] = cfg["proxy"]
+    names: list = []
+    labels: dict = {}
+    token = ""
+    async with httpx.AsyncClient(**kw) as cl:
+        for _ in range(VOICES_MAX_PAGES):
+            params = {"type": "prebuilt", "page_size": "1000"}
+            if token:
+                params["page_token"] = token
+            r = await cl.get(base + "/v1beta/voices", params=params, headers=hdr)
+            r.raise_for_status()
+            j = r.json()
+            for v in (j.get("voices") or []) if isinstance(j, dict) else []:
+                if not isinstance(v, dict):
+                    continue
+                if str(v.get("type") or "prebuilt").lower() not in ("prebuilt", "voice_type_prebuilt"):
+                    continue
+                n = str(v.get("id") or v.get("display_name") or v.get("displayName") or v.get("name") or "").strip()
+                if n.startswith("voices/"):
+                    n = n[7:]
+                if not n or len(n) > 80 or n in labels:
+                    continue
+                names.append(n)
+                labels[n] = _voice_label(v)
+            token = str(j.get("next_page_token") or j.get("nextPageToken") or "") if isinstance(j, dict) else ""
+            if not token:
+                break
+    if not names:
+        raise RuntimeError("empty voice list")
+    return names, labels
+
+
+async def gemini_voice_list(cfg: dict, refresh: bool = False) -> dict:
+    """The voices the settings page offers: the curated list for a model before gemini-4 or without a key; for gemini-4*
+    the extended library (cached 24 h) merged after the curated ones; on any failure the curated list, silently."""
+    cfg = with_defaults(cfg)
+    out = {"voices": list(GEMINI_VOICES), "labels": {}, "source": "builtin", "default": DEFAULT_GEMINI_VOICE}
+    if not gemini4_name(cfg["gemini_model"]) or not cfg.get("gemini_key"):
+        return out
+    k = _voice_key(cfg)
+    c = _VOICES.get(k)
+    now = time.time()
+    if refresh or c is None or now - c["t"] > (VOICES_TTL if c["ok"] else VOICES_FAIL_TTL):
+        try:
+            names, labels = await fetch_gemini_voices(cfg)
+            c = {"t": now, "ok": True, "voices": names, "labels": labels}
+            _KNOWN_VOICES.update(names)
+        except Exception as e:  # noqa: BLE001  no network / old relay / no such endpoint: the curated list
+            log.info("omni gemini voices list failed (curated list used): %s", f"{type(e).__name__}: {str(e)[:120]}")
+            c = {"t": now, "ok": False, "voices": [], "labels": {}}
+        _VOICES[k] = c
+    if c["ok"]:
+        seen = set(GEMINI_VOICES)
+        out["voices"] = list(GEMINI_VOICES) + [n for n in c["voices"] if n not in seen]
+        out["labels"] = c["labels"]
+        out["source"] = "api"
+    return out
+
+
+def is_gemini_voice(v: str) -> bool:
+    """A Gemini preset voice name: one of the curated 30 or any the extended library listed."""
+    return bool(v) and (v in GEMINI_VOICES or v in _KNOWN_VOICES)
+
+
 def with_key(url: str, key: str) -> str:
     if not key or re.search(r"[?&]key=", url):
         return url
@@ -432,7 +555,7 @@ def disabled_message(cfg: dict) -> str:
 GEMINI_DEFAULTS = {"gemini_model": DEFAULT_GEMINI_MODEL, "gemini_voice": DEFAULT_GEMINI_VOICE, "gemini_url": "",
                    "gemini_key": "", "proxy": "", "gemini_timeout": 8.0,
                    "gemini_vad_start": "", "gemini_vad_end": "", "gemini_silence_ms": "",
-                   "gemini_barge_in": "", "echo_gate": ""}
+                   "gemini_barge_in": "", "echo_gate": "", "gemini_proactive_video": ""}
 
 
 def with_defaults(cfg: dict) -> dict:
@@ -451,6 +574,23 @@ def gemini_live_name(model: str) -> bool:
     if n.startswith("models/"):
         n = n[7:]
     return (n.startswith("gemini-") and "live" in n) or "native-audio" in n
+
+
+def gemini4_name(model: str) -> bool:
+    """v4.0.6: a Gemini 4 Live model (gemini-4-live, gemini-4-…): Proactive Video and the extended voice library."""
+    n = (model or "").strip().lower()
+    if n.startswith("models/"):
+        n = n[7:]
+    return n.startswith("gemini-4")
+
+
+def proactive_video_on(cfg: dict, video: bool) -> bool:
+    """v4.0.6 omni_gemini_proactive_video ("" / auto / on, off): setup.proactivity.proactiveVideo, so the model speaks
+    unprompted when the camera / screen changes. Only gemini-4* supports it (older Live models reject or ignore it,
+    so it is never sent to them) and only a call that sends video frames gets it."""
+    if not video or not gemini4_name(str(cfg.get("gemini_model") or "")):
+        return False
+    return str(cfg.get("gemini_proactive_video") or "auto").strip().lower() not in ("off", "no", "false", "0")
 
 
 def qwen_omni_name(model: str) -> bool:
@@ -542,6 +682,8 @@ def config(store, secrets) -> dict:
             # gate ("" = on | off)
             "gemini_barge_in": str(m.get("omni_gemini_barge_in") or "").strip().lower(),
             "echo_gate": str(m.get("omni_echo_gate") or "").strip().lower(),
+            # v4.0.6 Gemini 4 Live Proactive Video ("" = auto = on for gemini-4* video calls | on | off)
+            "gemini_proactive_video": str(m.get("omni_gemini_proactive_video") or "").strip().lower(),
             "max_seconds": max(60.0, min(minutes, 240.0) * 60),
             "rt_timeout": _env_f("AIW_OMNI_RT_TIMEOUT", 5.0), "max_fps": _env_f("AIW_OMNI_MAX_FPS", 1.0),
             "idle_s": _env_f("AIW_OMNI_IDLE", 30.0), "audio_format": os.environ.get("AIW_OMNI_AUDIO_FORMAT", "wav")}
@@ -556,7 +698,9 @@ def public(cfg: dict, store=None) -> dict:
                       "voices": GEMINI_VOICES, "url": cfg["gemini_url"], "has_key": bool(cfg["gemini_key"]),
                       "proxy": bool(cfg["proxy"]), "route": bool(cfg.get("gemini_route")),
                       "vad": vad_config(with_defaults(cfg)),
-                      "barge_in": barge_in_on(with_defaults(cfg))},
+                      "barge_in": barge_in_on(with_defaults(cfg)),
+                      "gemini4": gemini4_name(cfg["gemini_model"]),
+                      "proactive_video": proactive_video_on(with_defaults(cfg), True)},
            "echo_gate": echo_gate_on(with_defaults(cfg)),
            "realtime_on": bool(cfg.get("rt_on", True)), "family": family(cfg), "hint": hint_for(cfg)}
     if not out["enabled"]:
@@ -1187,6 +1331,7 @@ class GeminiBackend:
     def __init__(self, cfg: dict, emit: Emit, bridge: Optional[ToolBridge], instructions: str, video: bool, diag=None):
         self.cfg, self.emit, self.bridge = with_defaults(cfg), emit, bridge
         self.instructions, self.video = instructions, video
+        self.proactive = proactive_video_on(self.cfg, video)   # v4.0.6 setup.proactivity (gemini-4* video calls)
         self.diag = diag if diag is not None else _NoDiag()
         self.ws = None
         self.reader: Optional[asyncio.Task] = None
@@ -1242,6 +1387,10 @@ class GeminiBackend:
             "contextWindowCompression": {"slidingWindow": {}},
             "sessionResumption": {"handle": handle} if handle else {},
         }
+        if self.proactive:
+            # v4.0.6 Gemini 4 Live Proactive Video (api-reference/live#ProactivityConfig); proactiveVideo requires
+            # proactiveAudio, which is always on for gemini-4-live (sent anyway, as in the docs' example)
+            s["proactivity"] = {"proactiveAudio": True, "proactiveVideo": True}
         if self.bridge is not None:
             s["tools"] = gemini_tools(self.bridge.specs())
         return {"setup": s}
@@ -1289,7 +1438,16 @@ class GeminiBackend:
         self.reader = asyncio.create_task(self._read(ws))
 
     async def start(self):
-        self._installed(await self._open())
+        try:
+            ws = await self._open()
+        except RuntimeError as e:
+            # v4.0.6: a relay / model that refuses the proactivity field gets one more try without it
+            if not (self.proactive and re.search(r"proactiv", str(e), re.I)):
+                raise
+            self.proactive = False
+            self.diag.ev(f"proactivity refused, retrying without it: {str(e)[:120]}", warn=True)
+            ws = await self._open()
+        self._installed(ws)
         self.log.append("open")
 
     async def _read(self, ws):
@@ -1580,7 +1738,7 @@ class GeminiBackend:
         await self.emit({"type": "tool", "name": name, "status": "done", "text": out[:200]})
         resp: dict = {"result": out}
         if "3.1-flash-live" not in self.cfg["gemini_model"]:
-            resp["scheduling"] = "WHEN_IDLE"   # non-blocking calls (gemini-3.8-live default): speak it when free
+            resp["scheduling"] = "WHEN_IDLE"   # non-blocking calls (gemini-3.8-live / gemini-4-live fast mode): speak it when free
         fr = {"name": name, "response": resp}
         if fid:
             fr["id"] = fid
@@ -1977,7 +2135,7 @@ class OmniCall:
         self.diag = diag if diag is not None else CallDiag()
         self.diag.video = video
         if voice and isinstance(voice, str) and len(voice) <= 40:
-            if voice.strip() in GEMINI_VOICES:
+            if is_gemini_voice(voice.strip()):
                 self.cfg["gemini_voice"] = voice.strip()
             else:
                 self.cfg["voice"] = voice.strip() or self.cfg["voice"]
@@ -2282,10 +2440,12 @@ async def probe_gemini(cfg: dict) -> dict:
     out: dict = {"model": cfg["gemini_model"], "url": cfg["gemini_url"], "proxy": bool(cfg.get("proxy"))}
     if not cfg["gemini_key"]:
         return {**out, "ok": False, "error": "没有 Gemini API Key", "ms": 0}
-    g = GeminiBackend(cfg, _noop_emit, None, "probe", False)
+    # v4.0.6: video=True so the probe sends the same setup a video call does (gemini-4*: proactivity.proactiveVideo)
+    g = GeminiBackend(cfg, _noop_emit, None, "probe", True)
     try:
         await asyncio.wait_for(g.start(), cfg["gemini_timeout"] + 4)
         out["ok"] = True
+        out["proactive_video"] = g.proactive   # False when the server refused the field (the call then goes without)
         _RT_FAIL.pop(("gemini", cfg["gemini_url"], cfg["gemini_model"]), None)
     except Exception as e:  # noqa: BLE001
         out.update(ok=False, error=f"{type(e).__name__}: {str(e)[:200]}")
@@ -2324,7 +2484,7 @@ async def probe(cfg: dict) -> dict:
             if not cfg.get("proxy") and not env_proxy(cfg["gemini_url"]) and "googleapis.com" in cfg["gemini_url"]:
                 out["notes"].append("国内直连 Google 通常不通：在「出站代理」填 http://… 或 socks5://… 代理，或填中转地址")
             if "API key" in err or "PERMISSION" in err.upper() or "1008" in err:
-                out["notes"].append("Gemini 拒绝了 Key 或模型名：检查 Gemini Key 和模型（如 gemini-3.8-live）")
+                out["notes"].append(f"Gemini 拒绝了 Key 或模型名：检查 Gemini Key 和模型（{cfg['gemini_model']}，默认 {DEFAULT_GEMINI_MODEL}）")
     if not cfg["model"]:
         if "gemini" not in out:
             return {**out, "error": "没有设置通话模型，也没有 Gemini Key"}
@@ -2461,6 +2621,11 @@ def mount(app, store, secrets, chat, auth, ws_ok) -> None:
             ps[cfg["model"]] = res
             store.kv_set("omni_probe", ps)
         return res
+
+    @app.get("/api/omni/gemini/voices", dependencies=[Depends(auth)])
+    async def omni_gemini_voices(refresh: bool = False):
+        """v4.0.6 the Gemini voice choices for the settings page (extended library for gemini-4*, else the curated 30)."""
+        return await gemini_voice_list(config(store, secrets), refresh=refresh)
 
     @app.get("/api/omni/calls", dependencies=[Depends(auth)])
     async def omni_calls():
@@ -2636,5 +2801,6 @@ def mount(app, store, secrets, chat, auth, ws_ok) -> None:
         await bye(reason)
 
 
-__all__ = ["client_audio_report", "realtime_input_config", "barge_in_on", "echo_gate_on", "CallDiag", "CALLS", "setup_logging", "vad_config", "OmniCall", "RealtimeBackend", "TurnBackend", "GeminiBackend", "probe_gemini", "gemini_url_for", "ws_open", "EnergyVAD", "ToolBridge", "config", "probe", "mount",
+__all__ = ["gemini4_name", "proactive_video_on", "gemini_voice_list", "fetch_gemini_voices", "is_gemini_voice",
+           "voices_base", "client_audio_report", "realtime_input_config", "barge_in_on", "echo_gate_on", "CallDiag", "CALLS", "setup_logging", "vad_config", "OmniCall", "RealtimeBackend", "TurnBackend", "GeminiBackend", "probe_gemini", "gemini_url_for", "ws_open", "EnergyVAD", "ToolBridge", "config", "probe", "mount",
            "realtime_url_for", "realtime_model_for", "TOOL_SPECS", "VOICES"]

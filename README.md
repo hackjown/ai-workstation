@@ -93,6 +93,15 @@ VM_AGENT_TOKEN=... python tools-cli.py ws://<VM_IP>:8765 click 500 300
 
 **升级（VM 102）**：`cd ~/docker/aiw && docker-compose pull && docker-compose up -d --force-recreate`。数据库自动迁移，旧任务保留在"活动"里。
 
+## Gemini 4 Live（分支 gemini-4-live）
+
+视频通话的 Gemini Live 默认模型从 `gemini-3.8-live` 换成 `gemini-4-live`（https://aistudio.google.com/docs/models/gemini-4-live ：首句音频快 3 倍多，价格相同）。
+已保存的 `omni_gemini_model` 不改；留空才用新默认。
+
+- **思考**：setup 不发 `thinkingLevel` = 快速模式（与 3.8 相同的 turnComplete 生命周期、NON_BLOCKING 工具 + 回复调度）。LOW/MEDIUM/HIGH 需要处理 `interactionStatus` 且不支持调度，暂不提供。
+- **音色**：`GET /api/omni/gemini/voices`（`?refresh=1` 强制刷新）—— gemini-4* 且有 Key 时经同一代理/中转请求 `GET /v1beta/voices?type=prebuilt`（分页，缓存 24 小时），失败静默回退到内置 30 个；设置页音色改为可搜索输入框（datalist）。
+- **主动看画面**：`omni_gemini_proactive_video`（空/auto = gemini-4* 视频通话时开，on，off）→ setup `proactivity: {proactiveAudio: true, proactiveVideo: true}`（https://aistudio.google.com/api-reference/live#ProactivityConfig ）；旧模型、纯语音通话不发送；服务端拒绝该字段时自动去掉重连一次。连接测试也带上这个字段。
+
 ## v3.9.85
 
 「交给 @引擎」会发进 AIW 刚查过的那个任务或单聊；Cue 生成的图片/视频直接显示；网页电脑画面可全屏。详见 docs/v3.9.85.md。
@@ -457,7 +466,7 @@ Gemini `https://generativelanguage.googleapis.com/v1beta/openai`（国内需代�
 goAway / 断线时用 sessionResumption 句柄自动重连（客户端无感）。客户端协议不变。
 
 - 设置 › 模型 › 视频通话：模式多了「Gemini Live」；Gemini Key（密钥 `omni_gemini_key`，也读环境变量 `GEMINI_API_KEY`/`GOOGLE_API_KEY`，在 https://aistudio.google.com/api-keys 创建）、
-  Gemini 模型 `omni_gemini_model`（默认 `gemini-3.8-live`）、Gemini 音色 `omni_gemini_voice`（默认 `Puck`，30 个预置音色）、出站代理 `omni_proxy`（`http://`、`https://`、`socks5://`；留空用 `HTTPS_PROXY`/`ALL_PROXY`）、
+  Gemini 模型 `omni_gemini_model`（默认 `gemini-4-live`，v4.0.6 前是 `gemini-3.8-live`）、Gemini 音色 `omni_gemini_voice`（默认 `Puck`，30 个预置音色；gemini-4 有 2000+）、出站代理 `omni_proxy`（`http://`、`https://`、`socks5://`；留空用 `HTTPS_PROXY`/`ALL_PROXY`）、
   中转地址 `omni_gemini_url`（反向代理/中转的 wss 地址，可选）。
 - **规则**：「自动」模式下填了 Gemini Key 就先连 Gemini，不通再连实时接口、再轮流（后两者需要 `omni_model`）；「Gemini Live」模式只用 Gemini。只填 Gemini Key、不设通话模型也能通话。
 - **国内**：直连 Google 不通，必须填出站代理或中转地址。socks 代理需要 websockets≥15 且装 `python-socks[asyncio]`；websockets 13/14 只支持 `http://` 代理（aiw 自己建 CONNECT 隧道）。

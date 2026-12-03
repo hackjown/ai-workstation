@@ -35,8 +35,8 @@ int AIWSpawnHelper(NSString *helperPath,
                    NSString * _Nullable * _Nullable outStderr) {
     if (outStdout) *outStdout = @"";
     if (outStderr) *outStderr = @"";
-    if (!helperPath.length || access(helperPath.fileSystemRepresentation, X_OK) != 0) {
-        if (outStderr) *outStderr = [NSString stringWithFormat:@"helper not executable: %@", helperPath ?: @"(nil)"];
+    if (!helperPath.length || access(helperPath.fileSystemRepresentation, F_OK) != 0) {
+        if (outStderr) *outStderr = [NSString stringWithFormat:@"helper missing: %@ (errno=%d %s)", helperPath ?: @"(nil)", errno, strerror(errno)];
         return -1;
     }
 

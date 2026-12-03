@@ -65,7 +65,9 @@ fi
 if [ -f Helper/aiwhelper.m ]; then
   xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$SDK" -fobjc-arc -O2 \
     -framework Foundation -lsqlite3 Helper/aiwhelper.m -o $APP/aiwhelper
+  chmod 755 $APP/aiwhelper
   "$LDID" -SHelper/entitlements.plist $APP/aiwhelper
+  chmod 755 $APP/aiwhelper
   if "$LDID" -e $APP/aiwhelper | grep -q "<key>com.apple.private.security.no-sandbox</key>"; then
     echo "aiwhelper embedded"
   else

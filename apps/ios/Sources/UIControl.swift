@@ -1118,8 +1118,8 @@ final class UIControl {
 
     private func runHelper(_ args: [String], timeout: Int32) throws -> [String: Any] {
         let path = Bundle.main.bundleURL.appendingPathComponent("aiwhelper").path
-        guard FileManager.default.isExecutableFile(atPath: path) else {
-            throw Fail(msg: "未找到缓存辅助程序 aiwhelper（请更新到最新版巨魔 IPA）")
+        guard FileManager.default.fileExists(atPath: path) else {
+            throw Fail(msg: "未找到缓存辅助程序 aiwhelper（path=\(path)，请更新到最新版巨魔 IPA）")
         }
         var outStr: NSString?
         var errStr: NSString?

@@ -1275,6 +1275,13 @@ class SessionManager:
                                      config=LoopConfig(max_steps=task.max_steps, timeout_s=task.timeout_s,
                                                        artifacts_dir=self.settings.artifacts_dir))
                     loop.geometry_llm = self._geometry_llm()
+                    if getattr(loop, "_phone", False):   # v4.0.9: a main model probed vision-capable reads phone screenshots itself
+                        try:
+                            from agent_runtime.grounding import model_name as _mn
+                            _pr = (self.store.kv_get("model_probes", {}) or {}).get(_mn(llm)) or {}
+                            loop.main_sees = isinstance(_pr, dict) and _pr.get("vision") is True
+                        except Exception as e:  # noqa: BLE001
+                            log.info("main_sees: %s", e)
                     if getattr(loop, "_web_lite", False):   # v3.9.49: lookup / read / summarise, no desktop
                         await emit(AgentEvent(session_id=sid, type=EventType.MESSAGE,
                                               data={"text": "联网：DeepSeek（不开浏览器）", "web_lite": True}))

@@ -209,6 +209,11 @@ class AgentLoop:
         self.system = _prompts.get("task_agent", SYSTEM_PROMPT) + (("\n" + system_extra) if system_extra else "")
         if self._phone:   # v4.0.8: last, so it overrides the computer wording above
             self.system += "\n" + _ph.PROMPT
+        # v4.0.9 iPhone: consecutive no-change actions end the task; the step cap; whether the main model reads images
+        # itself (set by the session manager from the model probes: then a phone screenshot skips the vision call)
+        self._phone_guard = _ph.Guard() if self._phone else None
+        self._phone_stop: Optional[str] = None
+        self.main_sees = False
         self._traced: Optional[tuple] = None   # v3.9.24: (system hash, tool names) last reported to the prompt trace
         self.plan_steps: list[str] = []
         self.plan_done: set[int] = set()
@@ -746,6 +751,13 @@ class AgentLoop:
                     if n is None:
                         return
                     note, failures, shots = n, 0, 0
+            if self._phone and (self._phone_stop or self.step >= _ph.max_steps()):   # v4.0.9: iPhone limits
+                await self.emit(EventType.VALIDATION, success=False, change=0.0,
+                                message="iPhone 界面连续无变化，自动结束" if self._phone_stop else f"iPhone 任务达到 {_ph.max_steps()} 步上限")
+                self._finish(TaskStatus.FAILED, self._phone_stop or (
+                    f"已执行 {self.step} 步（iPhone 任务上限 {_ph.max_steps()} 步）仍未完成，自动结束。"
+                    "如果手机上的点击/滑动没有反应，请在 aiw › 设置 › 设备能力 里运行「界面控制自检」。"))
+                return
             if self.cfg.max_steps > 0 and self.step >= self.cfg.max_steps:
                 n = await self._escalate("max_steps", f"已经执行了 {self.step} 步")
                 if n is None:
@@ -885,7 +897,11 @@ class AgentLoop:
                 note = ((note + "\n") if note else "") + (
                     "The image is the screen your last MCP tool returned (the cloud computer, not the local VM); "
                     "coordinates for that computer's tools are in this image's pixels.")
-            desc = await self._look(before, shown) if self.vision_llm and before else None
+            if self._phone:   # v4.0.9: a phone screenshot: the main model reads it itself, or a point-coordinate description
+                desc = (await self._look_phone(before) if before and self.vision_llm and
+                        _ph.screenshot_route(bool(self.main_sees), True) == "describe" else None)
+            else:
+                desc = await self._look(before, shown) if self.vision_llm and before else None
             send_shot = before
             if before and self.cfg.skip_unchanged_screens and not desc:
                 tiny = _thumb(before)
@@ -1510,6 +1526,34 @@ class AgentLoop:
         await self.emit(EventType.OBSERVATION, vision=desc[:1500])
         return desc
 
+    async def _look_phone(self, shot: str) -> Optional[str]:
+        """v4.0.9: describe a phone screenshot with every position in iPhone screen points (4.0.8 used the computer's
+        screen size, (0, 0) for a phone task, so every coordinate came back as (0, 0))."""
+        import hashlib
+        h = hashlib.sha1(shot.encode()).hexdigest()
+        if h == self._seen_hash and self._seen_desc:
+            return self._seen_desc + "\n(screen unchanged since the last description)"
+        if _vg.is_open(self):
+            return None
+        iw, ih, sw, sh = (list(getattr(self, "_ext_image_size", None) or ()) + [0, 0, 0, 0])[:4]
+        if not (sw and sh):
+            sw, sh = 390, 844
+        last = self.history[-1] if self.history else "(first step)"
+        prompt = _ph.vision_prompt(self.task.prompt or "", last, self._eyes_mode, (iw, ih), (sw, sh))
+        try:
+            await self.emit(EventType.THINKING, phase="vision")
+            desc = (await _vg.read(self, self.vision_llm, "You are the eyes of an iPhone-control agent.", prompt, shot, 700,
+                                   self.cfg.vision_timeout_s, count_timeout=False)).strip()
+        except _vis.VisionFailed as e:
+            await self.emit(EventType.ERROR, error=f"视觉模型失败（{e.err.where()}），改为直接发截图"[:300])
+            return None
+        if not desc:
+            return None
+        desc = _ph.to_points(desc, self._eyes_mode, (iw, ih), (sw, sh))
+        self._seen_hash, self._seen_desc = h, desc
+        await self.emit(EventType.OBSERVATION, vision=desc[:1500])
+        return desc
+
     def _task_with_plan(self) -> str:
         base = self.task_text + _dh.task_block(self) + self.findings.block()
         if self._intent == _in.DEV_FIX and self.dev.contract:   # v3.9.26 【任务契约】, every turn
@@ -1640,6 +1684,7 @@ class AgentLoop:
             if isinstance(res, dict) and res.get("files"):   # v3.9.41: connector result files -> task card + computer
                 await self._ext_files(res, getattr(fn, "save_dir", "") or "connectors/" + t[:40])
             if isinstance(res, dict) and res.get("image_b64"):   # MCP screenshot: shown to the model next step
+                self._ext_image_size = (res.get("width") or 0, res.get("height") or 0, *(res.get("screen") or [0, 0])[:2])
                 self._ext_image = res.pop("image_b64")
                 res.pop("image_mime", None)
                 self._ext_image_note = res.pop("image_note", None)
@@ -1654,6 +1699,12 @@ class AgentLoop:
             await self.emit(EventType.ACTION_RESULT, tool=t, success=ok, error=err, result=_short(res if isinstance(res, dict) else {"result": res}),
                             tool_ms=max(0, int((time.monotonic() - t_tool) * 1000) - wait_ms), wait_ms=wait_ms, confirmed=bool(need))
             text = _ext_text(res)[:int(getattr(fn, "max_result", 600))] if ok else f"FAILED ({err})"
+            if self._phone_guard is not None:   # v4.0.9: changed=false counting (note at 2, end at 3)
+                pn, stop = self._phone_guard.feed(t, ok, res)
+                if pn:
+                    self._guard_note = ((self._guard_note + "\n") if self._guard_note else "") + pn
+                if stop:
+                    self._phone_stop = stop
             bn = self.breaker.feed(t, a, ok, str(err or ""))
             if bn:
                 self._guard_note = ((self._guard_note + "\n") if self._guard_note else "") + bn

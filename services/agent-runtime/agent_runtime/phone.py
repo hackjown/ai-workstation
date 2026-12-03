@@ -23,18 +23,125 @@ THIS TASK RUNS ON THE USER'S IPHONE, NOT ON A COMPUTER. There is no Linux comput
 no browser and no file system in this task: those tools are not available, and nothing you see is a computer screen.
 本任务的目标是用户的 iPhone（iOS），用 device_ui_open_app / device_ui_tree / device_ui_tap / device_ui_type /
 device_ui_swipe / device_ui_key / device_ui_screenshot 操作：
-- 打开 App：device_ui_open_app(bundle_id)。常见 bundle id：设置 com.apple.Preferences、微信 com.tencent.xin、
-  Safari com.apple.mobilesafari、相机 com.apple.camera、照片 com.apple.mobileslideshow、信息 com.apple.MobileSMS、
-  电话 com.apple.mobilephone、日历 com.apple.mobilecal、提醒事项 com.apple.reminders、备忘录 com.apple.mobilenotes、
-  地图 com.apple.Maps、App Store com.apple.AppStore、支付宝 com.alipay.iphoneclient、淘宝 com.taobao.taobao4iphone、
-  抖音 com.ss.iphone.ugc.Aweme、小红书 com.xingin.discover、美团 com.meituan.imeituan、京东 com.360buy.jdmobile。
-- 看屏幕：先 device_ui_tree（控件树，带序号和 frame），看不懂或要看图片内容时用 device_ui_screenshot（截图会作为图片附在下一步）。
-- 操作：device_ui_tap 优先给 index（ui_tree 的序号）；给 x、y 时是 iPhone 的屏幕“点”坐标（point，左上角为原点），
-  不是截图像素：从截图量出的像素要 ÷ scale。device_ui_type 先点输入框再输入；device_ui_swipe 滚动；device_ui_key 回主屏/返回。
-- 每次操作后用 ui_tree 或 ui_screenshot 确认结果，再做下一步；任务完成时用 done 把看到的内容/结果写清楚。
+- 打开 App：第一步就用 device_ui_open_app(bundle_id)，系统 App 和第三方 App 都一样（不要先回主屏翻页找图标）。
+  只有它返回失败时，才回主屏（device_ui_key home）从控件树里找图标点开，或下拉主屏用搜索（Spotlight）。常见 bundle id：
+  设置 com.apple.Preferences、微信 com.tencent.xin、Safari com.apple.mobilesafari、相机 com.apple.camera、
+  照片 com.apple.mobileslideshow、信息 com.apple.MobileSMS、电话 com.apple.mobilephone、日历 com.apple.mobilecal、
+  提醒事项 com.apple.reminders、备忘录 com.apple.mobilenotes、地图 com.apple.Maps、App Store com.apple.AppStore、
+  支付宝 com.alipay.iphoneclient、淘宝 com.taobao.taobao4iphone、抖音 com.ss.iphone.ugc.Aweme、小红书 com.xingin.discover、
+  美团 com.meituan.imeituan、京东 com.360buy.jdmobile。
+- 看屏幕：靠控件树。device_ui_tree 给出序号、角色、label、frame；每个动作（open_app / tap / type / swipe / key）的返回里
+  已经带了动作后的新控件树 tree、前台 App foreground 和 changed，不用再单独调用 ui_tree。
+- 截图很慢（要看图，约 10 秒），只在用户要求“截图/看屏幕/看看图片内容”、或控件树为空/看不懂时才用 device_ui_screenshot。
+- 点击：device_ui_tap 优先给 index（最近一次 tree 里的序号，会先做无障碍点击，不行再注入触摸）；给 x、y 时是 iPhone 的屏幕
+  “点”坐标（point，左上角为原点），不是截图像素（截图像素 ÷ scale）。输入：device_ui_type（可给输入框的 index）。
+- 每步看返回的 changed：changed=false 表示界面没有变化（注入可能未生效），不要重复同样的操作，换一种方法
+  （index 点击 / 换个元素 / open_app）。连续 2 次操作界面都没变化，就停下用 fail 报告“触摸注入未生效”（附上最后的返回），
+  不要继续乱滑乱点。
+- 已经拿到用户要的信息（比如设置首页有哪些项）就立刻用 done 把看到的内容写清楚，不要多做。
 - 手机不在线（工具返回“设备不在线/超过等待时间”）时：不要反复重试，用 ask_user 告诉用户“请在 iPhone 上打开 aiw App（巨魔版）保持前台”，
   或用 fail 说明原因。不要改用任何电脑或虚拟机去做。
 """
+
+# v4.0.9 limits of an iPhone task: it ends (fail) at MAX_STEPS steps, or after NO_CHANGE_STOP actions in a row that
+# changed nothing on the screen (the injection is not working; 4.0.8 swiped for 51 steps / 6 min)
+ACTION_TOOLS = ("device_ui_open_app", "device_ui_tap", "device_ui_type", "device_ui_swipe", "device_ui_key")
+NO_CHANGE_NOTE = "界面没有变化，注入可能未生效，不要重复同样操作"
+
+
+def max_steps() -> int:
+    import os
+    try:
+        return max(5, int(os.environ.get("AIW_PHONE_MAX_STEPS", "25")))
+    except ValueError:
+        return 25
+
+
+def no_change_stop() -> int:
+    import os
+    try:
+        return max(2, int(os.environ.get("AIW_PHONE_NOCHANGE_STOP", "3")))
+    except ValueError:
+        return 3
+
+
+class Guard:
+    """Counts consecutive device_ui_* actions whose verification said changed=False (a failed action counts too,
+    a changed one resets). feed() -> (note for the next step or None, stop reason or None)."""
+
+    def __init__(self, stop_after: Optional[int] = None):
+        self.stop_after = stop_after or no_change_stop()
+        self.nochange = 0
+        self.last: Optional[dict] = None
+
+    def feed(self, tool: str, ok: bool, res: Any) -> tuple[Optional[str], Optional[str]]:
+        if tool not in ACTION_TOOLS:
+            return None, None
+        r = res if isinstance(res, dict) else {}
+        changed = r.get("changed")
+        failed = (not ok) or r.get("ok") is False
+        if r.get("expired") or r.get("offline") or "不在线" in str(r.get("error") or ""):
+            return None, None   # the phone is offline: not an injection problem (the prompt says ask_user / fail)
+        if changed is True and not failed:
+            self.nochange = 0
+            return None, None
+        if changed is None and not failed:   # an older phone app without the verification read: nothing to count
+            return None, None
+        self.nochange += 1
+        self.last = {"tool": tool, **{k: r.get(k) for k in ("error", "foreground", "method", "sender") if r.get(k)}}
+        if self.nochange >= self.stop_after:
+            return None, (f"连续 {self.nochange} 次操作 iPhone 界面都没有变化（最后一次 {tool}"
+                          + (f"，前台 {r.get('foreground')}" if r.get("foreground") else "")
+                          + (f"，错误：{str(r.get('error'))[:160]}" if r.get("error") else "")
+                          + "）：触摸注入未生效，已自动结束。请在 iPhone aiw › 设置 › 设备能力 里运行「界面控制自检」，把结果发给开发者。")
+        if self.nochange >= 2:
+            return ("STOP: the last 2 actions on the iPhone changed nothing on the screen (changed=false) - the touch "
+                    "injection is not working. Do NOT tap or swipe again. If you already have what the user asked for, "
+                    "call done; otherwise call fail with reason \"触摸注入未生效\" and the last result."), None
+        return (f"{NO_CHANGE_NOTE}（changed=false）。Do not repeat the same action: try device_ui_tap with an index from "
+                "the returned tree, another element, or device_ui_open_app."), None
+
+
+def screenshot_route(main_sees: bool, has_eyes: bool) -> str:
+    """How a phone screenshot reaches the model: 'attach' (the main model reads the image itself, no vision call) or
+    'describe' (a vision model writes a description with screen-point coordinates)."""
+    return "attach" if main_sees or not has_eyes else "describe"
+
+
+def vision_prompt(task_prompt: str, last_step: str, mode: str, img: tuple, screen: tuple) -> str:
+    """The vision model's brief for a phone screenshot: positions as iPhone screen points (what device_ui_tap takes)."""
+    w, h = img
+    sw, sh = screen
+    coords = ("Give every position as (x, y) normalized to 0-1000 (x=0 left edge, 1000 right edge; y=0 top, 1000 bottom); "
+              "they are converted to iPhone screen points afterwards." if mode == "norm1000" else
+              f"The screenshot is {w}x{h} pixels. Give every position as (x, y) pixel coordinates in it; they are "
+              f"converted to iPhone screen points ({sw}x{sh}) afterwards.")
+    return (f"TASK OF THE AGENT: {task_prompt}\nLAST STEP: {last_step}\nThis is an iPhone screenshot (not a computer). "
+            f"{coords} Never answer (0, 0) for an element you can see.\nDescribe the screen for an agent that cannot see:\n"
+            "1. which app / page is in front, any alert or popup;\n2. the visible text that matters for the task, quoted "
+            "exactly;\n3. every button, icon, cell or field the agent may need next, each as: name -> (x, y) center.\n"
+            "Be factual and concise (max ~200 words). Do not suggest actions.")
+
+
+def to_points(desc: str, mode: str, img: tuple, screen: tuple) -> str:
+    """Rewrite every (x, y) of the vision description into iPhone screen points, marked 'pt'."""
+    import re
+    w, h = img
+    sw, sh = screen
+    if not desc or not (sw and sh):
+        return desc
+    pair = re.compile(r"([(\[（])\s*(\d{1,4}(?:\.\d+)?)\s*[,，]\s*(\d{1,4}(?:\.\d+)?)\s*([)\]）])")
+
+    def rep(m):
+        x, y = float(m.group(2)), float(m.group(3))
+        if mode == "norm1000":
+            px, py = x * sw / 1000.0, y * sh / 1000.0
+        else:
+            px, py = x * sw / max(1, w), y * sh / max(1, h)
+        px, py = max(0, min(sw - 1, round(px))), max(0, min(sh - 1, round(py)))
+        return f"{m.group(1)}{px}, {py} pt{m.group(4)}"
+    return pair.sub(rep, desc)
+
 
 FIRST_NOTE = ("No screenshot: this task has no computer. Its target is the user's iPhone - look at it with "
               "device_ui_tree or device_ui_screenshot, act on it with the other device_ui_* tools.")

@@ -466,7 +466,7 @@ Gemini `https://generativelanguage.googleapis.com/v1beta/openai`（国内需代�
 goAway / 断线时用 sessionResumption 句柄自动重连（客户端无感）。客户端协议不变。
 
 - 设置 › 模型 › 视频通话：模式多了「Gemini Live」；Gemini Key（密钥 `omni_gemini_key`，也读环境变量 `GEMINI_API_KEY`/`GOOGLE_API_KEY`，在 https://aistudio.google.com/api-keys 创建）、
-  Gemini 模型 `omni_gemini_model`（默认 `gemini-4-live`，v4.0.6 前是 `gemini-3.8-live`）、Gemini 音色 `omni_gemini_voice`（默认 `Puck`，30 个预置音色；gemini-4 有 2000+）、出站代理 `omni_proxy`（`http://`、`https://`、`socks5://`；留空用 `HTTPS_PROXY`/`ALL_PROXY`）、
+  Gemini 模型 `omni_gemini_model`（默认 `gemini-4-live`，v4.0.4 前是 `gemini-3.8-live`）、Gemini 音色 `omni_gemini_voice`（默认 `Puck`，30 个预置音色；gemini-4 有 2000+）、出站代理 `omni_proxy`（`http://`、`https://`、`socks5://`；留空用 `HTTPS_PROXY`/`ALL_PROXY`）、
   中转地址 `omni_gemini_url`（反向代理/中转的 wss 地址，可选）。
 - **规则**：「自动」模式下填了 Gemini Key 就先连 Gemini，不通再连实时接口、再轮流（后两者需要 `omni_model`）；「Gemini Live」模式只用 Gemini。只填 Gemini Key、不设通话模型也能通话。
 - **国内**：直连 Google 不通，必须填出站代理或中转地址。socks 代理需要 websockets≥15 且装 `python-socks[asyncio]`；websockets 13/14 只支持 `http://` 代理（aiw 自己建 CONNECT 隧道）。

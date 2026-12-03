@@ -1,4 +1,4 @@
-"""v4.0.6: Gemini 4 Live (gemini-4-live) for the omni call: the new default model (a saved explicit model is kept),
+"""v4.0.4: Gemini 4 Live (gemini-4-live) for the omni call: the new default model (a saved explicit model is kept),
 fast mode (no thinkingConfig / thinkingLevel in setup), setup.proactivity {proactiveAudio, proactiveVideo} only for
 gemini-4* video calls (and a retry without it when the server refuses the field), the extended voice library
 (GET /v1beta/voices?type=prebuilt through the relay, paginated, cached 24 h, silent fallback to the curated list),
@@ -62,7 +62,7 @@ def test_setup_fast_mode_and_proactivity_only_for_gemini_4_video():
     assert "proactivity" not in _setup(gemini_proactive_video="off")
     assert _setup(gemini_proactive_video="on")["proactivity"]["proactiveVideo"] is True
     assert _setup(gemini_proactive_video="auto")["proactivity"]["proactiveVideo"] is True
-    # a pre-v4.0.6 config dict without the key still works (with_defaults)
+    # a pre-v4.0.4 config dict without the key still works (with_defaults)
     c = cfg()
     c.pop("gemini_proactive_video", None)
     assert oc.proactive_video_on(oc.with_defaults({**c, "gemini_model": "gemini-4-live"}), True)
@@ -233,3 +233,51 @@ def test_web_settings_wired():
         for f in ("app.js", "ui.js"):
             r = subprocess.run(["node", "--check", str(web / f)], capture_output=True, text=True)
             assert r.returncode == 0, r.stderr
+
+
+# ------------------------------------------------------------------------------------------------ v4.0.5
+def test_call_slot_with_old_gemini_live_follows_the_new_default(app):
+    set_models(app, omni_model="gemini-3.8-live", omni_gemini_model="")
+    c = oc.config(app.state.store, app.state.secrets)
+    assert c["gemini_route"] and c["gemini_model"] == "gemini-4-live"
+    set_models(app, omni_model="gemini-3.8-live", omni_gemini_model="gemini-4-live")
+    assert oc.config(app.state.store, app.state.secrets)["gemini_model"] == "gemini-4-live"
+    set_models(app, omni_model="gemini-3.8-live", omni_gemini_model="gemini-3.8-live")   # explicit old: kept
+    assert oc.config(app.state.store, app.state.secrets)["gemini_model"] == "gemini-3.8-live"
+    set_models(app, omni_model="gemini-4-live", omni_gemini_model="")
+    assert oc.config(app.state.store, app.state.secrets)["gemini_model"] == "gemini-4-live"
+    # a Gemini Live name in the DashScope realtime / TTS fields is ignored
+    set_models(app, omni_model="gemini-3.8-live", omni_realtime_model="gemini-4-live", omni_tts_model="gemini-4-live")
+    c = oc.config(app.state.store, app.state.secrets)
+    assert c["rt_model"] != "gemini-4-live" and c["tts_model"] == ""
+
+
+def test_proactive_call_sends_one_opening_turn_after_the_first_frame():
+    fake = FakeGemini()
+
+    async def run():
+        g = oc.GeminiBackend(cfg(gemini_model="gemini-4-live", gemini_url=fake.url), oc._noop_emit, None, "hi", True)
+        await g.start()
+        await g.frame("AAAA")
+        await asyncio.sleep(1.0)
+        await g.close()
+    asyncio.run(run())
+    got = fake.conns[0]["got"]
+    turns = [e for e in got if "clientContent" in e]
+    assert len(turns) == 1 and turns[0]["clientContent"]["turnComplete"] is True
+    assert "打招呼" in turns[0]["clientContent"]["turns"][0]["parts"][0]["text"]
+    vid = next(i for i, e in enumerate(got) if "video" in e.get("realtimeInput", {}))
+    assert got.index(turns[0]) > vid
+
+
+def test_no_opening_turn_without_proactive_video():
+    fake = FakeGemini()
+
+    async def run():
+        g = oc.GeminiBackend(cfg(gemini_model="gemini-3.8-live", gemini_url=fake.url), oc._noop_emit, None, "hi", True)
+        await g.start()
+        await g.frame("AAAA")
+        await asyncio.sleep(0.8)
+        await g.close()
+    asyncio.run(run())
+    assert not [e for e in fake.conns[0]["got"] if "clientContent" in e]

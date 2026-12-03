@@ -116,20 +116,20 @@ def test_gemini_provider_in_call_slot_uses_gemini_live_end_to_end(app, monkeypat
     set_models(app, omni_model="gemini-3.8-live", omni_model_provider="gem", omni_mode="auto", omni_gemini_url=up.url)
     c = oc.config(app.state.store, app.state.secrets)
     assert c["gemini_route"] is True and c["rt_on"] is False
-    assert c["gemini_model"] == "gemini-3.8-live" and c["gemini_key"] == "AIzaFromProvider"
+    assert c["gemini_model"] == "gemini-4-live" and c["gemini_key"] == "AIzaFromProvider"
     assert c["proxy"] == f"http://127.0.0.1:{px.port}"
     assert oc.OmniCall(c, Sink()).plan() == ["gemini"]
     assert oc.enabled(c) and oc.family(c) == "gemini" and "免费层" in oc.hint_for(c)
     from fastapi.testclient import TestClient
     with TestClient(app) as cl:
         st = cl.get("/api/omni/status", headers=H).json()
-        assert st["enabled"] and st["gemini"]["route"] is True and st["gemini"]["model"] == "gemini-3.8-live"
+        assert st["enabled"] and st["gemini"]["route"] is True and st["gemini"]["model"] == "gemini-4-live"
         assert st["gemini"]["has_key"] and st["gemini"]["proxy"] and st["realtime_on"] is False
         assert st["family"] == "gemini" and "国内需代理" in st["hint"] and "AIzaFromProvider" not in json.dumps(st)
         with cl.websocket_connect("/ws/omni-call?token=tok") as ws:
             ws.send_text(json.dumps({"type": "start", "video": False}))
             ready = json.loads(ws.receive_text())
-            assert ready["type"] == "ready" and ready["mode"] == "gemini" and ready["model"] == "gemini-3.8-live"
+            assert ready["type"] == "ready" and ready["mode"] == "gemini" and ready["model"] == "gemini-4-live"
             assert ready["audio_out"] is True and not ready.get("note")
             for _ in range(3):
                 ws.send_text(json.dumps({"type": "audio", "data": b64(tone(40))}))
@@ -137,7 +137,7 @@ def test_gemini_provider_in_call_slot_uses_gemini_live_end_to_end(app, monkeypat
             ws.send_text(json.dumps({"type": "hangup"}))
             recv_until(ws, "ended")
     conn = up.conns[0]
-    assert conn["setup"]["model"] == "models/gemini-3.8-live"
+    assert conn["setup"]["model"] == "models/gemini-4-live"
     assert "key=AIzaFromProvider" in conn["path"] and conn["headers"].get("x-goog-api-key") == "AIzaFromProvider"
     assert px.targets and px.targets[0] == f"127.0.0.1:{up.port}"          # through the provider's proxy
     assert trap.got == [] and trap.path == ""                              # DashScope realtime never contacted
@@ -167,7 +167,7 @@ def test_gemini_route_overrides_and_probe_shape(app, monkeypatch):
         r = cl.post("/api/omni/probe", headers=H).json()
         assert r["route"] == "gemini" and r["family"] == "gemini" and "免费层" in r["hint"]
         assert r["mode"] == "gemini" and r["gemini"]["ok"] and r["gemini"]["audio"] is True
-        assert r["gemini"]["model"] == "gemini-3.8-live"
+        assert r["gemini"]["model"] == "gemini-4-live"   # v4.0.5: the old default in the slot follows the new default
         assert r["realtime"] == {"skipped": True} and r["turn"] == {"skipped": True}
         assert not any("qwen" in n.lower() for n in r["notes"])
         assert cl.get("/api/omni/status", headers=H).json()["probe"]["route"] == "gemini"

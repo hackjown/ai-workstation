@@ -119,7 +119,7 @@ const secNo = (id) => { const i = NAV_SECTIONS.findIndex((x) => x[0] === id); re
 const pill = (ok, on, off) => `<span class="chip ${ok === true ? "ok" : ok === false ? "" : "bad"}">${ok ? on : off}</span>`;
 function row(k, hint, v, t = "", cls = "") { return `<div class="rw ${cls}"><div class="k">${k}${hint ? `<small>${hint}</small>` : ""}</div><div class="v">${v}</div><div class="t">${t}</div></div>`; }
 /* ---------- computers: display names (云电脑 1, 2, 3… by the order added, or the user's own), shared with iOS */
-/* v4.0.6 Gemini 4 Live voices: <datalist> options (the current voice, the curated 30, then the extended library the
+/* v4.0.4 Gemini 4 Live voices: <datalist> options (the current voice, the curated 30, then the extended library the
    server lists from GET /v1beta/voices?type=prebuilt, cached 24 h; the curated list when that fails) */
 function gemVoiceOptions(voices, labels, cur) {
   const list = [...new Set([...(cur ? [cur] : []), ...(voices || [])])];
@@ -244,7 +244,7 @@ loadSettings = async function () {
       ${row("实时模型", "留空 = 通话模型名加 -realtime", `<input name="omni_realtime_model" value="${esc(models.omni_realtime_model || "")}" placeholder="${esc(omniSt.realtime_model || "qwen3.8-omni-flash-realtime")}" />`)}
       ${row("朗读模型", "可选：通话模型只出文字时（如 qwen3.8-omni-flash）用它把回答读出来，如 qwen3.5-omni-flash；留空由手机/浏览器朗读", `<input name="omni_tts_model" value="${esc(models.omni_tts_model || "")}" placeholder="qwen3.5-omni-flash" />`)}
       ${row("Gemini Key", "Gemini Live：免费层可用，国内需代理；免费层数据会被用于改进产品。在 aistudio.google.com/api-keys 创建", `<input name="omni_gemini_key" type="password" placeholder="${models.has_gemini_key ? "已设置，留空不修改" : "AIza…"}" autocomplete="off" />`, models.has_gemini_key ? '<span class="chip ok">已设置</span>' : '<span class="chip">未设置</span>')}
-      ${row("Gemini 模型", "留空 = gemini-4-live（v4.0.6 起；比 gemini-3.8-live 首句快 3 倍多，价格相同）", `<input name="omni_gemini_model" value="${esc(models.omni_gemini_model || "")}" placeholder="gemini-4-live" />`)}
+      ${row("Gemini 模型", "留空 = gemini-4-live（v4.0.4 起；比 gemini-3.8-live 首句快 3 倍多，价格相同）", `<input name="omni_gemini_model" value="${esc(models.omni_gemini_model || "")}" placeholder="gemini-4-live" />`)}
       ${row("Gemini 音色", "预置音色，默认 Puck；gemini-4-live 有 2000+ 个，输入名字或语言搜索", `<input name="omni_gemini_voice" list="gemVoiceList" value="${esc(models.omni_gemini_voice || "")}" placeholder="Puck" autocomplete="off" spellcheck="false" style="max-width:260px" /><datalist id="gemVoiceList">${gemVoiceOptions(gem.voices || ["Puck"], {}, models.omni_gemini_voice)}</datalist><span class="small muted" id="gemVoiceNote"></span>`)}
       ${row("出站代理", "Gemini 连接走的代理，国内必填：http://192.168.1.2:7890 或 socks5://…（socks 需服务器装 python-socks）；留空用环境变量 HTTPS_PROXY", `<input name="omni_proxy" value="${esc(models.omni_proxy || "")}" placeholder="http://127.0.0.1:7890" />`)}
       ${row("Gemini 中转地址", "可选：反向代理/中转的 wss:// 地址，留空直连 Google", `<input name="omni_gemini_url" value="${esc(models.omni_gemini_url || "")}" placeholder="wss://generativelanguage.googleapis.com" />`)}
@@ -408,7 +408,7 @@ loadSettings = async function () {
   paintIcons($("settingsPage"));
   if (typeof loadWebTools === "function") loadWebTools().catch(() => {});   // v3.9.49 设置 › 联网工具
   if (typeof loadHomeAssistant === "function") loadHomeAssistant().catch(() => {});   // v3.9.94 设置 › 智能家居
-  loadGemVoices(false);   // v4.0.6 Gemini 4 Live extended voice library (falls back to the curated list)
+  loadGemVoices(false);   // v4.0.4 Gemini 4 Live extended voice library (falls back to the curated list)
   applyProfile();
   fetchModels(false);
   connFilter(S.connCat || "全部");

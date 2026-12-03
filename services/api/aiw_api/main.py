@@ -1027,7 +1027,7 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
                   # v3.9.37 echo: Gemini barge-in (auto | on | off = activityHandling NO_INTERRUPTION) and the
                   # clients' echo gate (on | off; empty = on)
                   "omni_gemini_barge_in", "omni_echo_gate",
-                  # v4.0.6 Gemini 4 Live Proactive Video (auto | on | off; empty = auto = on for gemini-4* video calls)
+                  # v4.0.4 Gemini 4 Live Proactive Video (auto | on | off; empty = auto = on for gemini-4* video calls)
                   "omni_gemini_proactive_video",
                   # v3.9.33 model provider list: "<slot>_provider" = a provider id per model slot (empty = 默认)
                   *_pv.PROVIDER_FIELDS)
@@ -1102,13 +1102,13 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
                 if m[k] is not None and m[k] not in ok:
                     raise HTTPException(400, f"{k} must be low, high or api (empty = default)")
         for k, ok in (("omni_gemini_barge_in", ("auto", "on", "off")), ("omni_echo_gate", ("on", "off")),   # v3.9.37
-                      ("omni_gemini_proactive_video", ("auto", "on", "off"))):   # v4.0.6
+                      ("omni_gemini_proactive_video", ("auto", "on", "off"))):   # v4.0.4
             if m.get(k) is not None:
                 m[k] = str(m[k]).strip().lower() or None
                 if m[k] is not None and m[k] not in ok:
                     raise HTTPException(400, f"{k} must be {', '.join(ok)} (empty = default)")
         if m.get("omni_gemini_voice") and (len(m["omni_gemini_voice"]) > 80 or not re.match(r"^[\w .\-]+$", m["omni_gemini_voice"])):
-            raise HTTPException(400, "omni_gemini_voice: a preset voice name (v4.0.6: gemini-4-live has 2000+)")
+            raise HTTPException(400, "omni_gemini_voice: a preset voice name (v4.0.4: gemini-4-live has 2000+)")
         if m.get("omni_gemini_silence_ms") is not None:
             try:
                 if not 100 <= int(float(m["omni_gemini_silence_ms"])) <= 5000:

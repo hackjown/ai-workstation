@@ -1332,7 +1332,7 @@ async function saveModels(e) {
       }
       if (f.omni_gemini_barge_in) body.omni_gemini_barge_in = f.omni_gemini_barge_in.value;   // v3.9.37
       if (f.omni_echo_gate) body.omni_echo_gate = f.omni_echo_gate.value;
-      if (f.omni_gemini_proactive_video) body.omni_gemini_proactive_video = f.omni_gemini_proactive_video.value;   // v4.0.6
+      if (f.omni_gemini_proactive_video) body.omni_gemini_proactive_video = f.omni_gemini_proactive_video.value;   // v4.0.4
       if (f.omni_gemini_key && f.omni_gemini_key.value) await api("PUT", "/api/secrets/omni_gemini_key", { value: f.omni_gemini_key.value });
     }
   }

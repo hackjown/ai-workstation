@@ -1079,8 +1079,39 @@ class ToolBridge:
             return str(raw)[:400]
         if not tasks:
             return "没有找到任务"
-        return "；".join(f"「{t.get('title')}」{t.get('status')}" + (f"：{str(t.get('result') or '')[:80]}" if t.get("result") else "")
-                        for t in tasks[:3])
+        from . import phone_target as _pt
+        sessions = getattr(self.chat, "sessions", None)
+        live_map = (getattr(sessions, "live", {}) or {}) if sessions is not None else {}
+        live_by_tid = {}
+        for sid, lv in live_map.items():
+            lt = getattr(lv, "task", None)
+            if lt is not None and getattr(lt, "id", None):
+                live_by_tid[lt.id] = (sid, lv)
+        parts = []
+        for t in tasks[:3]:
+            tid = t.get("id") or ""
+            st = t.get("status") or ""
+            where = "iPhone" if _pt.is_phone(t.get("machine_id")) else "电脑"
+            extra = ""
+            if tid in live_by_tid:
+                sid, lv = live_by_tid[tid]
+                ci = getattr(lv, "confirm_info", None)
+                qi = getattr(lv, "question_info", None)
+                if ci:
+                    st = "waiting_confirm"
+                    reason = str((ci.get("summary") or {}).get("title") or ci.get("reason") or ci.get("tool") or "操作").strip()
+                    if not any(x.get("session_id") == sid for x in self.pending_confirms):
+                        self.pending_confirms.append({"task_id": tid, "session_id": sid, "reason": reason,
+                                                      "is_phone": _pt.is_phone(t.get("machine_id"))})
+                    extra = f"（正在等你确认：{reason[:80]}，请立刻口头问用户是否同意，同意后调用 confirm_aiw_task(approve=true)）"
+                elif qi:
+                    st = "waiting_input"
+                    qtxt = str(qi.get("question") or "").strip()
+                    extra = f"（正在等你回答：{qtxt[:80]}）"
+            if not extra and t.get("result"):
+                extra = f"：{str(t.get('result') or '')[:100]}"
+            parts.append(f"「{t.get('title')}」[{where}] {st}{extra}")
+        return "；".join(parts)
 
 
 def instructions_for(chat, video: bool) -> str:
@@ -1698,6 +1729,7 @@ class GeminiBackend:
             return
         self.again = False
         self.reconnecting = asyncio.create_task(self._do_reconnect(why, fresh))
+        self.reconnecting.add_done_callback(self._reconnect_done)
 
     async def send_notice(self, text: str) -> bool:
         if self.ws is None or self.closed or not text:
@@ -1706,7 +1738,6 @@ class GeminiBackend:
                                                        "parts": [{"text": f"［系统播报，请直接用简短口语转告用户，不要重复创建已完成任务］{text}"}]}],
                                             "turnComplete": True}})
         return True
-        self.reconnecting.add_done_callback(self._reconnect_done)
 
     def _reconnect_done(self, t: asyncio.Task):
         if t.cancelled():
@@ -2585,12 +2616,24 @@ class OmniCall:
                 self.bridge.pending_confirms = [x for x in self.bridge.pending_confirms if x.get("session_id") != sid]
                 self.bridge.pending_confirms.append({"task_id": tid, "session_id": sid, "reason": reason, "is_phone": is_ph})
                 await self.announce(f"任务需要你确认：{reason[:120]}。请直接口头问用户是否同意，用户同意后调用 confirm_aiw_task(approve=true)。")
-            elif et == "task.succeeded":
-                summary = str(d.get("result") or getattr(task, "result", "") or "已完成").strip()
+            elif et == "agent.input_required":
+                qtxt = str(d.get("question") or "").strip()
+                if qtxt:
+                    await self.announce(f"任务执行中需要你补充信息：{qtxt[:160]}")
+            elif et == "task.end":
+                st = str(ev.get("status") or d.get("status") or "").strip()
+                res = str(ev.get("result") or d.get("result") or getattr(task, "result", "") or "").strip()
+                title = str(getattr(task, "prompt", "") or "")[:30]
+                if st == "succeeded":
+                    await self.announce(f"任务「{title}」已完成，结果：{(res or '已完成')[:350]}")
+                elif st in ("failed", "stopped", "interrupted", "cancelled"):
+                    await self.announce(f"任务「{title}」未完成（{st}）：{(res or '执行失败')[:200]}")
+            elif et in ("task.succeeded", "task.finished"):
+                summary = str(ev.get("result") or d.get("result") or getattr(task, "result", "") or "已完成").strip()
                 title = str(getattr(task, "prompt", "") or "")[:30]
                 await self.announce(f"任务「{title}」已完成，结果：{summary[:350]}")
             elif et == "task.failed":
-                err = str(d.get("error") or d.get("result") or getattr(task, "result", "") or "执行失败").strip()
+                err = str(ev.get("error") or d.get("error") or ev.get("result") or d.get("result") or getattr(task, "result", "") or "执行失败").strip()
                 title = str(getattr(task, "prompt", "") or "")[:30]
                 await self.announce(f"任务「{title}」未完成：{err[:200]}")
 

@@ -167,13 +167,27 @@ def test_omni_call_voice_to_video_and_task_announcements():
             "data": {"reason": "发送微信消息给张三"},
         })
         await call._task_listener(task_obj, "sess-9", {
-            "type": "task.succeeded",
-            "data": {"result": "已经把消息发给张三了"},
+            "type": "task.end",
+            "status": "succeeded",
+            "result": "已经把消息发给张三了",
         })
         assert len(notices) == 2
         assert "需要你确认" in notices[0] and "发送微信消息给张三" in notices[0]
         assert "已经把消息发给张三了" in notices[1]
         assert len(call.bridge.pending_confirms) == 1
+
+        # task_status surfaces live waiting_confirm directly so Gemini never says vague "processing"
+        fc.sessions.live["sess-9"] = SimpleNamespace(
+            task=task_obj,
+            confirm_info={"reason": "打开微信", "tool": "device_ui_open_app"},
+            question_info=None,
+        )
+        import json
+        async def fake_task_status(_args):
+            return json.dumps({"tasks": [{"id": "task-9", "title": "给张三发微信", "status": "running", "machine_id": "iphone:dev-ios-1"}]})
+        fc._task_status = fake_task_status
+        st_txt = await call.bridge.run("task_status", {})
+        assert "waiting_confirm" in st_txt and "confirm_aiw_task" in st_txt and "iPhone" in st_txt
 
         # Unrelated task is ignored
         other = SimpleNamespace(id="other-task", machine_id="default", prompt="别的", result="")

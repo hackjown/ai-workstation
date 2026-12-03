@@ -395,7 +395,7 @@ def test_upstream_closed_on_hangup_and_on_client_drop_and_calls_api(app):
         assert len(calls) >= 2 and "grep" in r["log_hint"]
         drop, first = calls[0], calls[1]
         assert drop["reason"] == "disconnect" and drop["active"] is False
-        assert first["reason"] == "hangup" and first["backend"] == "gemini" and first["model"] == "gemini-3.8-live"
+        assert first["reason"] == "hangup" and first["backend"] == "gemini" and first["model"] == "gemini-4-live"
         texts = [e[1] for e in first["events"]]
         for needle in ("setup sent", "setupComplete", "ready: gemini", "user: 你好", "model: 你好呀", "upstream closed by us",
                        "ended (hangup)"):

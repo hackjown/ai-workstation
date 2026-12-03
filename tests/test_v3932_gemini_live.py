@@ -287,7 +287,7 @@ def test_url_and_settings_and_enabled_logic(app, monkeypatch):
     H = {"Authorization": "Bearer tok"}
     with TestClient(app) as c:
         st = c.get("/api/omni/status", headers=H).json()
-        assert st["enabled"] is False and st["gemini"]["has_key"] is False and st["gemini"]["model"] == "gemini-3.8-live"
+        assert st["enabled"] is False and st["gemini"]["has_key"] is False and st["gemini"]["model"] == "gemini-4-live"
         assert st["gemini"]["voice"] == "Puck"
         # a Gemini key alone (omni_model empty) turns calls on in auto mode
         assert c.put("/api/secrets/omni_gemini_key", headers=H, json={"value": "AIzaXYZ"}).status_code == 200
@@ -570,7 +570,7 @@ def test_ws_gemini_call_end_to_end(app):
         with c.websocket_connect("/ws/omni-call?token=tok") as ws:
             ws.send_text(json.dumps({"type": "start", "video": True}))
             ready = json.loads(ws.receive_text())
-            assert ready["type"] == "ready" and ready["mode"] == "gemini" and ready["model"] == "gemini-3.8-live"
+            assert ready["type"] == "ready" and ready["mode"] == "gemini" and ready["model"] == "gemini-4-live"
             assert ready["voice"] == "Aoede" and ready["audio_out"] is True
             assert "key=AIzaE2E" in up.conns[0]["path"]
             ws.send_text(json.dumps({"type": "frame", "data": JPEG}))
@@ -590,7 +590,7 @@ def test_ws_gemini_call_end_to_end(app):
     assert any("video" in x.get("realtimeInput", {}) for x in up.got())
     rows = [r for r in chat._recent_rows() if (r.get("data") or {}).get("call")]
     assert len(rows) == 1 and "（Gemini）" in rows[0]["text"] and "我：这是什么" in rows[0]["text"]
-    assert rows[0]["data"]["call"]["mode"] == "gemini" and rows[0]["data"]["call"]["model"] == "gemini-3.8-live"
+    assert rows[0]["data"]["call"]["mode"] == "gemini" and rows[0]["data"]["call"]["model"] == "gemini-4-live"
     assert rows[0]["data"]["call"]["tasks"] == ["task-88"]
 
 

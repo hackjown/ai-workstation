@@ -28,9 +28,19 @@
   <key>com.apple.backboardd.launchapplications</key><true/>
   <!-- v4.0.9 open-app fallback by URL scheme from the background (openSensitiveURL:withOptions:) -->
   <key>com.apple.springboard.opensensitiveurl</key><true/>
-  <!-- v4.0.11 / v4.0.14 spawn TrollStore root helper (aiwhelper) for safe system/app cache scan & clean + call history.
-       Keep main app sandboxed (no no-sandbox / platform-application) so iOS 17 secinit, HealthKit and App Group never crash. -->
+  <!-- v4.0.15 in-process safe cache scan/clean & call history (stays sandboxed: no no-sandbox / platform-application,
+       so iOS 17 secinit, HealthKit and App Group never crash, and no posix_spawn EPERM). -->
   <key>com.apple.private.persona-mgmt</key><true/>
+  <key>com.apple.private.security.storage.AppDataContainers</key><true/>
+  <key>com.apple.security.exception.files.absolute-path.read-only</key><array>
+    <string>/var/containers/Bundle/Application/</string>
+    <string>/Applications/</string>
+    <string>/var/mobile/Library/CallHistoryDB/</string></array>
+  <key>com.apple.security.exception.files.absolute-path.read-write</key><array>
+    <string>/var/mobile/Containers/Data/Application/</string>
+    <string>/var/mobile/Library/Logs/CrashReporter/</string>
+    <string>/var/mobile/Library/Caches/</string>
+    <string>/var/mobile/tmp/</string></array>
   <!-- v4.0.12 全面控制电话（巨魔）：来电状态监听、接听/挂断/静音/DTMF（TelephonyUtilities） -->
   <key>com.apple.telephonyutilities.callservicesd</key><true/>
   <key>com.apple.telephonyutilities.callservicesdaemon.voip</key><true/>

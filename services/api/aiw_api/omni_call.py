@@ -845,6 +845,16 @@ TOOL_SPECS = [
             "approve": {"type": "boolean", "description": "true 同意继续执行（iPhone 任务自动本任务内免重复询问），false 拒绝"},
             "task_id": {"type": "string", "description": "要确认的任务 id，不填默认最近一条等待确认的任务"}},
             "required": ["approve"]}}},
+    {"type": "function", "function": {
+        "name": "update_aiw_task",
+        "description": "实时修改、纠偏或停止正在执行的 aiw 任务，无需等任务跑完！当用户发现识别错字（如把“黄艳”听成“黄燕”、把“湘菜”听成“香菜”）、"
+                       "中途补充要求、回答任务提问、或要求立刻停止/改词重做时，立刻调用此工具。",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["instruct", "edit", "stop"],
+                       "description": "instruct=向运行中任务实时注入纠偏/补充或回答它的提问（下一步立刻生效）；edit=停止当前跑偏任务并用修正后的新目标立刻重做；stop=立刻停止任务"},
+            "text": {"type": "string", "description": "action=instruct 或 edit 时的纠偏内容、新目标或回答文字"},
+            "task_id": {"type": "string", "description": "任务 id，不填默认当前正在执行或最近一条任务"}},
+            "required": ["action"]}}},
 ]
 
 PHONE_TOOL_SPECS = [
@@ -939,6 +949,12 @@ class ToolBridge:
                 return await self._status(str(args.get("task_id") or "").strip())
             if name == "confirm_aiw_task":
                 return await self._confirm(bool(args.get("approve")), str(args.get("task_id") or "").strip())
+            if name == "update_aiw_task":
+                return await self._update(
+                    str(args.get("action") or "instruct").strip().lower(),
+                    str(args.get("text") or "").strip(),
+                    str(args.get("task_id") or "").strip(),
+                )
             if name == "iphone_quick_action":
                 return await self._iphone_quick(args)
             if name.startswith("ha_") and self.ha is not None:
@@ -1005,6 +1021,69 @@ class ToolBridge:
             return "已口头同意，任务继续执行" if approve else "已取消该操作"
         except KeyError:
             return "该任务会话已结束"
+
+    async def _update(self, action: str, text: str = "", task_id: str = "") -> str:
+        """v4.0.15: live mid-flight correction / edit / stop of a running or recent task from voice call."""
+        if self.chat is None or not getattr(self.chat, "sessions", None):
+            return "当前没有可操作的任务会话"
+        sessions = self.chat.sessions
+        tid = task_id
+        if not tid:
+            # Prefer a currently live task from this call, then any live task, then most recent task from this call
+            for t in reversed(self.tasks):
+                lv = sessions.live_for_task(t) if hasattr(sessions, "live_for_task") else None
+                if lv is not None and (not getattr(lv, "runner", None) or not lv.runner.done()):
+                    tid = t
+                    break
+        if not tid:
+            live_map = getattr(sessions, "live", {}) or {}
+            for lv in reversed(list(live_map.values())):
+                lt = getattr(lv, "task", None)
+                if lt is not None and getattr(lt, "id", None):
+                    tid = lt.id
+                    break
+        if not tid and self.tasks:
+            tid = self.tasks[-1]
+        if not tid:
+            return "没有找到正在执行的任务"
+
+        if action == "stop":
+            cancelled = sessions.cancel_queued(tid) if hasattr(sessions, "cancel_queued") else False
+            lv = sessions.live_for_task(tid) if hasattr(sessions, "live_for_task") else None
+            if lv is not None and hasattr(sessions, "control"):
+                await sessions.control(lv.id, "stop", source="call", reason="用户语音停止")
+                return "已立刻停止当前任务"
+            if cancelled:
+                return "已取消排队中的任务"
+            return "该任务已经结束了"
+
+        if not text:
+            return "请告诉我要修改或补充什么内容"
+
+        if action == "edit":
+            lv = sessions.live_for_task(tid) if hasattr(sessions, "live_for_task") else None
+            if lv is not None and hasattr(sessions, "control"):
+                await sessions.control(lv.id, "stop", source="call", reason="用户语音修改重做")
+            try:
+                res = await sessions.edit_task(tid, text[:2000])
+                nt = ((res or {}).get("task") or {}).get("id")
+                if nt and nt not in self.tasks:
+                    self.tasks.append(nt)
+                return f"已停止原任务，立刻按新要求重做：{text[:80]}"
+            except Exception as e:  # noqa: BLE001
+                return f"修改重做失败：{str(e)[:120]}"
+
+        # Default: instruct (live mid-flight injection into next step OR answering ask_user question)
+        try:
+            res = await sessions.instruct(tid, text[:2000])
+            if isinstance(res, dict) and res.get("answered"):
+                return f"已把你的回答发给任务，继续执行：{text[:80]}"
+            nt = ((res or {}).get("task") or {}).get("id") if isinstance(res, dict) else None
+            if nt and nt not in self.tasks:
+                self.tasks.append(nt)
+            return f"已把你的纠偏实时注入当前任务，下一步立刻按新指示执行：{text[:80]}"
+        except Exception as e:  # noqa: BLE001
+            return f"实时补充失败：{str(e)[:120]}"
 
     async def _iphone_quick(self, args: dict) -> str:
         if self.chat is None or not getattr(self.chat, "store", None):
@@ -1116,7 +1195,7 @@ class ToolBridge:
 
 def instructions_for(chat, video: bool) -> str:
     name = "小秘"
-    who, recent = "", ""
+    who, recent, hotwords = "", "", ""
     if chat is not None:
         try:
             name = chat.agent_name()
@@ -1124,6 +1203,13 @@ def instructions_for(chat, video: bool) -> str:
             if prof.get("name"):
                 who = f"用户叫{prof['name']}。"
             recent = chat.recent_text(6)[-1500:]
+            m_items = []
+            if getattr(chat, "memory", None) is not None and hasattr(chat.memory, "items"):
+                m_items = chat.memory.items()[:30]
+            elif getattr(chat, "store", None) is not None:
+                m_items = [r for r in (chat.store.all("memories", limit=30) or []) if not r.get("superseded")]
+            if m_items:
+                hotwords = "\n".join(f"- {str(r.get('text') or '')[:120]}" for r in m_items if r.get("text"))[:1200]
         except Exception:  # noqa: BLE001
             pass
     s = (f"你是{name}，正在和用户{'视频' if video else '语音'}通话。{who}用自然口语回答，简短（通常一到三句），"
@@ -1133,7 +1219,14 @@ def instructions_for(chat, video: bool) -> str:
     s += ("需要在电脑上做的较长工作（查资料写文档、操作软件、画图、写代码）调用 create_aiw_task 交给 aiw，然后告诉用户已交给 aiw、"
           "完成后会推送；问任务进度时调用 task_status。不要假装已经做完了没做的事。"
           "用户在通话里要查机票最低价或订餐厅时，也用 create_aiw_task，goal 写清出发地、目的地、日期（订餐厅写城市、位置、"
-          "口味、日期时间、人数）；aiw 会比价或生成预订卡片，用户在手机 App 里自己确认，不要说已经订好了。")
+          "口味、日期时间、人数）；aiw 会比价或生成预订卡片，用户在手机 App 里自己确认，不要说已经订好了。\n"
+          "语音同音词纠错与实时改任务规则：\n"
+          "1) 语音识别容易出现中文同音错字，你必须结合语义和下方用户记忆优先选用正确写法：例如餐厅/美食语境里的“香菜主题餐厅/香菜馆”几乎一定是“湘菜（湖南菜）”（除非用户明确强调香菜料理）；"
+          "涉及微信发消息的人名或生僻字，若记忆里有对应人名优先用记忆写法，拿不准时在 goal 里同时注明可能同音或先用半句话跟用户确认。\n"
+          "2) 任务执行过程中，如果用户纠正了错字、改了主意、回答了任务提问，或让你立刻停掉重来，**马上调用 update_aiw_task**"
+          "（action=\"instruct\" 实时把纠偏注入下一步、action=\"edit\" 立刻停止并改词重做、action=\"stop\" 立即停止），**绝对不要说“只能等这次任务做完再改”**。")
+    if hotwords:
+        s += "\n\n<用户记忆与常用词（人名/地名/偏好优先按这里的正确汉字拼写）>\n" + hotwords + "\n</用户记忆与常用词>"
     if recent:   # v3.9.39: background only. Unframed, the model took an old chat request as a new one and made a task
         s += ("\n\n以下是通话前文字聊天的最近几条，仅作背景，帮助你理解用户在说什么。"
               "里面的请求都已处理过或与本次通话无关：不要主动提起，不要据此调用任何工具；"

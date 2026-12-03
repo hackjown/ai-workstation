@@ -293,7 +293,7 @@ def test_ios_ax_main_thread_objc_try_and_tap_fixes():
     assert "ObjCTry.m" in sh and "-import-objc-header Sources/ObjCTry.h" in sh
     assert "Helper/aiwhelper.m" in sh and "aiwhelper embedded" in sh
     assert "touchScreenAwake" in src and "PreventUserIdleDisplaySleep" in src and "isIdleTimerDisabled" in src
-    assert "ui_cache_scan" in src and "ui_cache_clean" in src and "AIWSpawnHelper" in src
+    assert "ui_cache_scan" in src and "ui_cache_clean" in src and "appContainerMap" in src
     assert "UIControlCacheSection()" in (ROOT / "apps/ios/Sources/DeviceBridge.swift").read_text()
     assert "com.apple.private.persona-mgmt" in (ROOT / "apps/ios/entitlements.plist").read_text()
 

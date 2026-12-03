@@ -1108,7 +1108,13 @@ final class UIControl {
                 "ios": UIDevice.current.systemVersion, "remote": remote, "at": Date().timeIntervalSince1970]
     }
 
-    // ------------------------------------------------------------------ TrollStore root helper: cache scan & clean (v4.0.11)
+    // ------------------------------------------------------------------ In-process TrollStore cache scan & clean (v4.0.15)
+    private static let protectedSysCaches: Set<String> = [
+        "com.apple.MobileAsset", "com.apple.iconservices", "com.apple.dyld",
+        "com.apple.LaunchServices", "com.apple.nsurlsessiond", "com.apple.icloud.fmfd",
+        "FamilyCircle", "CloudKit", "GeoServices", "PassKit", "TelephonyUtilities"
+    ]
+
     private static func fmtBytes(_ b: UInt64) -> String {
         if b >= 1024 * 1024 * 1024 { return String(format: "%.2f GB", Double(b) / 1073741824.0) }
         if b >= 1024 * 1024 { return String(format: "%.1f MB", Double(b) / 1048576.0) }
@@ -1116,24 +1122,100 @@ final class UIControl {
         return "\(b) B"
     }
 
-    private func runHelper(_ args: [String], timeout: Int32) throws -> [String: Any] {
-        let path = Bundle.main.bundleURL.appendingPathComponent("aiwhelper").path
-        guard FileManager.default.fileExists(atPath: path) else {
-            throw Fail(msg: "未找到缓存辅助程序 aiwhelper（path=\(path)，请更新到最新版巨魔 IPA）")
+    private static func dirStats(_ dir: String) -> (bytes: UInt64, files: UInt64) {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue else { return (0, 0) }
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .fileAllocatedSizeKey, .fileSizeKey]
+        guard let en = fm.enumerator(at: URL(fileURLWithPath: dir, isDirectory: true),
+                                     includingPropertiesForKeys: keys,
+                                     options: [],
+                                     errorHandler: { _, _ in true }) else { return (0, 0) }
+        var total: UInt64 = 0, count: UInt64 = 0
+        for case let u as URL in en {
+            guard let rv = try? u.resourceValues(forKeys: Set(keys)) else { continue }
+            if rv.isSymbolicLink == true || rv.isRegularFile != true { continue }
+            total += UInt64(rv.fileAllocatedSize ?? rv.fileSize ?? 0)
+            count += 1
         }
-        var outStr: NSString?
-        var errStr: NSString?
-        let rc = AIWSpawnHelper(path, args, timeout, &outStr, &errStr)
-        let raw = ((outStr as String?) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let err = ((errStr as String?) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let data = raw.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw Fail(msg: "缓存辅助程序执行失败（code=\(rc)）：\(err.isEmpty ? (raw.isEmpty ? "无输出" : String(raw.prefix(200))) : err)")
+        return (total, count)
+    }
+
+    private static func cleanDir(_ dir: String, skip: Set<String> = [], errors: inout [String]) -> (freed: UInt64, files: UInt64) {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue else { return (0, 0) }
+        guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { return (0, 0) }
+        var freed: UInt64 = 0, files: UInt64 = 0
+        for name in entries {
+            if name.hasPrefix(".") || skip.contains(name) { continue }
+            let full = (dir as NSString).appendingPathComponent(name)
+            var subDir: ObjCBool = false
+            var b: UInt64 = 0, f: UInt64 = 0
+            if fm.fileExists(atPath: full, isDirectory: &subDir) {
+                if subDir.boolValue {
+                    let st = dirStats(full); b = st.bytes; f = st.files
+                } else {
+                    b = (try? fm.attributesOfItem(atPath: full)[.size] as? UInt64) ?? 0
+                    f = 1
+                }
+            }
+            do {
+                try fm.removeItem(atPath: full)
+                freed += b; files += f
+            } catch {
+                if errors.count < 20 { errors.append("\(name): \(error.localizedDescription)") }
+            }
         }
-        if json["ok"] as? Bool == false {
-            throw Fail(msg: (json["error"] as? String) ?? "缓存辅助程序返回失败（code=\(rc)）")
+        return (freed, files)
+    }
+
+    private static func loadBundleDisplayNames() -> [String: String] {
+        var names: [String: String] = [:]
+        let fm = FileManager.default
+        for root in ["/var/containers/Bundle/Application", "/Applications"] {
+            guard let items = try? fm.contentsOfDirectory(atPath: root) else { continue }
+            for item in items {
+                let base = (root as NSString).appendingPathComponent(item)
+                var appDir: String?
+                if item.hasSuffix(".app") {
+                    appDir = base
+                } else if let subs = try? fm.contentsOfDirectory(atPath: base) {
+                    if let hit = subs.first(where: { $0.hasSuffix(".app") }) {
+                        appDir = (base as NSString).appendingPathComponent(hit)
+                    }
+                }
+                guard let dir = appDir,
+                      let info = NSDictionary(contentsOfFile: (dir as NSString).appendingPathComponent("Info.plist")),
+                      let bid = info["CFBundleIdentifier"] as? String, !bid.isEmpty else { continue }
+                let disp = (info["CFBundleDisplayName"] as? String) ?? (info["CFBundleName"] as? String) ?? bid
+                if !disp.isEmpty { names[bid] = disp }
+            }
         }
-        return json
+        if let myId = Bundle.main.bundleIdentifier {
+            names[myId] = (Bundle.main.infoDictionary?["CFBundleDisplayName"] as? String) ?? "Aiw"
+        }
+        return names
+    }
+
+    private static func appContainerMap() -> [String: String] {
+        var map: [String: String] = [:]
+        let fm = FileManager.default
+        let root = "/var/mobile/Containers/Data/Application"
+        if let uuids = try? fm.contentsOfDirectory(atPath: root) {
+            for u in uuids {
+                let dir = (root as NSString).appendingPathComponent(u)
+                let metaPath = (dir as NSString).appendingPathComponent(".com.apple.mobile_container_manager.metadata.plist")
+                if let meta = NSDictionary(contentsOfFile: metaPath),
+                   let bid = meta["MCMMetadataIdentifier"] as? String, !bid.isEmpty {
+                    map[bid] = dir
+                }
+            }
+        }
+        if let myId = Bundle.main.bundleIdentifier, map[myId] == nil {
+            map[myId] = NSHomeDirectory()
+        }
+        return map
     }
 
     func cacheScan() async -> [String: Any] {
@@ -1160,14 +1242,58 @@ final class UIControl {
     }
 
     private func cacheScanSync() throws -> [String: Any] {
-        var r = try runHelper(["scan"], timeout: 45)
-        let total = (r["total_bytes"] as? NSNumber)?.uint64Value ?? 0
-        let rawItems = (r["items"] as? [[String: Any]]) ?? []
-        var lines: [String] = ["可清理缓存总计：\(Self.fmtBytes(total))（共 \(rawItems.count) 项，只含各 App 的 Library/Caches、tmp 与系统日志/临时缓存，不碰聊天记录与登录数据）"]
+        let displayNames = Self.loadBundleDisplayNames()
+        let containers = Self.appContainerMap()
+        var items: [[String: Any]] = []
+        var totalBytes: UInt64 = 0
+
+        for (bid, base) in containers {
+            let c1 = Self.dirStats((base as NSString).appendingPathComponent("Library/Caches"))
+            let c2 = Self.dirStats((base as NSString).appendingPathComponent("tmp"))
+            let b = c1.bytes + c2.bytes, f = c1.files + c2.files
+            totalBytes += b
+            if b >= 64 * 1024 {
+                items.append(["id": "app:\(bid)", "kind": "app", "bundle_id": bid,
+                              "name": displayNames[bid] ?? bid, "bytes": b, "files": f])
+            }
+        }
+        let cr = Self.dirStats("/var/mobile/Library/Logs/CrashReporter")
+        totalBytes += cr.bytes
+        if cr.bytes > 0 {
+            items.append(["id": "sys:crash_logs", "kind": "system", "name": "系统崩溃与诊断日志",
+                          "bytes": cr.bytes, "files": cr.files])
+        }
+        let fm = FileManager.default
+        if let entries = try? fm.contentsOfDirectory(atPath: "/var/mobile/Library/Caches") {
+            var b: UInt64 = 0, f: UInt64 = 0
+            for name in entries {
+                if name.hasPrefix(".") || Self.protectedSysCaches.contains(name) { continue }
+                let full = ("/var/mobile/Library/Caches" as NSString).appendingPathComponent(name)
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: full, isDirectory: &isDir) {
+                    if isDir.boolValue { let st = Self.dirStats(full); b += st.bytes; f += st.files }
+                    else { b += (try? fm.attributesOfItem(atPath: full)[.size] as? UInt64) ?? 0; f += 1 }
+                }
+            }
+            totalBytes += b
+            if b > 0 {
+                items.append(["id": "sys:mobile_caches", "kind": "system", "name": "系统通用缓存", "bytes": b, "files": f])
+            }
+        }
+        let tm = Self.dirStats("/var/mobile/tmp")
+        totalBytes += tm.bytes
+        if tm.bytes > 0 {
+            items.append(["id": "sys:mobile_tmp", "kind": "system", "name": "系统临时文件", "bytes": tm.bytes, "files": tm.files])
+        }
+
+        items.sort { (($0["bytes"] as? UInt64) ?? 0) > (($1["bytes"] as? UInt64) ?? 0) }
+        if items.count > 60 { items = Array(items.prefix(60)) }
+
+        var lines: [String] = ["可清理缓存总计：\(Self.fmtBytes(totalBytes))（已扫描 \(containers.count) 个 App，共 \(items.count) 项，只含 Library/Caches、tmp 与系统日志/临时缓存，不碰聊天记录与登录数据）"]
         var enriched: [[String: Any]] = []
-        for it in rawItems {
-            let b = (it["bytes"] as? NSNumber)?.uint64Value ?? 0
-            let files = (it["files"] as? NSNumber)?.uint64Value ?? 0
+        for it in items {
+            let b = (it["bytes"] as? UInt64) ?? 0
+            let files = (it["files"] as? UInt64) ?? 0
             let name = (it["name"] as? String) ?? (it["id"] as? String) ?? ""
             let id = (it["id"] as? String) ?? ""
             var row = it
@@ -1177,38 +1303,86 @@ final class UIControl {
                 lines.append("- \(name) [\(id)]：\(Self.fmtBytes(b))（\(files) 个文件）")
             }
         }
-        r["items"] = enriched
-        r["total_text"] = Self.fmtBytes(total)
-        r["total_mb"] = (Double(total) / 1048576.0 * 10).rounded() / 10
-        r["text"] = lines.joined(separator: "\n")
-        return r
+        return [
+            "ok": true,
+            "total_bytes": totalBytes,
+            "total_text": Self.fmtBytes(totalBytes),
+            "total_mb": (Double(totalBytes) / 1048576.0 * 10).rounded() / 10,
+            "app_count": containers.count,
+            "items": enriched,
+            "text": lines.joined(separator: "\n"),
+        ]
     }
 
     private func cacheCleanSync(_ a: [String: Any]) throws -> [String: Any] {
         let cleanAll = (a["all"] as? Bool) ?? false
         let ids = (a["ids"] as? [String])?.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? []
-        var args = ["clean"]
-        if cleanAll {
-            args.append("--all")
-        } else if !ids.isEmpty {
-            args.append(contentsOf: ids)
-        } else {
+        guard cleanAll || !ids.isEmpty else {
             throw Fail(msg: "请指定要清理的缓存项 ids（从 ui_cache_scan 获取），或设 all=true 清理全部")
         }
-        var r = try runHelper(args, timeout: 90)
-        let freed = (r["freed_bytes"] as? NSNumber)?.uint64Value ?? 0
-        let removed = (r["removed_files"] as? NSNumber)?.uint64Value ?? 0
-        let cleaned = (r["cleaned"] as? [[String: Any]]) ?? []
-        var lines: [String] = ["已清理缓存：释放 \(Self.fmtBytes(freed))（删除 \(removed) 个文件）"]
+        let displayNames = Self.loadBundleDisplayNames()
+        let containers = Self.appContainerMap()
+        let targets: [String] = cleanAll
+            ? (containers.keys.map { "app:\($0)" } + ["sys:crash_logs", "sys:mobile_caches", "sys:mobile_tmp"])
+            : ids
+
+        var totalFreed: UInt64 = 0, totalFiles: UInt64 = 0
+        var cleaned: [[String: Any]] = []
+        var errors: [String] = []
+
+        for tid in targets {
+            var b: UInt64 = 0, f: UInt64 = 0
+            var name = tid
+            if tid.hasPrefix("app:") {
+                let bid = String(tid.dropFirst(4))
+                guard let base = containers[bid] else {
+                    if !cleanAll { errors.append("未找到 App 容器：\(bid)") }
+                    continue
+                }
+                name = displayNames[bid] ?? bid
+                let r1 = Self.cleanDir((base as NSString).appendingPathComponent("Library/Caches"), errors: &errors)
+                let r2 = Self.cleanDir((base as NSString).appendingPathComponent("tmp"), errors: &errors)
+                b = r1.freed + r2.freed; f = r1.files + r2.files
+            } else if tid == "sys:crash_logs" {
+                name = "系统崩溃与诊断日志"
+                let r = Self.cleanDir("/var/mobile/Library/Logs/CrashReporter", errors: &errors)
+                b = r.freed; f = r.files
+            } else if tid == "sys:mobile_caches" {
+                name = "系统通用缓存"
+                let r = Self.cleanDir("/var/mobile/Library/Caches", skip: Self.protectedSysCaches, errors: &errors)
+                b = r.freed; f = r.files
+            } else if tid == "sys:mobile_tmp" {
+                name = "系统临时文件"
+                let r = Self.cleanDir("/var/mobile/tmp", errors: &errors)
+                b = r.freed; f = r.files
+            } else {
+                errors.append("不支持的清理项：\(tid)")
+                continue
+            }
+            totalFreed += b; totalFiles += f
+            if b > 0 || f > 0 || !cleanAll {
+                cleaned.append(["id": tid, "name": name, "freed_bytes": b, "files": f])
+            }
+        }
+        cleaned.sort { (($0["freed_bytes"] as? UInt64) ?? 0) > (($1["freed_bytes"] as? UInt64) ?? 0) }
+        if cleaned.count > 40 { cleaned = Array(cleaned.prefix(40)) }
+
+        var lines: [String] = ["已清理缓存：释放 \(Self.fmtBytes(totalFreed))（删除 \(totalFiles) 个文件）"]
         for it in cleaned.prefix(20) {
-            let b = (it["freed_bytes"] as? NSNumber)?.uint64Value ?? 0
+            let b = (it["freed_bytes"] as? UInt64) ?? 0
             let name = (it["name"] as? String) ?? (it["id"] as? String) ?? ""
             if b > 0 { lines.append("- \(name)：释放 \(Self.fmtBytes(b))") }
         }
-        r["freed_text"] = Self.fmtBytes(freed)
-        r["freed_mb"] = (Double(freed) / 1048576.0 * 10).rounded() / 10
-        r["text"] = lines.joined(separator: "\n")
-        return r
+        return [
+            "ok": true,
+            "freed_bytes": totalFreed,
+            "freed_text": Self.fmtBytes(totalFreed),
+            "freed_mb": (Double(totalFreed) / 1048576.0 * 10).rounded() / 10,
+            "removed_files": totalFiles,
+            "cleaned": cleaned,
+            "errors": errors,
+            "text": lines.joined(separator: "\n"),
+        ]
     }
 }
 

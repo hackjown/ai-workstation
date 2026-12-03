@@ -4,6 +4,7 @@ import UIKit
 import CallKit
 import Contacts
 import AVFoundation
+import SQLite3
 import Darwin
 
 /// v4.0.12 全面控制电话（巨魔方案 1）：
@@ -561,20 +562,59 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
         DispatchQueue.main.async { self.hasCustomRecording = false }
     }
 
-    // MARK: - Call History (via aiwhelper root helper)
+    // MARK: - Call History (in-process read-only SQLite via sandbox path exception — no posix_spawn)
     func callHistory(limit: Int = 20, filter: String = "all") -> [String: Any] {
-        guard let helper = Bundle.main.url(forResource: "aiwhelper", withExtension: nil)?.path,
-              FileManager.default.fileExists(atPath: helper) else {
-            return ["ok": false, "error": "缺少 aiwhelper 辅助程序（请安装新版巨魔 IPA）"]
+        let cap = max(1, min(100, limit))
+        let dbPath = "/var/mobile/Library/CallHistoryDB/CallHistory.storedata"
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let handle = db else {
+            let msg = db.flatMap { sqlite3_errmsg($0) }.map { String(cString: $0) } ?? "无法打开通话记录数据库"
+            if let db = db { sqlite3_close(db) }
+            return ["ok": false, "error": "读取系统通话记录失败：\(msg)"]
         }
-        var outStr: NSString?
-        var errStr: NSString?
-        let rc = AIWSpawnHelper(helper, ["callhistory", "\(limit)", filter], 15, &outStr, &errStr)
-        guard rc == 0, let s = outStr as String?, let data = s.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return ["ok": false, "error": (errStr as String?) ?? "读取通话记录失败 (exit \(rc))"]
+        defer { sqlite3_close(handle) }
+        let whereClause: String
+        switch filter {
+        case "missed": whereClause = "ZORIGINATED = 0 AND ZANSWERED = 0"
+        case "incoming": whereClause = "ZORIGINATED = 0"
+        case "outgoing": whereClause = "ZORIGINATED = 1"
+        default: whereClause = "1=1"
         }
-        return obj
+        let sql = "SELECT COALESCE(ZADDRESS,''), COALESCE(ZDATE,0), COALESCE(ZDURATION,0), COALESCE(ZANSWERED,0), COALESCE(ZORIGINATED,0), COALESCE(ZNAME,''), COALESCE(ZLOCATION,''), COALESCE(ZISO_COUNTRY_CODE,'') FROM ZCALLRECORD WHERE \(whereClause) ORDER BY ZDATE DESC LIMIT \(cap)"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let st = stmt else {
+            let msg = sqlite3_errmsg(handle).map { String(cString: $0) } ?? "查询失败"
+            return ["ok": false, "error": "查询通话记录失败：\(msg)"]
+        }
+        defer { sqlite3_finalize(st) }
+        let iso = ISO8601DateFormatter()
+        var items: [[String: Any]] = []
+        func colStr(_ idx: Int32) -> String {
+            guard let p = sqlite3_column_text(st, idx) else { return "" }
+            return String(cString: p)
+        }
+        while sqlite3_step(st) == SQLITE_ROW {
+            let coreDate = sqlite3_column_double(st, 1)
+            let dur = Int(sqlite3_column_double(st, 2))
+            let answered = sqlite3_column_int(st, 3) != 0
+            let originated = sqlite3_column_int(st, 4) != 0
+            let unixTs = coreDate > 0 ? coreDate + 978307200.0 : 0
+            let timeStr = unixTs > 0 ? iso.string(from: Date(timeIntervalSince1970: unixTs)) : ""
+            let kind = originated ? "outgoing" : (answered ? "incoming" : "missed")
+            items.append([
+                "number": colStr(0),
+                "time": timeStr,
+                "timestamp": unixTs,
+                "duration": dur,
+                "answered": answered,
+                "originated": originated,
+                "kind": kind,
+                "name": colStr(5),
+                "location": colStr(6),
+                "country": colStr(7),
+            ])
+        }
+        return ["ok": true, "count": items.count, "items": items]
     }
 
     // MARK: - DeviceBridge Tool Dispatch

@@ -178,7 +178,9 @@ def test_omni_call_voice_to_video_and_task_announcements():
 
         # task_status surfaces live waiting_confirm directly so Gemini never says vague "processing"
         fc.sessions.live["sess-9"] = SimpleNamespace(
+            id="sess-9",
             task=task_obj,
+            runner=None,
             confirm_info={"reason": "打开微信", "tool": "device_ui_open_app"},
             question_info=None,
         )
@@ -188,6 +190,35 @@ def test_omni_call_voice_to_video_and_task_announcements():
         fc._task_status = fake_task_status
         st_txt = await call.bridge.run("task_status", {})
         assert "waiting_confirm" in st_txt and "confirm_aiw_task" in st_txt and "iPhone" in st_txt
+
+        # v4.0.15: live mid-flight correction / edit / stop via update_aiw_task
+        instructed, edited, stopped = [], [], []
+
+        async def fake_instruct(tid, txt):
+            instructed.append((tid, txt))
+            return {"instructed": True, "task_id": tid}
+
+        async def fake_edit(tid, txt):
+            edited.append((tid, txt))
+            return {"task": {"id": "task-10"}}
+
+        async def fake_control(sid, op, **_kw):
+            stopped.append((sid, op))
+
+        fc.sessions.instruct = fake_instruct
+        fc.sessions.edit_task = fake_edit
+        fc.sessions.control = fake_control
+        fc.sessions.live_for_task = lambda tid: fc.sessions.live.get("sess-9") if tid == "task-9" else None
+        fc.sessions.cancel_queued = lambda tid: False
+
+        r_ins = await call.bridge.run("update_aiw_task", {"action": "instruct", "text": "是湘菜不是香菜"})
+        assert "实时注入" in r_ins and instructed == [("task-9", "是湘菜不是香菜")]
+
+        r_ed = await call.bridge.run("update_aiw_task", {"action": "edit", "text": "打开美团搜索海甸岛附近人均60元湘菜餐厅"})
+        assert "立刻按新要求重做" in r_ed and edited[-1][0] == "task-9" and "task-10" in call.bridge.tasks
+
+        r_st = await call.bridge.run("update_aiw_task", {"action": "stop", "task_id": "task-9"})
+        assert "已立刻停止" in r_st and stopped[-1] == (fc.sessions.live["sess-9"].id if hasattr(fc.sessions.live["sess-9"], "id") else None, "stop")
 
         # Unrelated task is ignored
         other = SimpleNamespace(id="other-task", machine_id="default", prompt="别的", result="")

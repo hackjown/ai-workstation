@@ -569,7 +569,7 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
         }
         var outStr: NSString?
         var errStr: NSString?
-        let rc = AIWSpawnHelper(helper, ["callhistory", "\(limit)", filter], &outStr, &errStr)
+        let rc = AIWSpawnHelper(helper, ["callhistory", "\(limit)", filter], 15, &outStr, &errStr)
         guard rc == 0, let s = outStr as String?, let data = s.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return ["ok": false, "error": (errStr as String?) ?? "读取通话记录失败 (exit \(rc))"]

@@ -434,7 +434,7 @@ struct ChatView: View {
                 }
             }
             TaskComposerInput(draft: draft, voice: voice, uploading: uploading, sending: sending, queued: liveSession != nil,
-                              onPlus: { showAttach = true }, onSend: { await send() })
+                              isPhoneTask: isPhoneTask, onPlus: { showAttach = true }, onSend: { await send() })
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .background(.bar)
@@ -1047,6 +1047,7 @@ struct TaskComposerInput: View {
     let uploading: Bool
     let sending: Bool
     let queued: Bool
+    var isPhoneTask: Bool = false
     let onPlus: () -> Void
     let onSend: () async -> Bool
     @State private var focused = false   // v3.9.17: IMEField (UITextView) takes a plain Bool binding

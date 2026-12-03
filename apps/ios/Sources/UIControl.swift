@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import SwiftUI
 import AVFoundation
 import IOSurface
 import Darwin
@@ -12,7 +13,9 @@ import Darwin
 ///               ObjC AXElement.primaryApp as the fallback          — com.apple.accessibility.api
 ///   touch/keys  IOHIDEventSystemClientDispatchEvent with synthetic digitizer / keyboard events
 ///                                                                  — com.apple.private.hid.client.event-dispatch
-///   open app    LSApplicationWorkspace openApplicationWithBundleID: — com.apple.springboard.launchapplications
+///   open app    LSApplicationWorkspace → SBSLaunchApplicationWithIdentifier → FBSSystemService → URL scheme, each
+///               verified by the foreground bundle (v4.0.9; no "installed?" check)   — com.apple.springboard.launchapplications
+///   AX actions  AXElement press / activate (ui_tap index), insertText: / AX value (ui_type) — before touch / paste (v4.0.9)
 ///   screenshot  CARenderServerRenderDisplay into an IOSurface      — com.apple.QuartzCore.global-capture
 /// Every private symbol is looked up at run time (dlopen / dlsym / NSClassFromString); a missing one is a clear
 /// error, never a crash. Outside TrollStore (no private entitlements) `available` is false and the capability is hidden.
@@ -42,8 +45,12 @@ final class UIControl {
 
     var status: [String: Any] {
         ["trollstore": isTrollStore, "hid": hasHIDEntitlement, "ax": hasAXEntitlement, "capture": hasCaptureEntitlement,
-         "ios": UIDevice.current.systemVersion, "keepalive": KeepAlive.shared.running]
+         "ios": UIDevice.current.systemVersion, "keepalive": KeepAlive.shared.running,
+         "touch_sender": UserDefaults.standard.string(forKey: "uictl_sender") ?? "auto", "touch_coords": touchCoords,
+         "touch_calibrated": touchCalibrated,
+         "selftest": UserDefaults.standard.string(forKey: "uictl_selftest_summary") ?? ""]
     }
+    static func hex(_ v: UInt64) -> String { String(format: "0x%016llX", v) }
 
     private static func entitlement(_ key: String) -> Bool {
         typealias Create = @convention(c) (CFAllocator?) -> UnsafeMutableRawPointer?
@@ -78,37 +85,184 @@ final class UIControl {
         }
     }
 
+    /// v4.0.9: tools that act on the screen; each is followed by a verification read (changed / foreground / tree)
+    static let actionTools: Set<String> = ["ui_open_app", "ui_tap", "ui_type", "ui_swipe", "ui_key"]
+
     private func runSync(_ tool: String, _ a: [String: Any]) throws -> [String: Any] {
         switch tool {
-        case "ui_open_app": return try openApp(a["bundle_id"] as? String ?? "")
         case "ui_tree": return try tree(maxDepth: Self.int(a["max_depth"]) ?? 25, maxNodes: Self.int(a["max_nodes"]) ?? 300)
-        case "ui_tap": return try tap(a)
-        case "ui_type": return try type(a["text"] as? String ?? "", enter: a["enter"] as? Bool ?? false)
-        case "ui_swipe": return try swipe(a)
-        case "ui_key": return try key(a["key"] as? String ?? "")
         case "ui_screenshot": return try screenshot(maxSide: Self.int(a["max_side"]) ?? 1280, quality: DeviceBridge.number(a["quality"]) ?? 0.7)
-        default: throw Fail(msg: "不支持的界面工具 \(tool)")
+        case "ui_selftest": return selfTestSync(remote: true)
+        default: break
         }
+        guard Self.actionTools.contains(tool) else { throw Fail(msg: "不支持的界面工具 \(tool)") }
+        let verify = (a["verify"] as? Bool) ?? true
+        if tool == "ui_tap" { return try tapVerified(a, verify: verify) }
+        let pre = verify ? snapshot(store: false) : nil
+        var r: [String: Any]
+        switch tool {
+        case "ui_open_app": r = try openApp(a["bundle_id"] as? String ?? "")
+        case "ui_type": r = try type(a)
+        case "ui_swipe": r = try swipe(a)
+        default: r = try key(a["key"] as? String ?? "")
+        }
+        if let pre = pre { r.merge(verifyAfter(pre, wait: tool == "ui_open_app" ? 0.15 : 0.4)) { old, _ in old } }
+        return r
     }
     static func int(_ v: Any?) -> Int? { DeviceBridge.number(v).map { Int($0) } }
 
+    // ------------------------------------------------------------------ verification (v4.0.9)
+    struct Snap { let nodes: [Node]; let fg: String; let pix: [UInt8] }
+    /// a cheap look at the screen: the AX tree (≤200 nodes), the foreground bundle and a coarse luminance grid
+    private func snapshot(store: Bool) -> Snap {
+        let r = (try? readNodes(maxDepth: 25, maxNodes: 200)) ?? ([], "", 0)
+        if store && !r.0.isEmpty { lastNodes = r.0 }
+        return Snap(nodes: r.0, fg: frontBundle() ?? "", pix: pixelSig())
+    }
+    static func signature(_ nodes: [Node]) -> String {
+        nodes.map { "\($0.label)|\($0.value)|\(Int($0.frame.minX)),\(Int($0.frame.minY)),\(Int($0.frame.width)),\(Int($0.frame.height))" }
+            .joined(separator: "\n")
+    }
+    static func pixDiff(_ a: [UInt8], _ b: [UInt8]) -> Double {
+        guard !a.isEmpty, a.count == b.count else { return 0 }
+        var n = 0
+        for i in 0..<a.count where abs(Int(a[i]) - Int(b[i])) > 24 { n += 1 }
+        return Double(n) / Double(a.count)
+    }
+    /// read the screen again after an action and say whether anything changed. The tree comes back compact (≤60
+    /// lines, ≤3000 chars) and becomes the one ui_tap's index refers to, so the model needs no extra ui_tree call.
+    private func verifyAfter(_ pre: Snap, wait: Double) -> [String: Any] {
+        Thread.sleep(forTimeInterval: wait)
+        let post = snapshot(store: true)
+        let treeChanged = Self.signature(pre.nodes) != Self.signature(post.nodes)
+        let fgChanged = !pre.fg.isEmpty && !post.fg.isEmpty && pre.fg != post.fg
+        let pd = Self.pixDiff(pre.pix, post.pix)
+        let changed = treeChanged || fgChanged || pd > 0.02
+        var out: [String: Any] = ["changed": changed, "foreground": post.fg,
+                                  "diff": ["tree": treeChanged, "foreground": fgChanged, "screen": (pd * 1000).rounded() / 1000]]
+        let (lines, _) = render(post.nodes)
+        var text = "", shown = 0
+        for l in lines.prefix(60) {
+            if text.count + l.count > 3000 { break }
+            text += (text.isEmpty ? "" : "\n") + l; shown += 1
+        }
+        if shown < lines.count { text += "\n…（还有 \(lines.count - shown) 个元素，要全部请调用 ui_tree）" }
+        out["tree"] = text
+        out["tree_count"] = lines.count
+        if !changed { out["note"] = "界面没有变化，注入可能未生效，不要重复同样操作" }
+        return out
+    }
+
     // ------------------------------------------------------------------ open app
+    /// v4.0.9: no installed check any more (inside the sandbox LSApplicationWorkspace answers "not installed" for every
+    /// app, system or not). Launchers in turn, each followed by a ≤1.5 s wait for the foreground bundle to become the
+    /// target; the answer is the real foreground bundle.
     private func openApp(_ bid: String) throws -> [String: Any] {
         guard !bid.isEmpty else { throw Fail(msg: "缺少 bundle_id") }
-        guard let cls = NSClassFromString("LSApplicationWorkspace") as AnyObject? else { throw Fail(msg: "LSApplicationWorkspace 不可用") }
-        let dSel = NSSelectorFromString("defaultWorkspace")
-        guard cls.responds(to: dSel), let ws = cls.perform(dSel)?.takeUnretainedValue() else { throw Fail(msg: "拿不到 LSApplicationWorkspace") }
-        typealias BoolObj = @convention(c) (AnyObject, Selector, NSString) -> Bool
-        let inst = NSSelectorFromString("applicationIsInstalled:")
-        if ws.responds(to: inst), let m = (ws as? NSObject)?.method(for: inst) {
-            if !unsafeBitCast(m, to: BoolObj.self)(ws, inst, bid as NSString) { throw Fail(msg: "手机上没有安装 \(bid)") }
+        if frontBundle() == bid { return ["opened": true, "bundle_id": bid, "foreground": bid, "method": "already_front"] }
+        var tried: [String] = []
+        let launchers: [(String, () -> String?)] = [
+            ("LSApplicationWorkspace", { self.lsOpen(bid) }),
+            ("SBSLaunchApplicationWithIdentifier", { self.sbsOpen(bid) }),
+            ("FBSSystemService", { self.fbsOpen(bid) }),
+            ("URL", { self.urlOpen(bid) }),
+        ]
+        for (name, f) in launchers {
+            if let err = f() { tried.append("\(name): \(err)"); continue }
+            if waitFront(bid, 1.5) { return ["opened": true, "bundle_id": bid, "foreground": bid, "method": name, "tried": tried] }
+            tried.append("\(name): 调用成功但前台仍是 \(frontBundle() ?? "未知")")
         }
+        let fg = frontBundle() ?? "未知"
+        throw Fail(msg: "打不开 \(bid)（当前前台 \(fg)）。尝试过：" + tried.joined(separator: "；"))
+    }
+    private func waitFront(_ bid: String, _ seconds: Double) -> Bool {
+        let end = Date().addingTimeInterval(seconds)
+        repeat {
+            Thread.sleep(forTimeInterval: 0.15)
+            if frontBundle() == bid { return true }
+        } while Date() < end
+        return false
+    }
+    private func workspace() -> AnyObject? {
+        guard let cls = NSClassFromString("LSApplicationWorkspace") as AnyObject? else { return nil }
+        let dSel = NSSelectorFromString("defaultWorkspace")
+        guard cls.responds(to: dSel) else { return nil }
+        return cls.perform(dSel)?.takeUnretainedValue()
+    }
+    /// nil = the launcher took the call
+    private func lsOpen(_ bid: String) -> String? {
+        guard let ws = workspace() as? NSObject else { return "LSApplicationWorkspace 不可用" }
         let open = NSSelectorFromString("openApplicationWithBundleID:")
-        guard ws.responds(to: open), let m = (ws as? NSObject)?.method(for: open) else { throw Fail(msg: "openApplicationWithBundleID: 不可用") }
-        let ok = unsafeBitCast(m, to: BoolObj.self)(ws, open, bid as NSString)
-        if !ok { throw Fail(msg: "打不开 \(bid)（可能缺少 com.apple.springboard.launchapplications 权限或 App 不存在）") }
-        Thread.sleep(forTimeInterval: 0.8)
-        return ["opened": true, "bundle_id": bid]
+        guard ws.responds(to: open) else { return "openApplicationWithBundleID: 不可用" }
+        typealias BoolObj = @convention(c) (AnyObject, Selector, NSString) -> Bool
+        return unsafeBitCast(ws.method(for: open), to: BoolObj.self)(ws, open, bid as NSString) ? nil : "返回 NO"
+    }
+    private func sbsOpen(_ bid: String) -> String? {
+        typealias Launch = @convention(c) (CFString, UInt8) -> Int32
+        typealias ErrStr = @convention(c) (Int32) -> Unmanaged<CFString>?
+        let lib = ["/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices"]
+        guard let f: Launch = Self.sym("SBSLaunchApplicationWithIdentifier", lib) else { return "符号不存在" }
+        let rc = f(bid as CFString, 0)
+        if rc == 0 { return nil }
+        let es: ErrStr? = Self.sym("SBSApplicationLaunchingErrorString")
+        if let es = es, let cf = es(rc)?.takeUnretainedValue() { return "错误 \(rc) \(cf as String)" }
+        return "错误 \(rc)"
+    }
+    private func fbsOpen(_ bid: String) -> String? {
+        _ = dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_NOW)
+        guard let cls = NSClassFromString("FBSSystemService") as AnyObject? else { return "FBSSystemService 不可用" }
+        let shared = NSSelectorFromString("sharedService")
+        guard cls.responds(to: shared), let svc = cls.perform(shared)?.takeUnretainedValue() as? NSObject else { return "sharedService 不可用" }
+        let sel = NSSelectorFromString("openApplication:options:withResult:")
+        guard svc.responds(to: sel) else { return "openApplication:options:withResult: 不可用" }
+        typealias Open = @convention(c) (AnyObject, Selector, NSString, NSDictionary, AnyObject?) -> Void
+        let opts: NSDictionary = ["__UnlockDevice": true, "__ActivateSuspended": false]
+        unsafeBitCast(svc.method(for: sel), to: Open.self)(svc, sel, bid as NSString, opts, nil)
+        return nil
+    }
+    /// last resort, only for apps with a known URL scheme (设置: App-prefs: / prefs:root=)
+    static let schemes: [String: [String]] = [
+        "com.apple.Preferences": ["App-prefs:", "prefs:root=General"], "com.tencent.xin": ["weixin://"],
+        "com.apple.mobilesafari": ["x-web-search://"], "com.apple.MobileSMS": ["sms:"], "com.apple.mobilenotes": ["mobilenotes://"],
+        "com.apple.Maps": ["maps://"], "com.apple.AppStore": ["itms-apps://"], "com.alipay.iphoneclient": ["alipay://"],
+        "com.taobao.taobao4iphone": ["taobao://"], "com.xingin.discover": ["xhsdiscover://"],
+    ]
+    private func urlOpen(_ bid: String) -> String? {
+        guard let urls = Self.schemes[bid] else { return "没有已知的 URL scheme" }
+        for s in urls {
+            guard let u = URL(string: s) else { continue }
+            if let ws = workspace() as? NSObject {
+                let sel = NSSelectorFromString("openSensitiveURL:withOptions:")
+                if ws.responds(to: sel) {
+                    typealias Open = @convention(c) (AnyObject, Selector, NSURL, NSDictionary?) -> Bool
+                    if unsafeBitCast(ws.method(for: sel), to: Open.self)(ws, sel, u as NSURL, nil) { return nil }
+                }
+            }
+            var ok = false
+            let sem = DispatchSemaphore(value: 0)
+            DispatchQueue.main.async { UIApplication.shared.open(u, options: [:]) { ok = $0; sem.signal() } }
+            _ = sem.wait(timeout: .now() + 2)
+            if ok { return nil }
+        }
+        return "URL scheme 打开失败"
+    }
+    /// the foreground app: AXElement.primaryApp (what the tree reads), then SpringBoardServices
+    func frontBundle() -> String? {
+        if let cls = NSClassFromString("AXElement") as AnyObject? {
+            let ps = NSSelectorFromString("primaryApp")
+            if cls.responds(to: ps), let app = cls.perform(ps)?.takeUnretainedValue() as? NSObject {
+                let b = str(kv(app, "bundleId"))
+                if !b.isEmpty { return b }
+            }
+        }
+        typealias Front = @convention(c) () -> Unmanaged<CFString>?
+        if let f: Front = Self.sym("SBSCopyFrontmostApplicationDisplayIdentifier",
+                                   ["/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices"]),
+           let cf = f()?.takeRetainedValue() {
+            let s = cf as String
+            if !s.isEmpty { return s }
+        }
+        return nil
     }
 
     // ------------------------------------------------------------------ accessibility tree
@@ -116,13 +270,14 @@ final class UIControl {
     private struct AX {
         typealias SysWide = @convention(c) () -> UnsafeMutableRawPointer?
         typealias CopyAttr = @convention(c) (UnsafeMutableRawPointer, UnsafeRawPointer, UnsafeMutablePointer<UnsafeMutableRawPointer?>) -> Int32
+        typealias SetAttr = @convention(c) (UnsafeMutableRawPointer, UnsafeRawPointer, CFTypeRef) -> Int32
         typealias AppAt = @convention(c) (UnsafeMutableRawPointer, UnsafeMutablePointer<UnsafeMutableRawPointer?>, Float, Float) -> Int32
         typealias GetPid = @convention(c) (UnsafeMutableRawPointer, UnsafeMutablePointer<Int32>) -> Int32
         typealias Timeout = @convention(c) (UnsafeMutableRawPointer, Float) -> Int32
         typealias ValType = @convention(c) (UnsafeRawPointer) -> Int32
         typealias ValGet = @convention(c) (UnsafeRawPointer, Int32, UnsafeMutableRawPointer) -> UInt8
         typealias ValTypeID = @convention(c) () -> UInt
-        var sysWide: SysWide?, copy: CopyAttr?, appAt: AppAt?, pid: GetPid?, timeout: Timeout?
+        var sysWide: SysWide?, copy: CopyAttr?, set: SetAttr?, appAt: AppAt?, pid: GetPid?, timeout: Timeout?
         var valType: ValType?, valGet: ValGet?, valTypeID: ValTypeID?
     }
     private lazy var ax: AX = {
@@ -131,6 +286,7 @@ final class UIControl {
         var r = AX()
         r.sysWide = Self.sym("AXUIElementCreateSystemWide", libs)
         r.copy = Self.sym("AXUIElementCopyAttributeValue")
+        r.set = Self.sym("AXUIElementSetAttributeValue")
         r.appAt = Self.sym("AXUIElementCopyApplicationAtPosition")
         r.pid = Self.sym("AXUIElementGetPid")
         r.timeout = Self.sym("AXUIElementSetMessagingTimeout")
@@ -141,15 +297,19 @@ final class UIControl {
     /// UIKit only builds its accessibility tree (labels for SpringBoard, SwiftUI, most apps) in automation mode
     func prepare() {
         q.async {
-            guard !self.automationOn else { return }
-            typealias SetB = @convention(c) (Int32) -> Void
-            let libs = ["/usr/lib/libAccessibility.dylib"]
-            if let f: SetB = Self.sym("_AXSSetAutomationEnabled", libs) { f(1); self.automationOn = true }
-            if let f: SetB = Self.sym("_AXSApplicationAccessibilitySetEnabled", libs) { f(1) }
+            if !self.automationOn {
+                typealias SetB = @convention(c) (Int32) -> Void
+                let libs = ["/usr/lib/libAccessibility.dylib"]
+                if let f: SetB = Self.sym("_AXSSetAutomationEnabled", libs) { f(1); self.automationOn = true }
+                if let f: SetB = Self.sym("_AXSApplicationAccessibilitySetEnabled", libs) { f(1) }
+            }
+            self.startTouchMonitor()
         }
     }
 
-    struct Node { let role: String; let label: String; let value: String; let frame: CGRect; let traits: UInt64; let depth: Int }
+    /// ref: the AXUIElement (or the ObjC AXElement) itself, kept alive for ui_tap's AX press / ui_type's AX insert
+    struct Node { let role: String; let label: String; let value: String; let frame: CGRect; let traits: UInt64; let depth: Int
+                  var ref: AnyObject? = nil }
     private var lastNodes: [Node] = []
 
     private static func attr(_ n: Int) -> UnsafeRawPointer { UnsafeRawPointer(bitPattern: n)! }
@@ -181,15 +341,13 @@ final class UIControl {
         if let n = v as? NSNumber { return n.stringValue }
         return ""
     }
-    private func node(_ el: AXRef, depth: Int) -> Node {
+    private func node(_ obj: AnyObject, depth: Int) -> Node {
+        let el = Unmanaged.passUnretained(obj).toOpaque()
         let traits = (copy(el, 2004) as? NSNumber)?.uint64Value ?? 0
         return Node(role: Self.role(traits), label: str(copy(el, 2001)), value: str(copy(el, 2006)),
-                    frame: rect(copy(el, 2003)) ?? .zero, traits: traits, depth: depth)
+                    frame: rect(copy(el, 2003)) ?? .zero, traits: traits, depth: depth, ref: obj)
     }
-    private func elements(_ v: AnyObject?) -> [AXRef] {
-        guard let arr = v as? [AnyObject] else { return [] }
-        return arr.map { Unmanaged.passUnretained($0).toOpaque() }
-    }
+    private func elements(_ v: AnyObject?) -> [AnyObject] { (v as? [AnyObject]) ?? [] }
     static func role(_ t: UInt64) -> String {
         if t & (1 << 10) != 0 { return "searchField" }
         if t & (1 << 18) != 0 { return "textField" }   // private UIAccessibilityTraitTextEntry
@@ -226,22 +384,20 @@ final class UIControl {
         return (nil, 0)
     }
 
-    private func tree(maxDepth: Int, maxNodes: Int) throws -> [String: Any] {
+    /// the frontmost app's nodes (explorerElements → visibleElements → children walk → ObjC AXElement)
+    private func readNodes(maxDepth: Int, maxNodes: Int) throws -> ([Node], String, Int32) {
         if !automationOn { prepareNow() }
         var nodes: [Node] = []
         var source = ""
-        var pid: Int32 = 0
         let (app, p) = appElement()
-        pid = p
+        var pid = p
         if let app = app {
             defer { Unmanaged<AnyObject>.fromOpaque(app).release() }
             for (attr, name) in [(3022, "explorerElements"), (3015, "visibleElements")] {
-                let list = copy(app, attr)
-                let els = elements(list)
+                let els = elements(copy(app, attr))
                 if !els.isEmpty {
                     nodes = els.prefix(maxNodes).map { node($0, depth: 0) }
                     source = name
-                    _ = list   // keeps the elements alive while they are read
                     break
                 }
             }
@@ -257,7 +413,9 @@ final class UIControl {
                                              : "没有 com.apple.accessibility.api 权限，读不到控件树：用 ui_screenshot 截图兜底")
         }
         nodes = nodes.filter { !($0.label.isEmpty && $0.value.isEmpty && $0.frame == .zero) }
-        lastNodes = nodes
+        return (nodes, source, pid)
+    }
+    private func render(_ nodes: [Node]) -> ([String], [[String: Any]]) {
         var lines: [String] = []
         var json: [[String: Any]] = []
         for (i, n) in nodes.enumerated() {
@@ -272,10 +430,16 @@ final class UIControl {
             json.append(["i": i, "role": n.role, "label": String(n.label.prefix(120)), "value": String(n.value.prefix(120)),
                          "frame": [Int(f.minX), Int(f.minY), Int(f.width), Int(f.height)], "tap": t])
         }
+        return (lines, json)
+    }
+    private func tree(maxDepth: Int, maxNodes: Int) throws -> [String: Any] {
+        let (nodes, source, pid) = try readNodes(maxDepth: maxDepth, maxNodes: maxNodes)
+        lastNodes = nodes
+        let (lines, json) = render(nodes)
         var out: [String: Any] = ["count": nodes.count, "source": source, "pid": Int(pid),
                                   "screen": [Int(screen.width), Int(screen.height)], "text": lines.joined(separator: "\n"),
-                                  "note": "坐标是屏幕点（左上角原点）；ui_tap 用 index 点元素中心"]
-        if let b = bundleFor(pid: pid) { out["bundle_id"] = b }
+                                  "note": "坐标是屏幕点（左上角原点）；ui_tap 用 index 点元素（优先无障碍点击）"]
+        if let b = frontBundle() { out["bundle_id"] = b }
         if nodes.count <= 120 { out["nodes"] = json }
         return out
     }
@@ -286,14 +450,12 @@ final class UIControl {
     }
     private func walk(_ el: AXRef, depth: Int, maxDepth: Int, maxNodes: Int, into nodes: inout [Node]) {
         guard depth <= maxDepth, nodes.count < maxNodes else { return }
-        let kids = copy(el, 5001)
-        for k in elements(kids) {
+        for k in elements(copy(el, 5001)) {
             guard nodes.count < maxNodes else { return }
             let n = node(k, depth: depth)
             if !n.label.isEmpty || !n.value.isEmpty || n.traits != 0 { nodes.append(n) }
-            walk(k, depth: depth + 1, maxDepth: maxDepth, maxNodes: maxNodes, into: &nodes)
+            walk(Unmanaged.passUnretained(k).toOpaque(), depth: depth + 1, maxDepth: maxDepth, maxNodes: maxNodes, into: &nodes)
         }
-        _ = kids
     }
     /// fallback: AXRuntime's ObjC wrapper (AXElement.primaryApp.explorerElements), read with KVC after responds(to:)
     private func objcElements(_ maxNodes: Int) -> ([Node], Int32)? {
@@ -308,19 +470,78 @@ final class UIControl {
         let nodes = list.prefix(maxNodes).map { e -> Node in
             let t = (kv(e, "traits") as? NSNumber)?.uint64Value ?? 0
             return Node(role: Self.role(t), label: str(kv(e, "label")), value: str(kv(e, "value")),
-                        frame: (kv(e, "frame") as? NSValue)?.cgRectValue ?? .zero, traits: t, depth: 0)
+                        frame: (kv(e, "frame") as? NSValue)?.cgRectValue ?? .zero, traits: t, depth: 0, ref: e)
         }
         return nodes.isEmpty ? nil : (nodes, pid)
     }
     private func kv(_ o: NSObject, _ k: String) -> AnyObject? {
         o.responds(to: NSSelectorFromString(k)) ? o.value(forKey: k) as AnyObject? : nil
     }
-    private func bundleFor(pid: Int32) -> String? {
-        guard pid > 0, let cls = NSClassFromString("AXElement") as AnyObject? else { return nil }
+
+    // ------------------------------------------------------------------ AX actions (v4.0.9)
+    /// the AXRuntime ObjC wrapper of an element: the node's own AXElement, or AXElement elementWithAXUIElement:
+    private func axObject(_ ref: AnyObject?) -> NSObject? {
+        guard let ref = ref else { return nil }
+        if let o = ref as? NSObject, let cls = NSClassFromString("AXElement"), o.isKind(of: cls) { return o }
+        guard let cls = NSClassFromString("AXElement") as AnyObject? else { return nil }
+        for s in ["elementWithAXUIElement:", "elementWithUIElement:"] {
+            let sel = NSSelectorFromString(s)
+            if cls.responds(to: sel), let o = cls.perform(sel, with: ref)?.takeUnretainedValue() as? NSObject { return o }
+        }
+        return nil
+    }
+    /// press an element through accessibility (what XCTest / VoiceOver do): works without touch injection
+    private func axPress(_ n: Node) -> String? {
+        guard let o = axObject(n.ref) else { return nil }
+        typealias BoolNoArg = @convention(c) (AnyObject, Selector) -> Bool
+        for s in ["press", "activate"] {
+            let sel = NSSelectorFromString(s)
+            if o.responds(to: sel), unsafeBitCast(o.method(for: sel), to: BoolNoArg.self)(o, sel) { return "ax_" + s }
+        }
+        return nil
+    }
+    /// the app's focused element, for ui_type without an index
+    private func focusedObject() -> NSObject? {
+        guard let cls = NSClassFromString("AXElement") as AnyObject? else { return nil }
         let ps = NSSelectorFromString("primaryApp")
         guard cls.responds(to: ps), let app = cls.perform(ps)?.takeUnretainedValue() as? NSObject else { return nil }
-        let b = str(kv(app, "bundleId"))
-        return b.isEmpty ? nil : b
+        for k in ["firstResponder", "focusedElement", "nativeFocusElement"] {
+            if let o = kv(app, k) as? NSObject { return o }
+        }
+        return nil
+    }
+    /// true for an ObjC AXElement (objc fallback), false for a C AXUIElementRef
+    private func isObjC(_ r: AnyObject) -> Bool {
+        guard let cls = NSClassFromString("AXElement"), let o = r as? NSObject else { return false }
+        return o.isKind(of: cls)
+    }
+    private func axValue(_ o: NSObject?, _ ref: AnyObject?) -> String {
+        if let o = o { let v = str(kv(o, "value")); if !v.isEmpty { return v } }
+        if let r = ref, !isObjC(r) { return str(copy(Unmanaged.passUnretained(r).toOpaque(), 2006)) }
+        return ""
+    }
+    /// insert text through accessibility; nil when it did not land (the caller pastes instead)
+    private func axInsert(_ text: String, _ n: Node?) -> String? {
+        let o = n.flatMap { axObject($0.ref) } ?? focusedObject()
+        let before = axValue(o, n?.ref)
+        if let o = o {
+            let sel = NSSelectorFromString("insertText:")
+            if o.responds(to: sel) {
+                typealias Ins = @convention(c) (AnyObject, Selector, NSString) -> Void
+                unsafeBitCast(o.method(for: sel), to: Ins.self)(o, sel, text as NSString)
+                Thread.sleep(forTimeInterval: 0.25)
+                let v = axValue(o, n?.ref)
+                if v != before && v.contains(text.prefix(8)) { return "ax_insert" }
+            }
+        }
+        if let r = n?.ref, !isObjC(r), let set = ax.set {
+            let el = Unmanaged.passUnretained(r).toOpaque()
+            if set(el, Self.attr(2006), (before + text) as CFString) == 0 {
+                Thread.sleep(forTimeInterval: 0.25)
+                if axValue(nil, r).contains(text.prefix(8)) { return "ax_set_value" }
+            }
+        }
+        return nil
     }
 
     // ------------------------------------------------------------------ HID (touch + keys)
@@ -341,10 +562,10 @@ final class UIControl {
         var setInt: SetInt?, setFloat: SetFloat?, setSender: SetSender?, dispatch: Dispatch?
         var ok: Bool { client != nil && digitizer != nil && finger != nil && append != nil && dispatch != nil && setInt != nil }
     }
+    private static let iokit = ["/System/Library/Frameworks/IOKit.framework/IOKit"]
     private lazy var hid: HID = {
         var h = HID()
-        let libs = ["/System/Library/Frameworks/IOKit.framework/IOKit"]
-        let create: HID.Create? = Self.sym("IOHIDEventSystemClientCreate", libs)
+        let create: HID.Create? = Self.sym("IOHIDEventSystemClientCreate", Self.iokit)
         h.client = create?(kCFAllocatorDefault)
         h.digitizer = Self.sym("IOHIDEventCreateDigitizerEvent"); h.finger = Self.sym("IOHIDEventCreateDigitizerFingerEvent")
         h.keyboard = Self.sym("IOHIDEventCreateKeyboardEvent"); h.append = Self.sym("IOHIDEventAppendEvent")
@@ -355,47 +576,125 @@ final class UIControl {
     private func needHID() throws {
         guard hid.ok else { throw Fail(msg: "IOHIDEventSystemClient 不可用（缺少私有符号或 com.apple.private.hid.client.event-dispatch 权限）") }
     }
-    private func send(_ ev: UnsafeMutableRawPointer) {
-        hid.setSender?(ev, 0x8000000817319371)   // the built-in digitizer's sender id (TrollVNC / WebKit HIDEventGenerator)
+
+    // v4.0.9 sender id: backboardd only routes a digitizer event to the screen when it looks like it came from the
+    // built-in touch screen. Order: what the 自检 calibrated > the sender of a real touch seen by the monitor >
+    // the touch-screen service's registry id > 0x8000000817319372 (ZXTouch / IOS13-SimulateTouch / TrollVNC).
+    static let knownSenders: [UInt64] = [0x8000000817319372, 0x8000000817319371, 0x000000010000027F]
+    private var observedSender: UInt64 = 0
+    private var injecting = false
+    var touchCalibrated: Bool { UserDefaults.standard.string(forKey: "uictl_sender") != nil }
+    var touchCoords: String { UserDefaults.standard.string(forKey: "uictl_coords") ?? "norm" }
+    var touchSender: UInt64 {
+        if let s = UserDefaults.standard.string(forKey: "uictl_sender"), let v = UInt64(s.replacingOccurrences(of: "0x", with: ""), radix: 16) { return v }
+        if observedSender != 0 { return observedSender }
+        return serviceSenders().first ?? Self.knownSenders[0]
+    }
+    private lazy var services: [UInt64] = discoverServices()
+    func serviceSenders() -> [UInt64] { services }
+    /// registry ids of the touch-screen HID services (PrimaryUsagePage 0x0D Digitizer, PrimaryUsage 0x04 TouchScreen)
+    private func discoverServices() -> [UInt64] {
+        typealias CopyServices = @convention(c) (UnsafeMutableRawPointer) -> Unmanaged<CFArray>?
+        typealias CopyProp = @convention(c) (UnsafeRawPointer, CFString) -> Unmanaged<CFTypeRef>?
+        typealias GetReg = @convention(c) (UnsafeRawPointer) -> Unmanaged<CFTypeRef>?
+        guard let c = hid.client, let cs: CopyServices = Self.sym("IOHIDEventSystemClientCopyServices", Self.iokit),
+              let cp: CopyProp = Self.sym("IOHIDServiceClientCopyProperty"), let gr: GetReg = Self.sym("IOHIDServiceClientGetRegistryID"),
+              let arr = cs(c)?.takeRetainedValue() else { return [] }
+        var out: [UInt64] = []
+        for i in 0..<CFArrayGetCount(arr) {
+            guard let sp = CFArrayGetValueAtIndex(arr, i) else { continue }
+            func num(_ k: String) -> Int { (cp(sp, k as CFString)?.takeRetainedValue() as? NSNumber)?.intValue ?? -1 }
+            let integrated = (cp(sp, "DisplayIntegrated" as CFString)?.takeRetainedValue() as? NSNumber)?.boolValue ?? false
+            guard (num("PrimaryUsagePage") == 0x0D && num("PrimaryUsage") == 0x04) || integrated else { continue }
+            if let id = (gr(sp)?.takeUnretainedValue() as? NSNumber)?.uint64Value, id != 0, !out.contains(id) { out.append(id) }
+        }
+        return out
+    }
+    /// watch real touches (a monitor client) and remember their sender id; needs …hid.client.event-monitor
+    private var monitorClient: UnsafeMutableRawPointer?
+    static var monitorSink: ((UInt64) -> Void)?
+    private func startTouchMonitor() {
+        guard monitorClient == nil else { return }
+        typealias Create = @convention(c) (CFAllocator?) -> UnsafeMutableRawPointer?
+        typealias Callback = @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UnsafeMutableRawPointer?) -> Void
+        typealias Register = @convention(c) (UnsafeMutableRawPointer, Callback, UnsafeMutableRawPointer?, UnsafeMutableRawPointer?) -> Void
+        typealias Schedule = @convention(c) (UnsafeMutableRawPointer, CFRunLoop, CFString) -> Void
+        guard let create: Create = Self.sym("IOHIDEventSystemClientCreate", Self.iokit),
+              let reg: Register = Self.sym("IOHIDEventSystemClientRegisterEventCallback"),
+              let sched: Schedule = Self.sym("IOHIDEventSystemClientScheduleWithRunLoop"),
+              let c = create(kCFAllocatorDefault) else { return }
+        monitorClient = c
+        Self.monitorSink = { [weak self] s in
+            guard let self = self, !self.injecting, s != 0 else { return }
+            self.observedSender = s
+        }
+        let cb: Callback = { _, _, _, ev in
+            typealias GetType = @convention(c) (UnsafeMutableRawPointer) -> UInt32
+            typealias GetSender = @convention(c) (UnsafeMutableRawPointer) -> UInt64
+            guard let ev = ev, let gt: GetType = UIControl.sym("IOHIDEventGetType"), gt(ev) == 11,   // digitizer
+                  let gs: GetSender = UIControl.sym("IOHIDEventGetSenderID") else { return }
+            UIControl.monitorSink?(gs(ev))
+        }
+        reg(c, cb, nil, nil)
+        DispatchQueue.main.async { sched(c, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) }
+    }
+
+    private func send(_ ev: UnsafeMutableRawPointer, sender: UInt64? = nil) {
+        hid.setSender?(ev, sender ?? touchSender)
         if let c = hid.client { hid.dispatch?(c, ev) }
         Unmanaged<AnyObject>.fromOpaque(ev).release()
     }
     private enum Phase { case down, move, up }
-    /// one hand event with one finger; x / y in screen points, normalised to 0…1 for the digitizer
-    private func touch(_ phase: Phase, _ p: CGPoint) {
+    /// one hand (parent) event with one finger (child). v4.0.9 fixes, after WebKit HIDEventGenerator / TrollVNC
+    /// STHIDEventGenerator / ZXTouch: IsDisplayIntegrated is field 0xB0019 (4.0.8 wrote 0xB0018 = ChildEventMask,
+    /// so the event never belonged to the screen); range = touch on the parent; Range|Touch|Identity on down/up,
+    /// Position on move, the same mask on parent and finger; x / y normalised 0…1 (or pixels, by calibration).
+    private func touch(_ phase: Phase, _ p: CGPoint, sender: UInt64? = nil, coords: String? = nil) {
         let s = screen
-        let nx = Double(min(max(p.x / s.width, 0), 1)), ny = Double(min(max(p.y / s.height, 0), 1))
+        var x = Double(min(max(p.x / s.width, 0), 1)), y = Double(min(max(p.y / s.height, 0), 1))
+        if (coords ?? touchCoords) == "pixel" {
+            let sc = Double(UIScreen.main.nativeScale)
+            x = Double(p.x) * sc; y = Double(p.y) * sc
+        }
         let t = mach_absolute_time()
         let touching: UInt8 = phase == .up ? 0 : 1
-        let handMask: UInt32 = phase == .move ? 0x4 : 0x2                     // Position | Touch
-        let fingerMask: UInt32 = phase == .move ? 0x4 : (0x2 | 0x1)            // Position | Touch+Range
-        guard let hand = hid.digitizer?(kCFAllocatorDefault, t, 3 /* hand */, 0, 0, handMask, 0, 0, 0, 0, 0, 0, 0, touching, 0)
+        let mask: UInt32 = phase == .move ? 0x4 : (0x1 | 0x2 | 0x20)   // Position | Range+Touch+Identity
+        guard let hand = hid.digitizer?(kCFAllocatorDefault, t, 3 /* hand */, 0, 0, mask, 0, 0, 0, 0, 0, 0, touching, touching, 0)
         else { return }
         hid.setInt?(hand, 4, 1)          // kIOHIDEventFieldIsBuiltIn
-        hid.setInt?(hand, 0xB0018, 1)    // kIOHIDEventFieldDigitizerIsDisplayIntegrated
-        if let f = hid.finger?(kCFAllocatorDefault, t, 2, 2, fingerMask, nx, ny, 0, 0, 0, touching, touching, 0) {
-            hid.setFloat?(f, 0xB0014, 5)   // major radius
-            hid.setFloat?(f, 0xB0015, 5)   // minor radius
+        hid.setInt?(hand, 0xB0019, 1)    // kIOHIDEventFieldDigitizerIsDisplayIntegrated
+        if let f = hid.finger?(kCFAllocatorDefault, t, 2, 2, mask, x, y, 0, touching == 1 ? 0.5 : 0, 0, touching, touching, 0) {
+            hid.setFloat?(f, 0xB0014, touching == 1 ? 5 : 0)   // major radius
+            hid.setFloat?(f, 0xB0015, touching == 1 ? 5 : 0)   // minor radius
             hid.append?(hand, f, 0)
             Unmanaged<AnyObject>.fromOpaque(f).release()
         }
-        send(hand)
+        injecting = true
+        send(hand, sender: sender)
+        injecting = false
     }
+    private func touchTap(_ p: CGPoint, hold: Double = 0.08, sender: UInt64? = nil, coords: String? = nil) {
+        touch(.down, p, sender: sender, coords: coords); Thread.sleep(forTimeInterval: hold); touch(.up, p, sender: sender, coords: coords)
+    }
+    /// keyboard / consumer keys keep 4.0.8's sender id: home worked with it on the real phone
+    static let keySender: UInt64 = 0x8000000817319371
     private func keyPress(_ page: UInt32, _ usage: UInt32, hold: Double = 0.06) {
         for down in [UInt8(1), UInt8(0)] {
-            if let ev = hid.keyboard?(kCFAllocatorDefault, mach_absolute_time(), page, usage, down, 0) { send(ev) }
+            if let ev = hid.keyboard?(kCFAllocatorDefault, mach_absolute_time(), page, usage, down, 0) { send(ev, sender: Self.keySender) }
             if down == 1 { Thread.sleep(forTimeInterval: hold) }
         }
     }
 
-    private func tap(_ a: [String: Any]) throws -> [String: Any] {
-        try needHID()
+    /// ui_tap: with an index, first an accessibility press on that element (works even when touch injection does not),
+    /// then — if the screen did not change — a synthetic touch at its center. x / y = touch only.
+    private func tapVerified(_ a: [String: Any], verify: Bool) throws -> [String: Any] {
         var p: CGPoint
         var what: [String: Any] = [:]
+        var target: Node?
         if let i = Self.int(a["index"]) {
             guard i >= 0, i < lastNodes.count else { throw Fail(msg: "没有序号 \(i) 的元素：先调用 ui_tree（共 \(lastNodes.count) 个）") }
             let n = lastNodes[i]
-            guard n.frame.width > 0, n.frame.height > 0 else { throw Fail(msg: "元素 \(i) 没有位置信息，改用 x/y 或截图定位") }
+            target = n
             p = CGPoint(x: n.frame.midX, y: n.frame.midY)
             what = ["index": i, "label": n.label]
         } else {
@@ -403,22 +702,46 @@ final class UIControl {
             p = CGPoint(x: x, y: y)
         }
         let s = screen
+        let longMs = Self.int(a["long_ms"])
+        let hold = Double(longMs ?? 80) / 1000
+        let mode = (a["mode"] as? String) ?? "auto"   // auto | ax | touch
+        var methods: [String] = []
+        let pre = verify ? snapshot(store: false) : nil
+        var post: [String: Any] = [:]
+        if let n = target, longMs == nil, mode != "touch" {
+            if let m = axPress(n) {
+                methods.append(m)
+                if let pre = pre { post = verifyAfter(pre, wait: 0.4) }
+                if pre == nil || post["changed"] as? Bool == true || mode == "ax" {
+                    return what.merging(["tapped": true, "method": m, "x": Int(p.x), "y": Int(p.y)]) { a, _ in a }
+                        .merging(post) { a, _ in a }
+                }
+            } else if mode == "ax" {
+                throw Fail(msg: "这个元素不支持无障碍点击（AXElement press/activate 不可用或返回 NO）")
+            }
+        }
+        if mode == "ax" { throw Fail(msg: "mode=ax 需要 index（ui_tree 的序号）") }
+        try needHID()
+        if target != nil { guard target!.frame.width > 0, target!.frame.height > 0 else { throw Fail(msg: "元素没有位置信息，改用 x/y 或截图定位") } }
         guard p.x >= 0, p.y >= 0, p.x <= s.width, p.y <= s.height else { throw Fail(msg: "坐标 (\(Int(p.x)),\(Int(p.y))) 不在屏幕内（\(Int(s.width))x\(Int(s.height))）") }
-        let hold = Double(Self.int(a["long_ms"]) ?? 60) / 1000
-        touch(.down, p); Thread.sleep(forTimeInterval: hold); touch(.up, p)
-        Thread.sleep(forTimeInterval: 0.35)
-        return what.merging(["tapped": true, "x": Int(p.x), "y": Int(p.y), "long": hold > 0.2]) { a, _ in a }
+        touchTap(p, hold: hold)
+        methods.append("touch")
+        var out = what.merging(["tapped": true, "x": Int(p.x), "y": Int(p.y), "long": hold > 0.2,
+                                "method": methods.joined(separator: "+"), "sender": Self.hex(touchSender)]) { a, _ in a }
+        if let pre = pre { out.merge(verifyAfter(pre, wait: 0.4)) { a, _ in a } } else { Thread.sleep(forTimeInterval: 0.3) }
+        return out
     }
 
-    private func drag(_ from: CGPoint, _ to: CGPoint, _ seconds: Double) {
+    private func drag(_ from: CGPoint, _ to: CGPoint, _ seconds: Double, sender: UInt64? = nil, coords: String? = nil) {
         let steps = max(3, Int(seconds / 0.016))
-        touch(.down, from)
+        touch(.down, from, sender: sender, coords: coords)
         for i in 1...steps {
             let t = Double(i) / Double(steps)
-            touch(.move, CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t))
             Thread.sleep(forTimeInterval: seconds / Double(steps))
+            touch(.move, CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t), sender: sender, coords: coords)
         }
-        touch(.up, to)
+        Thread.sleep(forTimeInterval: 0.02)
+        touch(.up, to, sender: sender, coords: coords)
     }
     private func swipe(_ a: [String: Any]) throws -> [String: Any] {
         try needHID()
@@ -439,8 +762,7 @@ final class UIControl {
             from = CGPoint(x: x1, y: y1); to = CGPoint(x: x2, y: y2)
         }
         drag(from, to, dur)
-        Thread.sleep(forTimeInterval: 0.3)
-        return ["swiped": true, "from": [Int(from.x), Int(from.y)], "to": [Int(to.x), Int(to.y)]]
+        return ["swiped": true, "from": [Int(from.x), Int(from.y)], "to": [Int(to.x), Int(to.y)], "sender": Self.hex(touchSender)]
     }
 
     private func key(_ k: String) throws -> [String: Any] {
@@ -457,40 +779,78 @@ final class UIControl {
         case "back": drag(CGPoint(x: 1, y: s.height * 0.45), CGPoint(x: s.width * 0.7, y: s.height * 0.45), 0.25)   // edge swipe
         default: throw Fail(msg: "不支持的按键 \(k)")
         }
-        Thread.sleep(forTimeInterval: 0.4)
         return ["pressed": k]
     }
 
-    /// text goes in through the pasteboard + ⌘V (a HID keyboard chord), so it works for Chinese and bypasses the IME
-    private func type(_ text: String, enter: Bool) throws -> [String: Any] {
-        try needHID()
+    /// v4.0.9: accessibility insert into the target / focused field first, then pasteboard + ⌘V (HID keyboard chord)
+    private func type(_ a: [String: Any]) throws -> [String: Any] {
+        let text = a["text"] as? String ?? ""
+        let enter = a["enter"] as? Bool ?? false
         guard !text.isEmpty else { throw Fail(msg: "text 为空") }
+        var n: Node?
+        if let i = Self.int(a["index"]) {
+            guard i >= 0, i < lastNodes.count else { throw Fail(msg: "没有序号 \(i) 的元素：先调用 ui_tree") }
+            n = lastNodes[i]
+        }
+        if let m = axInsert(text, n) {
+            if enter { try needHID(); keyPress(0x07, 0x28) }
+            return ["typed": text.count, "enter": enter, "method": m]
+        }
+        try needHID()
         let old: String? = DispatchQueue.main.sync { UIPasteboard.general.string }
         DispatchQueue.main.sync { UIPasteboard.general.string = text }
         Thread.sleep(forTimeInterval: 0.15)
-        if let d = hid.keyboard?(kCFAllocatorDefault, mach_absolute_time(), 0x07, 0xE3, 1, 0) { send(d) }   // ⌘ down
+        if let d = hid.keyboard?(kCFAllocatorDefault, mach_absolute_time(), 0x07, 0xE3, 1, 0) { send(d, sender: Self.keySender) }   // ⌘ down
         Thread.sleep(forTimeInterval: 0.03)
         keyPress(0x07, 0x19)                                                                                 // V
-        if let u = hid.keyboard?(kCFAllocatorDefault, mach_absolute_time(), 0x07, 0xE3, 0, 0) { send(u) }   // ⌘ up
-        Thread.sleep(forTimeInterval: 0.5)
-        if enter { keyPress(0x07, 0x28); Thread.sleep(forTimeInterval: 0.3) }
-        DispatchQueue.main.async { if let o = old { UIPasteboard.general.string = o } }
+        if let u = hid.keyboard?(kCFAllocatorDefault, mach_absolute_time(), 0x07, 0xE3, 0, 0) { send(u, sender: Self.keySender) }   // ⌘ up
+        Thread.sleep(forTimeInterval: 0.3)
+        if enter { keyPress(0x07, 0x28) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if let o = old { UIPasteboard.general.string = o } }
         return ["typed": text.count, "enter": enter, "method": "paste"]
     }
 
     // ------------------------------------------------------------------ screenshot
-    private func screenshot(maxSide: Int, quality: Double) throws -> [String: Any] {
-        typealias Render = @convention(c) (UInt32, CFString?, UnsafeMutableRawPointer, Int32, Int32) -> Void
-        guard let render: Render = Self.sym("CARenderServerRenderDisplay", ["/System/Library/Frameworks/QuartzCore.framework/QuartzCore"]) else {
-            throw Fail(msg: "CARenderServerRenderDisplay 不可用")
-        }
+    typealias Render = @convention(c) (UInt32, CFString?, UnsafeMutableRawPointer, Int32, Int32) -> Void
+    private lazy var renderFn: Render? = Self.sym("CARenderServerRenderDisplay", ["/System/Library/Frameworks/QuartzCore.framework/QuartzCore"])
+    private func makeSurface() -> (IOSurfaceRef, Int, Int, Int)? {
         let nb = UIScreen.main.nativeBounds.size
         let w = Int(min(nb.width, nb.height)), h = Int(max(nb.width, nb.height))
         let bpr = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, w * 4)
         let props: [CFString: Any] = [kIOSurfaceWidth: w, kIOSurfaceHeight: h, kIOSurfaceBytesPerElement: 4,
                                       kIOSurfaceBytesPerRow: bpr, kIOSurfacePixelFormat: 0x42475241 /* 'BGRA' */,
                                       kIOSurfaceAllocSize: bpr * h]
-        guard let surf = IOSurfaceCreate(props as CFDictionary) else { throw Fail(msg: "IOSurfaceCreate 失败") }
+        guard let surf = IOSurfaceCreate(props as CFDictionary) else { return nil }
+        return (surf, w, h, bpr)
+    }
+    private var sigSurface: (IOSurfaceRef, Int, Int, Int)?
+    /// 32x64 luminance grid of the whole screen below the status bar (empty without capture)
+    private func pixelSig() -> [UInt8] {
+        guard hasCaptureEntitlement, let render = renderFn else { return [] }
+        if sigSurface == nil { sigSurface = makeSurface() }
+        guard let sv = sigSurface else { return [] }
+        let (surf, w, h, bpr) = sv
+        render(0, "LCD" as CFString, Unmanaged.passUnretained(surf).toOpaque(), 0, 0)
+        IOSurfaceLock(surf, .readOnly, nil)
+        defer { IOSurfaceUnlock(surf, .readOnly, nil) }
+        let px = IOSurfaceGetBaseAddress(surf).assumingMemoryBound(to: UInt8.self)
+        var out: [UInt8] = []
+        out.reserveCapacity(32 * 64)
+        let top = Int(Double(h) * 0.07)
+        for gy in 0..<64 {
+            let y = top + (h - top - 1) * gy / 63
+            for gx in 0..<32 {
+                let x = (w - 1) * gx / 31
+                let o = y * bpr + x * 4
+                out.append(UInt8((Int(px[o]) + 2 * Int(px[o + 1]) + Int(px[o + 2])) / 4))
+            }
+        }
+        return out
+    }
+    private func screenshot(maxSide: Int, quality: Double) throws -> [String: Any] {
+        guard let render = renderFn else { throw Fail(msg: "CARenderServerRenderDisplay 不可用") }
+        guard let sv = makeSurface() else { throw Fail(msg: "IOSurfaceCreate 失败") }
+        let (surf, w, h, bpr) = sv
         render(0, "LCD" as CFString, Unmanaged.passUnretained(surf).toOpaque(), 0, 0)
         IOSurfaceLock(surf, .readOnly, nil)
         defer { IOSurfaceUnlock(surf, .readOnly, nil) }
@@ -512,9 +872,173 @@ final class UIControl {
         }
         guard let jpg = img.jpegData(compressionQuality: CGFloat(min(0.95, max(0.3, quality)))) else { throw Fail(msg: "JPEG 编码失败") }
         let scale = Double(ow) / Double(screen.width)   // image px per screen point
-        return ["jpeg_b64": jpg.base64EncodedString(), "width": ow, "height": oh, "scale": (scale * 1000).rounded() / 1000,
-                "screen": [Int(screen.width), Int(screen.height)], "bytes": jpg.count]
+        var out: [String: Any] = ["jpeg_b64": jpg.base64EncodedString(), "width": ow, "height": oh, "scale": (scale * 1000).rounded() / 1000,
+                                  "screen": [Int(screen.width), Int(screen.height)], "bytes": jpg.count]
+        if let fg = frontBundle() { out["foreground"] = fg }
+        return out
     }
+
+    // ------------------------------------------------------------------ 界面控制自检 (v4.0.9)
+    /// Run from 设置 › 设备能力 (aiw in front) or remotely (POST /api/ui_control/selftest → tool ui_selftest).
+    /// Puts a test window over aiw with a button and a drag pad, then: touch tap on the button (calibrating the sender
+    /// id / coordinate mode until the button sees the tap), AX press on the same button, a drag on the pad, open 设置
+    /// and come back, a screenshot and a tree read. Every item: ok + the raw error / detail.
+    func selfTest() async -> [String: Any] {
+        guard available else { return ["ok": false, "items": [["name": "环境", "ok": false, "detail": "不是巨魔安装，没有私有权限"]], "text": "✗ 不是巨魔安装"] }
+        return await withCheckedContinuation { c in q.async { c.resume(returning: self.selfTestSync(remote: false)) } }
+    }
+
+    private func selfTestSync(remote: Bool) -> [String: Any] {
+        var items: [[String: Any]] = []
+        func add(_ name: String, _ ok: Bool, _ detail: String, _ t0: Date) {
+            items.append(["name": name, "ok": ok, "detail": detail, "ms": Int(Date().timeIntervalSince(t0) * 1000)])
+        }
+        let own = Bundle.main.bundleIdentifier ?? ""
+        var t0 = Date()
+        add("环境", hasHIDEntitlement && hasAXEntitlement,
+            "iOS \(UIDevice.current.systemVersion)，巨魔 \(isTrollStore ? "是" : "否")，触控权限 \(hasHIDEntitlement ? "有" : "无")，控件树权限 \(hasAXEntitlement ? "有" : "无")，截屏权限 \(hasCaptureEntitlement ? "有" : "无")，HID 符号 \(hid.ok ? "全" : "缺")，触摸屏服务 \(services.map { Self.hex($0) }.joined(separator: ","))，真实触摸 sender \(observedSender == 0 ? "未见" : Self.hex(observedSender))", t0)
+        if remote && frontBundle() != own {
+            t0 = Date()
+            do { _ = try openApp(own); add("切回 aiw 前台", true, "ok", t0) } catch { add("切回 aiw 前台", false, error.localizedDescription, t0) }
+        }
+        let probe = SelfTestProbe.shared
+        DispatchQueue.main.sync { SelfTestOverlay.shared.show() }
+        Thread.sleep(forTimeInterval: 0.8)
+        // 1. touch tap on our own button, calibrating sender id × coordinate mode
+        t0 = Date()
+        let btn = DispatchQueue.main.sync { probe.buttonFrame }
+        if btn.width < 1 || !hid.ok {
+            add("注入点击（触摸）", false, btn.width < 1 ? "测试按钮没有显示出来（aiw 不在前台？）" : "IOHIDEventSystemClient 不可用", t0)
+        } else {
+            var senders: [UInt64] = []
+            for s in [touchCalibrated ? touchSender : 0, observedSender] + services + Self.knownSenders where s != 0 && !senders.contains(s) { senders.append(s) }
+            var combos: [(UInt64, String)] = senders.map { ($0, "norm") }
+            combos += senders.prefix(2).map { ($0, "pixel") }
+            var hit: (UInt64, String)?
+            var tried: [String] = []
+            let c = CGPoint(x: btn.midX, y: btn.midY)
+            for (s, m) in combos.prefix(8) {
+                DispatchQueue.main.sync { probe.taps = 0 }
+                touchTap(c, sender: s, coords: m)
+                Thread.sleep(forTimeInterval: 0.45)
+                tried.append("\(Self.hex(s))/\(m)")
+                if DispatchQueue.main.sync(execute: { probe.taps }) > 0 { hit = (s, m); break }
+            }
+            if let hit = hit {
+                let (s, m) = hit
+                UserDefaults.standard.set(Self.hex(s), forKey: "uictl_sender"); UserDefaults.standard.set(m, forKey: "uictl_coords")
+                add("注入点击（触摸）", true, "按钮收到点击：sender \(Self.hex(s))，坐标 \(m == "norm" ? "归一化 0–1" : "像素")（已保存）", t0)
+            } else {
+                add("注入点击（触摸）", false, "注入了 \(tried.count) 种组合，按钮都没收到点击：" + tried.joined(separator: ", "), t0)
+            }
+        }
+        // 2. accessibility press on the same button
+        t0 = Date()
+        do {
+            let (nodes, _, _) = try readNodes(maxDepth: 25, maxNodes: 300)
+            if let n = nodes.first(where: { $0.label.contains("aiw 自检按钮") }) {
+                DispatchQueue.main.sync { probe.taps = 0 }
+                let m = axPress(n)
+                Thread.sleep(forTimeInterval: 0.4)
+                let got = DispatchQueue.main.sync { probe.taps }
+                add("无障碍点击（AX press）", got > 0, m == nil ? "AXElement press/activate 不可用或返回 NO" : (got > 0 ? "\(m!) 生效" : "\(m!) 返回成功但按钮没收到"), t0)
+            } else {
+                add("无障碍点击（AX press）", false, "控件树里没找到测试按钮（读到 \(nodes.count) 个元素）", t0)
+            }
+        } catch { add("无障碍点击（AX press）", false, error.localizedDescription, t0) }
+        // 3. drag on the pad
+        t0 = Date()
+        let pad = DispatchQueue.main.sync { probe.padFrame }
+        if pad.width < 1 || !hid.ok {
+            add("注入滑动", false, "滑动区没有显示出来或 HID 不可用", t0)
+        } else {
+            DispatchQueue.main.sync { probe.drag = 0 }
+            drag(CGPoint(x: pad.minX + pad.width * 0.15, y: pad.midY), CGPoint(x: pad.minX + pad.width * 0.85, y: pad.midY), 0.3)
+            Thread.sleep(forTimeInterval: 0.3)
+            let d = DispatchQueue.main.sync { probe.drag }
+            add("注入滑动", d > 40, d > 0 ? "滑动区收到 \(Int(d)) pt 拖动" : "滑动区没收到拖动（sender \(Self.hex(touchSender))）", t0)
+        }
+        // 4. tree while aiw is in front
+        t0 = Date()
+        do {
+            let (nodes, src, pid) = try readNodes(maxDepth: 25, maxNodes: 300)
+            add("读控件树", !nodes.isEmpty, "\(nodes.count) 个元素（\(src)，pid \(pid)，前台 \(frontBundle() ?? "未知")）", t0)
+        } catch { add("读控件树", false, error.localizedDescription, t0) }
+        DispatchQueue.main.sync { SelfTestOverlay.shared.hide() }
+        // 5. screenshot
+        t0 = Date()
+        do {
+            let r = try screenshot(maxSide: 400, quality: 0.5)
+            add("截图", true, "\(r["width"] ?? 0)x\(r["height"] ?? 0)，\(r["bytes"] ?? 0) 字节", t0)
+        } catch { add("截图", false, error.localizedDescription, t0) }
+        // 6. open 设置 and come back
+        t0 = Date()
+        do {
+            let r = try openApp("com.apple.Preferences")
+            add("打开 App（设置）", true, "前台 \(r["foreground"] ?? "")，方式 \(r["method"] ?? "")", t0)
+            Thread.sleep(forTimeInterval: 0.5)
+            t0 = Date()
+            do { let b = try openApp(own); add("回到 aiw", true, "方式 \(b["method"] ?? "")", t0) } catch { add("回到 aiw", false, error.localizedDescription, t0) }
+        } catch { add("打开 App（设置）", false, error.localizedDescription, t0) }
+        let ok = items.allSatisfy { $0["ok"] as? Bool == true }
+        let text = items.map { "\(($0["ok"] as? Bool == true) ? "✓" : "✗") \($0["name"] ?? "")：\($0["detail"] ?? "")" }.joined(separator: "\n")
+        let summary = "\(items.filter { $0["ok"] as? Bool == true }.count)/\(items.count) 通过"
+        UserDefaults.standard.set(summary, forKey: "uictl_selftest_summary")
+        return ["ok": ok, "items": items, "text": "aiw 界面控制自检（\(summary)）\n" + text, "summary": summary,
+                "touch": ["sender": Self.hex(touchSender), "coords": touchCoords, "calibrated": touchCalibrated],
+                "ios": UIDevice.current.systemVersion, "remote": remote, "at": Date().timeIntervalSince1970]
+    }
+}
+
+/// v4.0.9 自检 targets: a test button and a drag pad in their own window above aiw, so the self-test can tell
+/// whether an injected touch / drag really reached UIKit.
+final class SelfTestProbe: ObservableObject {
+    static let shared = SelfTestProbe()
+    @Published var taps = 0
+    @Published var drag: CGFloat = 0
+    var buttonFrame: CGRect = .zero
+    var padFrame: CGRect = .zero
+}
+
+struct SelfTestTargetsView: View {
+    @ObservedObject var probe = SelfTestProbe.shared
+    var body: some View {
+        VStack(spacing: 28) {
+            Spacer()
+            Text("界面控制自检中…请不要触摸屏幕").font(.headline)
+            Button(action: { probe.taps += 1 }) {
+                Text("自检按钮（\(probe.taps)）").font(.title3).frame(width: 220, height: 64)
+                    .background(Color.accentColor.opacity(0.85)).foregroundColor(.white).cornerRadius(14)
+            }
+            .accessibilityLabel("aiw 自检按钮")
+            .background(GeometryReader { g in Color.clear.onAppear { probe.buttonFrame = g.frame(in: .global) } })
+            ZStack {
+                RoundedRectangle(cornerRadius: 14).fill(Color.gray.opacity(0.25))
+                Text("滑动区（\(Int(probe.drag)) pt）").foregroundColor(.secondary)
+            }
+            .frame(height: 140).padding(.horizontal, 24)
+            .background(GeometryReader { g in Color.clear.onAppear { probe.padFrame = g.frame(in: .global).insetBy(dx: 24, dy: 0) } })
+            .gesture(DragGesture(minimumDistance: 5).onChanged { v in probe.drag = max(probe.drag, abs(v.translation.width)) })
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(UIColor.systemBackground))
+    }
+}
+
+final class SelfTestOverlay {
+    static let shared = SelfTestOverlay()
+    private var window: UIWindow?
+    func show() {   // main thread
+        guard window == nil else { return }
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let w = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
+        w.windowLevel = .alert + 1
+        w.rootViewController = UIHostingController(rootView: SelfTestTargetsView())
+        w.isHidden = false
+        window = w
+    }
+    func hide() { window?.isHidden = true; window = nil }
 }
 
 /// v4.0.7 background keep-alive for ui.control: while the agent drives another app, aiw is in the background and iOS

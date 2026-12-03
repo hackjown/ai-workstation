@@ -87,19 +87,23 @@ TOOLS: dict[str, tuple] = {
     # accessibility tree, injects touches / keys through IOHIDEventSystemClient, opens apps by bundle id and grabs the
     # whole screen through CARenderServer. Coordinates are screen points (the tree's frame units), origin top-left.
     "ui_open_app": ("ui.control", True, "在 iPhone 上打开一个 App 并切到前台（按 bundle id，如微信 com.tencent.xin、"
-                    "Safari com.apple.mobilesafari、设置 com.apple.Preferences）。会先请用户确认",
+                    "Safari com.apple.mobilesafari、设置 com.apple.Preferences）。打开 App 的首选方法：系统 App 和第三方 App 都直接用它，"
+                    "返回真实前台 foreground 和新控件树。会先请用户确认",
                     {"bundle_id": {"type": "string", "description": "App 的 bundle id"}}, ["bundle_id"]),
     "ui_tree": ("ui.control", False, "读取 iPhone 当前前台 App 的无障碍控件树（精简文本：序号、角色、label、value、frame、是否可点）。"
                 "先用它找元素，再用 ui_tap 的 index 点；树为空或看不懂时用 ui_screenshot 截图兜底",
                 {"max_depth": {"type": "integer", "description": "最大层数 1-40，默认 25"},
                  "max_nodes": {"type": "integer", "description": "最多返回多少个节点 10-800，默认 300"}}, []),
-    "ui_tap": ("ui.control", True, "在 iPhone 屏幕上点一下：给 index（ui_tree 返回的序号，点该元素中心）或 x、y（屏幕点坐标，左上角为原点）。"
-               "long_ms 可做长按。会先请用户确认",
+    "ui_tap": ("ui.control", True, "在 iPhone 屏幕上点一下：优先给 index（ui_tree / 上一步返回的 tree 里的序号：先做无障碍点击，"
+               "界面没变再在元素中心注入触摸）；x、y 是屏幕点坐标（左上角为原点）。long_ms 可做长按。"
+               "返回 changed（界面是否变化）、foreground 和新控件树。会先请用户确认",
                {"index": {"type": "integer", "description": "ui_tree 最近一次返回的元素序号"},
                 "x": {"type": "number"}, "y": {"type": "number"},
                 "long_ms": {"type": "integer", "description": "长按毫秒数，可选（300-5000）"}}, []),
-    "ui_type": ("ui.control", True, "在 iPhone 当前聚焦的输入框里输入文字（先用 ui_tap 点输入框）。会先请用户确认",
+    "ui_type": ("ui.control", True, "在 iPhone 的输入框里输入文字：给 index 直接对该输入框无障碍输入，不给则输入到当前聚焦的输入框"
+                "（无障碍输入失败时自动改用粘贴）。会先请用户确认",
                 {"text": {"type": "string", "description": "要输入的文字，最长 2000 字"},
+                 "index": {"type": "integer", "description": "输入框在 ui_tree 里的序号，可选"},
                  "enter": {"type": "boolean", "description": "输入后按回车/发送键，默认否"}}, ["text"]),
     "ui_swipe": ("ui.control", True, "在 iPhone 屏幕上滑动：从 (x1,y1) 到 (x2,y2)，或给 direction（up/down/left/right，从屏幕中间滑）。会先请用户确认",
                  {"x1": {"type": "number"}, "y1": {"type": "number"}, "x2": {"type": "number"}, "y2": {"type": "number"},
@@ -109,13 +113,17 @@ TOOLS: dict[str, tuple] = {
                "volume_up、volume_down、enter、delete。会先请用户确认",
                {"key": {"type": "string", "enum": ["home", "back", "app_switcher", "lock", "volume_up", "volume_down",
                                                    "enter", "delete"]}}, ["key"]),
-    "ui_screenshot": ("ui.control", False, "截 iPhone 全屏（包括其他 App），图片附在下一步给你看，用来 OCR / 看清界面；"
-                      "坐标按图片尺寸 ÷ scale 换算成屏幕点",
+    "ui_screenshot": ("ui.control", False, "截 iPhone 全屏（包括其他 App），图片附在下一步给你看。慢（要看图），只在用户要求"
+                      "截图/看屏幕、或控件树为空/看不懂时用；平时靠 ui_tree 和动作返回的 tree。坐标按图片像素 ÷ scale 换算成屏幕点",
                       {"max_side": {"type": "integer", "description": "长边像素上限 400-2000，默认 1280"},
                        "quality": {"type": "number", "description": "JPEG 质量 0.3-0.95，默认 0.7"}}, []),
 }
 
 UI_TOOLS = tuple(t for t, v in TOOLS.items() if v[0] == "ui.control")
+# v4.0.9 界面控制自检: not an agent tool (it puts a test window over aiw); POST /api/ui_control/selftest runs it
+SELFTEST_TOOL = "ui_selftest"
+NO_CHANGE_NOTE = "界面没有变化，注入可能未生效，不要重复同样操作"
+UI_ACTIONS = ("ui_open_app", "ui_tap", "ui_type", "ui_swipe", "ui_key")
 UI_KEYS = ("home", "back", "app_switcher", "lock", "volume_up", "volume_down", "enter", "delete")
 
 
@@ -156,6 +164,8 @@ def validate_ui(tool: str, a: dict) -> tuple[Optional[str], dict]:
             if not (0 <= x <= 5000 and 0 <= y <= 5000):
                 return "x / y 超出屏幕范围", a
             out["x"], out["y"] = x, y
+        if a.get("mode") in ("auto", "ax", "touch"):
+            out["mode"] = a["mode"]
         if a.get("long_ms") is not None:
             ms = _num(a.get("long_ms"))
             if ms is None:
@@ -168,7 +178,13 @@ def validate_ui(tool: str, a: dict) -> tuple[Optional[str], dict]:
             return "text 不能为空", a
         if len(t) > 2000:
             return "text 最长 2000 字", a
-        return None, {"text": t, "enter": bool(a.get("enter"))}
+        out = {"text": t, "enter": bool(a.get("enter"))}
+        if a.get("index") is not None:
+            i = _num(a.get("index"))
+            if i is None or i < 0 or i != int(i):
+                return "index 要是 ui_tree 返回的非负整数序号", a
+            out["index"] = int(i)
+        return None, out
     if tool == "ui_swipe":
         dur = _num(a.get("duration_ms"))
         out = {"duration_ms": int(min(3000, max(50, dur))) if dur is not None else 300}
@@ -195,6 +211,27 @@ def validate_ui(tool: str, a: dict) -> tuple[Optional[str], dict]:
         return None, {"max_side": int(min(2000, max(400, m))) if m is not None else 1280,
                       "quality": round(min(0.95, max(0.3, q)), 2) if q is not None else 0.7}
     return None, a
+
+
+def ui_action_result(tool: str, r: dict) -> dict:
+    """v4.0.9: what the agent sees of an action's phone result.
+    - ui_open_app: ok only when the phone says the target is really in front (opened + foreground == bundle_id);
+      otherwise a clear failure with the methods the phone tried and the real foreground app.
+    - every action: the phone's verification read (changed / foreground / compact tree) passes through; changed=False
+      gets the explicit warning so the model does not repeat the same injection."""
+    if not isinstance(r, dict):
+        return r
+    out = dict(r)
+    if tool == "ui_open_app":
+        bid, fg = str(out.get("bundle_id") or ""), str(out.get("foreground") or "")
+        if out.get("opened") is False or (bid and fg and fg != bid):
+            tried = "；".join(str(x) for x in (out.get("tried") or []))
+            return {"ok": False, "error": f"没有打开 {bid}：当前前台是 {fg or '未知'}" + (f"（尝试过：{tried}）" if tried else ""),
+                    "foreground": fg, **({"tree": out["tree"]} if out.get("tree") else {})}
+    if tool in UI_ACTIONS and out.get("changed") is False:
+        out["warning"] = NO_CHANGE_NOTE
+        out.setdefault("note", NO_CHANGE_NOTE)
+    return out
 
 
 def ui_settings(store) -> dict:
@@ -339,8 +376,9 @@ class DeviceHub:
         except Exception as e:  # noqa: BLE001
             log.info("ui last: %s", e)
 
-    async def _call(self, tool: str, args: dict, ttl: Optional[float], device_id: str, fast: bool) -> dict:
-        cap = TOOLS[tool][0]
+    async def _call(self, tool: str, args: dict, ttl: Optional[float], device_id: str, fast: bool,
+                    cap: Optional[str] = None) -> dict:
+        cap = cap or TOOLS[tool][0]
         if not any(cap in (d.get("caps") or []) for d in self.known()):
             return {"ok": False, "error": f"还没有设备授权「{cap}」：在手机 aiw App › 设置 › 设备能力 里打开"}
         ttl = (self.fast_ttl if fast else self.ttl) if ttl is None else ttl
@@ -364,6 +402,27 @@ class DeviceHub:
             res = {"ok": False, "error": "手机 App 未连接/不在前台", "expired": True, "offline": True}
         return res
 
+    # ------------------------------------------------------------- v4.0.9 界面控制自检
+    async def selftest(self, device_id: str = "", ttl: float = 90.0) -> dict:
+        """Run the phone's 界面控制自检 remotely (the phone brings aiw to the front, shows its test window, injects a
+        tap / drag, AX-presses, opens 设置 and comes back, screenshot, tree). The result is kept in kv ui_selftest_last."""
+        if not ui_settings(self.store)["enabled"]:
+            return {"ok": False, "error": "「iPhone 界面控制」已在 设置 › 进阶 里关闭"}
+        res = await self._call(SELFTEST_TOOL, {}, ttl, device_id, False, cap="ui.control")
+        if res.get("ok") and isinstance(res.get("result"), dict):
+            self.save_selftest(res.get("device") or device_id, res["result"], "remote")
+        return res
+
+    def save_selftest(self, device_id: str, result: dict, source: str):
+        try:
+            self.store.kv_set("ui_selftest_last", {"device": device_id, "at": time.time(), "source": source,
+                                                   "result": result})
+        except Exception as e:  # noqa: BLE001
+            log.info("selftest save: %s", e)
+
+    def last_selftest(self) -> Optional[dict]:
+        return self.store.kv_get("ui_selftest_last", None)
+
     async def on_result(self, device_id: str, msg: dict) -> bool:
         cid = str(msg.get("id") or "")
         p = self.pending.get(cid)
@@ -380,7 +439,7 @@ class DeviceHub:
             return
         try:
             await self.notifier.notify("device", "打开 aiw App 完成手机上的操作",
-                                       f"Agent 在等手机执行：{TOOLS[tool][2][:40]}", link="aiw://open")
+                                       f"Agent 在等手机执行：{(TOOLS[tool][2] if tool in TOOLS else '界面控制自检')[:40]}", link="aiw://open")
         except Exception as e:  # noqa: BLE001
             log.info("device notify: %s", e)
 
@@ -405,13 +464,15 @@ class DeviceHub:
                 r = await self.call(_t, a or {}, fast=fast, device_id=device_id)
                 if _t == "ui_screenshot" and r.get("ok") and isinstance(r.get("result"), dict):
                     return ui_screenshot_result(r["result"])
-                return r.get("result") if r.get("ok") and isinstance(r.get("result"), dict) else r
+                if r.get("ok") and isinstance(r.get("result"), dict):
+                    return ui_action_result(_t, r["result"]) if TOOLS[_t][0] == "ui.control" else r["result"]
+                return r
             if cap == "ui.control":
                 # v4.0.7: 每步确认 (each) or 本任务内确认一次 (task: the confirm card's scope, asked once per task)
                 fn.needs_confirm = (lambda a, _w=write, _m=ui["confirm"]: ("once" if _m == "task" else True) if _w else False)   # type: ignore[attr-defined]
                 fn.confirm_scope = (lambda a: "ui_control")   # type: ignore[attr-defined]
                 fn.confirm_reason = "会在你的 iPhone 上操作界面（点击/输入/滑动/打开 App）"   # type: ignore[attr-defined]
-                fn.max_result = 12000 if tool == "ui_tree" else 4000   # type: ignore[attr-defined]
+                fn.max_result = 12000 if tool == "ui_tree" else 5000   # type: ignore[attr-defined]
             else:
                 fn.needs_confirm = (lambda a, _w=write: _w)   # type: ignore[attr-defined]
                 fn.confirm_reason = "会在你的手机上写入数据或执行操作"   # type: ignore[attr-defined]
@@ -425,7 +486,8 @@ class DeviceHub:
                                                        "ios": (d.get("features") or {}).get("ios") or "",
                                                        "ui": (d.get("features") or {}).get("ui_control") or {},
                                                        "last_seen": d.get("last_seen")} for d in devs],
-                "last": self.store.kv_get("ui_control_last", None), "tools": list(UI_TOOLS)}
+                "last": self.store.kv_get("ui_control_last", None), "tools": list(UI_TOOLS),
+                "selftest": self.last_selftest()}
 
 
 def ui_screenshot_result(r: dict) -> dict:
@@ -473,6 +535,18 @@ def mount(app, hub: DeviceHub, auth, ws_ok) -> None:
         """v4.0.7 设置 › 进阶 › iPhone 界面控制（巨魔）: switch, confirm mode, phones that offer it, last call."""
         return hub.ui_status()
 
+    @app.post("/api/ui_control/selftest", dependencies=[Depends(auth)])
+    async def ui_control_selftest(body: Optional[dict] = None):
+        """v4.0.9: run 界面控制自检 on the phone now ({device_id?, ttl?}); waits for the phone (default ≤90 s)."""
+        b = body or {}
+        ttl = float(b.get("ttl") or 90)
+        return await hub.selftest(str(b.get("device_id") or ""), max(5.0, min(300.0, ttl)))
+
+    @app.get("/api/ui_control/selftest", dependencies=[Depends(auth)])
+    async def ui_control_selftest_last():
+        """v4.0.9: the last 界面控制自检 (run on the phone by the user, or remotely)."""
+        return {"last": hub.last_selftest()}
+
     @app.get("/api/task_targets", dependencies=[Depends(auth)])
     async def task_targets():
         """v4.0.8: the 「我的 iPhone」 entries for the new-task pickers (empty unless iPhone 界面控制 is on and a phone
@@ -512,6 +586,8 @@ def mount(app, hub: DeviceHub, auth, ws_ok) -> None:
                                        str(msg.get("name") or "")[:60], msg.get("features") or {})
                 elif t == "result" and did:
                     await hub.on_result(did, msg)
+                elif t == "selftest" and did and isinstance(msg.get("result"), dict):   # v4.0.9 run on the phone
+                    hub.save_selftest(did, msg["result"], "phone")
                 elif t == "ping":
                     await send({"type": "pong", "t": time.time()})
         except WebSocketDisconnect:
@@ -521,5 +597,6 @@ def mount(app, hub: DeviceHub, auth, ws_ok) -> None:
                 hub.unregister(did, send)
 
 
-__all__ = ["DeviceHub", "TOOLS", "UI_TOOLS", "validate_ui", "ui_settings", "ui_screenshot_result", "hub_for",
+__all__ = ["DeviceHub", "TOOLS", "UI_TOOLS", "validate_ui", "ui_settings", "ui_screenshot_result", "ui_action_result",
+           "SELFTEST_TOOL", "NO_CHANGE_NOTE", "hub_for",
            "existing_hub", "mount", "Any"]

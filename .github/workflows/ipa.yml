@@ -44,6 +44,8 @@ jobs:
           name: AIWorkstation-ipa
           path: apps/ios/AIWorkstation.ipa
       - name: Publish to "latest" release
+        # only main / tags replace ipa-latest; a branch run (workflow_dispatch) keeps its IPA as the artifact only
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

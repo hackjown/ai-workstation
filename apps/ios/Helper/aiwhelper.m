@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <sys/stat.h>
+#import <sqlite3.h>
 
 // TrollStore root helper for safe iPhone system & app cache scanning and cleaning.
 // Only ever touches allowlisted cache/tmp directories (App Library/Caches, App tmp,
@@ -306,10 +307,77 @@ static int cmdClean(NSArray<NSString *> *targets) {
     return 0;
 }
 
+static int cmdCallHistory(int limit, NSString *filter) {
+    if (limit < 1) limit = 20;
+    if (limit > 100) limit = 100;
+    NSString *dbPath = @"/var/mobile/Library/CallHistoryDB/CallHistory.storedata";
+    if (![[NSFileManager defaultManager] fileExistsAtPath:dbPath]) {
+        printJSON(@{@"ok": @NO, @"error": @"未找到系统通话记录数据库"});
+        return 1;
+    }
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(dbPath.UTF8String, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        NSString *err = db ? [NSString stringWithUTF8String:sqlite3_errmsg(db)] : @"open failed";
+        if (db) sqlite3_close(db);
+        printJSON(@{@"ok": @NO, @"error": [NSString stringWithFormat:@"无法读取通话记录：%@", err]});
+        return 1;
+    }
+    NSString *where = @"1=1";
+    if ([filter isEqualToString:@"missed"]) {
+        where = @"ZORIGINATED = 0 AND ZANSWERED = 0";
+    } else if ([filter isEqualToString:@"incoming"]) {
+        where = @"ZORIGINATED = 0";
+    } else if ([filter isEqualToString:@"outgoing"]) {
+        where = @"ZORIGINATED = 1";
+    }
+    NSString *sql = [NSString stringWithFormat:
+        @"SELECT COALESCE(ZADDRESS,''), COALESCE(ZDATE,0), COALESCE(ZDURATION,0), COALESCE(ZANSWERED,0), "
+         "COALESCE(ZORIGINATED,0), COALESCE(ZNAME,''), COALESCE(ZLOCATION,''), COALESCE(ZISO_COUNTRY_CODE,'') "
+         "FROM ZCALLRECORD WHERE %@ ORDER BY ZDATE DESC LIMIT %d", where, limit];
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql.UTF8String, -1, &stmt, NULL) != SQLITE_OK) {
+        NSString *err = [NSString stringWithUTF8String:sqlite3_errmsg(db)];
+        sqlite3_close(db);
+        printJSON(@{@"ok": @NO, @"error": [NSString stringWithFormat:@"查询通话记录失败：%@", err]});
+        return 1;
+    }
+    NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+    NSISO8601DateFormatter *iso = [[NSISO8601DateFormatter alloc] init];
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const unsigned char *cAddr = sqlite3_column_text(stmt, 0);
+        double coreDate = sqlite3_column_double(stmt, 1);
+        double dur = sqlite3_column_double(stmt, 2);
+        int answered = sqlite3_column_int(stmt, 3);
+        int originated = sqlite3_column_int(stmt, 4);
+        const unsigned char *cName = sqlite3_column_text(stmt, 5);
+        const unsigned char *cLoc = sqlite3_column_text(stmt, 6);
+        const unsigned char *cCountry = sqlite3_column_text(stmt, 7);
+        double unixTs = coreDate > 0 ? (coreDate + 978307200.0) : 0;
+        NSString *timeStr = unixTs > 0 ? [iso stringFromDate:[NSDate dateWithTimeIntervalSince1970:unixTs]] : @"";
+        NSString *kind = originated ? @"outgoing" : (answered ? @"incoming" : @"missed");
+        [items addObject:@{
+            @"number": cAddr ? [NSString stringWithUTF8String:(const char *)cAddr] : @"",
+            @"time": timeStr,
+            @"timestamp": @(unixTs),
+            @"duration": @((int)dur),
+            @"answered": @(answered != 0),
+            @"originated": @(originated != 0),
+            @"kind": kind,
+            @"name": cName ? [NSString stringWithUTF8String:(const char *)cName] : @"",
+            @"location": cLoc ? [NSString stringWithUTF8String:(const char *)cLoc] : @"",
+            @"country": cCountry ? [NSString stringWithUTF8String:(const char *)cCountry] : @""
+        }];
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    printJSON(@{@"ok": @YES, @"count": @(items.count), @"items": items});
+    return 0;
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc < 2) {
-            printJSON(@{@"ok": @NO, @"error": @"usage: aiwhelper scan | clean [--all | id ...]"});
+            printJSON(@{@"ok": @NO, @"error": @"usage: aiwhelper scan | clean [--all | id ...] | callhistory [limit] [filter]"});
             return 1;
         }
         NSString *cmd = [NSString stringWithUTF8String:argv[1]];
@@ -326,6 +394,11 @@ int main(int argc, const char *argv[]) {
                 return 1;
             }
             return cmdClean(args);
+        }
+        if ([cmd isEqualToString:@"callhistory"]) {
+            int limit = (argc >= 3) ? atoi(argv[2]) : 20;
+            NSString *filter = (argc >= 4) ? [NSString stringWithUTF8String:argv[3]] : @"all";
+            return cmdCallHistory(limit, filter);
         }
         printJSON(@{@"ok": @NO, @"error": [NSString stringWithFormat:@"unknown command: %@", cmd]});
         return 1;

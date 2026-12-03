@@ -23,8 +23,45 @@ from computer_runtime.providers.base import ActionResult, ComputerProvider
 PREFIX = _ph.PREFIX
 AUTO_PREFIX = "auto:"
 LABEL = "我的 iPhone"
+PHONE_THREAD_TITLE = "📱 我的 iPhone"
 is_phone = _ph.is_phone_id
 device_of = _ph.device_of
+
+
+def ensure_phone_thread(store, machine_id: Optional[str] = None) -> str:
+    """v4.0.12: all iPhone control tasks live inside one single persistent thread so they don't scatter
+    across dozens of separate threads and users can delete any single task + purge its memory cleanly."""
+    dev = device_of(machine_id or "") or ""
+    keys = ([f"phone_thread:{dev}"] if dev else []) + ["phone_thread"]
+    for k in keys:
+        tid = store.kv_get(k)
+        if isinstance(tid, str) and tid:
+            th = store.thread(tid)
+            if th:
+                if th.get("archived"):
+                    store.update_thread(tid, archived=False)
+                if dev:
+                    store.kv_set(f"phone_thread:{dev}", tid)
+                store.kv_set("phone_thread", tid)
+                return tid
+    th = store.create_thread(PHONE_THREAD_TITLE)
+    tid = th["id"]
+    if dev:
+        store.kv_set(f"phone_thread:{dev}", tid)
+    store.kv_set("phone_thread", tid)
+    return tid
+
+
+def is_phone_thread(store, thread_id: Optional[str]) -> bool:
+    if not thread_id or store is None:
+        return False
+    if store.kv_get("phone_thread") == thread_id:
+        return True
+    rows = store._x("SELECT key FROM kv WHERE key LIKE 'phone_thread:%' AND value=?", (f'"{thread_id}"',))
+    if rows:
+        return True
+    tasks = store.thread_tasks(thread_id, limit=5)
+    return bool(tasks) and all(is_phone(t.get("machine_id")) for t in tasks)
 
 # Keyword rules for automatic iPhone vs VM routing (when target is "auto" or "auto:<computer_id>")
 _VM_EXPLICIT_RE = re.compile(
@@ -37,6 +74,8 @@ _PHONE_EXPLICIT_RE = re.compile(
     r"在手机上|用手机|手机上|手机里|手机端|手机屏|控制手机|操作手机|手机截屏|手机截图|"
     r"我的\s*iphone|在\s*iphone|用\s*iphone|iphone\s*上|(?<![a-z0-9])iphone(?![a-z0-9])|"
     r"清理缓存|清缓存|扫描缓存|系统缓存|手机缓存|存储空间|储存空间|"
+    r"陌生电话|拦截电话|来电拦截|防骚扰|骚扰电话|黑名单|白名单|通话记录|自动挂断|自动接听|"
+    r"挂断电话|接听电话|开免提|免提|转人工|按键音|(?<![a-z0-9])dtmf(?![a-z0-9])|电话控制|"
     r"控件树|无障碍树|主屏幕|灵动岛|com\.tencent\.|com\.apple\.",
     re.I,
 )

@@ -2159,8 +2159,10 @@ class Chat:
                 r = self.store._x("SELECT * FROM chat_messages WHERE kind='task' AND (task_id=? OR data LIKE ?) "
                                   "ORDER BY seq DESC LIMIT 1", (root, f'%"root_id": "{root}"%'))
         if not r and thread_id:   # a retry / follow-up in the task view: the same card follows the newest task
-            r = self.store._x("SELECT * FROM chat_messages WHERE kind='task' AND data LIKE ? ORDER BY seq DESC LIMIT 1",
-                              (f'%"thread_id": "{thread_id}"%',))
+            from . import phone_target as _pt
+            if not _pt.is_phone_thread(self.store, thread_id):
+                r = self.store._x("SELECT * FROM chat_messages WHERE kind='task' AND data LIKE ? ORDER BY seq DESC LIMIT 1",
+                                  (f'%"thread_id": "{thread_id}"%',))
         return _row(r[0]) if r else None
 
     async def on_task_event(self, task, sid: str, msg: dict):

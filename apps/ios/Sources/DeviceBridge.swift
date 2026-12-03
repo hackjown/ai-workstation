@@ -25,9 +25,12 @@ final class DeviceBridge: NSObject, ObservableObject {
         ("health.read", "读取健康（步数、睡眠、心率、体能训练、活动能量、静息心率、HRV）"), ("health.write", "写入健康（饮水、体重、正念）"),
         ("location.read", "当前位置"), ("alarm.write", "设闹钟（iOS 26+）"), ("shortcuts.run", "运行快捷指令"),
         ("ui.control", "控制 iPhone 界面（巨魔）"),
+        ("phone.control", "全面控制电话（巨魔：拦截 / 接听 / 挂断 / 通话记录）"),
     ]
-    /// v4.0.7: ui.control is only offered by a TrollStore install (private entitlements); elsewhere it is hidden
-    static var caps: [(String, String)] { allCaps.filter { $0.0 != "ui.control" || UIControl.shared.available } }
+    /// v4.0.7 / v4.0.12: ui.control & phone.control are only offered by a TrollStore install (private entitlements)
+    static var caps: [(String, String)] {
+        allCaps.filter { ($0.0 != "ui.control" && $0.0 != "phone.control") || UIControl.shared.available }
+    }
     @Published var online = false
     @Published var lastError = ""
     @Published var lastCall = ""
@@ -49,7 +52,8 @@ final class DeviceBridge: NSObject, ObservableObject {
     func setEnabled(_ cap: String, _ on: Bool) {
         UserDefaults.standard.set(on, forKey: "devcap_" + cap)
         if on { Task { await self.requestPermission(cap) } }
-        if cap == "ui.control" { on ? UIControl.shared.prepare() : KeepAlive.shared.stop() }
+        if cap == "ui.control" { on ? UIControl.shared.prepare() : (phoneControlOn ? () : KeepAlive.shared.stop()) }
+        if cap == "phone.control" { on ? PhoneControl.shared.startMonitoring() : PhoneControl.shared.stopMonitoring() }
         if alive { sendHello() }
     }
     var alarmKitAvailable: Bool {
@@ -63,6 +67,7 @@ final class DeviceBridge: NSObject, ObservableObject {
     func start() {
         guard !alive, Self.caps.contains(where: { enabled($0.0) }) else { return }
         if uiControlOn { UIControl.shared.prepare() }
+        if phoneControlOn { PhoneControl.shared.startMonitoring() }
         alive = true; backoff = 2; connect()
     }
     /// v3.9.28: a wake push (aiw://open) or coming back to the foreground: the server's fast path waits only ~8 s,
@@ -75,8 +80,9 @@ final class DeviceBridge: NSObject, ObservableObject {
     /// v4.0.7: 控制 iPhone 界面 is on (and possible here): stay connected in the background (KeepAlive), because the
     /// agent drives other apps while aiw is not in front
     var uiControlOn: Bool { enabled("ui.control") && UIControl.shared.available }
+    var phoneControlOn: Bool { enabled("phone.control") && UIControl.shared.available }
     func enterBackground() {
-        if uiControlOn && alive { KeepAlive.shared.start() } else { stop() }
+        if (uiControlOn || phoneControlOn) && alive { KeepAlive.shared.start() } else { stop() }
     }
     func enterForeground() { KeepAlive.shared.stop(); connectNow() }
     func stop() { alive = false; task?.cancel(with: .goingAway, reason: nil); task = nil; DispatchQueue.main.async { self.online = false } }
@@ -98,6 +104,8 @@ final class DeviceBridge: NSObject, ObservableObject {
     }
     /// v4.0.9: a 界面控制自检 run on the phone goes to the server too (GET /api/ui_control/selftest shows the last one)
     func sendSelfTest(_ r: [String: Any]) { send(["type": "selftest", "result": r]) }
+    /// v4.0.12: report a blocked or auto-answered stranger call to the server so AIW notifies the user
+    func sendPhoneEvent(_ ev: [String: Any]) { send(["type": "phone_event", "event": ev]) }
     private func send(_ obj: [String: Any]) {
         guard let d = try? JSONSerialization.data(withJSONObject: obj), let s = String(data: d, encoding: .utf8) else { return }
         task?.send(.string(s)) { _ in }
@@ -194,6 +202,8 @@ final class DeviceBridge: NSObject, ObservableObject {
         case "shortcut_run": try need("shortcuts.run"); return try await shortcutRun(a)
         case "ui_open_app", "ui_tree", "ui_tap", "ui_type", "ui_swipe", "ui_key", "ui_screenshot", "ui_selftest", "ui_cache_scan", "ui_cache_clean":   // v4.0.7 / v4.0.9 / v4.0.11
             try need("ui.control"); return try await UIControl.shared.run(tool, a)
+        case "phone_status", "phone_control", "phone_rules", "phone_history":   // v4.0.12 全面控制电话（巨魔）
+            try need("phone.control"); return try await PhoneControl.shared.run(tool, a)
         default: throw BridgeError(msg: "这台手机不支持 \(tool)")
         }
     }
@@ -603,6 +613,7 @@ struct DeviceCapsView: View {
                 }
                 UIControlSelfTestSection()
                 UIControlCacheSection()
+                PhoneControlSection()
             }
         }
         .navigationTitle("设备能力").navigationBarTitleDisplayMode(.inline)

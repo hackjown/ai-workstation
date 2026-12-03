@@ -551,7 +551,9 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
                                  "kind": u.get("kind")} for u in ups]}
 
     @app.delete("/api/tasks/{task_id}", dependencies=[Depends(auth)])
-    async def cancel_task(task_id: str):
+    async def cancel_task(task_id: str, purge: bool = False):
+        if purge:
+            return await purge_task(task_id)
         if sessions.cancel_queued(task_id):
             return {"cancelled": True}
         live = sessions.live_for_task(task_id)
@@ -559,6 +561,39 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
             await sessions.control(live.id, "stop")
             return {"stopped": True}
         raise HTTPException(409, "task is not queued or running")
+
+    @app.post("/api/tasks/{task_id}/purge", dependencies=[Depends(auth)])
+    async def purge_task(task_id: str):
+        """v4.0.12: permanently delete a single task (stopping it first if active) and purge its memory & lessons."""
+        t = store.task(task_id)
+        if not t:
+            raise HTTPException(404, "task not found")
+        sessions.cancel_queued(task_id)
+        live = sessions.live_for_task(task_id)
+        if live and live.runner and not live.runner.done():
+            await sessions.control(live.id, "stop")
+        res = store.delete_task(task_id, purge_memory=True)
+        await sessions._event_all({"kind": "task_deleted", "task_id": task_id, "thread_id": res.get("thread_id")})
+        return res
+
+    @app.post("/api/threads/{tid}/purge_tasks", dependencies=[Depends(auth)])
+    async def purge_thread_tasks(tid: str):
+        """v4.0.12: delete all finished/queued tasks inside a thread (e.g. the persistent iPhone thread) and purge their memory."""
+        if not store.thread(tid):
+            raise HTTPException(404, "thread not found")
+        tasks = store.thread_tasks(tid, limit=500)
+        deleted, mems, les = 0, 0, 0
+        for t in tasks:
+            live = sessions.live_for_task(t["id"])
+            if live and live.runner and not live.runner.done():
+                continue
+            r = store.delete_task(t["id"], purge_memory=True)
+            if r.get("deleted"):
+                deleted += r.get("deleted_tasks", 1)
+                mems += r.get("purged_memories", 0)
+                les += r.get("purged_lessons", 0)
+        await sessions._event_all({"kind": "thread_purged", "thread_id": tid, "deleted": deleted})
+        return {"deleted": deleted, "purged_memories": mems, "purged_lessons": les, "thread_id": tid}
 
     @app.post("/api/tasks/{task_id}/rollback", dependencies=[Depends(auth)])
     async def rollback_task(task_id: str):

@@ -362,8 +362,9 @@ class SessionManager:
                 parts.append("MEMORY (facts the user told you earlier):\n" + "\n".join(f"- {m['text']}" for m in reversed(mems)
                                                                                       if not m.get("superseded")))
         if thread_id:
+            cap = 3 if _pt.is_phone_thread(self.store, thread_id) else 6
             turns = [t for t in self.store.thread_tasks(thread_id) if t["id"] != exclude_task
-                     and t["id"] not in (exclude or set()) and t["status"] not in ("queued", "cancelled")][-6:]
+                     and t["id"] not in (exclude or set()) and t["status"] not in ("queued", "cancelled")][-cap:]
             if turns:
                 parts.append("EARLIER IN THIS CONVERSATION (oldest first):\n" + "\n".join(
                     f"- user: {t['prompt'][:400]}\n  result ({t['status']}): {(t['result'] or '')[:400]}" for t in turns))
@@ -386,7 +387,8 @@ class SessionManager:
         continues: the root task this run continues (3.8.5). A message in a task's thread (source chat, the task
         view's composer, iOS ChatView) continues the thread's latest task unless link_thread=False."""
         machine_id = machine_id or (self.settings.machines[0].id if self.settings.machines else "ai-linux-001")
-        if _pt.is_phone(machine_id):   # v4.0.8 「我的 iPhone」: a reserved id, not a computer row
+        is_phone = _pt.is_phone(machine_id)
+        if is_phone:   # v4.0.8 「我的 iPhone」: a reserved id, not a computer row
             err = _pt.check(self.store, machine_id)
             if err:
                 raise _pt.PhoneTargetError(err)
@@ -394,9 +396,14 @@ class SessionManager:
             isolated = False   # no computer at all, so no one-off isolated VM either
         elif not self.store.machine(machine_id):
             raise KeyError(machine_id)
-        if not thread_id or not self.store.thread(thread_id):
-            thread_id = self.store.create_thread(title or _title(prompt))["id"]
-        elif continues is None and link_thread and source == "chat":
+        explicit_thread = bool(thread_id and self.store.thread(thread_id))
+        if not explicit_thread:
+            if is_phone:
+                # v4.0.12: consolidate every iPhone operation into one dedicated thread
+                thread_id = _pt.ensure_phone_thread(self.store, machine_id)
+            else:
+                thread_id = self.store.create_thread(title or _title(prompt))["id"]
+        elif continues is None and link_thread and source == "chat" and not is_phone:
             prev = [t for t in self.store.thread_tasks(thread_id)
                     if not t.get("parent_id") and t.get("status") != "cancelled"]
             if prev:

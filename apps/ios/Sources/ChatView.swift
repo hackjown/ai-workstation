@@ -228,6 +228,7 @@ struct ChatView: View {
     /// 3.9.17 iOS freeze: a long-running task with many 继续 runs drew every run (plain VStack, all text measured) at
     /// once; the view now draws the latest few and 显示更早的 N 次 on demand.
     @State private var shownRuns = 4
+    @State private var confirmPurgeAll = false
 
     init(threadId: String?, fromParent: Bool = false, onThread: @escaping (String) -> Void = { _ in }) {
         _m = StateObject(wrappedValue: ChatModel(threadId)); self.onThread = onThread; self.fromParent = fromParent
@@ -310,11 +311,32 @@ struct ChatView: View {
         }
         .navigationTitle(m.threadId == nil ? "新对话" : cleanTitle(m.title))
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { ToolbarItem(placement: .principal) {   // 云宝 beside the title (MateView.swift)
-            MateTitle(title: m.threadId == nil ? "新对话" : cleanTitle(m.title),
-                      status: m.tasks.last.map { t in let l = m.live(t).status; return l.isEmpty ? t.s("status") : l } ?? "",
-                      threadId: m.threadId, showMate: !m.tasks.isEmpty)
-        } }
+        .toolbar {
+            ToolbarItem(placement: .principal) {   // 云宝 beside the title (MateView.swift)
+                MateTitle(title: m.threadId == nil ? "新对话" : cleanTitle(m.title),
+                          status: m.tasks.last.map { t in let l = m.live(t).status; return l.isEmpty ? t.s("status") : l } ?? "",
+                          threadId: m.threadId, showMate: !m.tasks.isEmpty)
+            }
+            if isPhoneTask, m.threadId != nil, !m.tasks.isEmpty {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button { confirmPurgeAll = true } label: {
+                        Image(systemName: "trash").font(.system(size: 16))
+                    }
+                    .accessibilityLabel("清空历史并清除记忆")
+                }
+            }
+        }
+        .confirmationDialog("清空所有 iPhone 任务并清除记忆？", isPresented: $confirmPurgeAll, titleVisibility: .visible) {
+            Button("确认清空并清除记忆", role: .destructive) {
+                guard let tid = m.threadId else { return }
+                Task {
+                    _ = try? await API.shared.obj("POST", "/api/threads/\(tid)/purge_tasks", [String: Any]())
+                    await m.load()
+                }
+            }
+        } message: {
+            Text("会删除该对话里所有已完成的任务记录，并从长期记忆和经验中彻底清除。")
+        }
         .task { await m.load(); pin.toEnd(follow: 3) }
         .refreshable { await m.load() }
         .onChange(of: phase) { p in if p != .active { voice.stop() }; if p == .active { Task { await m.load(); pin.toEnd(follow: 2) } } }
@@ -556,6 +578,7 @@ struct TaskBlock: View {
     @State private var queueErr = ""
     @State private var busyPrompt = ""
     @State private var textSheet: TaskTextAsk? = nil   // 3.8.5: 修改任务 / 补充要求
+    @State private var confirmPurge = false            // v4.0.12: 删除单条任务并从记忆彻底清除
     /// 3.8.5: this run continues the task above (tasks.continues): the same task, labelled 接着上次继续 / 修改后接着做
     var runTag: String {
         if t.s("continues").isEmpty { return "" }
@@ -570,14 +593,32 @@ struct TaskBlock: View {
                 .font(.caption.weight(.semibold))
         }
         if !queued && !running {
+            if API.isPhoneTarget(t.s("machine_id")) {
+                Button { confirmPurge = true } label: {
+                    Image(systemName: "trash").font(.system(size: 15)).foregroundColor(.red.opacity(0.85))
+                }
+                .accessibilityLabel("删除并清除记忆")
+            }
             Menu {
                 Button { textSheet = TaskTextAsk(kind: .edit, text: t.s("continues").isEmpty ? t.s("prompt") : "") } label: { Label("修改任务", systemImage: "pencil") }
                 Button { textSheet = TaskTextAsk(kind: .instruct, text: "") } label: { Label("补充要求后接着做", systemImage: "text.badge.plus") }
                 if live.status == "succeeded" && t.s("source") != "routine" {   // v4.0.0 任务变自动化 (daily 08:00, secrets in the vault)
                     Button { Task { _ = try? await API.shared.obj("POST", "/api/tasks/\(t.s("continues").isEmpty ? t.s("id") : t.s("continues"))/automate", [String: Any]()); await reload() } } label: { Label("设为自动化（每天 08:00）", systemImage: "clock.arrow.circlepath") }
                 }
+                Divider()
+                Button(role: .destructive) { confirmPurge = true } label: { Label("删除并清除记忆", systemImage: "trash") }
             } label: { Image(systemName: "ellipsis.circle").font(.system(size: 17)) }
                 .accessibilityLabel("修改任务")
+                .confirmationDialog("删除这条任务并清除记忆？", isPresented: $confirmPurge, titleVisibility: .visible) {
+                    Button("彻底删除并清除记忆", role: .destructive) {
+                        Task {
+                            _ = try? await API.shared.obj("POST", "/api/tasks/\(t.s("id"))/purge", [String: Any]())
+                            await reload()
+                        }
+                    }
+                } message: {
+                    Text("将从本对话、历史记录、长期记忆和经验中彻底清除这条任务。")
+                }
         }
     }
     func sendText(_ a: TaskTextAsk, _ text: String) async -> String? {

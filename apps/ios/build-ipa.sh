@@ -64,7 +64,7 @@ fi
 # v4.0.11 TrollStore root helper (aiwhelper): safe system & app cache scan/clean (no-sandbox helper; main app stays sandboxed)
 if [ -f Helper/aiwhelper.m ]; then
   xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$SDK" -fobjc-arc -O2 \
-    -framework Foundation Helper/aiwhelper.m -o $APP/aiwhelper
+    -framework Foundation -lsqlite3 Helper/aiwhelper.m -o $APP/aiwhelper
   "$LDID" -SHelper/entitlements.plist $APP/aiwhelper
   if "$LDID" -e $APP/aiwhelper | grep -q "<key>com.apple.private.security.no-sandbox</key>"; then
     echo "aiwhelper embedded"

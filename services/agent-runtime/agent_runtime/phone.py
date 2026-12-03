@@ -40,6 +40,7 @@ device_ui_swipe / device_ui_key / device_ui_screenshot 操作：
   不要继续乱滑乱点。
 - 已经拿到用户要的信息（比如设置首页有哪些项）就立刻用 done 把看到的内容写清楚，不要多做。
 - 扫描/清理系统与应用缓存：直接用 device_ui_cache_scan（先扫描并汇报各 App 与系统缓存大小），需要清理时再用 device_ui_cache_clean（传具体 ids 或 all=true，只清安全缓存目录，不用去点设置界面）。
+- 电话控制与陌生电话拦截：如果设备开了「全面控制电话（巨魔）」，直接用 device_phone_status（看当前通话与拦截策略）、device_phone_rules（开关陌生来电拦截 / 自动接听外放提示音 / 管理黑白名单与话术）、device_phone_control（拨号 / 接听 / 挂断 / 静音 / 免提 / 发送 DTMF 按键音转人工 / 播放提示音）、device_phone_history（读取最近通话记录）。
 - 手机不在线（工具返回“设备不在线/超过等待时间”）时：不要反复重试，用 ask_user 告诉用户“请在 iPhone 上打开 aiw App（巨魔版）保持前台”，
   或用 fail 说明原因。不要改用任何电脑或虚拟机去做。
 """
@@ -165,7 +166,7 @@ def device_of(machine_id: Optional[str]) -> str:
 
 
 def keep_extra(name: str) -> bool:
-    return name.startswith("device_ui_") or name in KEEP_EXTRA
+    return name.startswith("device_ui_") or name.startswith("device_phone_") or name in KEEP_EXTRA
 
 
 def narrow(extra: Optional[dict]) -> dict:

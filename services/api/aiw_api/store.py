@@ -223,6 +223,83 @@ class Store:
         self._x("UPDATE routines SET thread_id=NULL WHERE thread_id=?", (tid,))
         self._x("DELETE FROM threads WHERE id=?", (tid,))
 
+    def delete_task(self, task_id: str, purge_memory: bool = True) -> dict:
+        """v4.0.12: delete a single task (and its continuation runs, sessions, events, notifications, chat card)
+        and optionally purge every lesson and long-term memory derived from it."""
+        root = self.task(task_id)
+        if not root:
+            return {"deleted": False, "task_id": task_id}
+        thread_id = root.get("thread_id")
+        conts = self._x("SELECT * FROM tasks WHERE continues=?", (task_id,))
+        rows = [root] + [r for r in conts if r["id"] != task_id]
+        tids = [r["id"] for r in rows]
+        prompts = [str(r.get("prompt") or "").strip() for r in rows if (r.get("prompt") or "").strip()]
+        results = [str(r.get("result") or "").strip() for r in rows if (r.get("result") or "").strip()]
+        purged_lessons = 0
+        purged_memories = 0
+        kv_prefixes = (
+            "task_ctx:", "task_creds:", "task_route:", "task_model:", "task_run:",
+            "task_fast:", "task_intent:", "task_contract:", "task_stop:", "isolated:", "task_automation:",
+        )
+        for tid in tids:
+            sids = [r["id"] for r in self._x("SELECT id FROM sessions WHERE task_id=?", (tid,))]
+            for sid in sids:
+                for tbl in ("agent_events", "machine_actions", "artifacts", "workspace_files"):
+                    self._x(f"DELETE FROM {tbl} WHERE session_id=?", (sid,))
+            self._x("DELETE FROM sessions WHERE task_id=?", (tid,))
+            self._x("DELETE FROM notifications WHERE task_id=?", (tid,))
+            for pfx in kv_prefixes:
+                self._x("DELETE FROM kv WHERE key=?", (pfx + tid,))
+            try:
+                self._x("DELETE FROM chat_messages WHERE task_id=?", (tid,))
+            except Exception:  # noqa: BLE001  chat_messages table may not exist in minimal unit tests
+                pass
+            if purge_memory:
+                try:
+                    lrows = self._x("SELECT id FROM lessons WHERE task_id=?", (tid,))
+                    if lrows:
+                        self._x("DELETE FROM lessons WHERE task_id=?", (tid,))
+                        purged_lessons += len(lrows)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    mrows = self._x("SELECT id FROM memories WHERE source=? OR source=?", (tid, f"task:{tid}"))
+                    if mrows:
+                        self._x("DELETE FROM memories WHERE source=? OR source=?", (tid, f"task:{tid}"))
+                        purged_memories += len(mrows)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._x("DELETE FROM tasks WHERE id=?", (tid,))
+        if purge_memory and (prompts or results):
+            try:
+                from . import memory as _mem
+                mems = self._x("SELECT id, text, source, kind FROM memories")
+                for m in mems:
+                    if (m.get("kind") or "") == "profile":
+                        continue
+                    mt = str(m.get("text") or "").strip()
+                    if not mt:
+                        continue
+                    hit = any(
+                        (_mem.similarity(mt, p) >= 0.72) or (len(mt) >= 6 and mt in p)
+                        for p in prompts + results
+                    )
+                    if hit:
+                        self._x("DELETE FROM memories WHERE id=?", (m["id"],))
+                        purged_memories += 1
+            except Exception:  # noqa: BLE001
+                pass
+        if thread_id:
+            self.touch_thread(thread_id)
+        return {
+            "deleted": True,
+            "task_id": task_id,
+            "thread_id": thread_id,
+            "deleted_tasks": len(tids),
+            "purged_memories": purged_memories,
+            "purged_lessons": purged_lessons,
+        }
+
     # ---------------------------------------------------------------- generic rows
     def insert(self, table: str, row: dict) -> dict:
         row = {"id": row.get("id") or f"{table[:3]}-{uuid.uuid4().hex[:10]}", "created_at": time.time(), **row}

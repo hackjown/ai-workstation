@@ -1,0 +1,855 @@
+import Foundation
+import SwiftUI
+import UIKit
+import CallKit
+import Contacts
+import AVFoundation
+import Darwin
+
+/// v4.0.12 全面控制电话（巨魔方案 1）：
+/// - 实时来电监听：CXCallObserver + TelephonyUtilities.framework (TUCallCenter, 动态加载 + AIWObjCTry 兜底防闪退)
+/// - 陌生来电智能策略：关闭 / 仅黑名单 / 拦截全部陌生来电（通讯录与白名单放行）/ 陌生来电自动接听并免提外放语音提示或自定义录音
+/// - 完整通话控制：拨号、接听、挂断/拒接、静音/取消静音、切换免提/听筒、发送 DTMF 按键音（客服转人工）
+/// - 通话记录读取：通过巨魔 root helper (aiwhelper callhistory) 读取系统 CallHistory.storedata
+final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
+    static let shared = PhoneControl()
+
+    enum ScreenMode: String, CaseIterable, Identifiable {
+        case off = "off"
+        case blacklist = "blacklist"
+        case blockStranger = "block_stranger"
+        case autoAnswerPlay = "auto_answer_play"
+
+        var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .off: return "关闭自动拦截"
+            case .blacklist: return "仅拦截黑名单"
+            case .blockStranger: return "拦截全部陌生来电"
+            case .autoAnswerPlay: return "陌生来电自动接听并免提播报/放录音"
+            }
+        }
+        var shortDesc: String {
+            switch self {
+            case .off: return "所有来电正常响铃，只响应手动/AI 指令"
+            case .blacklist: return "命中黑名单号码或号段前缀时自动挂断"
+            case .blockStranger: return "不在通讯录且不在白名单的陌生号码自动挂断，并推送摘要给 AIW"
+            case .autoAnswerPlay: return "陌生来电自动接听并切免提，播放你录制的录音或文字提示（注意：会外放）"
+            }
+        }
+    }
+
+    struct CallLogEntry: Codable, Identifiable {
+        let id: String
+        let number: String
+        let action: String   // blocked / auto_answered / allowed
+        let reason: String
+        let at: Double
+    }
+
+    @Published var mode: ScreenMode = .off
+    @Published var blacklist: [String] = []
+    @Published var whitelist: [String] = []
+    @Published var greetingText: String = "您好，机主现在不方便接听，如果是快递或外卖请放在门口或驿站，推销请勿打扰，重要事项请发短信，谢谢。"
+    @Published var autoHangupAfterPlay: Bool = true
+    @Published var logs: [CallLogEntry] = []
+    @Published var isRecordingGreeting: Bool = false
+    @Published var isPlayingTest: Bool = false
+    @Published var hasCustomRecording: Bool = false
+
+    private let observer = CXCallObserver()
+    private let q = DispatchQueue(label: "aiw.phonecontrol", qos: .userInitiated)
+    private let synth = AVSpeechSynthesizer()
+    private var greetingPlayer: AVAudioPlayer?
+    private var greetingRecorder: AVAudioRecorder?
+    private var monitoring = false
+    private var handledCallUUIDs: Set<String> = []
+    private var shouldHangupAfterSpeech = false
+    private var tuLoaded = false
+
+    private let kMode = "phone_ctrl_mode"
+    private let kBlack = "phone_ctrl_blacklist"
+    private let kWhite = "phone_ctrl_whitelist"
+    private let kGreet = "phone_ctrl_greeting"
+    private let kAutoHangup = "phone_ctrl_auto_hangup"
+    private let kLogs = "phone_ctrl_logs"
+
+    var greetingFileURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        return docs.appendingPathComponent("aiw_call_greeting.m4a")
+    }
+
+    private override init() {
+        super.init()
+        synth.delegate = self
+        loadConfig()
+    }
+
+    // MARK: - Persistence
+    private func loadConfig() {
+        let ud = UserDefaults.standard
+        if let raw = ud.string(forKey: kMode), let m = ScreenMode(rawValue: raw) { mode = m }
+        blacklist = ud.stringArray(forKey: kBlack) ?? []
+        whitelist = ud.stringArray(forKey: kWhite) ?? []
+        if let g = ud.string(forKey: kGreet), !g.isEmpty { greetingText = g }
+        if ud.object(forKey: kAutoHangup) != nil { autoHangupAfterPlay = ud.bool(forKey: kAutoHangup) }
+        if let d = ud.data(forKey: kLogs), let arr = try? JSONDecoder().decode([CallLogEntry].self, from: d) {
+            logs = arr
+        }
+        hasCustomRecording = FileManager.default.fileExists(atPath: greetingFileURL.path)
+    }
+
+    func saveConfig() {
+        let ud = UserDefaults.standard
+        ud.set(mode.rawValue, forKey: kMode)
+        ud.set(blacklist, forKey: kBlack)
+        ud.set(whitelist, forKey: kWhite)
+        ud.set(greetingText, forKey: kGreet)
+        ud.set(autoHangupAfterPlay, forKey: kAutoHangup)
+        if let d = try? JSONEncoder().encode(Array(logs.prefix(50))) { ud.set(d, forKey: kLogs) }
+        hasCustomRecording = FileManager.default.fileExists(atPath: greetingFileURL.path)
+    }
+
+    // MARK: - Monitoring
+    func startMonitoring() {
+        guard !monitoring else { return }
+        monitoring = true
+        observer.setDelegate(self, queue: q)
+        _ = loadTelephonyUtilities()
+        // Also observe TUCallCenter call status changes if available
+        let nc = NotificationCenter.default
+        for name in ["TUCallCenterCallStatusChangedInternalNotification", "TUCallCenterCallStatusChangedNotification"] {
+            nc.addObserver(self, selector: #selector(onTUCallChanged(_:)), name: Notification.Name(name), object: nil)
+        }
+    }
+
+    func stopMonitoring() {
+        guard monitoring else { return }
+        monitoring = false
+        observer.setDelegate(nil, queue: nil)
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func onTUCallChanged(_ n: Notification) {
+        q.async { self.evaluateIncomingCalls() }
+    }
+
+    func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
+        if call.hasEnded {
+            handledCallUUIDs.remove(call.uuid.uuidString)
+            return
+        }
+        if !call.isOutgoing && !call.hasConnected && !call.hasEnded {
+            q.asyncAfter(deadline: .now() + 0.25) {
+                self.evaluateIncomingCalls(cxUUID: call.uuid.uuidString)
+            }
+        }
+    }
+
+    // MARK: - TelephonyUtilities Private API Bridge (safe ObjC @try)
+    private func loadTelephonyUtilities() -> Bool {
+        if tuLoaded { return true }
+        let h1 = dlopen("/System/Library/PrivateFrameworks/TelephonyUtilities.framework/TelephonyUtilities", RTLD_NOW | RTLD_GLOBAL)
+        let h2 = dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_NOW | RTLD_GLOBAL)
+        tuLoaded = (h1 != nil || h2 != nil)
+        return tuLoaded
+    }
+
+    private func safeObjC<T>(_ body: () -> T) -> (T?, String?) {
+        var result: T?
+        var nsErr: NSString?
+        _ = AIWObjCTry({ result = body() }, &nsErr)
+        return (result, nsErr as String?)
+    }
+
+    private func tuCallCenter() -> NSObject? {
+        _ = loadTelephonyUtilities()
+        let (obj, _) = safeObjC { () -> NSObject? in
+            guard let cls = NSClassFromString("TUCallCenter") as? NSObject.Type else { return nil }
+            let sel = NSSelectorFromString("sharedInstance")
+            guard cls.responds(to: sel), let u = cls.perform(sel) else { return nil }
+            return u.takeUnretainedValue() as? NSObject
+        }
+        return obj ?? nil
+    }
+
+    private func tuCalls() -> [NSObject] {
+        guard let cc = tuCallCenter() else { return [] }
+        let (list, _) = safeObjC { () -> [NSObject] in
+            for name in ["currentAudioAndVideoCalls", "currentCalls", "displayedCalls"] {
+                let sel = NSSelectorFromString(name)
+                if cc.responds(to: sel), let arr = cc.perform(sel)?.takeUnretainedValue() as? [NSObject], !arr.isEmpty {
+                    return arr
+                }
+            }
+            let incSel = NSSelectorFromString("incomingCall")
+            if cc.responds(to: incSel), let c = cc.perform(incSel)?.takeUnretainedValue() as? NSObject {
+                return [c]
+            }
+            return []
+        }
+        return list ?? []
+    }
+
+    private func callInfo(_ call: NSObject) -> [String: Any] {
+        let (d, _) = safeObjC { () -> [String: Any] in
+            var number = ""
+            let hSel = NSSelectorFromString("handle")
+            if call.responds(to: hSel), let h = call.perform(hSel)?.takeUnretainedValue() as? NSObject {
+                let vSel = NSSelectorFromString("value")
+                if h.responds(to: vSel), let v = h.perform(vSel)?.takeUnretainedValue() as? String { number = v }
+            }
+            if number.isEmpty {
+                let dSel = NSSelectorFromString("destinationID")
+                if call.responds(to: dSel), let v = call.perform(dSel)?.takeUnretainedValue() as? String { number = v }
+            }
+            var displayName = ""
+            let nSel = NSSelectorFromString("displayName")
+            if call.responds(to: nSel), let v = call.perform(nSel)?.takeUnretainedValue() as? String { displayName = v }
+            var uid = ""
+            let uSel = NSSelectorFromString("callUUID")
+            if call.responds(to: uSel), let v = call.perform(uSel)?.takeUnretainedValue() as? String { uid = v }
+            let status = (call.value(forKey: "status") as? Int) ?? 0
+            let incoming = (call.value(forKey: "isIncoming") as? Bool) ?? false
+            let outgoing = (call.value(forKey: "isOutgoing") as? Bool) ?? false
+            let muted = (call.value(forKey: "isUplinkMuted") as? Bool) ?? false
+            return [
+                "uuid": uid,
+                "number": number,
+                "display_name": displayName,
+                "status": status,   // 1 active, 2 held, 3 dialing, 4 incoming/ringing, 5 disconnecting, 6 disconnected
+                "incoming": incoming,
+                "outgoing": outgoing,
+                "muted": muted,
+            ]
+        }
+        return d ?? [:]
+    }
+
+    // MARK: - Screening Logic
+    static func normalizeNumber(_ raw: String) -> String {
+        var digits = raw.filter { $0.isNumber || $0 == "+" }
+        if digits.hasPrefix("+86") { digits = String(digits.dropFirst(3)) }
+        else if digits.hasPrefix("0086") { digits = String(digits.dropFirst(4)) }
+        else if digits.hasPrefix("+") { digits = String(digits.dropFirst()) }
+        return digits
+    }
+
+    private func matchesList(_ normalized: String, list: [String]) -> String? {
+        guard !normalized.isEmpty else { return nil }
+        for item in list {
+            let n = Self.normalizeNumber(item)
+            if n.isEmpty { continue }
+            if normalized == n || normalized.hasPrefix(n) || (normalized.count >= 7 && normalized.hasSuffix(n) && n.count >= 7) {
+                return item
+            }
+        }
+        return nil
+    }
+
+    private func isInContacts(_ normalized: String) -> Bool {
+        guard !normalized.isEmpty else { return false }
+        let status = CNContactStore.authorizationStatus(for: .contacts)
+        guard status == .authorized else { return false }
+        let store = CNContactStore()
+        let keys: [CNKeyDescriptor] = [CNContactPhoneNumbersKey as CNKeyDescriptor]
+        var found = false
+        let req = CNContactFetchRequest(keysToFetch: keys)
+        try? store.enumerateContacts(with: req) { contact, stop in
+            for p in contact.phoneNumbers {
+                let cn = Self.normalizeNumber(p.value.stringValue)
+                if !cn.isEmpty && (cn == normalized || (cn.count >= 7 && normalized.count >= 7 && cn.suffix(8) == normalized.suffix(8))) {
+                    found = true
+                    stop.pointee = true
+                    break
+                }
+            }
+        }
+        return found
+    }
+
+    private func evaluateIncomingCalls(cxUUID: String? = nil) {
+        guard DeviceBridge.shared.enabled("phone.control"), mode != .off else { return }
+        let calls = tuCalls()
+        let ringing = calls.first {
+            let info = callInfo($0)
+            let st = (info["status"] as? Int) ?? 0
+            let inc = (info["incoming"] as? Bool) ?? false
+            return inc && st == 4
+        }
+        guard let call = ringing else { return }
+        let info = callInfo(call)
+        let uid = (info["uuid"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? cxUUID ?? UUID().uuidString
+        guard !handledCallUUIDs.contains(uid) else { return }
+        let rawNumber = (info["number"] as? String) ?? ""
+        let norm = Self.normalizeNumber(rawNumber)
+
+        // Whitelist & Contacts always allowed
+        if matchesList(norm, list: whitelist) != nil {
+            handledCallUUIDs.insert(uid)
+            return
+        }
+        if let hit = matchesList(norm, list: blacklist) {
+            handledCallUUIDs.insert(uid)
+            _ = disconnectTUCall(call)
+            recordEvent(number: rawNumber.isEmpty ? "未知号码" : rawNumber, action: "blocked", reason: "命中黑名单 \(hit)")
+            return
+        }
+        if mode == .blacklist {
+            return
+        }
+        if isInContacts(norm) {
+            handledCallUUIDs.insert(uid)
+            return
+        }
+        // Stranger call!
+        handledCallUUIDs.insert(uid)
+        let displayNum = rawNumber.isEmpty ? "未知/隐藏号码" : rawNumber
+        if mode == .blockStranger {
+            _ = disconnectTUCall(call)
+            recordEvent(number: displayNum, action: "blocked", reason: "陌生来电自动拦截")
+        } else if mode == .autoAnswerPlay {
+            _ = answerTUCall(call)
+            recordEvent(number: displayNum, action: "auto_answered", reason: "陌生来电自动接听并免提播报")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                self.setSpeaker(true)
+                self.playGreeting(text: nil, hangupAfter: self.autoHangupAfterPlay)
+            }
+        }
+    }
+
+    private func recordEvent(number: String, action: String, reason: String) {
+        let now = Date().timeIntervalSince1970
+        let entry = CallLogEntry(id: UUID().uuidString, number: number, action: action, reason: reason, at: now)
+        DispatchQueue.main.async {
+            self.logs.insert(entry, at: 0)
+            if self.logs.count > 50 { self.logs = Array(self.logs.prefix(50)) }
+            self.saveConfig()
+        }
+        DeviceBridge.shared.sendPhoneEvent([
+            "number": number,
+            "action": action,
+            "reason": reason,
+            "at": now,
+        ])
+    }
+
+    // MARK: - Call Control Primitives
+    private func answerTUCall(_ call: NSObject) -> Bool {
+        guard let cc = tuCallCenter() else { return false }
+        let (ok, _) = safeObjC { () -> Bool in
+            let sel = NSSelectorFromString("answerCall:")
+            if cc.responds(to: sel) { _ = cc.perform(sel, with: call); return true }
+            let sel2 = NSSelectorFromString("answerCallWithHoldFrontmostCall:")
+            if cc.responds(to: sel2) { _ = cc.perform(sel2, with: call); return true }
+            return false
+        }
+        return ok ?? false
+    }
+
+    private func disconnectTUCall(_ call: NSObject) -> Bool {
+        guard let cc = tuCallCenter() else { return false }
+        let (ok, _) = safeObjC { () -> Bool in
+            let sel = NSSelectorFromString("disconnectCall:")
+            if cc.responds(to: sel) { _ = cc.perform(sel, with: call); return true }
+            let sel2 = NSSelectorFromString("disconnectCurrentCallAndActivateHeld")
+            if cc.responds(to: sel2) { _ = cc.perform(sel2); return true }
+            return false
+        }
+        return ok ?? false
+    }
+
+    func dial(number: String) -> (Bool, String) {
+        let cleaned = number.filter { $0.isNumber || "+*#,;".contains($0) }
+        guard !cleaned.isEmpty else { return (false, "号码为空") }
+        // Try TUCallCenter first (direct dial without confirmation dialog when entitled), fallback to tel://
+        if let cc = tuCallCenter() {
+            let (ok, _) = safeObjC { () -> Bool in
+                if let reqCls = NSClassFromString("TUDialRequest") as? NSObject.Type,
+                   let hCls = NSClassFromString("TUHandle") as? NSObject.Type,
+                   let pmSel = Optional(NSSelectorFromString("providerManager")),
+                   cc.responds(to: pmSel),
+                   let pm = cc.perform(pmSel)?.takeUnretainedValue() as? NSObject,
+                   let tpSel = Optional(NSSelectorFromString("telephonyProvider")),
+                   pm.responds(to: tpSel),
+                   let prov = pm.perform(tpSel)?.takeUnretainedValue() as? NSObject {
+                    let hAlloc = hCls.perform(NSSelectorFromString("alloc"))?.takeUnretainedValue() as? NSObject
+                    let hInit = NSSelectorFromString("initWithType:value:")
+                    let reqAlloc = reqCls.perform(NSSelectorFromString("alloc"))?.takeUnretainedValue() as? NSObject
+                    let reqInit = NSSelectorFromString("initWithProvider:")
+                    if let reqObj = reqAlloc, reqObj.responds(to: reqInit),
+                       let req = reqObj.perform(reqInit, with: prov)?.takeUnretainedValue() as? NSObject {
+                        if let hObj = hAlloc, hObj.responds(to: hInit) {
+                            typealias InitFn = @convention(c) (NSObject, Selector, Int, NSString) -> NSObject?
+                            if let imp = class_getMethodImplementation(hCls, hInit) {
+                                let fn = unsafeBitCast(imp, to: InitFn.self)
+                                if let handle = fn(hObj, hInit, 2 /* PhoneNumber */, cleaned as NSString) {
+                                    req.setValue(handle, forKey: "handle")
+                                }
+                            }
+                        }
+                        let dSel = NSSelectorFromString("dialWithRequest:completion:")
+                        if cc.responds(to: dSel) {
+                            _ = cc.perform(dSel, with: req, with: nil)
+                            return true
+                        }
+                    }
+                }
+                return false
+            }
+            if ok == true { return (true, "已通过系统电话服务直拨 \(cleaned)") }
+        }
+        guard let url = URL(string: "tel://" + cleaned) else { return (false, "号码格式不对") }
+        DispatchQueue.main.async { UIApplication.shared.open(url, options: [:], completionHandler: nil) }
+        return (true, "已拉起系统拨号 \(cleaned)")
+    }
+
+    func answerActive() -> (Bool, String) {
+        let calls = tuCalls()
+        if let inc = calls.first(where: { (callInfo($0)["status"] as? Int) == 4 }) {
+            if answerTUCall(inc) { return (true, "已接听来电") }
+        }
+        return (false, "当前没有正在响铃的来电（或缺少电话服务私有权限）")
+    }
+
+    func hangupAll() -> (Bool, String) {
+        let calls = tuCalls()
+        if calls.isEmpty {
+            if let cc = tuCallCenter() {
+                let (ok, _) = safeObjC { () -> Bool in
+                    let sel = NSSelectorFromString("disconnectAllCalls")
+                    if cc.responds(to: sel) { _ = cc.perform(sel); return true }
+                    return false
+                }
+                if ok == true { return (true, "已挂断") }
+            }
+            return (false, "当前没有进行中的通话")
+        }
+        var n = 0
+        for c in calls { if disconnectTUCall(c) { n += 1 } }
+        return (n > 0, n > 0 ? "已挂断 \(n) 通电话" : "挂断失败")
+    }
+
+    func setMuted(_ mute: Bool) -> (Bool, String) {
+        let calls = tuCalls()
+        guard let active = calls.first else { return (false, "当前没有进行中的通话") }
+        let (ok, _) = safeObjC { () -> Bool in
+            active.setValue(mute, forKey: "uplinkMuted")
+            return true
+        }
+        return (ok ?? false, mute ? "已静音麦克风" : "已取消静音")
+    }
+
+    func setSpeaker(_ on: Bool) {
+        let s = AVAudioSession.sharedInstance()
+        try? s.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers])
+        try? s.setActive(true)
+        try? s.overrideOutputAudioPort(on ? .speaker : .none)
+    }
+
+    func sendDTMF(_ digits: String) -> (Bool, String) {
+        let calls = tuCalls()
+        guard let active = calls.first else { return (false, "当前没有进行中的通话，无法发送按键音") }
+        let sel = NSSelectorFromString("playDTMFToneForKey:")
+        guard active.responds(to: sel) else { return (false, "当前系统通话对象不支持发送 DTMF") }
+        var sent = 0
+        for ch in digits {
+            if ch == "," || ch == ";" {
+                Thread.sleep(forTimeInterval: 0.8)
+                continue
+            }
+            guard let ascii = ch.asciiValue else { continue }
+            _ = safeObjC {
+                typealias DTMFFn = @convention(c) (NSObject, Selector, UInt8) -> Void
+                if let imp = class_getMethodImplementation(type(of: active), sel) {
+                    let fn = unsafeBitCast(imp, to: DTMFFn.self)
+                    fn(active, sel, ascii)
+                }
+            }
+            sent += 1
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+        return (sent > 0, "已发送按键音 \(digits)")
+    }
+
+    // MARK: - Greeting Recording & Playback
+    func playGreeting(text: String? = nil, hangupAfter: Bool = false) {
+        shouldHangupAfterSpeech = hangupAfter
+        DispatchQueue.main.async {
+            self.setSpeaker(true)
+            let customText = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if customText.isEmpty && FileManager.default.fileExists(atPath: self.greetingFileURL.path) {
+                do {
+                    let p = try AVAudioPlayer(contentsOf: self.greetingFileURL)
+                    p.delegate = self
+                    p.volume = 1.0
+                    p.play()
+                    self.greetingPlayer = p
+                    self.isPlayingTest = true
+                    return
+                } catch {
+                    NSLog("aiw greeting player failed: \(error)")
+                }
+            }
+            let speakText = customText.isEmpty ? self.greetingText : customText
+            if self.synth.isSpeaking { self.synth.stopSpeaking(at: .immediate) }
+            let u = AVSpeechUtterance(string: speakText)
+            u.voice = AVSpeechSynthesisVoice(language: "zh-CN")
+            u.rate = 0.50
+            u.volume = 1.0
+            self.isPlayingTest = true
+            self.synth.speak(u)
+        }
+    }
+
+    func stopGreetingPlayback() {
+        shouldHangupAfterSpeech = false
+        greetingPlayer?.stop()
+        greetingPlayer = nil
+        if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
+        DispatchQueue.main.async { self.isPlayingTest = false }
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async { self.isPlayingTest = false }
+        if shouldHangupAfterSpeech {
+            shouldHangupAfterSpeech = false
+            q.asyncAfter(deadline: .now() + 0.5) { _ = self.hangupAll() }
+        }
+    }
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        DispatchQueue.main.async { self.isPlayingTest = false }
+        if shouldHangupAfterSpeech {
+            shouldHangupAfterSpeech = false
+            q.asyncAfter(deadline: .now() + 0.5) { _ = self.hangupAll() }
+        }
+    }
+
+    func startRecordingGreeting() -> String? {
+        let s = AVAudioSession.sharedInstance()
+        do {
+            try s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+            try s.setActive(true)
+            let settings: [String: Any] = [
+                AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+                AVSampleRateKey: 16000,
+                AVNumberOfChannelsKey: 1,
+                AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
+            ]
+            let rec = try AVAudioRecorder(url: greetingFileURL, settings: settings)
+            rec.record()
+            greetingRecorder = rec
+            DispatchQueue.main.async { self.isRecordingGreeting = true }
+            return nil
+        } catch {
+            return "录音启动失败：\(error.localizedDescription)"
+        }
+    }
+
+    func stopRecordingGreeting() {
+        greetingRecorder?.stop()
+        greetingRecorder = nil
+        DispatchQueue.main.async {
+            self.isRecordingGreeting = false
+            self.hasCustomRecording = FileManager.default.fileExists(atPath: self.greetingFileURL.path)
+        }
+    }
+
+    func deleteRecordingGreeting() {
+        try? FileManager.default.removeItem(at: greetingFileURL)
+        DispatchQueue.main.async { self.hasCustomRecording = false }
+    }
+
+    // MARK: - Call History (via aiwhelper root helper)
+    func callHistory(limit: Int = 20, filter: String = "all") -> [String: Any] {
+        guard let helper = Bundle.main.url(forResource: "aiwhelper", withExtension: nil)?.path,
+              FileManager.default.fileExists(atPath: helper) else {
+            return ["ok": false, "error": "缺少 aiwhelper 辅助程序（请安装新版巨魔 IPA）"]
+        }
+        var outStr: NSString?
+        var errStr: NSString?
+        let rc = AIWSpawnHelper(helper, ["callhistory", "\(limit)", filter], &outStr, &errStr)
+        guard rc == 0, let s = outStr as String?, let data = s.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ["ok": false, "error": (errStr as String?) ?? "读取通话记录失败 (exit \(rc))"]
+        }
+        return obj
+    }
+
+    // MARK: - DeviceBridge Tool Dispatch
+    func run(_ tool: String, _ a: [String: Any]) async throws -> [String: Any] {
+        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[String: Any], Error>) in
+            q.async {
+                cont.resume(returning: self.runSync(tool, a))
+            }
+        }
+    }
+
+    private func statusPayload() -> [String: Any] {
+        let cxCalls = observer.calls.map { [
+            "uuid": $0.uuid.uuidString,
+            "outgoing": $0.isOutgoing,
+            "connected": $0.hasConnected,
+            "ended": $0.hasEnded,
+            "on_hold": $0.isOnHold,
+        ] as [String: Any] }
+        let tu = tuCalls().map { callInfo($0) }
+        let recentLogs = logs.prefix(15).map { [
+            "number": $0.number, "action": $0.action, "reason": $0.reason, "at": $0.at
+        ] as [String: Any] }
+        return [
+            "ok": true,
+            "monitoring": monitoring,
+            "mode": mode.rawValue,
+            "mode_label": mode.label,
+            "blacklist": blacklist,
+            "whitelist": whitelist,
+            "greeting_text": greetingText,
+            "has_custom_recording": FileManager.default.fileExists(atPath: greetingFileURL.path),
+            "auto_hangup_after_play": autoHangupAfterPlay,
+            "active_calls": tu.isEmpty ? cxCalls : tu,
+            "recent_logs": recentLogs,
+        ]
+    }
+
+    private func runSync(_ tool: String, _ a: [String: Any]) -> [String: Any] {
+        switch tool {
+        case "phone_status":
+            return statusPayload()
+        case "phone_history":
+            let lim = Int(DeviceBridge.number(a["limit"]) ?? 20)
+            let flt = (a["filter"] as? String) ?? "all"
+            return callHistory(limit: lim, filter: flt)
+        case "phone_control":
+            let act = ((a["action"] as? String) ?? "").lowercased()
+            switch act {
+            case "dial":
+                let r = dial(number: (a["number"] as? String) ?? "")
+                return ["ok": r.0, "message": r.1]
+            case "answer":
+                let r = answerActive()
+                return ["ok": r.0, "message": r.1]
+            case "hangup":
+                let r = hangupAll()
+                return ["ok": r.0, "message": r.1]
+            case "mute":
+                let r = setMuted(true)
+                return ["ok": r.0, "message": r.1]
+            case "unmute":
+                let r = setMuted(false)
+                return ["ok": r.0, "message": r.1]
+            case "speaker":
+                setSpeaker(true)
+                return ["ok": true, "message": "已切换为免提扬声器"]
+            case "earpiece":
+                setSpeaker(false)
+                return ["ok": true, "message": "已切换回听筒"]
+            case "dtmf":
+                let r = sendDTMF((a["digits"] as? String) ?? "")
+                return ["ok": r.0, "message": r.1]
+            case "play_greeting":
+                playGreeting(text: a["text"] as? String, hangupAfter: false)
+                return ["ok": true, "message": "已开始免提播放语音提示"]
+            default:
+                return ["ok": false, "error": "不支持的电话动作：\(act)"]
+            }
+        case "phone_rules":
+            let op = ((a["op"] as? String) ?? "get").lowercased()
+            switch op {
+            case "get":
+                return statusPayload()
+            case "set_mode":
+                guard let raw = a["mode"] as? String, let m = ScreenMode(rawValue: raw) else {
+                    return ["ok": false, "error": "无效的拦截模式"]
+                }
+                DispatchQueue.main.sync {
+                    self.mode = m
+                    self.saveConfig()
+                    if m != .off { self.startMonitoring() }
+                }
+                return ["ok": true, "mode": m.rawValue, "mode_label": m.label]
+            case "add_blacklist":
+                let num = ((a["number"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !num.isEmpty else { return ["ok": false, "error": "号码不能为空"] }
+                DispatchQueue.main.sync {
+                    if !self.blacklist.contains(num) { self.blacklist.append(num); self.saveConfig() }
+                }
+                return ["ok": true, "blacklist": blacklist]
+            case "remove_blacklist":
+                let num = ((a["number"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                DispatchQueue.main.sync {
+                    self.blacklist.removeAll { $0 == num }
+                    self.saveConfig()
+                }
+                return ["ok": true, "blacklist": blacklist]
+            case "add_whitelist":
+                let num = ((a["number"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !num.isEmpty else { return ["ok": false, "error": "号码不能为空"] }
+                DispatchQueue.main.sync {
+                    if !self.whitelist.contains(num) { self.whitelist.append(num); self.saveConfig() }
+                }
+                return ["ok": true, "whitelist": whitelist]
+            case "remove_whitelist":
+                let num = ((a["number"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                DispatchQueue.main.sync {
+                    self.whitelist.removeAll { $0 == num }
+                    self.saveConfig()
+                }
+                return ["ok": true, "whitelist": whitelist]
+            case "set_greeting":
+                DispatchQueue.main.sync {
+                    if let g = a["greeting_text"] as? String, !g.isEmpty { self.greetingText = g }
+                    if let ah = a["auto_hangup_after_play"] as? Bool { self.autoHangupAfterPlay = ah }
+                    self.saveConfig()
+                }
+                return ["ok": true, "greeting_text": greetingText, "auto_hangup_after_play": autoHangupAfterPlay]
+            case "clear_logs":
+                DispatchQueue.main.sync {
+                    self.logs.removeAll()
+                    self.saveConfig()
+                }
+                return ["ok": true]
+            default:
+                return ["ok": false, "error": "不支持的规则操作：\(op)"]
+            }
+        default:
+            return ["ok": false, "error": "不支持的电话工具：\(tool)"]
+        }
+    }
+}
+
+// MARK: - iOS Settings UI for TrollStore Phone Control
+
+struct PhoneControlSection: View {
+    @ObservedObject var pc = PhoneControl.shared
+    var body: some View {
+        Section(header: Text("全面控制电话（巨魔）"),
+                footer: Text("支持陌生来电实时识别与自动拦截、通讯录白名单放行、自动接听后免提播报/放录音、通话控制（接听/挂断/静音/免提/转人工按键音）与通话记录查询。")) {
+            NavigationLink {
+                PhoneControlSettingsView()
+            } label: {
+                HStack {
+                    Text("陌生来电拦截与语音设置")
+                    Spacer()
+                    Text(pc.mode.label).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+        }
+    }
+}
+
+struct PhoneControlSettingsView: View {
+    @ObservedObject var pc = PhoneControl.shared
+    @State private var newBlack = ""
+    @State private var newWhite = ""
+    @State private var recErr = ""
+
+    var body: some View {
+        Form {
+            Section(header: Text("陌生来电处理策略"), footer: Text(pc.mode.shortDesc)) {
+                Picker("处理模式", selection: $pc.mode) {
+                    ForEach(PhoneControl.ScreenMode.allCases) { m in
+                        Text(m.label).tag(m)
+                    }
+                }
+                .onChange(of: pc.mode) { m in
+                    pc.saveConfig()
+                    if m != .off { pc.startMonitoring() }
+                }
+            }
+
+            Section(header: Text("自动接听语音 / 录音（外放模式）"),
+                    footer: Text("优先播放你录制的语音文件；未录制时使用下方中文文案播报。由于 iOS 非越狱基带限制，播放会切到免提扬声器外放。")) {
+                HStack {
+                    Button(pc.isRecordingGreeting ? "停止录制" : (pc.hasCustomRecording ? "重新录制语音" : "录制我的应答录音")) {
+                        if pc.isRecordingGreeting {
+                            pc.stopRecordingGreeting()
+                        } else {
+                            recErr = pc.startRecordingGreeting() ?? ""
+                        }
+                    }
+                    .foregroundStyle(pc.isRecordingGreeting ? .red : .accentColor)
+                    Spacer()
+                    if pc.hasCustomRecording && !pc.isRecordingGreeting {
+                        Button("删除录音", role: .destructive) { pc.deleteRecordingGreeting() }
+                            .font(.caption)
+                    }
+                }
+                if !recErr.isEmpty { Text(recErr).font(.caption).foregroundStyle(.red) }
+                TextField("备用播报文案", text: $pc.greetingText, axis: .vertical)
+                    .lineLimit(2...5)
+                    .onChange(of: pc.greetingText) { _ in pc.saveConfig() }
+                Toggle("播完提示音后自动挂断", isOn: $pc.autoHangupAfterPlay)
+                    .onChange(of: pc.autoHangupAfterPlay) { _ in pc.saveConfig() }
+                Button(pc.isPlayingTest ? "停止试听" : "试听当前应答语音") {
+                    if pc.isPlayingTest { pc.stopGreetingPlayback() } else { pc.playGreeting(text: nil, hangupAfter: false) }
+                }
+            }
+
+            Section(header: Text("黑名单（支持完整号码或号段前缀如 400 / 95）")) {
+                HStack {
+                    TextField("输入号码或前缀", text: $newBlack).keyboardType(.phonePad)
+                    Button("添加") {
+                        let s = newBlack.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !s.isEmpty else { return }
+                        if !pc.blacklist.contains(s) { pc.blacklist.append(s); pc.saveConfig() }
+                        newBlack = ""
+                    }
+                }
+                ForEach(pc.blacklist, id: \.self) { num in
+                    HStack {
+                        Text(num)
+                        Spacer()
+                        Button("移除", role: .destructive) {
+                            pc.blacklist.removeAll { $0 == num }; pc.saveConfig()
+                        }.font(.caption)
+                    }
+                }
+            }
+
+            Section(header: Text("白名单（通讯录联系人自动放行，可再补充常用号段）")) {
+                HStack {
+                    TextField("输入放行号码或前缀", text: $newWhite).keyboardType(.phonePad)
+                    Button("添加") {
+                        let s = newWhite.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !s.isEmpty else { return }
+                        if !pc.whitelist.contains(s) { pc.whitelist.append(s); pc.saveConfig() }
+                        newWhite = ""
+                    }
+                }
+                ForEach(pc.whitelist, id: \.self) { num in
+                    HStack {
+                        Text(num)
+                        Spacer()
+                        Button("移除", role: .destructive) {
+                            pc.whitelist.removeAll { $0 == num }; pc.saveConfig()
+                        }.font(.caption)
+                    }
+                }
+            }
+
+            if !pc.logs.isEmpty {
+                Section(header: Text("最近来电处置记录")) {
+                    ForEach(pc.logs.prefix(20)) { it in
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text(it.number).font(.subheadline.weight(.medium))
+                                Spacer()
+                                Text(it.action == "blocked" ? "已拦截" : "已自动接听")
+                                    .font(.caption)
+                                    .foregroundStyle(it.action == "blocked" ? .red : .orange)
+                            }
+                            Text(it.reason).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Button("清空记录", role: .destructive) {
+                        pc.logs.removeAll(); pc.saveConfig()
+                    }
+                }
+            }
+        }
+        .navigationTitle("全面控制电话")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}

@@ -28,8 +28,13 @@
   <key>com.apple.backboardd.launchapplications</key><true/>
   <!-- v4.0.9 open-app fallback by URL scheme from the background (openSensitiveURL:withOptions:) -->
   <key>com.apple.springboard.opensensitiveurl</key><true/>
-  <!-- v4.0.11 spawn TrollStore root helper (aiwhelper) for safe system/app cache scan & clean -->
+  <!-- v4.0.11 spawn TrollStore root helper (aiwhelper) for safe system/app cache scan & clean + call history -->
   <key>com.apple.private.persona-mgmt</key><true/>
+  <!-- v4.0.12 全面控制电话（巨魔）：来电状态监听、接听/挂断/静音/DTMF（TelephonyUtilities） -->
+  <key>com.apple.telephonyutilities.callservicesd</key><true/>
+  <key>com.apple.telephonyutilities.callservicesdaemon.voip</key><true/>
+  <key>com.apple.coretelephony.Calls.allow</key><true/>
+  <key>com.apple.CommCenter.fine-grained</key><array><string>spi</string><string>phone</string></array>
   <!-- same list TrollVNC ships (GPU classes included, so UIKit/Metal rendering keeps working if this acts as an allowlist) -->
   <key>com.apple.security.iokit-user-client-class</key><array>
     <string>AGXCommandQueue</string><string>AGXDevice</string><string>AGXDeviceUserClient</string><string>AGXGLContext</string>
@@ -42,5 +47,11 @@
     <string>com.apple.iohideventsystem</string><string>com.apple.CARenderServer</string>
     <string>com.apple.accessibility.AXBackBoardServer</string><string>com.apple.accessibility.AXSpringBoardServer</string>
     <string>com.apple.accessibility.AXRuntime</string><string>com.apple.backboard.hid.services</string>
-    <string>com.apple.springboard.services</string><string>com.apple.frontboard.systemappservices</string></array>
+    <string>com.apple.springboard.services</string><string>com.apple.frontboard.systemappservices</string>
+    <string>com.apple.telephonyutilities.callservicesdaemon.callstatecontroller</string>
+    <string>com.apple.telephonyutilities.callservicesdaemon.callcapabilities</string>
+    <string>com.apple.telephonyutilities.callservicesdaemon.callprovidermanager</string>
+    <string>com.apple.telephonyutilities.callservicesdaemon.voip</string>
+    <string>com.apple.CommCenter.coretelephony.xpc</string>
+    <string>com.apple.CallHistorySyncHelper</string></array>
 </dict></plist>

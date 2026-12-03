@@ -124,9 +124,31 @@ TOOLS: dict[str, tuple] = {
                        "绝不碰 Documents/Preferences）。先调用 ui_cache_scan 查看清单，再传要清理的 ids 或 all=true。会先请用户确认",
                        {"ids": {"type": "array", "items": S, "description": "要清理的项 id 列表，如 [\"app:com.tencent.xin\",\"sys:crash_logs\"]"},
                         "all": {"type": "boolean", "description": "是否清理全部扫描到的安全缓存，默认 false"}}, []),
+    # v4.0.12 全面控制电话（巨魔）：陌生电话拦截、黑/白名单、接听/挂断/静音/免提/DTMF、自动接听外放提示音、通话记录
+    "phone_status": ("phone.control", False, "查看 iPhone 当前通话状态（是否来电/通话中、对方号码、静音/免提状态）以及陌生电话拦截模式、黑白名单和最近拦截日志",
+                     {}, []),
+    "phone_control": ("phone.control", True, "在 iPhone 上控制电话：dial（拨号）、answer（接听）、hangup（挂断/拒接）、mute（静音）、unmute（取消静音）、"
+                      "speaker（切免提）、earpiece（切听筒）、dtmf（发送按键音如 1/2/# 转人工）、play_greeting（外放自定义语音/录音提示）。会先请用户确认",
+                      {"action": {"type": "string", "enum": ["dial", "answer", "hangup", "mute", "unmute", "speaker", "earpiece", "dtmf", "play_greeting"]},
+                       "number": {"type": "string", "description": "action=dial 时的电话号码"},
+                       "digits": {"type": "string", "description": "action=dtmf 时的按键序列（0-9, *, #, 逗号表示停顿）"},
+                       "text": {"type": "string", "description": "action=play_greeting 时要播报的文字（留空则播放用户录好的录音或默认话术）"}}, ["action"]),
+    "phone_rules": ("phone.control", True, "查看或修改 iPhone 陌生电话拦截与自动接听规则：get（查看）、set_mode（off 关闭 / blacklist 仅黑名单 / "
+                    "block_stranger 拦截所有陌生来电 / auto_answer_play 陌生来电自动接听并免提外放提示音）、add_blacklist / remove_blacklist、"
+                    "add_whitelist / remove_whitelist、set_greeting（设置自动接听话术与播完自动挂断）、clear_logs",
+                    {"op": {"type": "string", "enum": ["get", "set_mode", "add_blacklist", "remove_blacklist",
+                                                       "add_whitelist", "remove_whitelist", "set_greeting", "clear_logs"]},
+                     "mode": {"type": "string", "enum": ["off", "blacklist", "block_stranger", "auto_answer_play"]},
+                     "number": {"type": "string", "description": "要加入/移除黑名单或白名单的号码或号段前缀（如 400、95、13800138000）"},
+                     "greeting_text": {"type": "string", "description": "op=set_greeting 时的语音提示文案"},
+                     "auto_hangup_after_play": {"type": "boolean", "description": "外放提示音结束后是否自动挂断，默认 true"}}, ["op"]),
+    "phone_history": ("phone.control", False, "通过巨魔底层辅助程序读取 iPhone 最近的系统通话记录（号码、联系人、时间、时长、归属地、已接/未接/呼出）",
+                      {"limit": {"type": "integer", "description": "返回条数 1-100，默认 20"},
+                       "filter": {"type": "string", "enum": ["all", "missed", "incoming", "outgoing"], "description": "筛选类型，默认 all"}}, []),
 }
 
 UI_TOOLS = tuple(t for t, v in TOOLS.items() if v[0] == "ui.control")
+PHONE_TOOLS = tuple(t for t, v in TOOLS.items() if v[0] == "phone.control")
 # v4.0.9 界面控制自检: not an agent tool (it puts a test window over aiw); POST /api/ui_control/selftest runs it
 SELFTEST_TOOL = "ui_selftest"
 NO_CHANGE_NOTE = "界面没有变化，注入可能未生效，不要重复同样操作"
@@ -234,6 +256,65 @@ def validate_ui(tool: str, a: dict) -> tuple[Optional[str], dict]:
         out: dict = {"all": clean_all}
         if ids:
             out["ids"] = ids[:60]
+        return None, out
+    return None, a
+
+
+def validate_phone(tool: str, a: dict) -> tuple[Optional[str], dict]:
+    """v4.0.12: check / normalise phone.control arguments before they reach the phone."""
+    a = dict(a or {})
+    if tool == "phone_status":
+        return None, {}
+    if tool == "phone_history":
+        lim = _num(a.get("limit"))
+        flt = str(a.get("filter") or "all").strip().lower()
+        if flt not in ("all", "missed", "incoming", "outgoing"):
+            flt = "all"
+        return None, {"limit": int(min(100, max(1, lim))) if lim is not None else 20, "filter": flt}
+    if tool == "phone_control":
+        act = str(a.get("action") or "").strip().lower()
+        allowed = ("dial", "answer", "hangup", "mute", "unmute", "speaker", "earpiece", "dtmf", "play_greeting")
+        if act not in allowed:
+            return f"action 只能是 {' / '.join(allowed)}", a
+        out: dict = {"action": act}
+        if act == "dial":
+            num = re.sub(r"[\s\-()]+", "", str(a.get("number") or "").strip())
+            if not num or not re.match(r"^[+0-9*#,;]{2,32}$", num):
+                return "dial 需要有效的电话号码", a
+            out["number"] = num
+        elif act == "dtmf":
+            dig = str(a.get("digits") or "").strip()
+            if not dig or not re.match(r"^[0-9*#,;]{1,32}$", dig):
+                return "dtmf 的 digits 只能包含 0-9、*、# 和逗号", a
+            out["digits"] = dig
+        elif act == "play_greeting":
+            txt = str(a.get("text") or "").strip()
+            if txt:
+                out["text"] = txt[:300]
+        return None, out
+    if tool == "phone_rules":
+        op = str(a.get("op") or "get").strip().lower()
+        allowed_ops = ("get", "set_mode", "add_blacklist", "remove_blacklist",
+                       "add_whitelist", "remove_whitelist", "set_greeting", "clear_logs")
+        if op not in allowed_ops:
+            return f"op 只能是 {' / '.join(allowed_ops)}", a
+        out = {"op": op}
+        if op == "set_mode":
+            mode = str(a.get("mode") or "").strip().lower()
+            if mode not in ("off", "blacklist", "block_stranger", "auto_answer_play"):
+                return "mode 只能是 off / blacklist / block_stranger / auto_answer_play", a
+            out["mode"] = mode
+        elif op in ("add_blacklist", "remove_blacklist", "add_whitelist", "remove_whitelist"):
+            num = re.sub(r"[\s\-()]+", "", str(a.get("number") or "").strip())
+            if not num or not re.match(r"^[+0-9]{2,32}$", num):
+                return "需要有效的号码或号段前缀", a
+            out["number"] = num
+        elif op == "set_greeting":
+            txt = str(a.get("greeting_text") or "").strip()
+            if txt:
+                out["greeting_text"] = txt[:300]
+            if "auto_hangup_after_play" in a:
+                out["auto_hangup_after_play"] = bool(a["auto_hangup_after_play"])
         return None, out
     return None, a
 
@@ -392,6 +473,11 @@ class DeviceHub:
             res = await self._call(tool, args, ttl, device_id, fast)
             self._ui_last(tool, res)
             return res
+        if cap == "phone.control":
+            err, args = validate_phone(tool, args or {})
+            if err:
+                return {"ok": False, "error": err, "bad_args": True}
+            return await self._call(tool, args, ttl, device_id, fast)
         return await self._call(tool, args, ttl, device_id, fast)
 
     def _ui_last(self, tool: str, res: dict):
@@ -447,6 +533,23 @@ class DeviceHub:
 
     def last_selftest(self) -> Optional[dict]:
         return self.store.kv_get("ui_selftest_last", None)
+
+    async def on_phone_event(self, device_id: str, ev: dict):
+        """v4.0.12: phone reports blocked / auto-answered stranger call; store recent log and push notification."""
+        rec = {"device": device_id, "at": time.time(), **dict(ev or {})}
+        hist = list(self.store.kv_get("phone_events", []) or [])[-49:]
+        hist.append(rec)
+        self.store.kv_set("phone_events", hist)
+        if self.notifier is not None:
+            action = str(ev.get("action") or "")
+            num = str(ev.get("number") or "未知号码")
+            reason = str(ev.get("reason") or "")
+            title = "已自动拦截陌生来电" if action == "blocked" else ("已自动接听陌生来电" if action == "auto_answered" else "手机通话动态")
+            body = f"号码：{num}" + (f"（{reason}）" if reason else "")
+            try:
+                await self.notifier.notify("phone", title, body)
+            except Exception as e:  # noqa: BLE001
+                log.info("phone_event notify: %s", e)
 
     async def on_result(self, device_id: str, msg: dict) -> bool:
         cid = str(msg.get("id") or "")
@@ -613,6 +716,8 @@ def mount(app, hub: DeviceHub, auth, ws_ok) -> None:
                     await hub.on_result(did, msg)
                 elif t == "selftest" and did and isinstance(msg.get("result"), dict):   # v4.0.9 run on the phone
                     hub.save_selftest(did, msg["result"], "phone")
+                elif t == "phone_event" and did and isinstance(msg.get("event"), dict):   # v4.0.12 blocked / auto-answered call
+                    await hub.on_phone_event(did, msg["event"])
                 elif t == "ping":
                     await send({"type": "pong", "t": time.time()})
         except WebSocketDisconnect:
@@ -622,6 +727,6 @@ def mount(app, hub: DeviceHub, auth, ws_ok) -> None:
                 hub.unregister(did, send)
 
 
-__all__ = ["DeviceHub", "TOOLS", "UI_TOOLS", "validate_ui", "ui_settings", "ui_screenshot_result", "ui_action_result",
-           "SELFTEST_TOOL", "NO_CHANGE_NOTE", "hub_for",
+__all__ = ["DeviceHub", "TOOLS", "UI_TOOLS", "PHONE_TOOLS", "validate_ui", "validate_phone", "ui_settings",
+           "ui_screenshot_result", "ui_action_result", "SELFTEST_TOOL", "NO_CHANGE_NOTE", "hub_for",
            "existing_hub", "mount", "Any"]

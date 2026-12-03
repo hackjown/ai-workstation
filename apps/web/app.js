@@ -162,6 +162,24 @@ async function deleteThread(id) {
   await api("DELETE", `/api/threads/${id}`); toast("已删除");
   if (S.threadId === id) newThread(); else loadThreads();
 }
+async function purgeTask(id) {
+  if (!id || !confirm("彻底删除这条任务，并从记忆和经验中清除它？")) return;
+  try {
+    const r = await api("POST", `/api/tasks/${id}/purge`);
+    const extra = (r.purged_memories || r.purged_lessons)
+      ? `（同时清除 ${r.purged_memories || 0} 条记忆、${r.purged_lessons || 0} 条经验）` : "";
+    toast("已删除并清除记忆" + extra);
+    refreshThread(); loadThreads();
+  } catch (e) { toast("删除失败：" + e.message); }
+}
+async function purgeThreadTasks() {
+  if (!S.thread || !confirm("清空该对话内所有已完成任务，并从记忆和经验中彻底清除？")) return;
+  try {
+    const r = await api("POST", `/api/threads/${S.thread.id}/purge_tasks`);
+    toast(`已清空 ${r.deleted || 0} 条任务并清除记忆`);
+    refreshThread(); loadThreads();
+  } catch (e) { toast("清空失败：" + e.message); }
+}
 async function archiveThread(flag) { await api("PATCH", `/api/threads/${S.thread.id}`, { archived: flag }); toast(flag ? "已归档" : "已恢复"); newThread(); }
 
 /* ---------------------------------------------------------------- live session sockets */
@@ -241,7 +259,7 @@ function renderChat(scroll) {
     renderQueue(); setComposerBusy(null); return;
   }
   const from = S.thread.parent_thread_id ? `<button class="fromp" onclick="openThread('${S.thread.parent_thread_id}')"><span>↖ 来自主任务</span><b>${esc(S.thread.parent_title || "")}</b></button>` : "";
-  const head = `<div class="row gap" style="justify-content:flex-end"><button class="btn sm" onclick="renameThread()">重命名</button>
+  const head = `<div class="row gap" style="justify-content:flex-end">${isPhoneThread() ? `<button class="btn sm" style="color:var(--bad)" onclick="purgeThreadTasks()" title="清空所有已完成任务并从记忆清除">清空历史并清记忆</button>` : ""}<button class="btn sm" onclick="renameThread()">重命名</button>
     <button class="btn sm" onclick="archiveThread(${S.thread.archived ? "false" : "true"})">${S.thread.archived ? "取消归档" : "归档"}</button>
     <button class="btn sm" style="color:var(--bad)" onclick="deleteThread()">删除</button></div>`;
   box.innerHTML = head + from + S.thread.tasks.filter((t) => t.status !== "cancelled").map(renderTask).join("");
@@ -291,7 +309,7 @@ function renderTask(t) {
   let html = `<div class="a hwa nm tview"><span class="mate amber hav" aria-hidden="true">${typeof hAvSvg === "function" ? hAvSvg() : ""}</span><div class="work tcard st-${esc(t.status)}">
     <div class="head">${liveNow && t.status === "running" ? '<span class="spin"></span>' : chip(t.status)}
       <div class="grow">${esc(status || (dur != null ? `用时 ${dur}s · ${steps.length} 步` : ""))}</div>
-      ${liveNow ? `<button class="btn sm" onclick="ctl('${t.session_id}','${t.status === "paused" || t.status === "takeover" ? "resume" : "pause"}')">${t.status === "paused" || t.status === "takeover" ? "继续" : "暂停"}</button>` : ""}</div>`;
+      ${liveNow ? `<button class="btn sm" onclick="ctl('${t.session_id}','${t.status === "paused" || t.status === "takeover" ? "resume" : "pause"}')">${t.status === "paused" || t.status === "takeover" ? "继续" : "暂停"}</button>` : `<button class="btn sm" style="color:var(--bad)" onclick="purgeTask('${esc(t.id)}')" title="删除这条任务并从记忆彻底清除">删除</button>`}</div>`;
   const th = liveNow && last && last.type === "agent.thinking" ? S.think[t.id] : null;
   if (th && th.text) html += `<div class="thinklive"><div class="tl">${icon("bulb")}思考过程<em>${th.chars || th.text.length} 字</em></div><div class="tt"><div>${esc(th.text)}</div></div></div>`;
   const barPct = plan ? 100 * new Set(plan.done || []).size / Math.max(1, plan.steps.length) : t.status === "succeeded" ? 100 : 0;

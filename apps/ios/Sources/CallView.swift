@@ -161,6 +161,7 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     // MARK: start / stop
     func start(video: Bool) {
         cameraOn = video
+        KeepAlive.shared.enterCall()
         AVAudioSession.sharedInstance().requestRecordPermission { ok in
             DispatchQueue.main.async {
                 guard ok else { self.fail("没有麦克风权限：到 设置 › Aiw 打开「麦克风」"); return }
@@ -390,6 +391,7 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         task = nil
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         UIApplication.shared.isIdleTimerDisabled = false
+        KeepAlive.shared.leaveCall()
     }
 
     private func fail(_ msg: String) {
@@ -697,9 +699,42 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         }
     }
 
+    /// v4.0.11: seamlessly switch between voice-only and video mid-call (request camera permission on first turn-on).
     func toggleCamera() {
-        cameraOn.toggle()
-        if cameraOn { startCamera() } else { videoQueue.async { if self.capture.isRunning { self.capture.stopRunning() } } }
+        if cameraOn {
+            cameraOn = false
+            videoQueue.async { if self.capture.isRunning { self.capture.stopRunning() } }
+            send(["type": "video", "on": false])
+            return
+        }
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        if status == .authorized {
+            cameraOn = true
+            startCamera()
+            send(["type": "video", "on": true])
+        } else if status == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .video) { granted in
+                DispatchQueue.main.async {
+                    guard !self.ended else { return }
+                    if granted {
+                        self.cameraOn = true
+                        self.startCamera()
+                        self.send(["type": "video", "on": true])
+                    }
+                }
+            }
+        }
+    }
+
+    /// v4.0.11: pause camera capture while app is in background (e.g. controlling WeChat/other apps),
+    /// keeping full-duplex voice audio running; resume camera when back in foreground.
+    func setBackgrounded(_ bg: Bool) {
+        guard !ended else { return }
+        if bg {
+            if cameraOn { videoQueue.async { if self.capture.isRunning { self.capture.stopRunning() } } }
+        } else {
+            if cameraOn { startCamera() }
+        }
     }
 
     func flipCamera() {
@@ -742,6 +777,7 @@ struct CallView: View {
     var video: Bool = true
     @StateObject private var c = CallEngine()
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         ZStack {
@@ -799,6 +835,7 @@ struct CallView: View {
         }
         .onAppear { c.start(video: video) }
         .onDisappear { c.hangup(); c.finish() }
+        .onChange(of: scenePhase) { p in c.setBackgrounded(p == .background) }
         .onChange(of: c.ended) { e in if e && c.error.isEmpty { dismiss() } }
     }
 

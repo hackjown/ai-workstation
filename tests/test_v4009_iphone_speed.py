@@ -291,3 +291,19 @@ def test_ios_ax_main_thread_objc_try_and_tap_fixes():
     assert "@catch (NSException" in (ROOT / "apps/ios/Sources/ObjCTry.m").read_text()
     sh = (ROOT / "apps/ios/build-ipa.sh").read_text()
     assert "ObjCTry.m" in sh and "-import-objc-header Sources/ObjCTry.h" in sh
+    assert "Helper/aiwhelper.m" in sh and "aiwhelper embedded" in sh
+    assert "touchScreenAwake" in src and "PreventUserIdleDisplaySleep" in src and "isIdleTimerDisabled" in src
+    assert "ui_cache_scan" in src and "ui_cache_clean" in src and "AIWSpawnHelper" in src
+    assert "UIControlCacheSection()" in (ROOT / "apps/ios/Sources/DeviceBridge.swift").read_text()
+    assert "com.apple.private.persona-mgmt" in (ROOT / "apps/ios/entitlements.plist").read_text()
+
+    from aiw_api.device_bridge import validate_ui
+    from aiw_api import phone_target as pt
+    assert validate_ui("ui_cache_scan", {}) == (None, {})
+    assert validate_ui("ui_cache_clean", {"ids": ["app:com.tencent.xin", "sys:crash_logs"]}) == (
+        None, {"all": False, "ids": ["app:com.tencent.xin", "sys:crash_logs"]}
+    )
+    assert validate_ui("ui_cache_clean", {"all": True}) == (None, {"all": True})
+    assert validate_ui("ui_cache_clean", {"ids": ["../../etc/passwd"]})[0] is not None
+    assert validate_ui("ui_cache_clean", {})[0] is not None
+    assert pt.wants_phone("扫描并清理系统缓存") is True

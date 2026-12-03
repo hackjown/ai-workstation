@@ -83,6 +83,11 @@ struct RootView: View {
             links.focusEngineConv = conv
             links.focusEngineGroup = group
             sheet = .engine
+        case .call(let video):
+            sheet = nil; path = []
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                NotificationCenter.default.post(name: .aiwOpenCall, object: nil, userInfo: ["video": video])
+            }
         case .task(let id):
             sheet = nil
             Task { await openTask(id, takeover: false) }

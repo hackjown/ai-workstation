@@ -651,6 +651,19 @@ input:not([type=checkbox]):not([type=radio]):focus,select:focus,textarea:focus{b
   .grp-h .act{flex-wrap:wrap;justify-content:flex-end}
 }
 details.more > summary .cnt,.savebar .note{font-family:var(--sans);letter-spacing:0}   /* 中文说明不用等宽字体（字距被拉开） */
-/* v4.0.8 「我的 iPhone」: the composer's 在哪做 picker (only when a phone offers iPhone 界面控制) */
+/* v4.0.8 「我的 iPhone」: composer target picker (legacy class kept) & v4.0.11 choice card modal */
 .targetsel{display:flex;align-items:center;gap:6px;margin:0 6px 6px;font-size:12px}
 .targetsel .machinesel{margin-top:0;min-height:26px}
+.tmodal-bg{position:fixed;inset:0;z-index:900;background:rgba(0,0,0,.52);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:16px}
+.tmodal{width:100%;max-width:440px;background:var(--panel);border:1px solid var(--line2);border-radius:16px;padding:16px;box-shadow:0 18px 50px var(--shadow);color:var(--text)}
+.tmodal-h{display:flex;align-items:center;justify-content:space-between;font-weight:600;font-size:15px;margin-bottom:8px}
+.tmodal-x{background:none;border:0;color:var(--mute);font-size:16px;cursor:pointer;padding:2px 6px;border-radius:6px}
+.tmodal-x:hover{color:var(--text);background:var(--panel2)}
+.tmodal-q{font-size:12px;color:var(--mute);background:var(--panel2);border-radius:10px;padding:8px 10px;margin-bottom:12px;line-height:1.45}
+.tmodal-cards{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.tmodal-card{text-align:left;cursor:pointer;padding:12px;border-radius:12px;border:1px solid var(--line);background:var(--panel3);color:var(--text);transition:border-color .15s,background .15s,transform .12s}
+.tmodal-card:hover{border-color:var(--accLine);background:var(--accBg);transform:translateY(-1px)}
+.tmodal-ic{font-size:22px;margin-bottom:6px}
+.tmodal-t{font-size:13px;font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px}
+.tmodal-d{font-size:11px;color:var(--mute);line-height:1.4}
+@media (max-width:480px){.tmodal-cards{grid-template-columns:1fr}}

@@ -277,7 +277,7 @@ def test_realtime_call_end_to_end_with_tool_and_transcript(app):
             assert sess["voice"] == "Serena" and sess["audio"]["output"]["voice"] == "Serena"
             assert sess["turn_detection"]["type"] == "server_vad" and sess["input_audio_format"] == "pcm16"
             assert sess["audio"]["input"]["format"]["sample_rate"] == 16000 and sess["audio"]["output"]["format"]["sample_rate"] == 24000
-            assert {t["function"]["name"] for t in sess["tools"]} == {"create_aiw_task", "task_status"}
+            assert {t["function"]["name"] for t in sess["tools"]} == {"create_aiw_task", "task_status", "confirm_aiw_task"}
             # a frame before any audio waits (DashScope wants audio first); a second frame within 1 s is dropped
             ws.send_text(json.dumps({"type": "frame", "data": JPEG}))
             ws.send_text(json.dumps({"type": "frame", "data": JPEG}))
@@ -415,7 +415,7 @@ def test_turn_mode_request_shape_audio_and_transcripts():
     main = next(b for b in gw.bodies if "audio" in b)
     assert main["stream"] is True and main["modalities"] == ["text", "audio"] and main["audio"] == {"voice": "Tina", "format": "wav"}
     assert main["model"] == "qwen3.5-omni-flash" and main["enable_thinking"] is False
-    assert {t["function"]["name"] for t in main["tools"]} == {"create_aiw_task", "task_status"}
+    assert {t["function"]["name"] for t in main["tools"]} == {"create_aiw_task", "task_status", "confirm_aiw_task"}
     assert main["messages"][0] == {"role": "system", "content": "SYS"}
     parts = main["messages"][-1]["content"]
     assert parts[0]["type"] == "input_audio" and parts[0]["input_audio"]["format"] == "wav"
@@ -624,8 +624,10 @@ def test_tool_bridge_create_and_status():
         assert "没听清" in await b.run("create_aiw_task", {"goal": "  "})
         await b.run("create_aiw_task", {"goal": "b"})
         await b.run("create_aiw_task", {"goal": "c"})
-        assert "3 个任务" in await b.run("create_aiw_task", {"goal": "d"})
-        assert len(fc.started) == 3
+        await b.run("create_aiw_task", {"goal": "d"})
+        await b.run("create_aiw_task", {"goal": "e"})
+        assert f"{b.MAX_TASKS} 个任务" in await b.run("create_aiw_task", {"goal": "f"})
+        assert len(fc.started) == b.MAX_TASKS
         assert "整理报告" in await b.run("task_status", {})
         assert "没有这个工具" in await b.run("run_command", {"command": "rm -rf /"})
     asyncio.run(run())
@@ -669,7 +671,7 @@ def test_web_and_ios_clients_are_wired():
     root = pathlib.Path(__file__).resolve().parents[1]
     web, ios = root / "apps" / "web", root / "apps" / "ios"
     html = (web / "index.html").read_text(encoding="utf-8")
-    assert 'id="callBtn"' in html and '<script src="call.js">' in html and 'href="call.css"' in html and "openCall(true)" in html
+    assert 'id="callBtn"' in html and '<script src="call.js">' in html and 'href="call.css"' in html and "openCallPicker()" in html
     js = (web / "call.js").read_text(encoding="utf-8")
     for needle in ("/ws/omni-call", "echoCancellation: true", "audioWorklet", "createScriptProcessor", "image/jpeg", "0.6", "720",
                    "speech_started", '"interrupt"', '"hangup"', "24000", "speechSynthesis"):
@@ -684,7 +686,7 @@ def test_web_and_ios_clients_are_wired():
     for needle in (".playAndRecord", ".voiceChat", "setVoiceProcessingEnabled", "AVAudioPlayerNode", "AVCaptureSession",
                    "URLSessionWebSocketTask", "/ws/omni-call", "rate / 16000", "sampleRate: 24000", "jpegData(compressionQuality: 0.6)"):
         assert needle in sw, needle
-    assert "CallView(video: true)" in (ios / "Sources" / "HomeChat.swift").read_text(encoding="utf-8")
+    assert "CallView(video: callVideo)" in (ios / "Sources" / "HomeChat.swift").read_text(encoding="utf-8")
     import plistlib
     p = plistlib.loads((ios / "Info.plist").read_bytes())
     assert "视频通话" in p["NSCameraUsageDescription"] and "视频通话" in p["NSMicrophoneUsageDescription"]

@@ -35,13 +35,17 @@ final class API: ObservableObject {
         UserDefaults.standard.set(self.token, forKey: "token")
     }
     func setMachine(_ m: String) { machine = m; UserDefaults.standard.set(m, forKey: "machine") }
-    /// v4.0.8 「我的 iPhone」: where NEW tasks go — "" = the computer above (`machine`, also the desktop view's computer),
-    /// "iphone:<device_id>" = this phone through iPhone 界面控制 (offered by GET /api/task_targets). Uploads and the
-    /// desktop never use it.
-    @Published var target: String = UserDefaults.standard.string(forKey: "task_target") ?? ""
+    /// v4.0.8/4.0.10 「我的 iPhone」: where NEW tasks go — "auto" = detect by keywords (iPhone vs computer),
+    /// "" = always the computer above (`machine`), "iphone:<device_id>" = always this phone through iPhone 界面控制.
+    @Published var target: String = UserDefaults.standard.object(forKey: "task_target") as? String ?? "auto"
     func setTarget(_ t: String) { target = t; UserDefaults.standard.set(t, forKey: "task_target") }
-    var taskMachine: String { target.hasPrefix("iphone:") ? target : machine }
+    var taskMachine: String {
+        if target.hasPrefix("iphone:") { return target }
+        if target == "auto" { return "auto:\(machine)" }
+        return machine
+    }
     static func isPhoneTarget(_ id: String) -> Bool { id.hasPrefix("iphone:") && id.count > 7 }
+    static func isAutoTarget(_ id: String) -> Bool { id == "auto" || id.hasPrefix("auto:") }
     func signOut() { save(server: server, token: "") }
 
     func url(_ path: String, query: [URLQueryItem] = []) -> URL? {

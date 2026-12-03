@@ -8,8 +8,8 @@
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>AIW</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>4.0.10</string>
-  <key>CFBundleVersion</key><string>84</string>
+  <key>CFBundleShortVersionString</key><string>4.0.11</string>
+  <key>CFBundleVersion</key><string>85</string>
   <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
   <key>MinimumOSVersion</key><string>16.0</string>
   <key>LSRequiresIPhoneOS</key><true/>
@@ -53,6 +53,21 @@
   <key>CFBundleURLTypes</key><array><dict>
     <key>CFBundleURLName</key><string>com.hackjown.aiworkstation.links</string>
     <key>CFBundleURLSchemes</key><array><string>aiw</string></array></dict></array>
+  <!-- v4.0.11: 主屏长按图标快捷菜单（随时唤起语音/视频通话） -->
+  <key>UIApplicationShortcutItems</key><array>
+    <dict>
+      <key>UIApplicationShortcutItemType</key><string>com.hackjown.aiworkstation.voice</string>
+      <key>UIApplicationShortcutItemTitle</key><string>语音通话</string>
+      <key>UIApplicationShortcutItemSubtitle</key><string>聊天或语音操控 iPhone</string>
+      <key>UIApplicationShortcutItemIconSymbolName</key><string>mic.fill</string>
+    </dict>
+    <dict>
+      <key>UIApplicationShortcutItemType</key><string>com.hackjown.aiworkstation.video</string>
+      <key>UIApplicationShortcutItemTitle</key><string>视频通话</string>
+      <key>UIApplicationShortcutItemSubtitle</key><string>声音 + 摄像头实时交流</string>
+      <key>UIApplicationShortcutItemIconSymbolName</key><string>video.fill</string>
+    </dict>
+  </array>
   <key>LSApplicationQueriesSchemes</key><array><string>shortcuts</string><string>dianping</string><string>imeituan</string><string>ctrip</string><string>qunariphone</string><string>fliggy</string><string>tctravel</string></array>
   <!-- v4.0.7 控制 iPhone 界面（巨魔）: a silent mixable audio loop keeps the device bridge connected while the agent
        drives another app (UIControl.swift KeepAlive); only played while that capability is on -->

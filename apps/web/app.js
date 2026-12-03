@@ -98,7 +98,7 @@ function go(view) {
   S.view = view;
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("on", v.id === "v-" + view));
   document.querySelectorAll("[data-view]").forEach((b) => b.classList.toggle("on", b.dataset.view === view));
-  $("app").classList.toggle("nodesk", view !== "chat" || localStorage.getItem("aiw_desk") === "off");
+  $("app").classList.toggle("nodesk", view !== "chat" || localStorage.getItem("aiw_desk") === "off" || isPhoneThread());
   $("viewTitle").textContent = view === "chat" ? (S.thread ? S.thread.title : "新对话") : TITLES[view];
   $("viewSub").textContent = "";
   closeOverlays();
@@ -106,7 +106,7 @@ function go(view) {
   if (view === "tracking") loadWatches();
   if (view === "routines") loadRoutines();
   if (view === "settings") loadSettings();
-  if (view === "computer" || (view === "chat" && !deskLoaded.small)) loadDesktop();
+  if (view === "computer" || (view === "chat" && !deskLoaded.small && !isPhoneThread())) loadDesktop();
 }
 function openDrawer() { $("side").classList.add("open"); $("shade").classList.add("on"); }
 function closeOverlays() { $("side").classList.remove("open"); $("shade").classList.remove("on"); $("modal").classList.remove("on"); $("notes").classList.remove("on"); }
@@ -218,7 +218,17 @@ const SUGS = ["打开 Chrome 搜索今天的科技新闻，挑 3 条总结给我
 S.stick = true; S.det = S.det || {};
 let progScrollAt = 0;
 function chatDist(b) { return b.scrollHeight - b.scrollTop - b.clientHeight; }
+function isPhoneThread() {
+  const ts = (S.thread && S.thread.tasks) || [];
+  const last = [...ts].reverse().find((t) => t.machine_id);
+  return !!(last && isPhoneTarget(last.machine_id));
+}
 function renderChat(scroll) {
+  if (S.view === "chat") {
+    const hideDesk = localStorage.getItem("aiw_desk") === "off" || isPhoneThread();
+    $("app").classList.toggle("nodesk", hideDesk);
+    if (!hideDesk && !deskLoaded.small) loadDesktop();
+  }
   const box = $("msgs");
   if (scroll) S.stick = true;
   const t0 = box.scrollTop;
@@ -414,6 +424,8 @@ async function submitPrompt(e) {
   if (!p) return;
   if (S.attach.length) p += "\n\n附件（已放到电脑上）：\n" + S.attach.map((a) => "- " + a.vm_path).join("\n");
   const iso = localStorage.getItem("aiw_iso") === "1";
+  const chosenMid = await resolveWebTarget(p, { forceTask: true, hasAttach: S.attach.length > 0 });
+  if (chosenMid === null) return;
   // optimistic: clear the box and show the message right away, the server round trip happens behind it
   sending = true;
   const attach = S.attach;
@@ -423,7 +435,8 @@ async function submitPrompt(e) {
   S.thread.tasks.push(tmp); renderChat(true);
   $("sendBtn").classList.add("busy");
   try {
-    const r = await api("POST", "/api/tasks", { prompt: p, machine_id: taskMachine(), thread_id: S.threadId, isolated: iso && !isPhoneTarget(taskMachine()) });
+    const mid = chosenMid || taskMachine();
+    const r = await api("POST", "/api/tasks", { prompt: p, machine_id: mid, thread_id: S.threadId, isolated: iso && !isPhoneTarget(mid) });
     localStorage.removeItem(draftKey());
     if (iso) { localStorage.removeItem("aiw_iso"); $("isoToggle").checked = false; }
     S.threadId = r.thread_id; localStorage.setItem("aiw_thread", r.thread_id);
@@ -891,37 +904,90 @@ function pickMachine(id) {
    An offline phone is listed too (marked 离线: its steps wait for the app). MID stays the computer either way: the
    desktop pane, uploads and 接管 never point at the phone. */
 const PHONE_LABEL = "我的 iPhone";
-let TARGET = localStorage.getItem("aiw_target") || "";
+let TARGET = localStorage.getItem("aiw_target");
+if (TARGET === null) TARGET = "auto";
 let TARGETS = [];
 function isPhoneTarget(id) { return /^iphone:./.test(String(id || "")); }
-function taskMachine() { return TARGET && TARGETS.some((t) => t.id === TARGET) ? TARGET : MID; }
+function taskMachine() {
+  if (TARGET === "auto" && TARGETS.length) return "auto:" + MID;
+  return TARGET && TARGETS.some((t) => t.id === TARGET) ? TARGET : MID;
+}
+function bestPhoneTarget() {
+  const on = TARGETS.find((t) => t.online);
+  return on || TARGETS[0] || null;
+}
 async function loadTargets() {
   try { TARGETS = (await api("GET", "/api/task_targets")).targets || []; } catch (e) { TARGETS = []; }
   renderTargetSel();
 }
+/* Web composer stays minimal: never render a cluttered "在哪做" dropdown bar above the input.
+   Explicit keywords route silently; ambiguous tasks open a clean choice card modal. */
 function renderTargetSel() {
-  for (const [id, wrapSel] of [["targetSel", "#v-chat .composer-wrap"], ["targetSel2", "#v-home .composer-wrap"]]) {
-    const wrap = document.querySelector(wrapSel); if (!wrap) continue;
-    let sel = $(id);
-    if (!TARGETS.length) { if (sel) sel.parentElement.remove(); continue; }   // no phone offers it: no picker at all
-    if (!sel) {
-      const lab = document.createElement("label"); lab.className = "targetsel small muted"; lab.title = "新任务在哪做";
-      lab.append("在哪做 ");
-      sel = document.createElement("select"); sel.id = id; sel.className = "machinesel"; sel.onchange = () => pickTarget(sel.value);
-      lab.appendChild(sel); wrap.insertBefore(lab, wrap.firstChild);
-    }
-    const cur = (S.machines || []).find((m) => m.id === MID);
-    sel.innerHTML = `<option value="">电脑：${esc((cur && cur.name) || MID)}</option>` +
-      TARGETS.map((t) => `<option value="${esc(t.id)}">📱 ${esc(t.label || t.name || PHONE_LABEL)}</option>`).join("");
-    sel.value = taskMachine() === MID ? "" : TARGET;
+  for (const id of ["targetSel", "targetSel2"]) {
+    const sel = $(id);
+    if (sel && sel.parentElement) sel.parentElement.remove();
   }
 }
 function pickTarget(v) {
-  TARGET = isPhoneTarget(v) ? v : "";
-  if (TARGET) localStorage.setItem("aiw_target", TARGET); else localStorage.removeItem("aiw_target");
+  TARGET = (v === "auto" || isPhoneTarget(v)) ? v : "";
+  localStorage.setItem("aiw_target", TARGET);
   renderTargetSel();
+  if (TARGET === "auto") { toast("新任务将按关键词自动选择 iPhone 或电脑"); return; }
   const t = TARGETS.find((x) => x.id === TARGET);
   toast(t ? `新任务交给 ${PHONE_LABEL}${t.online ? "" : "（现在离线：打开 iPhone 上的 aiw App 后才会执行）"}` : "新任务用电脑");
+}
+const _W_VM_RE = /在电脑上|用电脑|电脑端|电脑里|电脑浏览器|虚拟机|(?<![a-z0-9])vm(?![a-z0-9])|(?<![a-z0-9])linux(?![a-z0-9])|写代码|改代码|跑脚本|执行脚本|(?<![a-z0-9])git(?![a-z0-9])|(?<![a-z0-9])docker(?![a-z0-9])|(?<![a-z0-9])ssh(?![a-z0-9])|(?<![a-z0-9])cad(?![a-z0-9])|photoshop|(?<![a-z0-9])ps(?![a-z0-9])/i;
+const _W_PHONE_EXPLICIT_RE = /在手机上|用手机|手机上|手机里|手机端|手机屏|控制手机|操作手机|手机截屏|手机截图|我的\s*iphone|在\s*iphone|用\s*iphone|iphone\s*上|(?<![a-z0-9])iphone(?![a-z0-9])|清理缓存|清缓存|扫描缓存|系统缓存|手机缓存|存储空间|储存空间|控件树|无障碍树|主屏幕|灵动岛|com\.tencent\.|com\.apple\./i;
+const _W_PHONE_ONLY_APP_RE = /微信|朋友圈|小程序|企业微信|企微|短信|设置\s*app|系统设置|打开设置|备忘录|相册|app\s*store/i;
+const _W_AMBIG_APP_RE = /淘宝|京东|拼多多|美团|饿了么|支付宝|小红书|抖音|快手|哔哩哔哩|b站|微博|高德|滴滴|钉钉|飞书|网易云|qq音乐|签到|下单|查订单/i;
+const _W_ACT_RE = /打开|启动|切到|切回|进入|进一下|点(击|一下)?|滑动|划一下|刷(一下|刷)?|发(消息|微信|个|一条|给)|回复|查看|看看|查(一下)?|搜(索|一下)?|读(一下|取)?|截(图|屏)|买|下单|领(券|取)|签到|登录|关(掉|闭)|开启/i;
+async function resolveWebTarget(text, opts = {}) {
+  const s = String(text || "").trim();
+  const base = taskMachine();
+  if (!TARGETS.length || opts.mode === "chat" || /^@/.test(s) || /^【技能/.test(s)) return base;
+  if (opts.hasAttach) return MID;
+  if (TARGET !== "auto") return base;
+  const phone = bestPhoneTarget();
+  if (!phone) return MID;
+  if (_W_PHONE_EXPLICIT_RE.test(s)) return phone.id;
+  if (_W_VM_RE.test(s)) return MID;
+  if (_W_PHONE_ONLY_APP_RE.test(s) && _W_ACT_RE.test(s)) return phone.id;
+  if (opts.forceTask || (_W_AMBIG_APP_RE.test(s) && _W_ACT_RE.test(s))) {
+    return await chooseTargetModal(s, phone);
+  }
+  return base;
+}
+function chooseTargetModal(prompt, phone) {
+  return new Promise((resolve) => {
+    const old = document.querySelector(".tmodal-bg"); if (old) old.remove();
+    const cur = (S.machines || []).find((m) => m.id === MID);
+    const vmName = (cur && cur.name) || MID || "电脑";
+    const ph = phone || bestPhoneTarget();
+    const bg = document.createElement("div"); bg.className = "tmodal-bg";
+    bg.innerHTML = `<div class="tmodal" role="dialog" aria-label="选择执行设备">
+      <div class="tmodal-h"><span>选择在哪里执行</span><button type="button" class="tmodal-x" aria-label="取消">✕</button></div>
+      ${prompt ? `<div class="tmodal-q">${esc(prompt.slice(0, 90))}${prompt.length > 90 ? "…" : ""}</div>` : ""}
+      <div class="tmodal-cards">
+        <button type="button" class="tmodal-card" data-pick="${esc(ph.id)}">
+          <div class="tmodal-ic">📱</div>
+          <div class="tmodal-t">${esc(ph.name || PHONE_LABEL)} <span class="chip ${ph.online ? "ok" : ""}">${ph.online ? "在线" : "离线"}</span></div>
+          <div class="tmodal-d">直接操作手机界面与 App</div>
+        </button>
+        <button type="button" class="tmodal-card" data-pick="${esc(MID)}">
+          <div class="tmodal-ic">💻</div>
+          <div class="tmodal-t">电脑（${esc(vmName)}）</div>
+          <div class="tmodal-d">在 VM 桌面、浏览器或终端执行</div>
+        </button>
+      </div>
+    </div>`;
+    const finish = (v) => { document.removeEventListener("keydown", onKey); bg.remove(); resolve(v); };
+    const onKey = (ev) => { if (ev.key === "Escape") finish(null); };
+    document.addEventListener("keydown", onKey);
+    bg.addEventListener("click", (ev) => { if (ev.target === bg) finish(null); });
+    bg.querySelector(".tmodal-x").onclick = () => finish(null);
+    bg.querySelectorAll(".tmodal-card").forEach((b) => { b.onclick = () => finish(b.dataset.pick); });
+    document.body.appendChild(bg);
+  });
 }
 
 /* ---------------------------------------------------------------- cloud computers */

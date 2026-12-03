@@ -898,7 +898,12 @@ class Chat:
                 await say("message", m)
                 return {"route": "engine_offer", "user": user, "messages": [m]}
             from . import phone_target as _pt
-            phone = _pt.is_phone(machine_id)   # v4.0.8: the user picked 「我的 iPhone」 for new tasks
+            if _pt.is_auto(machine_id):
+                if mode == "chat" or (mode == "auto" and self.phone_fast(text, attachments)) or SKILL_RE.match(text):
+                    machine_id = _pt.auto_fallback(machine_id)
+                else:
+                    machine_id, _ = _pt.resolve_target(self.store, text, machine_id)
+            phone = _pt.is_phone(machine_id)   # v4.0.8: explicit or auto-detected 「我的 iPhone」 target
             cands = self.recent_tasks() if mode == "auto" and not SKILL_RE.match(text) and not phone else []
             if cands:   # 3.8.5: a follow-up about an earlier task goes to THAT task, never to a new one
                 fu = await self.followup(text, attachments, user, cands)
@@ -1881,6 +1886,8 @@ class Chat:
         prompt = (prompt or "").strip()
         notice = None
         from . import phone_target as _pt
+        if _pt.is_auto(machine_id):
+            machine_id, _ = _pt.resolve_target(self.store, prompt, machine_id)
         phone = _pt.is_phone(machine_id)   # v4.0.8 「我的 iPhone」: no fast path, no role routing, no file push
         if fast and not phone:   # v3.9.28 手机快通道: the phone does it, no computer is picked, woken or queued
             return await self._start_fast_task(prompt, title, machine_id, origin, source, fast)

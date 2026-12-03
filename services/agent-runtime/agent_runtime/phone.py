@@ -39,6 +39,7 @@ device_ui_swipe / device_ui_key / device_ui_screenshot 操作：
   （index 点击 / 换个元素 / open_app）。连续 2 次操作界面都没变化，就停下用 fail 报告“触摸注入未生效”（附上最后的返回），
   不要继续乱滑乱点。
 - 已经拿到用户要的信息（比如设置首页有哪些项）就立刻用 done 把看到的内容写清楚，不要多做。
+- 扫描/清理系统与应用缓存：直接用 device_ui_cache_scan（先扫描并汇报各 App 与系统缓存大小），需要清理时再用 device_ui_cache_clean（传具体 ids 或 all=true，只清安全缓存目录，不用去点设置界面）。
 - 手机不在线（工具返回“设备不在线/超过等待时间”）时：不要反复重试，用 ask_user 告诉用户“请在 iPhone 上打开 aiw App（巨魔版）保持前台”，
   或用 fail 说明原因。不要改用任何电脑或虚拟机去做。
 """

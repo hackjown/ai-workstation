@@ -337,7 +337,8 @@ struct HomeChatView: View {
     @State private var showPhotos = false
     @State private var showFiles = false
     @State private var preview: Preview?
-    @State private var showCall = false   // v3.9.31 视频通话 (CallView.swift)
+    @State private var showCall = false   // v3.9.31 语音/视频通话 (CallView.swift)
+    @State private var callVideo = false  // v4.0.11: false = 语音通话, true = 视频通话
     @StateObject private var pin = BottomPin()
     @Environment(\.colorScheme) private var cs
     @State private var focused = false   // v3.9.17: IMEField (UITextView) takes a plain Bool binding
@@ -531,9 +532,18 @@ struct HomeChatView: View {
             }
             ToolbarItem(placement: .principal) { MateTitle(title: m.agent, status: liveStatus, threadId: nil, showMate: !m.staged) }
             ToolbarItemGroup(placement: .navigationBarTrailing) {
-                // v3.9.31: 视频通话 with 球球 (voice + camera; the transcript lands in this chat at hang-up)
-                Button { showCall = true } label: { Image(systemName: "phone").font(.system(size: 17)) }
-                    .accessibilityLabel("视频通话")
+                // v4.0.11: 通话弹窗菜单（语音通话 / 视频通话，通话中也可随时开关视频）
+                Menu {
+                    Button { callVideo = false; showCall = true } label: {
+                        Label("语音通话（聊天 / 操控 iPhone）", systemImage: "mic.fill")
+                    }
+                    Button { callVideo = true; showCall = true } label: {
+                        Label("视频通话", systemImage: "video.fill")
+                    }
+                } label: {
+                    Image(systemName: "phone").font(.system(size: 17))
+                }
+                .accessibilityLabel("语音或视频通话")
                 // v3.9.14: 搜索 replaces the pencil (新建任务 is still the first item of the "+" menu)
                 Button { openSheet(.search) } label: { Image(systemName: "magnifyingglass").font(.system(size: 17)) }
                     .accessibilityLabel("搜索")
@@ -572,6 +582,11 @@ struct HomeChatView: View {
                 if await m.loadUntil(target) { m.jumpTo = target } else { pin.toEnd(follow: 2) }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .aiwOpenCall)) { n in
+            voice.stop()
+            callVideo = (n.userInfo?["video"] as? Bool) ?? false
+            showCall = true
+        }
         .onChange(of: phase) { p in   // back in the foreground: what came in meanwhile, then the newest message
             if p != .active { voice.stop() }
             if p == .active { Task { await m.sync(); if !m.staged { pin.toEnd(follow: 2) } } }
@@ -591,7 +606,7 @@ struct HomeChatView: View {
             AttachSheet { k in pending = k; showAttach = false }
                 .presentationDetents([.height(AttachSheet.height)]).presentationDragIndicator(.hidden)
         }
-        .fullScreenCover(isPresented: $showCall) { CallView(video: true) }
+        .fullScreenCover(isPresented: $showCall) { CallView(video: callVideo) }
         .fullScreenCover(item: $camera) { md in
             HomeCamera(mode: md) { u, img in camera = nil; Task { await gotCamera(u, img) } }.ignoresSafeArea()
         }

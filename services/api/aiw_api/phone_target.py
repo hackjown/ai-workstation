@@ -13,6 +13,7 @@ A task created with that id:
 """
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 from agent_runtime import phone as _ph
@@ -20,9 +21,87 @@ from computer_runtime import Computer
 from computer_runtime.providers.base import ActionResult, ComputerProvider
 
 PREFIX = _ph.PREFIX
+AUTO_PREFIX = "auto:"
 LABEL = "我的 iPhone"
 is_phone = _ph.is_phone_id
 device_of = _ph.device_of
+
+# Keyword rules for automatic iPhone vs VM routing (when target is "auto" or "auto:<computer_id>")
+_VM_EXPLICIT_RE = re.compile(
+    r"在电脑上|用电脑|电脑端|电脑里|电脑浏览器|虚拟机|(?<![a-z0-9])vm(?![a-z0-9])|(?<![a-z0-9])linux(?![a-z0-9])|"
+    r"写代码|改代码|跑脚本|执行脚本|(?<![a-z0-9])git(?![a-z0-9])|(?<![a-z0-9])docker(?![a-z0-9])|"
+    r"(?<![a-z0-9])ssh(?![a-z0-9])|(?<![a-z0-9])cad(?![a-z0-9])|photoshop|(?<![a-z0-9])ps(?![a-z0-9])",
+    re.I,
+)
+_PHONE_EXPLICIT_RE = re.compile(
+    r"在手机上|用手机|手机上|手机里|手机端|手机屏|控制手机|操作手机|手机截屏|手机截图|"
+    r"我的\s*iphone|在\s*iphone|用\s*iphone|iphone\s*上|(?<![a-z0-9])iphone(?![a-z0-9])|"
+    r"清理缓存|清缓存|扫描缓存|系统缓存|手机缓存|存储空间|储存空间|"
+    r"控件树|无障碍树|主屏幕|灵动岛|com\.tencent\.|com\.apple\.",
+    re.I,
+)
+_PHONE_APP_RE = re.compile(
+    r"微信|朋友圈|小程序|公众号|支付宝|淘宝|京东|拼多多|美团|饿了么|滴滴|高德|小红书|抖音|快手|"
+    r"哔哩哔哩|b站|微博|企微|企业微信|钉钉|飞书|短信|备忘录|相册|设置\s*app|系统设置|打开设置|"
+    r"app\s*store|safari|网易云|qq音乐",
+    re.I,
+)
+_PHONE_ACTION_RE = re.compile(
+    r"打开|启动|切到|切回|进入|进一下|点(击|一下)?|滑动|划一下|刷(一下|刷)?|"
+    r"发(消息|微信|个|一条|给)|回复|查看|看看|查(一下)?|搜(索|一下)?|读(一下|取)?|"
+    r"截(图|屏)|买|下单|领(券|取)|签到|登录|关(掉|闭)|开启",
+    re.I,
+)
+
+
+def is_auto(machine_id: Optional[str]) -> bool:
+    s = str(machine_id or "").strip()
+    return s == "auto" or s.startswith(AUTO_PREFIX)
+
+
+def auto_fallback(machine_id: Optional[str]) -> Optional[str]:
+    s = str(machine_id or "").strip()
+    if s.startswith(AUTO_PREFIX):
+        return s[len(AUTO_PREFIX):].strip() or None
+    return None
+
+
+def wants_phone(text: str) -> bool:
+    """Return True when the user's text clearly asks to operate the iPhone / a mobile App."""
+    s = (text or "").strip()
+    if not s:
+        return False
+    explicit_phone = bool(_PHONE_EXPLICIT_RE.search(s))
+    if _VM_EXPLICIT_RE.search(s) and not explicit_phone:
+        return False
+    if explicit_phone:
+        return True
+    return bool(_PHONE_APP_RE.search(s) and _PHONE_ACTION_RE.search(s))
+
+
+def pick_phone(store, hub=None) -> Optional[str]:
+    """Pick the best available ui.control iPhone target (prefer online)."""
+    ts = targets(store, hub)
+    if not ts:
+        return None
+    on = next((t["id"] for t in ts if t.get("online")), None)
+    return on or ts[0]["id"]
+
+
+def resolve_target(store, text: str, machine_id: Optional[str], hub=None,
+                   fallback_machine: Optional[str] = None) -> tuple[Optional[str], bool]:
+    """Resolve `machine_id` (explicit phone, explicit computer, or 'auto[:<computer>]') for `text`.
+    Returns `(resolved_machine_id, is_phone)`."""
+    if is_phone(machine_id):
+        return machine_id, True
+    if is_auto(machine_id):
+        comp = auto_fallback(machine_id) or fallback_machine
+        if wants_phone(text):
+            pid = pick_phone(store, hub)
+            if pid:
+                return pid, True
+        return comp, False
+    return machine_id, False
 
 
 class PhoneTargetError(RuntimeError):
@@ -117,5 +196,6 @@ def online(store, machine_id: str, hub=None) -> bool:
     return bool(h is not None and device_of(machine_id) in h.online)
 
 
-__all__ = ["PREFIX", "LABEL", "is_phone", "device_of", "PhoneTargetError", "NoComputerProvider", "computer", "targets",
+__all__ = ["PREFIX", "AUTO_PREFIX", "LABEL", "is_phone", "device_of", "is_auto", "auto_fallback", "wants_phone",
+           "pick_phone", "resolve_target", "PhoneTargetError", "NoComputerProvider", "computer", "targets",
            "check", "label", "task_tools", "online"]

@@ -35,9 +35,41 @@ struct ReportHealthIntent: AppIntent {
     }
 }
 
+/// v4.0.11: 系统级随时唤起语音通话（支持聊天 + 语音操控 iPhone / 电脑，可绑定 Siri、轻点背面、操作按钮、锁屏快捷指令）
+@available(iOS 16.0, *)
+struct StartVoiceCallIntent: AppIntent {
+    static var title: LocalizedStringResource = "开始 AIW 语音通话"
+    static var description = IntentDescription("打开 AIW 语音通话，和球球实时对话或语音操控 iPhone")
+    static var openAppWhenRun: Bool = true
+    func perform() async throws -> some IntentResult {
+        await MainActor.run {
+            DeepLinks.shared.pending = .call(video: false)
+            NotificationCenter.default.post(name: .aiwOpenCall, object: nil, userInfo: ["video": false])
+        }
+        return .result()
+    }
+}
+
+/// v4.0.11: 系统级随时唤起视频通话
+@available(iOS 16.0, *)
+struct StartVideoCallIntent: AppIntent {
+    static var title: LocalizedStringResource = "开始 AIW 视频通话"
+    static var description = IntentDescription("打开 AIW 视频通话，开启语音和摄像头与球球实时交流")
+    static var openAppWhenRun: Bool = true
+    func perform() async throws -> some IntentResult {
+        await MainActor.run {
+            DeepLinks.shared.pending = .call(video: true)
+            NotificationCenter.default.post(name: .aiwOpenCall, object: nil, userInfo: ["video": true])
+        }
+        return .result()
+    }
+}
+
 @available(iOS 16.0, *)
 struct AiwShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
+        AppShortcut(intent: StartVoiceCallIntent(), phrases: ["和 \(.applicationName) 语音通话", "打开 \(.applicationName) 语音", "叫 \(.applicationName)"])
+        AppShortcut(intent: StartVideoCallIntent(), phrases: ["和 \(.applicationName) 视频通话"])
         AppShortcut(intent: AskAiwIntent(), phrases: ["用 \(.applicationName) 做件事", "让 \(.applicationName) 去做"])
         AppShortcut(intent: ReportHealthIntent(), phrases: ["向 \(.applicationName) 上报健康"])
     }

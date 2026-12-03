@@ -113,10 +113,13 @@ final class UIControl {
     static let actionTools: Set<String> = ["ui_open_app", "ui_tap", "ui_type", "ui_swipe", "ui_key"]
 
     private func runSync(_ tool: String, _ a: [String: Any]) throws -> [String: Any] {
+        KeepAlive.shared.touchScreenAwake()
         switch tool {
         case "ui_tree": return try tree(maxDepth: Self.int(a["max_depth"]) ?? 25, maxNodes: Self.int(a["max_nodes"]) ?? 300)
         case "ui_screenshot": return try screenshot(maxSide: Self.int(a["max_side"]) ?? 1280, quality: DeviceBridge.number(a["quality"]) ?? 0.7)
         case "ui_selftest": return selfTestSync(remote: true)
+        case "ui_cache_scan": return try cacheScanSync()
+        case "ui_cache_clean": return try cacheCleanSync(a)
         default: break
         }
         guard Self.actionTools.contains(tool) else { throw Fail(msg: "不支持的界面工具 \(tool)") }
@@ -1104,6 +1107,109 @@ final class UIControl {
                 "touch": ["sender": Self.hex(touchSender), "coords": touchCoords, "calibrated": touchCalibrated],
                 "ios": UIDevice.current.systemVersion, "remote": remote, "at": Date().timeIntervalSince1970]
     }
+
+    // ------------------------------------------------------------------ TrollStore root helper: cache scan & clean (v4.0.11)
+    private static func fmtBytes(_ b: UInt64) -> String {
+        if b >= 1024 * 1024 * 1024 { return String(format: "%.2f GB", Double(b) / 1073741824.0) }
+        if b >= 1024 * 1024 { return String(format: "%.1f MB", Double(b) / 1048576.0) }
+        if b >= 1024 { return String(format: "%.0f KB", Double(b) / 1024.0) }
+        return "\(b) B"
+    }
+
+    private func runHelper(_ args: [String], timeout: Int32) throws -> [String: Any] {
+        let path = Bundle.main.bundleURL.appendingPathComponent("aiwhelper").path
+        guard FileManager.default.isExecutableFile(atPath: path) else {
+            throw Fail(msg: "未找到缓存辅助程序 aiwhelper（请更新到最新版巨魔 IPA）")
+        }
+        var outStr: NSString?
+        var errStr: NSString?
+        let rc = AIWSpawnHelper(path, args, timeout, &outStr, &errStr)
+        let raw = ((outStr as String?) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let err = ((errStr as String?) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = raw.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw Fail(msg: "缓存辅助程序执行失败（code=\(rc)）：\(err.isEmpty ? (raw.isEmpty ? "无输出" : String(raw.prefix(200))) : err)")
+        }
+        if json["ok"] as? Bool == false {
+            throw Fail(msg: (json["error"] as? String) ?? "缓存辅助程序返回失败（code=\(rc)）")
+        }
+        return json
+    }
+
+    func cacheScan() async -> [String: Any] {
+        guard available else { return ["ok": false, "error": "不是巨魔安装，无法扫描系统缓存"] }
+        return await withCheckedContinuation { c in
+            q.async {
+                do { c.resume(returning: try self.cacheScanSync()) }
+                catch { c.resume(returning: ["ok": false, "error": error.localizedDescription]) }
+            }
+        }
+    }
+
+    func cacheClean(ids: [String], all: Bool = false) async -> [String: Any] {
+        guard available else { return ["ok": false, "error": "不是巨魔安装，无法清理系统缓存"] }
+        return await withCheckedContinuation { c in
+            q.async {
+                do {
+                    var req: [String: Any] = ["all": all]
+                    if !ids.isEmpty { req["ids"] = ids }
+                    c.resume(returning: try self.cacheCleanSync(req))
+                } catch { c.resume(returning: ["ok": false, "error": error.localizedDescription]) }
+            }
+        }
+    }
+
+    private func cacheScanSync() throws -> [String: Any] {
+        var r = try runHelper(["scan"], timeout: 45)
+        let total = (r["total_bytes"] as? NSNumber)?.uint64Value ?? 0
+        let rawItems = (r["items"] as? [[String: Any]]) ?? []
+        var lines: [String] = ["可清理缓存总计：\(Self.fmtBytes(total))（共 \(rawItems.count) 项，只含各 App 的 Library/Caches、tmp 与系统日志/临时缓存，不碰聊天记录与登录数据）"]
+        var enriched: [[String: Any]] = []
+        for it in rawItems {
+            let b = (it["bytes"] as? NSNumber)?.uint64Value ?? 0
+            let files = (it["files"] as? NSNumber)?.uint64Value ?? 0
+            let name = (it["name"] as? String) ?? (it["id"] as? String) ?? ""
+            let id = (it["id"] as? String) ?? ""
+            var row = it
+            row["size_text"] = Self.fmtBytes(b)
+            enriched.append(row)
+            if lines.count <= 26 {
+                lines.append("- \(name) [\(id)]：\(Self.fmtBytes(b))（\(files) 个文件）")
+            }
+        }
+        r["items"] = enriched
+        r["total_text"] = Self.fmtBytes(total)
+        r["total_mb"] = (Double(total) / 1048576.0 * 10).rounded() / 10
+        r["text"] = lines.joined(separator: "\n")
+        return r
+    }
+
+    private func cacheCleanSync(_ a: [String: Any]) throws -> [String: Any] {
+        let cleanAll = (a["all"] as? Bool) ?? false
+        let ids = (a["ids"] as? [String])?.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? []
+        var args = ["clean"]
+        if cleanAll {
+            args.append("--all")
+        } else if !ids.isEmpty {
+            args.append(contentsOf: ids)
+        } else {
+            throw Fail(msg: "请指定要清理的缓存项 ids（从 ui_cache_scan 获取），或设 all=true 清理全部")
+        }
+        var r = try runHelper(args, timeout: 90)
+        let freed = (r["freed_bytes"] as? NSNumber)?.uint64Value ?? 0
+        let removed = (r["removed_files"] as? NSNumber)?.uint64Value ?? 0
+        let cleaned = (r["cleaned"] as? [[String: Any]]) ?? []
+        var lines: [String] = ["已清理缓存：释放 \(Self.fmtBytes(freed))（删除 \(removed) 个文件）"]
+        for it in cleaned.prefix(20) {
+            let b = (it["freed_bytes"] as? NSNumber)?.uint64Value ?? 0
+            let name = (it["name"] as? String) ?? (it["id"] as? String) ?? ""
+            if b > 0 { lines.append("- \(name)：释放 \(Self.fmtBytes(b))") }
+        }
+        r["freed_text"] = Self.fmtBytes(freed)
+        r["freed_mb"] = (Double(freed) / 1048576.0 * 10).rounded() / 10
+        r["text"] = lines.joined(separator: "\n")
+        return r
+    }
 }
 
 /// v4.0.9 自检 targets: a test button and a drag pad in their own window above aiw, so the self-test can tell
@@ -1174,13 +1280,98 @@ final class KeepAlive {
     static let shared = KeepAlive()
     private var player: AVAudioPlayer?
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
-    var running: Bool { player?.isPlaying == true }
+    private var awakeTimer: Timer?
+    private var awakeUntil: Date = .distantPast
+    private var pmAssertion: UInt32 = 0
+    /// v4.0.11: true while CallEngine holds AVAudioSession (.playAndRecord); KeepAlive must not overwrite it with .playback
+    var inCall = false
+    var running: Bool { player?.isPlaying == true || inCall }
+
+    func enterCall() {
+        DispatchQueue.main.async {
+            self.inCall = true
+            // Stop the silent .playback loop so AVAudioEngine (.playAndRecord + voiceChat AEC) owns the audio session cleanly
+            self.player?.stop()
+            self.player = nil
+        }
+    }
+
+    func leaveCall() {
+        DispatchQueue.main.async {
+            self.inCall = false
+            if DeviceBridge.shared.enabled("ui.control"), UIApplication.shared.applicationState == .background {
+                self.start()
+            }
+        }
+    }
+
+    /// v4.0.11: keep the iPhone screen awake while AIW is actively controlling the phone
+    /// (prevents auto-dim / black screen even when another app like WeChat is in foreground;
+    /// automatically releases 90s after the last UI control call).
+    func touchScreenAwake(seconds: TimeInterval = 90) {
+        DispatchQueue.main.async {
+            self.awakeUntil = Date().addingTimeInterval(seconds)
+            UIApplication.shared.isIdleTimerDisabled = true
+            self.pingDisplayAwake()
+            if self.awakeTimer == nil {
+                self.awakeTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
+                    guard let self = self else { return }
+                    if Date() >= self.awakeUntil {
+                        self.releaseScreenAwake()
+                    } else {
+                        self.pingDisplayAwake()
+                    }
+                }
+            }
+        }
+    }
+
+    private func pingDisplayAwake() {
+        let iokit = ["/System/Library/Frameworks/IOKit.framework/IOKit"]
+        if pmAssertion == 0 {
+            typealias CreateAssertion = @convention(c) (CFString, UInt32, CFString, UnsafeMutablePointer<UInt32>) -> Int32
+            if let f: CreateAssertion = UIControl.sym("IOPMAssertionCreateWithName", iokit) {
+                var aid: UInt32 = 0
+                if f("PreventUserIdleDisplaySleep" as CFString, 255 /* kIOPMAssertionLevelOn */, "aiw.ui.control" as CFString, &aid) == 0 {
+                    pmAssertion = aid
+                }
+            }
+        }
+        typealias UserAct = @convention(c) (CFString, UInt32, UnsafeMutablePointer<UInt32>) -> Int32
+        if let f: UserAct = UIControl.sym("IOPMAssertionDeclareUserActivity", iokit) {
+            var aid: UInt32 = 0
+            _ = f("aiw.ui.control" as CFString, 0 /* kIOPMUserActiveLocal */, &aid)
+        }
+        typealias Undim = @convention(c) () -> Void
+        if let f: Undim = UIControl.sym("SBSUndimScreen", ["/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices"]) {
+            f()
+        }
+    }
+
+    func releaseScreenAwake() {
+        DispatchQueue.main.async {
+            self.awakeTimer?.invalidate()
+            self.awakeTimer = nil
+            self.awakeUntil = .distantPast
+            if !self.inCall {
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
+            if self.pmAssertion != 0 {
+                typealias ReleaseAssertion = @convention(c) (UInt32) -> Int32
+                if let f: ReleaseAssertion = UIControl.sym("IOPMAssertionRelease", ["/System/Library/Frameworks/IOKit.framework/IOKit"]) {
+                    _ = f(self.pmAssertion)
+                }
+                self.pmAssertion = 0
+            }
+        }
+    }
 
     func start() {
         DispatchQueue.main.async {
             if self.bgTask == .invalid {
                 self.bgTask = UIApplication.shared.beginBackgroundTask(withName: "aiw.ui.control") { [weak self] in self?.endTask() }
             }
+            guard !self.inCall else { return }
             guard self.player?.isPlaying != true else { return }
             do {
                 try AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
@@ -1193,10 +1384,13 @@ final class KeepAlive {
         }
     }
     func stop() {
+        releaseScreenAwake()
         DispatchQueue.main.async {
             guard self.player != nil else { self.endTask(); return }
             self.player?.stop(); self.player = nil
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            if !self.inCall {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
             self.endTask()
         }
     }

@@ -7,6 +7,7 @@ import UserNotifications
 //   aiw://takeover/<machine>?task=<task id> that task in takeover (no task: that computer's desktop, takeover)
 //   aiw://monitor/<watch id>                追踪 with that price / page watch highlighted, 立即重试 on top
 //   aiw://chat[?m=<message id>]             the home chat at the newest message, or scrolled to that message (v3.9.14)
+//   aiw://call[?video=1] / aiw://voice      open voice (default) or video call immediately (v4.0.11; Shortcuts / Back Tap / Action Button)
 // aiw://import… stays the share extension's (Import.swift). A cold launch works the same way: onOpenURL (or the
 // notification tap) stores the target here, and RootView takes it as soon as it is on screen (after sign-in).
 
@@ -16,6 +17,7 @@ enum DeepTarget: Equatable {
     case monitor(String)
     case chat(message: String?)
     case bots(conv: String?, group: String?)
+    case call(video: Bool)
 
     init?(_ url: URL) {
         guard url.scheme?.lowercased() == "aiw" else { return nil }
@@ -37,6 +39,13 @@ enum DeepTarget: Equatable {
             self = .chat(message: param("m") ?? parts.first)
         case "bots", "bot":
             self = .bots(conv: param("c") ?? parts.first, group: param("g"))
+        case "call":
+            let v = (param("video") ?? parts.first ?? "").lowercased()
+            self = .call(video: v == "1" || v == "true" || v == "video" || v == "yes")
+        case "voice":
+            self = .call(video: false)
+        case "video":
+            self = .call(video: true)
         default:
             return nil
         }
@@ -71,6 +80,8 @@ final class DeepLinks: ObservableObject {
 extension Notification.Name {
     /// the home chat: leave 球球's briefing and jump to the newest message (aiw://chat)
     static let aiwShowChat = Notification.Name("aiwShowChat")
+    /// v4.0.11: open voice or video call from deep link / Shortcuts / Home Screen Quick Action
+    static let aiwOpenCall = Notification.Name("aiwOpenCall")
 }
 
 /// A local notification (Hub, from /ws/events) carries the same path as the push: tapping it opens the item.

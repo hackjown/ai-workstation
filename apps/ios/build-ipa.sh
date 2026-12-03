@@ -61,6 +61,17 @@ build_share() {
 if [ "${AIW_SHARE:-1}" = "1" ]; then
   if build_share; then echo "AiwShare.appex embedded"; else echo "::warning::AiwShare extension failed to build; the IPA ships without it"; rm -rf $APP/PlugIns; fi
 fi
+# v4.0.11 TrollStore root helper (aiwhelper): safe system & app cache scan/clean (no-sandbox helper; main app stays sandboxed)
+if [ -f Helper/aiwhelper.m ]; then
+  xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$SDK" -fobjc-arc -O2 \
+    -framework Foundation Helper/aiwhelper.m -o $APP/aiwhelper
+  "$LDID" -SHelper/entitlements.plist $APP/aiwhelper
+  if "$LDID" -e $APP/aiwhelper | grep -q "<key>com.apple.private.security.no-sandbox</key>"; then
+    echo "aiwhelper embedded"
+  else
+    echo "::error::aiwhelper entitlement missing after ldid"; exit 1
+  fi
+fi
 "$LDID" -Sentitlements.plist $APP/AIW
 # v4.0.7 控制 iPhone 界面（巨魔）: the private entitlements must survive the fakesign (TrollStore keeps what ldid wrote)
 for e in com.apple.accessibility.api com.apple.private.hid.client.event-dispatch com.apple.QuartzCore.global-capture \

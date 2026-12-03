@@ -117,6 +117,13 @@ TOOLS: dict[str, tuple] = {
                       "截图/看屏幕、或控件树为空/看不懂时用；平时靠 ui_tree 和动作返回的 tree。坐标按图片像素 ÷ scale 换算成屏幕点",
                       {"max_side": {"type": "integer", "description": "长边像素上限 400-2000，默认 1280"},
                        "quality": {"type": "number", "description": "JPEG 质量 0.3-0.95，默认 0.7"}}, []),
+    "ui_cache_scan": ("ui.control", False, "通过巨魔底层辅助程序扫描 iPhone 各 App 与系统的安全缓存大小（只含 Library/Caches、tmp 与崩溃日志，"
+                      "绝不碰聊天记录、文档与登录态），返回按体积排序的清单和每个可清理项的 id",
+                      {}, []),
+    "ui_cache_clean": ("ui.control", True, "通过巨魔底层辅助程序清理 iPhone 缓存（只删白名单内的 Library/Caches、tmp 与系统日志，"
+                       "绝不碰 Documents/Preferences）。先调用 ui_cache_scan 查看清单，再传要清理的 ids 或 all=true。会先请用户确认",
+                       {"ids": {"type": "array", "items": S, "description": "要清理的项 id 列表，如 [\"app:com.tencent.xin\",\"sys:crash_logs\"]"},
+                        "all": {"type": "boolean", "description": "是否清理全部扫描到的安全缓存，默认 false"}}, []),
 }
 
 UI_TOOLS = tuple(t for t, v in TOOLS.items() if v[0] == "ui.control")
@@ -210,6 +217,24 @@ def validate_ui(tool: str, a: dict) -> tuple[Optional[str], dict]:
         m, q = _num(a.get("max_side")), _num(a.get("quality"))
         return None, {"max_side": int(min(2000, max(400, m))) if m is not None else 1280,
                       "quality": round(min(0.95, max(0.3, q)), 2) if q is not None else 0.7}
+    if tool == "ui_cache_scan":
+        return None, {}
+    if tool == "ui_cache_clean":
+        clean_all = bool(a.get("all"))
+        raw_ids = a.get("ids") or []
+        if not isinstance(raw_ids, list):
+            return "ids 必须是字符串数组", a
+        ids = [str(x).strip() for x in raw_ids if str(x).strip()]
+        valid_re = re.compile(r"^(?:app:[A-Za-z0-9._-]{2,140}|sys:(?:crash_logs|mobile_caches|mobile_tmp))$")
+        bad = [x for x in ids if not valid_re.match(x)]
+        if bad:
+            return f"不支持的缓存清理项：{', '.join(bad[:5])}", a
+        if not clean_all and not ids:
+            return "请指定要清理的 ids（先调用 ui_cache_scan 获取），或设 all=true", a
+        out: dict = {"all": clean_all}
+        if ids:
+            out["ids"] = ids[:60]
+        return None, out
     return None, a
 
 

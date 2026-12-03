@@ -192,7 +192,7 @@ final class DeviceBridge: NSObject, ObservableObject {
         case "location_get": try need("location.read"); return try await locationGet()
         case "alarm_set": try need("alarm.write"); return try await alarmSet(a)
         case "shortcut_run": try need("shortcuts.run"); return try await shortcutRun(a)
-        case "ui_open_app", "ui_tree", "ui_tap", "ui_type", "ui_swipe", "ui_key", "ui_screenshot", "ui_selftest":   // v4.0.7 / v4.0.9
+        case "ui_open_app", "ui_tree", "ui_tap", "ui_type", "ui_swipe", "ui_key", "ui_screenshot", "ui_selftest", "ui_cache_scan", "ui_cache_clean":   // v4.0.7 / v4.0.9 / v4.0.11
             try need("ui.control"); return try await UIControl.shared.run(tool, a)
         default: throw BridgeError(msg: "这台手机不支持 \(tool)")
         }
@@ -602,6 +602,7 @@ struct DeviceCapsView: View {
                     LabeledContent("截屏权限", value: st.hasCaptureEntitlement ? "有" : "无")
                 }
                 UIControlSelfTestSection()
+                UIControlCacheSection()
             }
         }
         .navigationTitle("设备能力").navigationBarTitleDisplayMode(.inline)
@@ -640,6 +641,103 @@ struct UIControlSelfTestSection: View {
                     copied = true
                 }
             }
+        }
+    }
+}
+
+/// v4.0.11 设置 › 设备能力 › 系统与应用缓存清理（巨魔 root helper）
+struct UIControlCacheSection: View {
+    @State private var scanning = false
+    @State private var cleaning = false
+    @State private var totalText = ""
+    @State private var items: [[String: Any]] = []
+    @State private var note = ""
+    @State private var err = ""
+    @State private var confirmAll = false
+
+    var body: some View {
+        Section(header: Text("系统与应用缓存（巨魔）"),
+                footer: Text("通过独立辅助程序扫描各 App 的 Library/Caches、tmp 与系统诊断日志，绝不触碰聊天记录、文档和登录态。也可在聊天里直接让 AIW 扫描和清理手机缓存。")) {
+            Button(scanning ? "扫描中…" : "扫描系统与应用缓存") {
+                Task { await scan() }
+            }.disabled(scanning || cleaning)
+            if !totalText.isEmpty {
+                LabeledContent("可清理总计", value: totalText)
+                if !items.isEmpty {
+                    Button(cleaning ? "清理中…" : "一键清理全部安全缓存", role: .destructive) {
+                        confirmAll = true
+                    }.disabled(scanning || cleaning)
+                }
+            }
+            if !note.isEmpty {
+                Text(note).font(.caption).foregroundStyle(.green)
+            }
+            if !err.isEmpty {
+                Text(err).font(.caption).foregroundStyle(.red)
+            }
+            ForEach(Array(items.prefix(20).enumerated()), id: \.offset) { _, it in
+                let id = it["id"] as? String ?? ""
+                let name = it["name"] as? String ?? id
+                let sz = it["size_text"] as? String ?? ""
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(name).font(.subheadline).lineLimit(1)
+                        Text(id).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer()
+                    Text(sz).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    Button("清理") {
+                        Task { await cleanOne(id) }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .disabled(scanning || cleaning)
+                }
+            }
+        }
+        .confirmationDialog("清理全部安全缓存？", isPresented: $confirmAll, titleVisibility: .visible) {
+            Button("确认清理（\(totalText)）", role: .destructive) {
+                Task { await cleanAll() }
+            }
+        } message: {
+            Text("只清理各 App 的 Caches/tmp 和系统崩溃日志/临时文件，不删除聊天记录和登录信息。")
+        }
+    }
+
+    @MainActor func scan() async {
+        scanning = true; err = ""; note = ""
+        let r = await UIControl.shared.cacheScan()
+        scanning = false
+        if r["ok"] as? Bool == true {
+            totalText = (r["total_text"] as? String) ?? ""
+            items = (r["items"] as? [[String: Any]]) ?? []
+            if items.isEmpty { note = "目前没有明显可清理的缓存" }
+        } else {
+            err = (r["error"] as? String) ?? "扫描失败"
+        }
+    }
+
+    @MainActor func cleanOne(_ id: String) async {
+        cleaning = true; err = ""; note = ""
+        let r = await UIControl.shared.cacheClean(ids: [id], all: false)
+        cleaning = false
+        if r["ok"] as? Bool == true {
+            note = "已释放 \((r["freed_text"] as? String) ?? "0 B")"
+            await scan()
+        } else {
+            err = (r["error"] as? String) ?? "清理失败"
+        }
+    }
+
+    @MainActor func cleanAll() async {
+        cleaning = true; err = ""; note = ""
+        let r = await UIControl.shared.cacheClean(ids: [], all: true)
+        cleaning = false
+        if r["ok"] as? Bool == true {
+            note = "已一键释放 \((r["freed_text"] as? String) ?? "0 B")"
+            await scan()
+        } else {
+            err = (r["error"] as? String) ?? "清理失败"
         }
     }
 }

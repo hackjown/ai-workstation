@@ -237,6 +237,14 @@ struct ChatView: View {
         let mid = m.tasks.last(where: { !$0.s("machine_id").isEmpty })?.s("machine_id") ?? ""
         return mid.isEmpty || mid == "<null>" ? nil : mid
     }
+    var isPhoneTask: Bool {
+        if let mid = taskMachine { return API.isPhoneTarget(mid) }
+        return m.threadId == nil && API.isPhoneTarget(API.shared.taskMachine)
+    }
+    /// Only VM tasks show the desktop screen pane; iPhone tasks (and loading threads before machine_id is known) hide it.
+    var showDesktop: Bool {
+        !isPhoneTask && !(m.threadId != nil && m.tasks.isEmpty)
+    }
     var liveSession: String? {
         guard let t = m.tasks.last(where: { isLive($0.s("status")) }), !t.s("session_id").isEmpty else { return nil }
         return t.s("session_id")
@@ -293,7 +301,11 @@ struct ChatView: View {
                 composer
                     .reportsComposerTop()
             }
-            .safeAreaInset(edge: .top, spacing: 0) { DesktopPane(liveSession: liveSession, onChange: { await m.load() }, follow: taskMachine) }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if showDesktop {
+                    DesktopPane(liveSession: liveSession, onChange: { await m.load() }, follow: taskMachine)
+                }
+            }
             .onPreferenceChange(ComposerTopKey.self) { pin.composer($0) }
         }
         .navigationTitle(m.threadId == nil ? "新对话" : cleanTitle(m.title))
@@ -1005,7 +1017,7 @@ struct TaskComposerInput: View {
                     Group { if uploading { ProgressView().tint(hAmber) } else { Image(systemName: "plus").font(.system(size: 22, weight: .light)).foregroundColor(hAmber) } }
                         .frame(width: 36, height: 36)
                 }.accessibilityLabel("添加：拍照、视频、文件、技能")
-                IMEField(placeholder: "和电脑说点什么，点 + 加文件或技能", text: $draft.text, focused: $focused, maxLines: 6)   // v3.9.17 pinyin
+                IMEField(placeholder: isPhoneTask ? "和 iPhone 说点什么…" : "和电脑说点什么，点 + 加文件或技能", text: $draft.text, focused: $focused, maxLines: 6)   // v3.9.17 pinyin
                 // 3.8: empty -> the mic (voice input, Speech.swift); listening -> stop; text -> send
                 if voice.active {
                     MicButton(voice: voice) { voice.stop() }

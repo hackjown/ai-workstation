@@ -266,11 +266,38 @@ enum OrientationLock {
     }
 }
 
+final class QuickActionSceneDelegate: NSObject, UIWindowSceneDelegate {
+    static func route(_ item: UIApplicationShortcutItem?) -> Bool {
+        guard let t = item?.type else { return false }
+        if t == "com.hackjown.aiworkstation.voice" {
+            DispatchQueue.main.async { DeepLinks.shared.pending = .call(video: false) }
+            return true
+        }
+        if t == "com.hackjown.aiworkstation.video" {
+            DispatchQueue.main.async { DeepLinks.shared.pending = .call(video: true) }
+            return true
+        }
+        return false
+    }
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+        _ = Self.route(connectionOptions.shortcutItem)
+    }
+    func windowScene(_ windowScene: UIWindowScene, performActionFor shortcutItem: UIApplicationShortcutItem, completionHandler: @escaping (Bool) -> Void) {
+        completionHandler(Self.route(shortcutItem))
+    }
+}
+
 final class AppDelegate: NSObject, UIApplicationDelegate {
     /// 3.8: the notification delegate is set before launch finishes, so a tap that cold-launches Aiw reaches it.
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = NotifyDelegate.shared
         return true
+    }
+    func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession, options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        _ = QuickActionSceneDelegate.route(options.shortcutItem)
+        let cfg = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+        cfg.delegateClass = QuickActionSceneDelegate.self
+        return cfg
     }
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
         OrientationLock.mask

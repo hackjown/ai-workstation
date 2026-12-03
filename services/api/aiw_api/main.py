@@ -424,22 +424,27 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
         if not body.prompt.strip():
             raise HTTPException(400, "empty prompt")
         from . import phone_target as _pt
-        phone = _pt.is_phone(body.machine_id)
+        req_mid = body.machine_id
+        if _pt.is_auto(req_mid):
+            default_mid = (store.machines()[0]["id"] if store.machines() else (settings.machines[0].id if settings.machines else "ai-linux-001"))
+            req_mid, _ = _pt.resolve_target(store, body.prompt, req_mid, fallback_machine=default_mid)
+            req_mid = req_mid or default_mid
+        phone = _pt.is_phone(req_mid)
         if phone:   # v4.0.8 「我的 iPhone」: a reserved id (iphone:<device_id>), checked against the phone's ui.control
-            err = _pt.check(store, body.machine_id)
+            err = _pt.check(store, req_mid)
             if err:
                 raise HTTPException(400, err)
-        elif not store.machine(body.machine_id):
+        elif not store.machine(req_mid):
             raise HTTPException(404, "machine not found")
         try:
-            mid, notice = body.machine_id, None
+            mid, notice = req_mid, None
             if phone:
                 pass   # the user picked the phone: no role routing to a computer
             elif not body.thread_id or body.new_task:   # aiw-roles-1: a new task goes to the computer whose role fits it
                 try:
                     from . import roles as _roles
                     mid, notice = await _roles.pick_live(sessions, body.prompt.strip(), mid)   # v3.9.3: cooldown -> backup
-                    mid = mid or body.machine_id
+                    mid = mid or req_mid
                 except Exception as e:  # noqa: BLE001
                     logging.getLogger("aiw").warning("roles: %s", e)
             else:   # v3.9.19: 继续 on a cooling cloud computer goes to the backup instead of failing

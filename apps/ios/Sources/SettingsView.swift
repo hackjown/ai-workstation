@@ -21,7 +21,17 @@ struct SettingsView: View {
                     Button("退出登录", role: .destructive) { api.signOut(); dismiss() }
                 }
                 Section(header: Text("在哪台电脑上做"), footer: Text(phoneTargets.isEmpty ? "新任务用这台电脑"
-                        : "新任务用这台电脑；选「我的 iPhone」时由 Agent 直接操作这台 iPhone 的界面（iPhone 界面控制），不用电脑")) {
+                        : "选「自动识别」会根据关键词自动在 iPhone 与电脑间切换；也可以手动固定为某台电脑或「我的 iPhone」")) {
+                    if !phoneTargets.isEmpty {
+                        Button { api.setTarget("auto") } label: {
+                            HStack {
+                                Image(systemName: "sparkles")
+                                Text("自动识别（手机 / 电脑）").foregroundColor(.primary)
+                                Spacer()
+                                if API.isAutoTarget(api.target) { Image(systemName: "checkmark").foregroundColor(amber) }
+                            }
+                        }
+                    }
                     if machines.isEmpty { Text(api.machine).foregroundColor(.secondary) }
                     ForEach(machines.indices, id: \.self) { i in
                         let mm = machines[i]
@@ -30,7 +40,7 @@ struct SettingsView: View {
                                 Image(systemName: "desktopcomputer")
                                 Text(mm.s("name").isEmpty ? mm.s("id") : mm.s("name")).foregroundColor(.primary)
                                 Spacer()
-                                if api.machine == mm.s("id") && !API.isPhoneTarget(api.target) { Image(systemName: "checkmark").foregroundColor(amber) }
+                                if api.machine == mm.s("id") && !API.isPhoneTarget(api.target) && !API.isAutoTarget(api.target) { Image(systemName: "checkmark").foregroundColor(amber) }
                             }
                         }
                     }

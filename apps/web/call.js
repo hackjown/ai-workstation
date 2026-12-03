@@ -112,6 +112,36 @@ function callTapResume() {   // any tap in the call: resume a suspended / interr
   if (CALL.ctx && CALL.ctx.state !== "running" && CALL.ctx.state !== "closed") callUnlockAudio();
 }
 
+/* v4.0.11: 通话方式选择卡片（语音通话 / 视频通话）；通话中仍可随时开关摄像头互切 */
+function openCallPicker() {
+  if (CALL.ws || CALL.opening) return;
+  const old = document.querySelector(".tmodal-bg"); if (old) old.remove();
+  const bg = document.createElement("div"); bg.className = "tmodal-bg";
+  bg.innerHTML = `<div class="tmodal" role="dialog" aria-label="选择通话方式">
+    <div class="tmodal-h"><span>选择通话方式</span><button type="button" class="tmodal-x" aria-label="取消">✕</button></div>
+    <div class="tmodal-cards">
+      <button type="button" class="tmodal-card" data-call="voice">
+        <div class="tmodal-ic">🎙️</div>
+        <div class="tmodal-t">语音通话</div>
+        <div class="tmodal-d">实时聊天或语音操控 iPhone / 电脑，通话中可随时打开视频</div>
+      </button>
+      <button type="button" class="tmodal-card" data-call="video">
+        <div class="tmodal-ic">📹</div>
+        <div class="tmodal-t">视频通话</div>
+        <div class="tmodal-d">开启摄像头和声音实时交流，通话中可随时切回语音</div>
+      </button>
+    </div>
+  </div>`;
+  const close = () => { bg.remove(); document.removeEventListener("keydown", onKey); };
+  const onKey = (e) => { if (e.key === "Escape") close(); };
+  bg.onclick = (e) => { if (e.target === bg) close(); };
+  bg.querySelector(".tmodal-x").onclick = close;
+  bg.querySelector('[data-call="voice"]').onclick = () => { close(); openCall(false); };
+  bg.querySelector('[data-call="video"]').onclick = () => { close(); openCall(true); };
+  document.addEventListener("keydown", onKey);
+  document.body.appendChild(bg);
+}
+
 async function openCall(video = true) {
   if (CALL.ws || CALL.opening) return;
   callUnlockAudio();   // v3.9.36: before the first await, while the tap still counts
@@ -153,7 +183,7 @@ function callView(st) {
     <div class="call-caps" id="callCaps" onclick="callInterrupt()" title="点一下打断"><div class="cap-u" id="capU"></div><div class="cap-a" id="capA">正在接通…</div></div>
     <div class="call-bar">
       <button class="cbtn" id="callMute" onclick="callMute()" aria-label="静音">${icon("mic")}</button>
-      <button class="cbtn" id="callCam" onclick="callCamToggle()" aria-label="摄像头">${icon(CALL.video ? "video" : "camoff")}</button>
+      <button class="cbtn${CALL.video ? "" : " off"}" id="callCam" onclick="callCamToggle()" aria-label="摄像头">${icon(CALL.video ? "video" : "camoff")}</button>
       <button class="cbtn" id="callFlip" onclick="callFlip()" aria-label="切换前后摄像头" hidden>${icon("flip")}</button>
       <button class="cbtn end" onclick="callHangup()" aria-label="挂断">${icon("hangup")}</button>
     </div>`;
@@ -433,6 +463,7 @@ async function callCamToggle() {
   CALL.video = !CALL.video;
   const b = $("callCam"); b.innerHTML = icon(CALL.video ? "video" : "camoff"); b.classList.toggle("off", !CALL.video);
   await callCamera(CALL.video);
+  if (CALL.ws && CALL.ws.readyState === 1) CALL.ws.send(JSON.stringify({ type: "video", on: CALL.video }));
 }
 
 async function callFlip() {

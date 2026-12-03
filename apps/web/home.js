@@ -567,13 +567,20 @@ async function hQueuedNow(id) {
 }
 function hQueuedDrop(id) { HS.outbox = HS.outbox.filter((q) => q.id !== id); hRender(); hKeys(); }
 async function hSendNow(text, attachments, mode, undo, quote) {
+  const chosenMid = typeof resolveWebTarget === "function"
+    ? await resolveWebTarget(text, { mode, forceTask: mode === "task", hasAttach: !!(attachments && attachments.length) })
+    : (typeof taskMachine === "function" ? taskMachine() : MID);
+  if (chosenMid === null) {
+    if (undo && undo.raw && !$("hInput").value) { $("hInput").value = undo.raw; hGrow(); }
+    return;
+  }
   HS.sending = true; hSendKey(true);
   hUpsert({ id: "tmp-" + Date.now(), role: "user", kind: "text", text: text || "（附件）", data: { attachments }, tmp: true }, { stick: true });
   hStreamShow("", "正在想…");
   let gotReply = false;
   let openTaskAfterHandoff = null;   // 3.9.10: a phone opens the task the message was handed to
   try {
-    const res = await fetch("/api/chat/send", { method: "POST", headers: H(), body: JSON.stringify({ text, attachments, machine_id: typeof taskMachine === "function" ? taskMachine() : MID, mode, stream: true, quote: quote || null }) });
+    const res = await fetch("/api/chat/send", { method: "POST", headers: H(), body: JSON.stringify({ text, attachments, machine_id: chosenMid || (typeof taskMachine === "function" ? taskMachine() : MID), mode, stream: true, quote: quote || null }) });
     if (!res.ok) throw new Error((await res.text()).slice(0, 200) || res.status);
     const rd = res.body.getReader(), dec = new TextDecoder();
     let buf = "", acc = "";
@@ -1020,8 +1027,14 @@ async function hToEngine(mid, btn) {
   catch (e) { toast("没能交给引擎：" + e.message); if (btn) btn.disabled = false; }
 }
 async function hToTask(mid, btn) {
-  if (btn) { btn.disabled = true; btn.textContent = "交给电脑…"; }
-  try { const card = await api("POST", `/api/chat/messages/${mid}/to_task`, { machine_id: typeof taskMachine === "function" ? taskMachine() : MID }); hUpsert(card, { stick: true });
+  const m0 = hFind(mid);
+  const offer = ((m0 && m0.data) || {}).offer_task || "";
+  const chosenMid = typeof resolveWebTarget === "function"
+    ? await resolveWebTarget(offer, { forceTask: true })
+    : (typeof taskMachine === "function" ? taskMachine() : MID);
+  if (chosenMid === null) return;
+  if (btn) { btn.disabled = true; btn.textContent = isPhoneTarget(chosenMid) ? "交给 iPhone…" : "交给电脑…"; }
+  try { const card = await api("POST", `/api/chat/messages/${mid}/to_task`, { machine_id: chosenMid || (typeof taskMachine === "function" ? taskMachine() : MID) }); hUpsert(card, { stick: true });
     const m = hFind(mid); if (m) hUpsert({ ...m, data: { ...m.data, task_started: card.id } });
     if (card && card.kind === "task") hOpenAfterHandoff(card.id); }
   catch (e) { toast("没能交给电脑：" + e.message); if (btn) { btn.disabled = false; btn.innerHTML = icon("monitor") + "交给电脑去做"; } }

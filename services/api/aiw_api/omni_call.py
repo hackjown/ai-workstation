@@ -824,61 +824,106 @@ class EnergyVAD:
 TOOL_SPECS = [
     {"type": "function", "function": {
         "name": "create_aiw_task",
-        "description": "把需要在电脑上完成的事（查资料整理成文档、操作软件、画图、写代码等较长的工作；也包括查机票比价、"
-                       "找餐厅并生成大众点评/美团预订卡片）交给 aiw 作为一个新任务执行，完成后会推送给用户。只在用户在这通电话里亲口明确要你去做某件事时调用；"
-                       "聊天记录里以前的请求不算，不要替用户重复执行。",
+        "description": "把需要在电脑或 iPhone 上完成的事交给 aiw 作为新任务执行（例如：在 iPhone 上操作微信/飞猪/淘宝/设置、清理手机系统缓存；"
+                       "或在电脑上查资料写文档、操作软件、画图、写代码、查机票比价、订餐厅），完成后会自动语音播报并推送。"
+                       "只在用户在这通电话里亲口明确要你去做某件事时调用；聊天记录里以前的请求不算，不要替用户重复执行。",
         "parameters": {"type": "object", "properties": {
-            "goal": {"type": "string", "description": "任务目标，用一两句完整中文写清楚要做什么、交付什么"}},
+            "goal": {"type": "string", "description": "任务目标，用一两句完整中文写清楚要做什么、交付什么"},
+            "target": {"type": "string", "enum": ["auto", "iphone", "computer"],
+                       "description": "执行设备：auto（默认，按关键词自动判断 iPhone 或电脑）、iphone（强制操作用户的 iPhone）、computer（强制用电脑/VM）"}},
             "required": ["goal"]}}},
     {"type": "function", "function": {
         "name": "task_status",
         "description": "查询 aiw 任务的最新进度（不传 task_id 时返回最近的几个任务）",
         "parameters": {"type": "object", "properties": {
             "task_id": {"type": "string", "description": "任务 id，可选"}}, "required": []}}},
+    {"type": "function", "function": {
+        "name": "confirm_aiw_task",
+        "description": "当 aiw 任务（特别是操作 iPhone 界面或清理缓存）等待用户确认时，在用户口头明确说“同意/确认/好”或“取消/拒绝”后调用，"
+                       "免去用户切回 App 点按钮。",
+        "parameters": {"type": "object", "properties": {
+            "approve": {"type": "boolean", "description": "true 同意继续执行（iPhone 任务自动本任务内免重复询问），false 拒绝"},
+            "task_id": {"type": "string", "description": "要确认的任务 id，不填默认最近一条等待确认的任务"}},
+            "required": ["approve"]}}},
+]
+
+PHONE_TOOL_SPECS = [
+    {"type": "function", "function": {
+        "name": "iphone_quick_action",
+        "description": "即时语音遥控用户的 iPhone（半秒响应，适合单步操作）：打开 App（open_app）、按系统键（home 回桌面/back 返回/app_switcher 多任务/volume_up/volume_down）、"
+                       "上下左右滑动屏幕（swipe）、或扫描手机系统与应用缓存（cache_scan）。多步复杂操作（如查机票、发消息、清理缓存）请用 create_aiw_task(target=\"iphone\")。",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["open_app", "key", "swipe", "cache_scan"],
+                       "description": "要执行的即时动作"},
+            "bundle_id": {"type": "string", "description": "action=open_app 时的 App bundle_id，如微信 com.tencent.xin、设置 com.apple.Preferences、淘宝 com.taobao.taobao4iphone、小红书 com.xingin.discover、美团 com.meituan.imeituan、京东 com.360buy.jdmobile"},
+            "key": {"type": "string", "enum": ["home", "back", "app_switcher", "volume_up", "volume_down", "enter", "delete"],
+                    "description": "action=key 时的按键"},
+            "direction": {"type": "string", "enum": ["up", "down", "left", "right"],
+                          "description": "action=swipe 时的滑动方向（up 向上滑看下面内容，down 向下滑）"}},
+            "required": ["action"]}}},
 ]
 
 
 class ToolBridge:
-    """The two functions a call may use. Nothing here runs a command: a task goes through the normal chat path
-    (Chat.start_task), so its computer, routing and confirm cards are the same as a typed request."""
-    MAX_TASKS = 3
+    """Functions a call may use: tasks (auto/iPhone/VM), verbal confirmation, optional Home Assistant and iPhone quick actions."""
+    MAX_TASKS = 5
 
     def __init__(self, chat):
         self.chat = chat
         self.tasks: list[str] = []
+        self.pending_confirms: list[dict] = []   # [{"task_id", "session_id", "reason", "is_phone"}]
         self.ha = None            # v3.9.94: Home Assistant, when 设置 › 智能家居 is connected
         self.home = ""            # device names by room, for the instructions
+        self.phone_id: Optional[str] = None      # v4.0.11: available ui.control iPhone target
 
     async def prepare(self) -> str:
-        """v3.9.94: switch the Home Assistant tools on for this call and read the device list (≤4 s, never fatal).
-        Returns the line to add to the call's instructions."""
+        """Prepare Home Assistant and iPhone UI control capabilities for this call (never fatal)."""
+        notes: list[str] = []
+        st = getattr(self.chat, "store", None)
+        sec = getattr(self.chat, "secrets", None)
+        try:
+            from . import phone_target as _pt
+            if st is not None:
+                self.phone_id = _pt.pick_phone(st)
+                if self.phone_id:
+                    notes.append(
+                        "\n用户的 iPhone 界面控制已就绪：用户语音让你操作手机时——\n"
+                        "- 单步即时遥控（回桌面、返回、上下滑、打开某个 App、扫描手机缓存）直接用 iphone_quick_action；\n"
+                        "- 多步操作（打开飞猪查机票、在微信查消息、在淘宝/京东搜商品、清理手机缓存等）调用 create_aiw_task 且 target 设 \"iphone\"，"
+                        "做完或需要确认时系统会自动播报给你；\n"
+                        "- 收到系统播报「任务需要确认」时，立刻用一句话口头问用户是否同意，用户口头同意后调用 confirm_aiw_task(approve=true) 放行，不要让用户切回 App 点按钮。"
+                    )
+        except Exception as e:  # noqa: BLE001
+            log.warning("omni phone prepare: %s", e)
+            self.phone_id = None
         try:
             from . import home_assistant as _ha
-            st, sec = getattr(self.chat, "store", None), getattr(self.chat, "secrets", None)
-            if not _ha.enabled(st, sec):
-                return ""
-            self.ha = _ha.HomeAssistant(st, sec)
-            try:
-                self.home = await asyncio.wait_for(self.ha.summary(), 4)
-            except Exception as e:  # noqa: BLE001  the tools still work; the model just looks devices up
-                log.info("omni ha summary: %s", e)
-            s = ("\n家里的 Home Assistant 已接入：用户让开关或调节家里的设备（灯、空调、窗帘、风扇、电视、扫地机、场景）时，"
-                 "直接调用 ha_control，做完用一句话告诉用户结果；问家里状态（温度、湿度、哪些灯开着、门窗）用 ha_devices。"
-                 "名字对应多个设备时问用户要哪个。开锁、撤防、开车库门必须先口头问用户，用户明确同意后才加 confirm=true。"
-                 "这些不要交给 aiw 任务。")
-            if self.home:
-                s += "\n家里的设备（房间：设备名）：" + self.home[:1500]
-            return s
+            if _ha.enabled(st, sec):
+                self.ha = _ha.HomeAssistant(st, sec)
+                try:
+                    self.home = await asyncio.wait_for(self.ha.summary(), 4)
+                except Exception as e:  # noqa: BLE001  the tools still work; the model just looks devices up
+                    log.info("omni ha summary: %s", e)
+                s = ("\n家里的 Home Assistant 已接入：用户让开关或调节家里的设备（灯、空调、窗帘、风扇、电视、扫地机、场景）时，"
+                     "直接调用 ha_control，做完用一句话告诉用户结果；问家里状态（温度、湿度、哪些灯开着、门窗）用 ha_devices。"
+                     "名字对应多个设备时问用户要哪个。开锁、撤防、开车库门必须先口头问用户，用户明确同意后才加 confirm=true。"
+                     "这些不要交给 aiw 任务。")
+                if self.home:
+                    s += "\n家里的设备（房间：设备名）：" + self.home[:1500]
+                notes.append(s)
         except Exception as e:  # noqa: BLE001
             log.warning("omni ha prepare: %s", e)
             self.ha = None
-            return ""
+        return "".join(notes)
 
     def specs(self) -> list:
-        if self.ha is None:
-            return TOOL_SPECS
-        from . import home_assistant as _ha
-        return TOOL_SPECS + _ha.SPECS
+        out = list(TOOL_SPECS)
+        if self.ha is not None:
+            from . import home_assistant as _ha
+            out.extend(_ha.SPECS)
+        if self.phone_id:
+            out.extend(PHONE_TOOL_SPECS)
+        return out
 
     async def run(self, name: str, args: Any) -> str:
         if isinstance(args, str):
@@ -889,9 +934,13 @@ class ToolBridge:
         args = args if isinstance(args, dict) else {}
         try:
             if name == "create_aiw_task":
-                return await self._create(str(args.get("goal") or "").strip())
+                return await self._create(str(args.get("goal") or "").strip(), str(args.get("target") or "auto").strip().lower())
             if name == "task_status":
                 return await self._status(str(args.get("task_id") or "").strip())
+            if name == "confirm_aiw_task":
+                return await self._confirm(bool(args.get("approve")), str(args.get("task_id") or "").strip())
+            if name == "iphone_quick_action":
+                return await self._iphone_quick(args)
             if name.startswith("ha_") and self.ha is not None:
                 from . import home_assistant as _ha
                 return await _ha.run_tool(self.ha, name, args)
@@ -900,19 +949,125 @@ class ToolBridge:
             return f"没办成：{type(e).__name__}"
         return f"没有这个工具：{name}"
 
-    async def _create(self, goal: str) -> str:
+    async def _create(self, goal: str, target: str = "auto") -> str:
         if not goal:
             return "没听清要做什么，请用户再说一遍任务目标"
         if self.chat is None:
             return "现在交不了任务（聊天未就绪）"
         if len(self.tasks) >= self.MAX_TASKS:
-            return "这次通话已经交了 3 个任务，先等它们做完"
-        card = await self.chat.start_task(goal[:2000], origin="call", source="chat")
+            return f"这次通话已经交了 {self.MAX_TASKS} 个任务，先等它们做完"
+        from . import phone_target as _pt
+        mid: Optional[str] = "auto"
+        if target == "iphone":
+            mid = self.phone_id or _pt.pick_phone(self.chat.store)
+            if not mid:
+                return "当前没有可用的 iPhone 界面控制设备，请确认巨魔版 AIW 已打开设备能力"
+        elif target == "computer":
+            mid = None
+        card = await self.chat.start_task(goal[:2000], machine_id=mid, origin="call", source="chat")
         d = (card or {}).get("data") or {}
         if not d.get("task_id"):
             return "没能交给 aiw：" + str((card or {}).get("text") or "")[:120]
         self.tasks.append(d["task_id"])
-        return f"已交给 aiw，完成后推送（任务「{d.get('title') or goal[:20]}」，id {d['task_id']}）"
+        on_phone = _pt.is_phone(d.get("machine_id"))
+        where = "你的 iPhone" if on_phone else "电脑"
+        return f"已交给 aiw，完成后推送（在{where}执行，任务「{d.get('title') or goal[:20]}」，id {d['task_id']}，有进展或需要确认时会自动播报）"
+
+    async def _confirm(self, approve: bool, task_id: str = "") -> str:
+        if self.chat is None or not getattr(self.chat, "sessions", None):
+            return "当前没有可确认的任务"
+        sessions = self.chat.sessions
+        target = None
+        if task_id:
+            target = next((x for x in reversed(self.pending_confirms) if x.get("task_id") == task_id), None)
+        elif self.pending_confirms:
+            target = self.pending_confirms[-1]
+        sid = target.get("session_id") if target else None
+        is_phone = bool(target.get("is_phone")) if target else False
+        if not sid:
+            # Fallback: scan live sessions for any waiting confirm
+            live_map = getattr(sessions, "live", {}) or {}
+            for s_id, live in reversed(list(live_map.items())):
+                if getattr(live, "confirm_info", None):
+                    if not task_id or getattr(getattr(live, "task", None), "id", None) == task_id:
+                        sid = s_id
+                        from . import phone_target as _pt
+                        is_phone = _pt.is_phone(getattr(getattr(live, "task", None), "machine_id", None))
+                        break
+        if not sid:
+            return "当前没有正在等待确认的步骤"
+        try:
+            scope = "task" if (approve and is_phone) else None
+            answered = sessions.answer_confirm(sid, approve, *( (scope,) if scope else () ))
+            self.pending_confirms = [x for x in self.pending_confirms if x.get("session_id") != sid]
+            if not answered:
+                return "这条确认已经过期或已处理"
+            return "已口头同意，任务继续执行" if approve else "已取消该操作"
+        except KeyError:
+            return "该任务会话已结束"
+
+    async def _iphone_quick(self, args: dict) -> str:
+        if self.chat is None or not getattr(self.chat, "store", None):
+            return "现在连不上 iPhone"
+        from . import device_bridge as _db, phone_target as _pt
+        pid = self.phone_id or _pt.pick_phone(self.chat.store)
+        if not pid:
+            return "iPhone 界面控制未开启或未连接"
+        hub = _db.existing_hub(self.chat.store)
+        if hub is None:
+            return "设备桥未启动"
+        act = str(args.get("action") or "").strip().lower()
+        tool_map = {"open_app": "ui_open_app", "key": "ui_key", "swipe": "ui_swipe", "cache_scan": "ui_cache_scan"}
+        tool = tool_map.get(act)
+        if not tool:
+            return f"不支持的动作：{act}"
+        raw_args: dict = {}
+        if act == "open_app":
+            raw_b = str(args.get("bundle_id") or "").strip()
+            aliases = {
+                "微信": "com.tencent.xin", "wechat": "com.tencent.xin",
+                "支付宝": "com.alipay.iphoneclient", "alipay": "com.alipay.iphoneclient",
+                "飞猪": "com.taobao.travel", "飞猪旅行": "com.taobao.travel", "fliggy": "com.taobao.travel",
+                "淘宝": "com.taobao.taobao4iphone", "taobao": "com.taobao.taobao4iphone",
+                "京东": "com.360buy.jdmobile", "jd": "com.360buy.jdmobile",
+                "美团": "com.meituan.imeituan", "meituan": "com.meituan.imeituan",
+                "抖音": "com.ss.iphone.ugc.Aweme", "douyin": "com.ss.iphone.ugc.Aweme",
+                "小红书": "com.xingin.discover", "xhs": "com.xingin.discover",
+                "哔哩哔哩": "tv.danmaku.bilianime", "b站": "tv.danmaku.bilianime", "bilibili": "tv.danmaku.bilianime",
+                "高德": "com.autonavi.amap", "高德地图": "com.autonavi.amap",
+                "百度地图": "com.baidu.map",
+                "携程": "ctrip.wireless", "携程旅行": "ctrip.wireless",
+                "大众点评": "com.dianping.dpscope", "点评": "com.dianping.dpscope",
+                "饿了么": "me.ele.ios.eleme",
+                "拼多多": "com.xunmeng.pinduoduo",
+                "滴滴": "com.xiaojukeji.didi", "滴滴出行": "com.xiaojukeji.didi",
+                "网易云音乐": "com.netease.cloudmusic", "网易云": "com.netease.cloudmusic",
+                "qq": "com.tencent.mqq", "钉钉": "com.laiwang.DingTalk",
+                "飞书": "com.bytedance.ee.lark", "企业微信": "com.tencent.ww",
+                "设置": "com.apple.Preferences", "settings": "com.apple.Preferences",
+                "safari": "com.apple.mobilesafari", "浏览器": "com.apple.mobilesafari",
+                "相册": "com.apple.mobileslideshow", "照片": "com.apple.mobileslideshow",
+                "备忘录": "com.apple.mobilenotes", "信息": "com.apple.MobileSMS", "短信": "com.apple.MobileSMS",
+            }
+            raw_args["bundle_id"] = aliases.get(raw_b.lower(), aliases.get(raw_b, raw_b))
+        elif act == "key":
+            raw_args["key"] = str(args.get("key") or "").strip().lower()
+        elif act == "swipe":
+            raw_args["direction"] = str(args.get("direction") or "up").strip().lower()
+        err, clean = _db.validate_ui(tool, raw_args)
+        if err:
+            return f"参数不对：{err}"
+        try:
+            res = await asyncio.wait_for(hub.call(tool, clean, device_id=_pt.device_of(pid), ttl=25), 30)
+        except Exception as e:  # noqa: BLE001
+            return f"执行失败：{str(e)[:120]}"
+        if isinstance(res, dict) and res.get("ok") is False:
+            return f"没能完成：{res.get('error') or '未知错误'}"
+        if act == "cache_scan":
+            return str((res or {}).get("text") or f"扫描完成，总计 {(res or {}).get('total_text') or '0 B'}")[:900]
+        if act == "open_app":
+            return f"已打开 {(res or {}).get('foreground') or clean.get('bundle_id')}"
+        return "已执行"
 
     async def _status(self, task_id: str) -> str:
         if self.chat is None:
@@ -1005,6 +1160,15 @@ class RealtimeBackend:
     async def _send(self, ev: dict):
         if self.ws is not None and not self.closed:
             await self.ws.send(json.dumps(ev, ensure_ascii=False))
+
+    async def send_notice(self, text: str) -> bool:
+        if self.ws is None or self.closed or not text:
+            return False
+        await self._send({"type": "conversation.item.create",
+                          "item": {"type": "message", "role": "user",
+                                   "content": [{"type": "input_text", "text": f"［系统播报，请直接用简短口语转告用户］{text}"}]}})
+        await self._send({"type": "response.create"})
+        return True
 
     async def _recv(self, timeout: float) -> dict:
         raw = await asyncio.wait_for(self.ws.recv(), timeout)
@@ -1534,6 +1698,14 @@ class GeminiBackend:
             return
         self.again = False
         self.reconnecting = asyncio.create_task(self._do_reconnect(why, fresh))
+
+    async def send_notice(self, text: str) -> bool:
+        if self.ws is None or self.closed or not text:
+            return False
+        await self._send({"clientContent": {"turns": [{"role": "user",
+                                                       "parts": [{"text": f"［系统播报，请直接用简短口语转告用户，不要重复创建已完成任务］{text}"}]}],
+                                            "turnComplete": True}})
+        return True
         self.reconnecting.add_done_callback(self._reconnect_done)
 
     def _reconnect_done(self, t: asyncio.Task):
@@ -2189,6 +2361,8 @@ class OmniCall:
         self.dead = ""            # set when the upstream is gone for good: the call loop hangs up
         self.dead_evt = asyncio.Event()
         self.ticker: Optional[asyncio.Task] = None
+        self._task_listener = None
+        self._notice_tasks: set = set()
         self.instructions = instructions_for(chat, video)
 
     def _die(self, reason: str):
@@ -2388,7 +2562,53 @@ class OmniCall:
                  "echo_gate": echo_gate_on(cfg), "barge_in": barge_in_on(cfg) if b.mode == "gemini" else True}
         if notes:
             ready["note"] = "；".join(notes)
+        self._attach_task_listener()
         return ready
+
+    def _attach_task_listener(self):
+        sessions = getattr(self.chat, "sessions", None) if self.chat is not None else None
+        if sessions is None or not hasattr(sessions, "listeners") or self._task_listener is not None:
+            return
+
+        async def _on_ev(task, sid: str, ev: dict):
+            if self.ended or task is None:
+                return
+            tid = getattr(task, "id", None)
+            if not tid or tid not in self.bridge.tasks:
+                return
+            et = ev.get("type") or ""
+            d = ev.get("data") or {}
+            if et == "agent.confirm_required":
+                from . import phone_target as _pt
+                is_ph = _pt.is_phone(getattr(task, "machine_id", None))
+                reason = str(d.get("reason") or (d.get("summary") or {}).get("title") or d.get("tool") or "操作").strip()
+                self.bridge.pending_confirms = [x for x in self.bridge.pending_confirms if x.get("session_id") != sid]
+                self.bridge.pending_confirms.append({"task_id": tid, "session_id": sid, "reason": reason, "is_phone": is_ph})
+                await self.announce(f"任务需要你确认：{reason[:120]}。请直接口头问用户是否同意，用户同意后调用 confirm_aiw_task(approve=true)。")
+            elif et == "task.succeeded":
+                summary = str(d.get("result") or getattr(task, "result", "") or "已完成").strip()
+                title = str(getattr(task, "prompt", "") or "")[:30]
+                await self.announce(f"任务「{title}」已完成，结果：{summary[:350]}")
+            elif et == "task.failed":
+                err = str(d.get("error") or d.get("result") or getattr(task, "result", "") or "执行失败").strip()
+                title = str(getattr(task, "prompt", "") or "")[:30]
+                await self.announce(f"任务「{title}」未完成：{err[:200]}")
+
+        self._task_listener = _on_ev
+        sessions.listeners.append(_on_ev)
+
+    async def announce(self, text: str):
+        if self.ended or not text:
+            return
+        b = self.backend
+        try:
+            if b is not None and hasattr(b, "send_notice"):
+                if await b.send_notice(text):
+                    self.diag.ev(f"announced to call: {text[:80]}")
+                    return
+            await self._emit({"type": "transcript", "role": "assistant", "text": text, "final": True, "speak": True})
+        except Exception as e:  # noqa: BLE001
+            self.diag.ev(f"announce error: {type(e).__name__}: {e}", warn=True)
 
     async def on_audio(self, data: Any):
         pcm = b64d(data)
@@ -2397,9 +2617,11 @@ class OmniCall:
             await self.backend.audio(data, pcm)
 
     async def on_frame(self, data: Any) -> bool:
-        """≤ max_fps frames a second and ≤256 KB each; faster or bigger ones are dropped."""
-        if not self.video or self.backend is None or not isinstance(data, str):
+        """≤ max_fps frames a second and ≤256 KB each; accepts frames even if call started voice-only (mid-call video toggle)."""
+        if self.backend is None or not isinstance(data, str):
             return False
+        if not self.video:
+            self.video = True
         now = time.time()
         self.diag.bump("frames_in")
         if now - self.last_frame < 1.0 / max(self.cfg["max_fps"], 0.1) or len(data) > MAX_FRAME_B64 or b64d(data) is None:
@@ -2443,6 +2665,14 @@ class OmniCall:
         self.diag.reason = reason
         if self.ticker is not None and self.ticker is not asyncio.current_task():
             self.ticker.cancel()
+        if self._task_listener is not None:
+            sessions = getattr(self.chat, "sessions", None) if self.chat is not None else None
+            if sessions is not None and hasattr(sessions, "listeners"):
+                try:
+                    sessions.listeners.remove(self._task_listener)
+                except ValueError:
+                    pass
+            self._task_listener = None
         try:
             if self.backend is not None:
                 try:
@@ -2808,6 +3038,8 @@ def mount(app, store, secrets, chat, auth, ws_ok) -> None:
                     await call.on_audio(msg.get("data"))
                 elif t == "frame":
                     await call.on_frame(msg.get("data"))
+                elif t == "video":
+                    call.video = bool(msg.get("on"))
                 elif t == "interrupt":
                     await call.interrupt()
                 elif t == "mute":   # v3.9.36: a muted client sends no audio on purpose - no no_mic warning then

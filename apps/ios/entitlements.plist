@@ -28,6 +28,8 @@
   <key>com.apple.backboardd.launchapplications</key><true/>
   <!-- v4.0.9 open-app fallback by URL scheme from the background (openSensitiveURL:withOptions:) -->
   <key>com.apple.springboard.opensensitiveurl</key><true/>
+  <!-- v4.0.11 spawn TrollStore root helper (aiwhelper) for safe system/app cache scan & clean -->
+  <key>com.apple.private.persona-mgmt</key><true/>
   <!-- same list TrollVNC ships (GPU classes included, so UIKit/Metal rendering keeps working if this acts as an allowlist) -->
   <key>com.apple.security.iokit-user-client-class</key><array>
     <string>AGXCommandQueue</string><string>AGXDevice</string><string>AGXDeviceUserClient</string><string>AGXGLContext</string>

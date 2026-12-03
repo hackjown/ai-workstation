@@ -18,7 +18,7 @@ import httpx
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-UI = ["ui_open_app", "ui_tree", "ui_tap", "ui_type", "ui_swipe", "ui_key", "ui_screenshot"]
+UI = ["ui_open_app", "ui_tree", "ui_tap", "ui_type", "ui_swipe", "ui_key", "ui_screenshot", "ui_cache_scan", "ui_cache_clean"]
 VM_TOOLS = {"screenshot", "click", "double_click", "type", "keypress", "scroll", "open_app", "shell", "browser_open",
             "browser_navigate", "files_write", "files_read", "send_file", "bos_act", "bos_navigate", "request_takeover",
             "dispatch", "delegate", "cad_command", "image_edit", "read_file", "grep"}
@@ -281,10 +281,12 @@ def test_web_wiring():
     app = (ROOT / "apps/web/app.js").read_text()
     home = (ROOT / "apps/web/home.js").read_text()
     for s in ("/api/task_targets", "function taskMachine", "function pickTarget", "function renderTargetSel",
-              "machine_id: taskMachine()", "我的 iPhone", "离线", "loadTargets();"):
+              "async function resolveWebTarget", "function chooseTargetModal", "我的 iPhone", "离线", "loadTargets();"):
         assert s in app, s
-    assert home.count("taskMachine()") >= 2 and "/^iphone:./.test(d.machine_id" in home
-    assert ".targetsel" in (ROOT / "apps/web/ui.css").read_text()
+    assert 'lab.append("在哪做 ")' not in app
+    assert home.count("resolveWebTarget") >= 2 and home.count("taskMachine()") >= 2 and "/^iphone:./.test(d.machine_id" in home
+    css = (ROOT / "apps/web/ui.css").read_text()
+    assert ".targetsel" in css and ".tmodal-card" in css
 
 
 def test_ios_wiring():
@@ -297,3 +299,43 @@ def test_ios_wiring():
         assert "API.shared.taskMachine" in src, f
         assert '"/api/tasks", ["prompt": text, "machine_id": API.shared.machine' not in src
     assert "API.isPhoneTarget(d.s(\"machine_id\"))" in (ROOT / "apps/ios/Sources/TaskCardV2.swift").read_text()
+
+
+def test_auto_keyword_routing_rules(tmp_path):
+    from aiw_api import phone_target as pt
+    from aiw_api.store import Store
+
+    # Phone operations
+    assert pt.wants_phone("打开微信，读一下控件树") is True
+    assert pt.wants_phone("在我的 iPhone 上打开设置截个图") is True
+    assert pt.wants_phone("用手机查一下美团订单") is True
+    assert pt.wants_phone("打开淘宝搜一下蓝牙耳机") is True
+    assert pt.wants_phone("刷一下小红书") is True
+
+    # VM / explicit computer / pure chat copywriting
+    assert pt.wants_phone("在电脑上打开淘宝搜一下耳机") is False
+    assert pt.wants_phone("在虚拟机里跑一下 docker ps") is False
+    assert pt.wants_phone("用 VM 打开浏览器查机票") is False
+    assert pt.wants_phone("帮我写一条微信朋友圈文案") is False
+    assert pt.wants_phone("今天天气怎么样") is False
+
+    store = Store(str(tmp_path / "auto.db"))
+    store.kv_set("devices", [{"id": "ts", "caps": ["ui.control"], "name": "巨魔 iPhone"}])
+    assert pt.resolve_target(store, "打开微信，读一下控件树", "auto:ai-linux-001") == ("iphone:ts", True)
+    assert pt.resolve_target(store, "在电脑上跑个脚本", "auto:ai-linux-001") == ("ai-linux-001", False)
+    assert pt.resolve_target(store, "打开微信", "ai-linux-001") == ("ai-linux-001", False)   # locked to VM
+    store.kv_set("models", {"ui_control": "off"})
+    assert pt.resolve_target(store, "打开微信", "auto:ai-linux-001") == ("ai-linux-001", False)
+
+
+async def test_auto_target_chat_and_tasks_end_to_end(stack):
+    chat = stack["app"].state.chat
+    stack["provs"].append([("done", {"summary": "ok"})])
+    out = await chat.send("打开微信，读一下控件树", machine_id="auto:ai-linux-001")
+    assert out["route"] == "task"
+    card = out["messages"][-1]
+    assert card["data"]["machine_id"] == "iphone:ts" and card["data"]["machine_name"] == "我的 iPhone"
+
+    # Explicit VM keywords with auto target stay on VM (not iphone)
+    r = await stack["client"].post("/api/tasks", json={"prompt": "在我的 iPhone 上打开设置截个图", "machine_id": "auto:ai-linux-001"})
+    assert r.status_code == 200 and r.json()["task"]["machine_id"] == "iphone:ts"

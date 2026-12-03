@@ -1316,8 +1316,8 @@ function uiCtlHTML(st) {
     ${devRows}
     ${row("最近一次调用", "", `<span class="small" id="uicLast">${lastTxt}</span>`, `<button type="button" class="btn sm" onclick="uiCtlLoad()">刷新</button>`)}`;
 }
-async function uiCtlLoad() {
-  const box = $("g-uictl"); if (!box) return;
+async function uiCtlLoad(el) {
+  const box = el || $("g-uictl"); if (!box) return;
   try { box.innerHTML = uiCtlHTML(await api("GET", "/api/ui_control")); }
   catch (e) { box.innerHTML = row("iPhone 界面控制（巨魔）", "", `<span class="small">${esc(e.message)}</span>`); }
 }
@@ -1331,5 +1331,5 @@ async function uiCtlSave() {
 function uiCtlMount(sec) {
   if (!sec || $("g-uictl")) return;
   const box = document.createElement("div"); box.className = "rows"; box.id = "g-uictl";
-  sec.appendChild(box); uiCtlLoad();
+  sec.appendChild(box); uiCtlLoad(box);  // sec is not in the document yet, so pass the box itself
 }

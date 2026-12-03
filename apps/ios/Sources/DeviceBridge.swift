@@ -24,7 +24,10 @@ final class DeviceBridge: NSObject, ObservableObject {
         ("contacts.read", "搜索通讯录"), ("phone.call", "打电话（拨号前确认）"), ("sms.send", "发短信（系统短信界面，你点发送）"),
         ("health.read", "读取健康（步数、睡眠、心率、体能训练、活动能量、静息心率、HRV）"), ("health.write", "写入健康（饮水、体重、正念）"),
         ("location.read", "当前位置"), ("alarm.write", "设闹钟（iOS 26+）"), ("shortcuts.run", "运行快捷指令"),
+        ("ui.control", "控制 iPhone 界面（巨魔）"),
     ]
+    /// v4.0.7: ui.control is only offered by a TrollStore install (private entitlements); elsewhere it is hidden
+    static var caps: [(String, String)] { allCaps.filter { $0.0 != "ui.control" || UIControl.shared.available } }
     @Published var online = false
     @Published var lastError = ""
     @Published var lastCall = ""
@@ -46,6 +49,7 @@ final class DeviceBridge: NSObject, ObservableObject {
     func setEnabled(_ cap: String, _ on: Bool) {
         UserDefaults.standard.set(on, forKey: "devcap_" + cap)
         if on { Task { await self.requestPermission(cap) } }
+        if cap == "ui.control" { on ? UIControl.shared.prepare() : KeepAlive.shared.stop() }
         if alive { sendHello() }
     }
     var alarmKitAvailable: Bool {
@@ -57,7 +61,8 @@ final class DeviceBridge: NSObject, ObservableObject {
 
     // ------------------------------------------------------------------ socket
     func start() {
-        guard !alive, Self.allCaps.contains(where: { enabled($0.0) }) else { return }
+        guard !alive, Self.caps.contains(where: { enabled($0.0) }) else { return }
+        if uiControlOn { UIControl.shared.prepare() }
         alive = true; backoff = 2; connect()
     }
     /// v3.9.28: a wake push (aiw://open) or coming back to the foreground: the server's fast path waits only ~8 s,
@@ -67,6 +72,13 @@ final class DeviceBridge: NSObject, ObservableObject {
         if online { return }
         backoff = 2; task?.cancel(with: .goingAway, reason: nil); task = nil; connect()
     }
+    /// v4.0.7: 控制 iPhone 界面 is on (and possible here): stay connected in the background (KeepAlive), because the
+    /// agent drives other apps while aiw is not in front
+    var uiControlOn: Bool { enabled("ui.control") && UIControl.shared.available }
+    func enterBackground() {
+        if uiControlOn && alive { KeepAlive.shared.start() } else { stop() }
+    }
+    func enterForeground() { KeepAlive.shared.stop(); connectNow() }
     func stop() { alive = false; task?.cancel(with: .goingAway, reason: nil); task = nil; DispatchQueue.main.async { self.online = false } }
     func restart() { stop(); start() }
 
@@ -77,11 +89,12 @@ final class DeviceBridge: NSObject, ObservableObject {
         sendHello(); receive(t)
     }
     private func sendHello() {
-        let caps = Self.allCaps.map { $0.0 }.filter { enabled($0) && ($0 != "alarm.write" || alarmKitAvailable) }
+        let caps = Self.caps.map { $0.0 }.filter { enabled($0) && ($0 != "alarm.write" || alarmKitAvailable) }
+        var features: [String: Any] = ["alarmkit": alarmKitAvailable, "ios": UIDevice.current.systemVersion,
+                                       "health_kinds": Self.healthKinds]
+        if UIControl.shared.available { features["ui_control"] = UIControl.shared.status }
         send(["type": "hello", "device_id": deviceId, "platform": "ios", "name": UIDevice.current.name,
-              "capabilities": caps, "features": ["alarmkit": alarmKitAvailable,
-                                                 "ios": UIDevice.current.systemVersion,
-                                                 "health_kinds": Self.healthKinds] as [String: Any]])
+              "capabilities": caps, "features": features])
     }
     private func send(_ obj: [String: Any]) {
         guard let d = try? JSONSerialization.data(withJSONObject: obj), let s = String(data: d, encoding: .utf8) else { return }
@@ -177,6 +190,8 @@ final class DeviceBridge: NSObject, ObservableObject {
         case "location_get": try need("location.read"); return try await locationGet()
         case "alarm_set": try need("alarm.write"); return try await alarmSet(a)
         case "shortcut_run": try need("shortcuts.run"); return try await shortcutRun(a)
+        case "ui_open_app", "ui_tree", "ui_tap", "ui_type", "ui_swipe", "ui_key", "ui_screenshot":   // v4.0.7
+            try need("ui.control"); return try await UIControl.shared.run(tool, a)
         default: throw BridgeError(msg: "这台手机不支持 \(tool)")
         }
     }
@@ -570,10 +585,19 @@ struct DeviceCapsView: View {
                 if !bridge.lastCall.isEmpty { LabeledContent("最近一次", value: bridge.lastCall) }
             }
             Section(header: Text("允许 Agent 使用"), footer: Text("新建日程、提醒事项、写健康、设闹钟、运行快捷指令前，都会先弹确认卡片（网页或手机上都能点）。")) {
-                ForEach(DeviceBridge.allCaps, id: \.0) { cap in
+                ForEach(DeviceBridge.caps, id: \.0) { cap in
                     Toggle(cap.1, isOn: Binding(get: { _ = tick; return bridge.enabled(cap.0) },
                                                 set: { bridge.setEnabled(cap.0, $0); tick += 1; bridge.start() }))
                         .disabled(cap.0 == "alarm.write" && !bridge.alarmKitAvailable)
+                }
+            }
+            if UIControl.shared.available {   // v4.0.7
+                Section(header: Text("控制 iPhone 界面（巨魔）"), footer: Text("需要 iOS 14–17.0 + 巨魔（TrollStore）安装，不用电脑激活。打开后 Agent 能读其他 App 的控件、点击/输入/滑动、打开 App、截屏；操作时会占用前台。点击/输入/滑动/打开 App 前都会先弹确认卡（可在网页 设置 › 进阶 里改成本任务内确认一次）。用来自动操作微信等 App 有被风控/封号的风险，请自行判断。打开后 aiw 在后台保持连接（静音音频保活）；重启手机后打开一次 aiw 即恢复。")) {
+                    let st = UIControl.shared
+                    LabeledContent("巨魔安装", value: st.isTrollStore ? "是" : "否")
+                    LabeledContent("触控/按键权限", value: st.hasHIDEntitlement ? "有" : "无")
+                    LabeledContent("控件树权限", value: st.hasAXEntitlement ? "有" : "无")
+                    LabeledContent("截屏权限", value: st.hasCaptureEntitlement ? "有" : "无")
                 }
             }
         }

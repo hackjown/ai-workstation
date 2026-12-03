@@ -852,7 +852,12 @@ class AgentLoop:
                     self._page_note = None
 
             _xi = getattr(self, "_ext_image", None)   # an MCP cloud computer's screenshot from the last tool call
-            if _xi and getattr(self, "_ext_image_note", None):   # v3.9.41: a connector's result image, not a screen
+            _xn = getattr(self, "_ext_image_note", None)
+            if _xi and isinstance(_xn, str) and _xn.startswith("text:"):   # v4.0.7: the tool says what the image is (phone screen)
+                self._ext_image, self._ext_image_note = None, None
+                before = _xi
+                note = ((note + "\n") if note else "") + _xn[5:]
+            elif _xi and _xn:   # v3.9.41: a connector's result image, not a screen
                 self._ext_image, self._ext_image_note = None, None
                 before = _xi
                 note = ((note + "\n") if note else "") + (
@@ -1614,8 +1619,10 @@ class AgentLoop:
                 self._ext_image = res.pop("image_b64")
                 res.pop("image_mime", None)
                 self._ext_image_note = res.pop("image_note", None)
-                res["text"] = (res.get("text") or "") + ("\n[the first result image is attached to the next step]"
-                                                         if self._ext_image_note else "\n[screenshot attached to the next step]")
+                res["text"] = (res.get("text") or "") + (
+                    "\n[the phone screenshot is attached to the next step]" if str(self._ext_image_note or "").startswith("text:")
+                    else "\n[the first result image is attached to the next step]" if self._ext_image_note
+                    else "\n[screenshot attached to the next step]")
             self._acted = self._acted or ok
             if self._secrets:
                 res, err = _rd.mask_obj(res, self._secrets.values()), _rd.mask(err, self._secrets.values())

@@ -93,6 +93,21 @@ VM_AGENT_TOKEN=... python tools-cli.py ws://<VM_IP>:8765 click 500 300
 
 **升级（VM 102）**：`cd ~/docker/aiw && docker-compose pull && docker-compose up -d --force-recreate`。数据库自动迁移，旧任务保留在"活动"里。
 
+## iPhone 界面控制（巨魔版，分支 ios-ui-control，原型）
+
+新设备能力 `ui.control`「控制 iPhone 界面（巨魔）」：Agent 读取其他 App（如微信）的无障碍控件树、模拟点击/输入/滑动/系统键、按 bundle id 打开 App、截全屏。不走 XCTest/WDA、不需要电脑激活，靠巨魔（TrollStore，iOS 14–17.0）保留 ldid 伪签名里的私有 entitlements。
+
+- 工具（`services/api/aiw_api/device_bridge.py`，服务端先校验参数）：`device_ui_open_app(bundle_id)`、`device_ui_tree(max_depth, max_nodes)`（精简文本：序号、角色、label、value、frame、是否可点）、`device_ui_tap(index | x,y, long_ms)`、`device_ui_type(text, enter)`、`device_ui_swipe(x1,y1,x2,y2 | direction, duration_ms)`、`device_ui_key(home/back/app_switcher/lock/volume_up/volume_down/enter/delete)`、`device_ui_screenshot(max_side, quality)`（JPEG 附在下一步给模型做 OCR 兜底）。操作类走确认卡；设置 › 进阶 可选「每步都确认 / 本任务内确认一次」（确认卡 scope `ui_control`）。不进 8 秒手机快通道。
+- 私有方案（`apps/ios/Sources/UIControl.swift`，全部 dlopen/dlsym/NSClassFromString，缺符号只报错不崩溃）：
+  - 控件树：AXRuntime `AXUIElementCreateSystemWide` + `AXUIElementCopyApplicationAtPosition` 取前台 App，读数字属性 3022 explorerElements / 3015 visibleElements / 5001 children、2001 label、2003 frame、2004 traits、2006 value；先 `_AXSSetAutomationEnabled(1)`；兜底 ObjC `AXElement.primaryApp`。ent：`com.apple.accessibility.api`。参考 [witchan/ios-mcp](https://github.com/witchan/ios-mcp)（MCPAXAttributeBridge.m / MCPAXNodeSource.m）、[doronz88/rpc-project](https://github.com/doronz88/rpc-project)（accessibility.py、rpcserver/ents.plist）。
+  - 触摸/按键：`IOHIDEventSystemClientCreate` + `IOHIDEventCreateDigitizerEvent`/`…FingerEvent`/`…KeyboardEvent` + `IOHIDEventSetSenderID` + `IOHIDEventSystemClientDispatchEvent`（输入文字 = 剪贴板 + ⌘V，绕开输入法）。ent：`com.apple.private.hid.client.event-dispatch` 等。参考 [TrollVNC STHIDEventGenerator.mm](https://github.com/owngoal-dev/TrollVNC)、[TrollSpeed](https://github.com/Lessica/TrollSpeed)。
+  - 打开 App：`LSApplicationWorkspace defaultWorkspace openApplicationWithBundleID:`；ent：`com.apple.springboard.launchapplications` 等。
+  - 截屏：`IOSurfaceCreate` + `CARenderServerRenderDisplay(0, "LCD", …)`，能截到其他 App；ent：`com.apple.QuartzCore.global-capture`。参考 TrollVNC ScreenCapturer.mm。
+  - 巨魔规则：[opa334/TrollStore](https://github.com/opa334/TrollStore/)（任意 ent 可伪签；仅 cs.debugger / dynamic-codesigning / skip-library-validation 不可用）。App 仍在沙箱内（不加 no-sandbox / platform-application，HealthKit 和 App Group 不受影响），用 mach-lookup / iokit 例外打开所需服务。
+- 后台存活：打开这项后，aiw 切到后台时播放静音、可混音的音频循环（`UIBackgroundModes audio`）+ background task，保持 `/ws/device` 连接，Agent 可在微信在前台时继续操作。取舍：比 root helper 简单、无需第二个二进制，但用户从多任务划掉 aiw 就会断；另一方案是 TrollSpeed 式 root helper（`posix_spawn` + persona 99/uid 0 常驻、需 `com.apple.private.persona-mgmt`），更稳但要多编一个签名二进制，留作下一步。重启手机后打开一次 aiw 即恢复。
+- 设置：网页 设置 › 进阶 › iPhone 界面控制（巨魔）（kv models `ui_control` on|off、`ui_control_confirm` each|task；`GET /api/ui_control` 在线状态与最近一次调用）；iOS 设置 › 设备能力 里的开关（非巨魔安装自动隐藏）。
+- 调研笔记：`docs/ios-ui-control-research.md`。**真机未验证**：私有 API 在 iOS 17.0 上是否全部可用、沙箱例外是否足够，需要实机试。
+
 ## Gemini 4 Live（分支 gemini-4-live）
 
 视频通话的 Gemini Live 默认模型从 `gemini-3.8-live` 换成 `gemini-4-live`（https://aistudio.google.com/docs/models/gemini-4-live ：首句音频快 3 倍多，价格相同）。

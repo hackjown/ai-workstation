@@ -6,4 +6,35 @@
   <key>com.apple.developer.healthkit</key><true/>
   <key>com.apple.developer.healthkit.access</key><array/>
   <key>com.apple.security.application-groups</key><array><string>group.com.hackjown.aiworkstation</string></array>
+  <!-- v4.0.7 控制 iPhone 界面（巨魔）(UIControl.swift). TrollStore keeps ldid-fakesigned entitlements; none of these
+       is one of the three it cannot grant (cs.debugger / dynamic-codesigning / skip-library-validation). The app stays
+       sandboxed (no no-sandbox / platform-application, so HealthKit and the App Group are untouched); the sandbox
+       exceptions below open the services the private APIs talk to. See docs/ios-ui-control-research.md. -->
+  <!-- read other apps' accessibility tree (AXRuntime AXUIElement*) -->
+  <key>com.apple.accessibility.api</key><true/>
+  <!-- inject touches / keys (IOHIDEventSystemClientDispatchEvent) -->
+  <key>com.apple.private.hid.client.event-dispatch</key><true/>
+  <key>com.apple.private.hid.client.service-protected</key><true/>
+  <key>com.apple.private.hid.manager.client</key><true/>
+  <!-- whole-screen capture incl. other apps (CARenderServerRenderDisplay) -->
+  <key>com.apple.QuartzCore.global-capture</key><true/>
+  <key>com.apple.QuartzCore.secure-capture</key><true/>
+  <key>com.apple.private.IOSurface.protected-access</key><true/>
+  <!-- open apps by bundle id from the background (LSApplicationWorkspace) -->
+  <key>com.apple.springboard.launchapplications</key><true/>
+  <key>com.apple.frontboard.launchapplications</key><true/>
+  <key>com.apple.backboardd.launchapplications</key><true/>
+  <!-- same list TrollVNC ships (GPU classes included, so UIKit/Metal rendering keeps working if this acts as an allowlist) -->
+  <key>com.apple.security.iokit-user-client-class</key><array>
+    <string>AGXCommandQueue</string><string>AGXDevice</string><string>AGXDeviceUserClient</string><string>AGXGLContext</string>
+    <string>AGXSharedUserClient</string><string>AppleJPEGDriverUserClient</string><string>IOAccelContext</string><string>IOAccelContext2</string>
+    <string>IOAccelDevice</string><string>IOAccelDevice2</string><string>IOAccelSharedUserClient</string><string>IOAccelSharedUserClient2</string>
+    <string>IOAccelSubmitter2</string><string>IOGPUDeviceUserClient</string><string>IOHIDEventServiceFastPathUserClient</string><string>IOHIDLibUserClient</string>
+    <string>IOMobileFramebufferUserClient</string><string>IOReportUserClient</string><string>IOSurfaceAcceleratorClient</string><string>IOSurfaceRootUserClient</string>
+    <string>RootDomainUserClient</string><string>H11ANEInDirectPathClient</string></array>
+  <key>com.apple.security.exception.mach-lookup.global-name</key><array>
+    <string>com.apple.iohideventsystem</string><string>com.apple.CARenderServer</string>
+    <string>com.apple.accessibility.AXBackBoardServer</string><string>com.apple.accessibility.AXSpringBoardServer</string>
+    <string>com.apple.accessibility.AXRuntime</string><string>com.apple.backboard.hid.services</string>
+    <string>com.apple.springboard.services</string><string>com.apple.frontboard.systemappservices</string></array>
 </dict></plist>

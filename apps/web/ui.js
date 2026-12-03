@@ -1294,3 +1294,42 @@ async function devRollback(id) {
   try { const r = await api("POST", `/api/tasks/${id}/rollback`); toast(r.ok ? "已回滚到任务开始前的版本" : "回滚失败：" + ((r.result || {}).detail || (r.result || {}).error || "")); refreshThread(); }
   catch (e) { toast(e.message); }
 }
+
+/* v4.0.7 设置 › 进阶 › iPhone 界面控制（巨魔）: the server switch (kv models.ui_control on|off), the confirm mode
+   (ui_control_confirm each|task), the phones that offer ui.control (online / TrollStore / entitlements) and the last
+   call. GET /api/ui_control; saving PATCHes /api/settings/models. Mounted into the 进阶功能 group by v3924.js. */
+function uiCtlHTML(st) {
+  st = st || {};
+  const devs = st.devices || [];
+  const last = st.last;
+  const devRows = devs.length ? devs.map((d) => {
+    const u = d.ui || {};
+    const flags = [u.trollstore ? "巨魔安装" : "非巨魔", u.hid ? "触控✓" : "触控✗", u.ax ? "控件树✓" : "控件树✗", u.capture ? "截屏✓" : "截屏✗"].join(" · ");
+    return row(esc(d.name || d.id), `iOS ${esc(d.ios || u.ios || "?")} · ${flags}`, `<span class="small">${d.online ? (u.keepalive ? "在线（后台保活中）" : "在线") : "离线：打开手机上的 aiw"}</span>`,
+      pill(!!d.online, "在线", "离线"));
+  }).join("") : row("手机", "", `<span class="small">还没有手机打开这项：在 iPhone aiw › 设置 › 设备能力 里打开「控制 iPhone 界面（巨魔）」（只有巨魔安装的 aiw 才会显示）</span>`);
+  const lastTxt = last ? `${esc(last.tool)} · ${new Date(last.at * 1000).toLocaleString("zh-CN", { hour12: false })} · ${last.ok ? "成功" : "失败：" + esc(last.error || "")}` : "还没有调用";
+  return `<div class="rw head"><div class="k">iPhone 界面控制（巨魔）<small>让 Agent 读取其他 App（如微信）的控件、点击/输入/滑动、打开 App、截屏</small></div><div>${pill(!!st.enabled, "已允许", "已关闭")}</div></div>
+    ${row("允许 Agent 使用", "关闭后服务器不再给 Agent 这些工具", `<label class="v24-sw"><input type="checkbox" id="uicOn" ${st.enabled ? "checked" : ""} onchange="uiCtlSave()"/>开启</label>`)}
+    ${row("确认方式", "点击/输入/滑动/打开 App 前的确认卡", `<div class="segsw"><label><input type="radio" name="uicConfirm" value="each" ${st.confirm !== "task" ? "checked" : ""} onchange="uiCtlSave()">每步都确认</label><label><input type="radio" name="uicConfirm" value="task" ${st.confirm === "task" ? "checked" : ""} onchange="uiCtlSave()">本任务内确认一次</label></div>`)}
+    ${row("说明", "", `<span class="small">需要 iOS 14–17.0 并用巨魔（TrollStore）安装 aiw，不用电脑激活、不走 XCTest/WDA。操作时会占用前台（目标 App 要切到前面）。用自动化操作微信等 App 有被风控/封号的风险，请自行判断。重启手机后打开一次 aiw 即恢复。</span>`)}
+    ${devRows}
+    ${row("最近一次调用", "", `<span class="small" id="uicLast">${lastTxt}</span>`, `<button type="button" class="btn sm" onclick="uiCtlLoad()">刷新</button>`)}`;
+}
+async function uiCtlLoad() {
+  const box = $("g-uictl"); if (!box) return;
+  try { box.innerHTML = uiCtlHTML(await api("GET", "/api/ui_control")); }
+  catch (e) { box.innerHTML = row("iPhone 界面控制（巨魔）", "", `<span class="small">${esc(e.message)}</span>`); }
+}
+async function uiCtlSave() {
+  const on = $("uicOn"), mode = document.querySelector('input[name="uicConfirm"]:checked');
+  try {
+    await api("PATCH", "/api/settings/models", { ui_control: on && on.checked ? "on" : "off", ui_control_confirm: mode ? mode.value : "each" });
+    toast("已保存"); uiCtlLoad();
+  } catch (e) { toast(e.message); }
+}
+function uiCtlMount(sec) {
+  if (!sec || $("g-uictl")) return;
+  const box = document.createElement("div"); box.className = "rows"; box.id = "g-uictl";
+  sec.appendChild(box); uiCtlLoad();
+}

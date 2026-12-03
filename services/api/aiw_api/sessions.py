@@ -932,6 +932,8 @@ class SessionManager:
             summary = await self._confirm_summary(tool, payload, decision, live)
             if scope.startswith("remote_diag:"):
                 summary["scope_note"] = f"本任务内允许对该主机（{scope.split(':', 1)[1]}）执行只读诊断：同意一次，后面同类操作不再询问"
+            elif scope == "ui_control":   # v4.0.7 iPhone 界面控制 in 本任务内确认一次 mode
+                summary["scope_note"] = "本任务内允许 Agent 操作你的 iPhone 界面：同意一次，后面的点击/输入/滑动不再询问"
             brief = {"title": summary["title"], "risk": summary["risk"], "what": summary["what"]}
             ext = getattr(self, "v3924", None)
             if ext is not None:   # v3.9.24 (3) 自动审核: deny rules win; allow rules / the review model; else the card

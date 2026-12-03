@@ -60,5 +60,10 @@ if [ "${AIW_SHARE:-1}" = "1" ]; then
   if build_share; then echo "AiwShare.appex embedded"; else echo "::warning::AiwShare extension failed to build; the IPA ships without it"; rm -rf $APP/PlugIns; fi
 fi
 "$LDID" -Sentitlements.plist $APP/AIW
+# v4.0.7 控制 iPhone 界面（巨魔）: the private entitlements must survive the fakesign (TrollStore keeps what ldid wrote)
+for e in com.apple.accessibility.api com.apple.private.hid.client.event-dispatch com.apple.QuartzCore.global-capture \
+         com.apple.developer.healthkit com.apple.security.application-groups; do
+  if "$LDID" -e $APP/AIW | grep -q "<key>$e</key>"; then echo "entitlement ok: $e"; else echo "::error::entitlement missing after ldid: $e"; exit 1; fi
+done
 (cd $OUT && zip -qry ../AIWorkstation.ipa Payload)
 echo "OK -> $(pwd)/AIWorkstation.ipa"

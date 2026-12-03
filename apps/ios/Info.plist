@@ -54,6 +54,9 @@
     <key>CFBundleURLName</key><string>com.hackjown.aiworkstation.links</string>
     <key>CFBundleURLSchemes</key><array><string>aiw</string></array></dict></array>
   <key>LSApplicationQueriesSchemes</key><array><string>shortcuts</string><string>dianping</string><string>imeituan</string><string>ctrip</string><string>qunariphone</string><string>fliggy</string><string>tctravel</string></array>
+  <!-- v4.0.7 控制 iPhone 界面（巨魔）: a silent mixable audio loop keeps the device bridge connected while the agent
+       drives another app (UIControl.swift KeepAlive); only played while that capability is on -->
+  <key>UIBackgroundModes</key><array><string>audio</string></array>
   <key>NSAppTransportSecurity</key><dict>
     <key>NSAllowsArbitraryLoads</key><true/>
     <key>NSAllowsArbitraryLoadsInWebContent</key><true/>

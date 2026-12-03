@@ -18,6 +18,11 @@ push asks the user to open the app; when the app connects the queue is flushed. 
 clear "device offline" result. Write tools (create/complete/write/alarm/shortcut) carry needs_confirm, so the agent
 loop's normal confirm card goes up first — the same card the phone app shows, so it can be answered there.
 Agent tool names use "_" (device_calendar_list) because LLM function names cannot contain ".".
+
+v4.0.7 ui.control「控制 iPhone 界面（巨魔）」: ui_open_app / ui_tree / ui_tap / ui_type / ui_swipe / ui_key /
+ui_screenshot, only announced by a TrollStore install of the iOS app (private entitlements; see
+docs/ios-ui-control-research.md). Arguments are checked here (validate_ui) before they reach the phone; the switch and
+the confirm mode live in kv models (ui_control, ui_control_confirm); the last call in kv ui_control_last.
 """
 from __future__ import annotations
 
@@ -25,6 +30,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from typing import Any, Callable, Optional
@@ -77,7 +83,126 @@ TOOLS: dict[str, tuple] = {
     "shortcut_run": ("shortcuts.run", True, "运行手机上的一个快捷指令（iOS 快捷指令 App）。会先请用户确认",
                      {"name": {"type": "string", "description": "快捷指令名称"}, "input": {"type": "string", "description": "传给快捷指令的文本，可选"}},
                      ["name"]),
+    # v4.0.7 控制 iPhone 界面（巨魔）: the iOS app (TrollStore install, private entitlements) reads the frontmost app's
+    # accessibility tree, injects touches / keys through IOHIDEventSystemClient, opens apps by bundle id and grabs the
+    # whole screen through CARenderServer. Coordinates are screen points (the tree's frame units), origin top-left.
+    "ui_open_app": ("ui.control", True, "在 iPhone 上打开一个 App 并切到前台（按 bundle id，如微信 com.tencent.xin、"
+                    "Safari com.apple.mobilesafari、设置 com.apple.Preferences）。会先请用户确认",
+                    {"bundle_id": {"type": "string", "description": "App 的 bundle id"}}, ["bundle_id"]),
+    "ui_tree": ("ui.control", False, "读取 iPhone 当前前台 App 的无障碍控件树（精简文本：序号、角色、label、value、frame、是否可点）。"
+                "先用它找元素，再用 ui_tap 的 index 点；树为空或看不懂时用 ui_screenshot 截图兜底",
+                {"max_depth": {"type": "integer", "description": "最大层数 1-40，默认 25"},
+                 "max_nodes": {"type": "integer", "description": "最多返回多少个节点 10-800，默认 300"}}, []),
+    "ui_tap": ("ui.control", True, "在 iPhone 屏幕上点一下：给 index（ui_tree 返回的序号，点该元素中心）或 x、y（屏幕点坐标，左上角为原点）。"
+               "long_ms 可做长按。会先请用户确认",
+               {"index": {"type": "integer", "description": "ui_tree 最近一次返回的元素序号"},
+                "x": {"type": "number"}, "y": {"type": "number"},
+                "long_ms": {"type": "integer", "description": "长按毫秒数，可选（300-5000）"}}, []),
+    "ui_type": ("ui.control", True, "在 iPhone 当前聚焦的输入框里输入文字（先用 ui_tap 点输入框）。会先请用户确认",
+                {"text": {"type": "string", "description": "要输入的文字，最长 2000 字"},
+                 "enter": {"type": "boolean", "description": "输入后按回车/发送键，默认否"}}, ["text"]),
+    "ui_swipe": ("ui.control", True, "在 iPhone 屏幕上滑动：从 (x1,y1) 到 (x2,y2)，或给 direction（up/down/left/right，从屏幕中间滑）。会先请用户确认",
+                 {"x1": {"type": "number"}, "y1": {"type": "number"}, "x2": {"type": "number"}, "y2": {"type": "number"},
+                  "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+                  "duration_ms": {"type": "integer", "description": "滑动用时 50-3000 毫秒，默认 300"}}, []),
+    "ui_key": ("ui.control", True, "按 iPhone 的系统键：home（回主屏）、back（左边缘右滑返回）、app_switcher（多任务）、lock（锁屏键）、"
+               "volume_up、volume_down、enter、delete。会先请用户确认",
+               {"key": {"type": "string", "enum": ["home", "back", "app_switcher", "lock", "volume_up", "volume_down",
+                                                   "enter", "delete"]}}, ["key"]),
+    "ui_screenshot": ("ui.control", False, "截 iPhone 全屏（包括其他 App），图片附在下一步给你看，用来 OCR / 看清界面；"
+                      "坐标按图片尺寸 ÷ scale 换算成屏幕点",
+                      {"max_side": {"type": "integer", "description": "长边像素上限 400-2000，默认 1280"},
+                       "quality": {"type": "number", "description": "JPEG 质量 0.3-0.95，默认 0.7"}}, []),
 }
+
+UI_TOOLS = tuple(t for t, v in TOOLS.items() if v[0] == "ui.control")
+UI_KEYS = ("home", "back", "app_switcher", "lock", "volume_up", "volume_down", "enter", "delete")
+
+
+def _num(v) -> Optional[float]:
+    if isinstance(v, bool) or v is None:
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f and abs(f) != float("inf") else None
+
+
+def validate_ui(tool: str, a: dict) -> tuple[Optional[str], dict]:
+    """v4.0.7: check / normalise ui.* arguments before they reach the phone. (error, clean args)."""
+    a = dict(a or {})
+    if tool == "ui_open_app":
+        b = str(a.get("bundle_id") or "").strip()
+        if not b or len(b) > 155 or not re.match(r"^[A-Za-z0-9][A-Za-z0-9.\-]*$", b):
+            return "bundle_id 不对（形如 com.tencent.xin）", a
+        return None, {"bundle_id": b}
+    if tool == "ui_tree":
+        d, n = _num(a.get("max_depth")), _num(a.get("max_nodes"))
+        out = {"max_depth": int(min(40, max(1, d))) if d is not None else 25,
+               "max_nodes": int(min(800, max(10, n))) if n is not None else 300}
+        return None, out
+    if tool == "ui_tap":
+        out: dict = {}
+        if a.get("index") is not None:
+            i = _num(a.get("index"))
+            if i is None or i < 0 or i != int(i):
+                return "index 要是 ui_tree 返回的非负整数序号", a
+            out["index"] = int(i)
+        else:
+            x, y = _num(a.get("x")), _num(a.get("y"))
+            if x is None or y is None:
+                return "ui_tap 要给 index，或者 x 和 y", a
+            if not (0 <= x <= 5000 and 0 <= y <= 5000):
+                return "x / y 超出屏幕范围", a
+            out["x"], out["y"] = x, y
+        if a.get("long_ms") is not None:
+            ms = _num(a.get("long_ms"))
+            if ms is None:
+                return "long_ms 要是数字", a
+            out["long_ms"] = int(min(5000, max(300, ms)))
+        return None, out
+    if tool == "ui_type":
+        t = a.get("text")
+        if not isinstance(t, str) or not t:
+            return "text 不能为空", a
+        if len(t) > 2000:
+            return "text 最长 2000 字", a
+        return None, {"text": t, "enter": bool(a.get("enter"))}
+    if tool == "ui_swipe":
+        dur = _num(a.get("duration_ms"))
+        out = {"duration_ms": int(min(3000, max(50, dur))) if dur is not None else 300}
+        d = a.get("direction")
+        if d:
+            if d not in ("up", "down", "left", "right"):
+                return "direction 只能是 up/down/left/right", a
+            out["direction"] = d
+            return None, out
+        pts = [_num(a.get(k)) for k in ("x1", "y1", "x2", "y2")]
+        if any(p is None for p in pts):
+            return "ui_swipe 要给 direction，或者 x1 y1 x2 y2", a
+        if not all(0 <= p <= 5000 for p in pts):
+            return "坐标超出屏幕范围", a
+        out.update(dict(zip(("x1", "y1", "x2", "y2"), pts)))
+        return None, out
+    if tool == "ui_key":
+        k = str(a.get("key") or "").strip().lower()
+        if k not in UI_KEYS:
+            return f"key 只能是 {' / '.join(UI_KEYS)}", a
+        return None, {"key": k}
+    if tool == "ui_screenshot":
+        m, q = _num(a.get("max_side")), _num(a.get("quality"))
+        return None, {"max_side": int(min(2000, max(400, m))) if m is not None else 1280,
+                      "quality": round(min(0.95, max(0.3, q)), 2) if q is not None else 0.7}
+    return None, a
+
+
+def ui_settings(store) -> dict:
+    """v4.0.7 设置 › 进阶 › iPhone 界面控制: kv models.ui_control (on | off; empty = on, the phone's own switch is the
+    opt-in) and models.ui_control_confirm (each = 每步确认 | task = 本任务内确认一次后免确认; empty = each)."""
+    m = store.kv_get("models", {}) or {}
+    return {"enabled": (m.get("ui_control") or "on") != "off",
+            "confirm": m.get("ui_control_confirm") or "each"}
 
 
 class DeviceHub:
@@ -196,6 +321,26 @@ class DeviceHub:
         if tool not in TOOLS:
             return {"ok": False, "error": f"未知的设备工具 {tool}"}
         cap = TOOLS[tool][0]
+        if cap == "ui.control":
+            if not ui_settings(self.store)["enabled"]:
+                return {"ok": False, "error": "「iPhone 界面控制」已在 设置 › 进阶 里关闭"}
+            err, args = validate_ui(tool, args or {})
+            if err:
+                return {"ok": False, "error": err, "bad_args": True}
+            res = await self._call(tool, args, ttl, device_id, fast)
+            self._ui_last(tool, res)
+            return res
+        return await self._call(tool, args, ttl, device_id, fast)
+
+    def _ui_last(self, tool: str, res: dict):
+        try:
+            self.store.kv_set("ui_control_last", {"tool": tool, "at": time.time(), "ok": bool(res.get("ok")),
+                                                  "error": str(res.get("error") or "")[:200], "device": res.get("device") or ""})
+        except Exception as e:  # noqa: BLE001
+            log.info("ui last: %s", e)
+
+    async def _call(self, tool: str, args: dict, ttl: Optional[float], device_id: str, fast: bool) -> dict:
+        cap = TOOLS[tool][0]
         if not any(cap in (d.get("caps") or []) for d in self.known()):
             return {"ok": False, "error": f"还没有设备授权「{cap}」：在手机 aiw App › 设置 › 设备能力 里打开"}
         ttl = (self.fast_ttl if fast else self.ttl) if ttl is None else ttl
@@ -244,9 +389,12 @@ class DeviceHub:
         """device_<tool> for every tool some registered device ever offered (offline devices included: queued).
         fast: the phone fast path's copies (short wait, "手机 App 未连接/不在前台")."""
         caps = {c for d in self.known() for c in (d.get("caps") or [])}
+        ui = ui_settings(self.store)
         out = {}
         for tool, (cap, write, desc, props, req) in TOOLS.items():
             if cap not in caps:
+                continue
+            if cap == "ui.control" and (fast or not ui["enabled"]):   # v4.0.7: not on the 8 s phone fast path
                 continue
             name = "device_" + tool
             schema = {"name": name, "description": desc + "（在用户手机上执行，手机不在线时排队等待）",
@@ -254,12 +402,44 @@ class DeviceHub:
 
             async def fn(a, _t=tool):
                 r = await self.call(_t, a or {}, fast=fast)
+                if _t == "ui_screenshot" and r.get("ok") and isinstance(r.get("result"), dict):
+                    return ui_screenshot_result(r["result"])
                 return r.get("result") if r.get("ok") and isinstance(r.get("result"), dict) else r
-            fn.needs_confirm = (lambda a, _w=write: _w)   # type: ignore[attr-defined]
-            fn.confirm_reason = "会在你的手机上写入数据或执行操作"   # type: ignore[attr-defined]
-            fn.max_result = 4000   # type: ignore[attr-defined]
+            if cap == "ui.control":
+                # v4.0.7: 每步确认 (each) or 本任务内确认一次 (task: the confirm card's scope, asked once per task)
+                fn.needs_confirm = (lambda a, _w=write, _m=ui["confirm"]: ("once" if _m == "task" else True) if _w else False)   # type: ignore[attr-defined]
+                fn.confirm_scope = (lambda a: "ui_control")   # type: ignore[attr-defined]
+                fn.confirm_reason = "会在你的 iPhone 上操作界面（点击/输入/滑动/打开 App）"   # type: ignore[attr-defined]
+                fn.max_result = 12000 if tool == "ui_tree" else 4000   # type: ignore[attr-defined]
+            else:
+                fn.needs_confirm = (lambda a, _w=write: _w)   # type: ignore[attr-defined]
+                fn.confirm_reason = "会在你的手机上写入数据或执行操作"   # type: ignore[attr-defined]
+                fn.max_result = 4000   # type: ignore[attr-defined]
             out[name] = (schema, fn)
         return out
+
+    def ui_status(self) -> dict:
+        devs = [d for d in self.devices() if "ui.control" in (d.get("caps") or [])]
+        return {**ui_settings(self.store), "devices": [{"id": d["id"], "name": d.get("name") or "", "online": d["online"],
+                                                       "ios": (d.get("features") or {}).get("ios") or "",
+                                                       "ui": (d.get("features") or {}).get("ui_control") or {},
+                                                       "last_seen": d.get("last_seen")} for d in devs],
+                "last": self.store.kv_get("ui_control_last", None), "tools": list(UI_TOOLS)}
+
+
+def ui_screenshot_result(r: dict) -> dict:
+    """The phone's {jpeg_b64, width, height, scale} -> a tool result whose image the agent loop attaches to the next step."""
+    out = {k: v for k, v in r.items() if k != "jpeg_b64"}
+    b64 = r.get("jpeg_b64") or ""
+    if not b64:
+        return {"ok": False, "error": "手机没有返回截图", **out}
+    out["image_b64"], out["image_mime"] = b64, "image/jpeg"
+    w, h, sc = out.get("width"), out.get("height"), out.get("scale") or 1
+    out["image_note"] = ("text:The image is the iPhone screen from device_ui_screenshot (" + f"{w}x{h} px, scale {sc}"
+                         + "), NOT the computer. To tap something seen here use device_ui_tap with x = px_x / scale, "
+                         "y = px_y / scale.")
+    out["text"] = f"iPhone 截图 {w}x{h}，scale={sc}"
+    return out
 
 
 def _done(p: dict) -> bool:
@@ -286,6 +466,11 @@ def mount(app, hub: DeviceHub, auth, ws_ok) -> None:
     @app.get("/api/devices", dependencies=[Depends(auth)])
     async def devices():
         return {"devices": hub.devices(), "tools": sorted(TOOLS), "queued": len(hub.pending)}
+
+    @app.get("/api/ui_control", dependencies=[Depends(auth)])
+    async def ui_control_status():
+        """v4.0.7 设置 › 进阶 › iPhone 界面控制（巨魔）: switch, confirm mode, phones that offer it, last call."""
+        return hub.ui_status()
 
     @app.delete("/api/devices/{did}", dependencies=[Depends(auth)])
     async def forget_device(did: str):
@@ -328,4 +513,5 @@ def mount(app, hub: DeviceHub, auth, ws_ok) -> None:
                 hub.unregister(did, send)
 
 
-__all__ = ["DeviceHub", "TOOLS", "hub_for", "existing_hub", "mount", "Any"]
+__all__ = ["DeviceHub", "TOOLS", "UI_TOOLS", "validate_ui", "ui_settings", "ui_screenshot_result", "hub_for",
+           "existing_hub", "mount", "Any"]

@@ -1241,9 +1241,44 @@ final class UIControl {
         }
     }
 
+    private func runRootHelper(_ args: [String], timeout: Int32) -> [String: Any]? {
+        let path = Bundle.main.bundleURL.appendingPathComponent("aiwhelper").path
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        var outStr: NSString?
+        var errStr: NSString?
+        let rc = AIWSpawnHelper(path, args, timeout, &outStr, &errStr)
+        guard rc == 0,
+              let raw = (outStr as String?)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let data = raw.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              json["ok"] as? Bool == true else { return nil }
+        return json
+    }
+
     private func cacheScanSync() throws -> [String: Any] {
         let displayNames = Self.loadBundleDisplayNames()
         let containers = Self.appContainerMap()
+        // If direct in-process scan can only see our own container (<=1 app), escalate via root aiwhelper
+        if containers.count <= 1, var hr = runRootHelper(["scan"], timeout: 45) {
+            let total = (hr["total_bytes"] as? NSNumber)?.uint64Value ?? 0
+            let rawItems = (hr["items"] as? [[String: Any]]) ?? []
+            var lines: [String] = ["可清理缓存总计：\(Self.fmtBytes(total))（共 \(rawItems.count) 项，通过巨魔辅助程序扫描所有 App 缓存与系统日志）"]
+            var enriched: [[String: Any]] = []
+            for it in rawItems {
+                let b = (it["bytes"] as? NSNumber)?.uint64Value ?? 0
+                let files = (it["files"] as? NSNumber)?.uint64Value ?? 0
+                let name = (it["name"] as? String) ?? (it["id"] as? String) ?? ""
+                let id = (it["id"] as? String) ?? ""
+                var row = it
+                row["size_text"] = Self.fmtBytes(b)
+                enriched.append(row)
+                if lines.count <= 26 { lines.append("- \(name) [\(id)]：\(Self.fmtBytes(b))（\(files) 个文件）") }
+            }
+            hr["items"] = enriched; hr["total_text"] = Self.fmtBytes(total)
+            hr["total_mb"] = (Double(total) / 1048576.0 * 10).rounded() / 10
+            hr["text"] = lines.joined(separator: "\n")
+            return hr
+        }
         var items: [[String: Any]] = []
         var totalBytes: UInt64 = 0
 
@@ -1322,6 +1357,17 @@ final class UIControl {
         }
         let displayNames = Self.loadBundleDisplayNames()
         let containers = Self.appContainerMap()
+        if containers.count <= 1 {
+            let hArgs = ["clean"] + (cleanAll ? ["--all"] : ids)
+            if var hr = runRootHelper(hArgs, timeout: 90) {
+                let freed = (hr["freed_bytes"] as? NSNumber)?.uint64Value ?? 0
+                let removed = (hr["removed_files"] as? NSNumber)?.uint64Value ?? 0
+                hr["freed_text"] = Self.fmtBytes(freed)
+                hr["freed_mb"] = (Double(freed) / 1048576.0 * 10).rounded() / 10
+                hr["text"] = "已清理缓存：释放 \(Self.fmtBytes(freed))（删除 \(removed) 个文件）"
+                return hr
+            }
+        }
         let targets: [String] = cleanAll
             ? (containers.keys.map { "app:\($0)" } + ["sys:crash_logs", "sys:mobile_caches", "sys:mobile_tmp"])
             : ids

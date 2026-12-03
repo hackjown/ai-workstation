@@ -277,7 +277,7 @@ def test_realtime_call_end_to_end_with_tool_and_transcript(app):
             assert sess["voice"] == "Serena" and sess["audio"]["output"]["voice"] == "Serena"
             assert sess["turn_detection"]["type"] == "server_vad" and sess["input_audio_format"] == "pcm16"
             assert sess["audio"]["input"]["format"]["sample_rate"] == 16000 and sess["audio"]["output"]["format"]["sample_rate"] == 24000
-            assert {t["function"]["name"] for t in sess["tools"]} == {"create_aiw_task", "task_status", "confirm_aiw_task", "update_aiw_task"}
+            assert {t["function"]["name"] for t in sess["tools"]} == {"create_aiw_task", "task_status", "confirm_aiw_task", "update_aiw_task", "end_call"}
             # a frame before any audio waits (DashScope wants audio first); a second frame within 1 s is dropped
             ws.send_text(json.dumps({"type": "frame", "data": JPEG}))
             ws.send_text(json.dumps({"type": "frame", "data": JPEG}))
@@ -415,7 +415,7 @@ def test_turn_mode_request_shape_audio_and_transcripts():
     main = next(b for b in gw.bodies if "audio" in b)
     assert main["stream"] is True and main["modalities"] == ["text", "audio"] and main["audio"] == {"voice": "Tina", "format": "wav"}
     assert main["model"] == "qwen3.5-omni-flash" and main["enable_thinking"] is False
-    assert {t["function"]["name"] for t in main["tools"]} == {"create_aiw_task", "task_status", "confirm_aiw_task", "update_aiw_task"}
+    assert {t["function"]["name"] for t in main["tools"]} == {"create_aiw_task", "task_status", "confirm_aiw_task", "update_aiw_task", "end_call"}
     assert main["messages"][0] == {"role": "system", "content": "SYS"}
     parts = main["messages"][-1]["content"]
     assert parts[0]["type"] == "input_audio" and parts[0]["input_audio"]["format"] == "wav"

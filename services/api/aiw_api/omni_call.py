@@ -855,6 +855,12 @@ TOOL_SPECS = [
             "text": {"type": "string", "description": "action=instruct 或 edit 时的纠偏内容、新目标或回答文字"},
             "task_id": {"type": "string", "description": "任务 id，不填默认当前正在执行或最近一条任务"}},
             "required": ["action"]}}},
+    {"type": "function", "function": {
+        "name": "end_call",
+        "description": "当用户明确要求结束本次通话（如“挂断/退出通话/退出吧/再见/拜拜/先这样/不用了挂吧”）时调用，先简短道别一句，然后自动挂断退出通话界面。",
+        "parameters": {"type": "object", "properties": {
+            "farewell": {"type": "string", "description": "挂断前的简短道别语，如“好的，再见！”"}},
+            "required": []}}},
 ]
 
 PHONE_TOOL_SPECS = [
@@ -885,6 +891,7 @@ class ToolBridge:
         self.ha = None            # v3.9.94: Home Assistant, when 设置 › 智能家居 is connected
         self.home = ""            # device names by room, for the instructions
         self.phone_id: Optional[str] = None      # v4.0.11: available ui.control iPhone target
+        self.on_hangup: Optional[Callable[[str], None]] = None   # v4.0.16: end_call triggers delayed auto-hangup
 
     async def prepare(self) -> str:
         """Prepare Home Assistant and iPhone UI control capabilities for this call (never fatal)."""
@@ -955,6 +962,11 @@ class ToolBridge:
                     str(args.get("text") or "").strip(),
                     str(args.get("task_id") or "").strip(),
                 )
+            if name == "end_call":
+                farewell = str(args.get("farewell") or "好的，再见！").strip()
+                if self.on_hangup is not None:
+                    self.on_hangup(farewell)
+                return f"已安排自动挂断通话，请用一句话简短道别（例如“{farewell[:24]}”），马上会自动退出"
             if name == "iphone_quick_action":
                 return await self._iphone_quick(args)
             if name.startswith("ha_") and self.ha is not None:
@@ -1224,7 +1236,9 @@ def instructions_for(chat, video: bool) -> str:
           "1) 语音识别容易出现中文同音错字，你必须结合语义和下方用户记忆优先选用正确写法：例如餐厅/美食语境里的“香菜主题餐厅/香菜馆”几乎一定是“湘菜（湖南菜）”（除非用户明确强调香菜料理）；"
           "涉及微信发消息的人名或生僻字，若记忆里有对应人名优先用记忆写法，拿不准时在 goal 里同时注明可能同音或先用半句话跟用户确认。\n"
           "2) 任务执行过程中，如果用户纠正了错字、改了主意、回答了任务提问，或让你立刻停掉重来，**马上调用 update_aiw_task**"
-          "（action=\"instruct\" 实时把纠偏注入下一步、action=\"edit\" 立刻停止并改词重做、action=\"stop\" 立即停止），**绝对不要说“只能等这次任务做完再改”**。")
+          "（action=\"instruct\" 实时把纠偏注入下一步、action=\"edit\" 立刻停止并改词重做、action=\"stop\" 立即停止），**绝对不要说“只能等这次任务做完再改”**。\n"
+          "3) 任务在后台执行期间，你会不时收到系统发来的实时进展播报，请立刻用简短自然的一句话随口告诉用户当前做到哪了，不要冷场。\n"
+          "4) 当用户明确说“挂断、退出通话、退出吧、再见、拜拜、先这样”要结束通话时，立刻调用 end_call 工具并简短道别一句，通话会自动挂断退出。")
     if hotwords:
         s += "\n\n<用户记忆与常用词（人名/地名/偏好优先按这里的正确汉字拼写）>\n" + hotwords + "\n</用户记忆与常用词>"
     if recent:   # v3.9.39: background only. Unframed, the model took an old chat request as a new one and made a task
@@ -1753,25 +1767,29 @@ class GeminiBackend:
             ws = await self._open()
         self._installed(ws)
         self.log.append("open")
-        if self.proactive and str(self.cfg.get("gemini_proactive_greet") or "on").lower() not in ("off", "0", "false"):
+        # v4.0.5 / v4.0.16: proactive opening greeting for BOTH voice calls and video calls on gemini-4* (or when proactive video is on)
+        if (self.proactive or gemini4_name(str(self.cfg.get("gemini_model") or ""))) and str(self.cfg.get("gemini_proactive_greet") or "on").lower() not in ("off", "0", "false"):
             self.greet_task = asyncio.create_task(self._greet())
 
     GREET_TEXT = ("（通话刚接通，摄像头已打开。先看一眼画面，用一句简短自然的话主动打招呼，可以顺带说说看到了什么；"
                   "之后画面里出现值得说的变化时也主动开口。）")
+    GREET_VOICE_TEXT = ("（语音通话刚接通。请用一句简短亲切自然的话主动跟用户打招呼，比如问候并问有什么需要帮忙的。）")
 
     async def _greet(self):
-        """v4.0.5: proactive video only speaks when the picture changes, so a still scene at the start meant the user
-        always had to talk first. Once the first camera frame is up (or after 3 s), send one opening turn."""
+        """v4.0.5 / v4.0.16: greet proactively right after connecting (video waits briefly for first camera frame;
+        voice-only greets immediately after 0.4s)."""
         try:
-            end = time.time() + 3.0
-            while time.time() < end and not getattr(self, "frames_sent", 0) and not self.closed:
-                await asyncio.sleep(0.1)
-            await asyncio.sleep(0.4)   # let the frame land before the turn
+            if self.video:
+                end = time.time() + 3.0
+                while time.time() < end and not getattr(self, "frames_sent", 0) and not self.closed:
+                    await asyncio.sleep(0.1)
+            await asyncio.sleep(0.4)   # let the audio/frame pipeline settle before the opening turn
             if self.closed or self.heard or self.responding:
                 return
-            await self._send({"clientContent": {"turns": [{"role": "user", "parts": [{"text": self.GREET_TEXT}]}],
+            greet = self.GREET_TEXT if self.video else self.GREET_VOICE_TEXT
+            await self._send({"clientContent": {"turns": [{"role": "user", "parts": [{"text": greet}]}],
                                                 "turnComplete": True}})
-            self.diag.ev("proactive greeting sent")
+            self.diag.ev("proactive greeting sent" + (" (voice)" if not self.video else " (video)"))
         except Exception as e:  # noqa: BLE001  a greeting never breaks the call
             self.diag.ev(f"greeting failed: {str(e)[:120]}", warn=True)
 
@@ -2475,6 +2493,7 @@ class OmniCall:
                 self.cfg["voice"] = voice.strip() or self.cfg["voice"]
         self.send, self.chat, self.video = send, chat, video
         self.bridge = ToolBridge(chat)
+        self.bridge.on_hangup = self.schedule_hangup
         self.backend: Any = None
         self.lines: list[tuple] = []
         self.started = time.time()
@@ -2487,7 +2506,31 @@ class OmniCall:
         self.ticker: Optional[asyncio.Task] = None
         self._task_listener = None
         self._notice_tasks: set = set()
+        self._last_progress_at: dict[str, float] = {}
+        self._hangup_task: Optional[asyncio.Task] = None
         self.instructions = instructions_for(chat, video)
+
+    def schedule_hangup(self, farewell: str = ""):
+        """v4.0.16: called by end_call tool; waits briefly for the goodbye speech to finish, then hangs up cleanly."""
+        if self.ended or (self._hangup_task is not None and not self._hangup_task.done()):
+            return
+        async def _later():
+            try:
+                await asyncio.sleep(1.2)
+                # Wait up to 3.3 s more while the model finishes speaking its goodbye
+                end = time.time() + 3.3
+                while time.time() < end and not self.ended and getattr(self.backend, "responding", False):
+                    await asyncio.sleep(0.2)
+                await asyncio.sleep(0.5)
+                if not self.ended:
+                    self.diag.ev("auto hangup via end_call tool")
+                    self._die("hangup")
+            except asyncio.CancelledError:
+                pass
+        try:
+            self._hangup_task = asyncio.create_task(_later())
+        except RuntimeError:
+            self._die("hangup")
 
     def _die(self, reason: str):
         self.dead = reason
@@ -2708,11 +2751,33 @@ class OmniCall:
                 reason = str(d.get("reason") or (d.get("summary") or {}).get("title") or d.get("tool") or "操作").strip()
                 self.bridge.pending_confirms = [x for x in self.bridge.pending_confirms if x.get("session_id") != sid]
                 self.bridge.pending_confirms.append({"task_id": tid, "session_id": sid, "reason": reason, "is_phone": is_ph})
+                self._last_progress_at[tid] = time.time()
                 await self.announce(f"任务需要你确认：{reason[:120]}。请直接口头问用户是否同意，用户同意后调用 confirm_aiw_task(approve=true)。")
             elif et == "agent.input_required":
                 qtxt = str(d.get("question") or "").strip()
                 if qtxt:
+                    self._last_progress_at[tid] = time.time()
                     await self.announce(f"任务执行中需要你补充信息：{qtxt[:160]}")
+            elif et == "agent.plan":
+                steps = d.get("plan") or []
+                if isinstance(steps, list) and steps:
+                    now = time.time()
+                    if now - self._last_progress_at.get(tid, 0.0) >= 4.0:
+                        self._last_progress_at[tid] = now
+                        first_step = str(steps[0])[:40]
+                        await self.announce(f"任务已开始执行，计划共 {len(steps)} 步，先{first_step}。请用简短自然的一句话告诉用户正在推进。")
+            elif et == "agent.plan_update":
+                note = str(d.get("note") or "").strip()
+                now = time.time()
+                if note and now - self._last_progress_at.get(tid, 0.0) >= 6.0 and not getattr(self.backend, "responding", False):
+                    self._last_progress_at[tid] = now
+                    await self.announce(f"任务新进展：{note[:100]}。请用简短自然的一句话向用户汇报当前进度。")
+            elif et == "agent.decision":
+                thought = str(d.get("thought") or "").strip()
+                now = time.time()
+                if thought and now - self._last_progress_at.get(tid, 0.0) >= 12.0 and not getattr(self.backend, "responding", False):
+                    self._last_progress_at[tid] = now
+                    await self.announce(f"任务实时进展：{thought[:100]}。请用简短自然的一句话随口告诉用户当前正在做什么，不要冷场。")
             elif et == "task.end":
                 st = str(ev.get("status") or d.get("status") or "").strip()
                 res = str(ev.get("result") or d.get("result") or getattr(task, "result", "") or "").strip()

@@ -570,6 +570,16 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
         guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let handle = db else {
             let msg = db.flatMap { sqlite3_errmsg($0) }.map { String(cString: $0) } ?? "无法打开通话记录数据库"
             if let db = db { sqlite3_close(db) }
+            // Fallback to TrollStore root helper if mobile UID cannot open CallHistory.storedata directly
+            let helper = Bundle.main.bundleURL.appendingPathComponent("aiwhelper").path
+            if FileManager.default.fileExists(atPath: helper) {
+                var outStr: NSString?, errStr: NSString?
+                let rc = AIWSpawnHelper(helper, ["callhistory", "\(cap)", filter], 15, &outStr, &errStr)
+                if rc == 0, let s = outStr as String?, let d = s.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                    return obj
+                }
+            }
             return ["ok": false, "error": "读取系统通话记录失败：\(msg)"]
         }
         defer { sqlite3_close(handle) }

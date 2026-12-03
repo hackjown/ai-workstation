@@ -57,11 +57,13 @@ NO_CHANGE_NOTE = "界面没有变化，注入可能未生效，不要重复同�
 
 
 def max_steps() -> int:
+    """v4.0.16: generous safety ceiling (default 60, was 25) so multi-screen App workflows finish naturally
+    as long as they are making real progress; real stuck/repeat loops are still caught quickly by Guard."""
     import os
     try:
-        return max(5, int(os.environ.get("AIW_PHONE_MAX_STEPS", "25")))
+        return max(5, int(os.environ.get("AIW_PHONE_MAX_STEPS", "60")))
     except ValueError:
-        return 25
+        return 60
 
 
 def no_change_stop() -> int:
@@ -73,15 +75,24 @@ def no_change_stop() -> int:
 
 
 class Guard:
-    """Counts consecutive device_ui_* actions whose verification said changed=False (a failed action counts too,
-    a changed one resets). feed() -> (note for the next step or None, stop reason or None)."""
+    """Counts consecutive device_ui_* actions whose verification said changed=False, OR identical repeated non-scroll
+    actions / back-to-back redundant screenshots (real stuck loops). feed() -> (note or None, stop reason or None)."""
 
     def __init__(self, stop_after: Optional[int] = None):
         self.stop_after = stop_after or no_change_stop()
         self.nochange = 0
         self.last: Optional[dict] = None
+        self._last_sig: Optional[str] = None
+        self._same_count = 0
+        self._consec_shots = 0
 
-    def feed(self, tool: str, ok: bool, res: Any) -> tuple[Optional[str], Optional[str]]:
+    def feed(self, tool: str, ok: bool, res: Any, args: Optional[dict] = None) -> tuple[Optional[str], Optional[str]]:
+        if tool == "device_ui_screenshot":
+            self._consec_shots += 1
+            if self._consec_shots >= 3:
+                return ("你已经连续截屏而没有执行任何操作。如果已经收集到足够信息，请直接调用 done 整理发给用户；否则请执行实际点击/滑动/输入操作。", None)
+            return None, None
+        self._consec_shots = 0
         if tool not in ACTION_TOOLS:
             return None, None
         r = res if isinstance(res, dict) else {}
@@ -89,6 +100,20 @@ class Guard:
         failed = (not ok) or r.get("ok") is False
         if r.get("expired") or r.get("offline") or "不在线" in str(r.get("error") or ""):
             return None, None   # the phone is offline: not an injection problem (the prompt says ask_user / fail)
+        # Repeat-loop check for identical non-swipe actions (swiping down a list naturally repeats swipe up)
+        if args is not None and tool != "device_ui_swipe":
+            import json
+            sig = f"{tool}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
+            if sig == self._last_sig:
+                self._same_count += 1
+            else:
+                self._last_sig, self._same_count = sig, 1
+            if self._same_count >= self.stop_after and (changed is not True or failed):
+                return None, f"连续 {self._same_count} 次重复执行相同的操作（{tool}）且没有推进，已自动停止。请换一种方法或调整指令。"
+            if self._same_count == 2 and changed is True:
+                return ("注意：你刚才已经执行过完全相同的操作了，请检查是否已推进，不要陷入重复循环。", None)
+        else:
+            self._last_sig, self._same_count = None, 0
         if changed is True and not failed:
             self.nochange = 0
             return None, None

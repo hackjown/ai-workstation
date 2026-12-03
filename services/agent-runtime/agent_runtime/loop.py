@@ -751,7 +751,10 @@ class AgentLoop:
                     if n is None:
                         return
                     note, failures, shots = n, 0, 0
-            if self._phone and (self._phone_stop or self.step >= _ph.max_steps()):   # v4.0.9: iPhone limits
+            if self._phone and self.step == max(1, _ph.max_steps() - 3):
+                self._guard_note = ((self._guard_note + "\n") if self._guard_note else "") + (
+                    f"提醒：当前已执行 {self.step}/{_ph.max_steps()} 步，只剩最后几步。如果你已经收集到足够的结果，请立刻调用 done 整理发给用户，不要再翻屏或重复截屏！")
+            if self._phone and (self._phone_stop or self.step >= _ph.max_steps()):   # v4.0.9 / v4.0.16: iPhone limits
                 await self.emit(EventType.VALIDATION, success=False, change=0.0,
                                 message="iPhone 界面连续无变化，自动结束" if self._phone_stop else f"iPhone 任务达到 {_ph.max_steps()} 步上限")
                 self._finish(TaskStatus.FAILED, self._phone_stop or (
@@ -1699,8 +1702,8 @@ class AgentLoop:
             await self.emit(EventType.ACTION_RESULT, tool=t, success=ok, error=err, result=_short(res if isinstance(res, dict) else {"result": res}),
                             tool_ms=max(0, int((time.monotonic() - t_tool) * 1000) - wait_ms), wait_ms=wait_ms, confirmed=bool(need))
             text = _ext_text(res)[:int(getattr(fn, "max_result", 600))] if ok else f"FAILED ({err})"
-            if self._phone_guard is not None:   # v4.0.9: changed=false counting (note at 2, end at 3)
-                pn, stop = self._phone_guard.feed(t, ok, res)
+            if self._phone_guard is not None:   # v4.0.9 / v4.0.16: changed=false & repeat-loop guard
+                pn, stop = self._phone_guard.feed(t, ok, res, args=a)
                 if pn:
                     self._guard_note = ((self._guard_note + "\n") if self._guard_note else "") + pn
                 if stop:

@@ -223,7 +223,7 @@ def test_iphone_prompt_rules():
     for s in ("第一步就用 device_ui_open_app", "Spotlight", "index", "changed", "连续 2 次", "fail", "触摸注入未生效",
               "立刻用 done", "截图很慢", "不用再单独调用 ui_tree"):
         assert s in p, s
-    assert ph.max_steps() == 25 and ph.no_change_stop() == 3
+    assert ph.max_steps() == 60 and ph.no_change_stop() == 3
 
 
 # ------------------------------------------------------------------ 界面控制自检 API

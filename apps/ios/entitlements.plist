@@ -28,10 +28,14 @@
   <key>com.apple.backboardd.launchapplications</key><true/>
   <!-- v4.0.9 open-app fallback by URL scheme from the background (openSensitiveURL:withOptions:) -->
   <key>com.apple.springboard.opensensitiveurl</key><true/>
-  <!-- v4.0.15 in-process safe cache scan/clean & call history (stays sandboxed: no no-sandbox / platform-application,
-       so iOS 17 secinit, HealthKit and App Group never crash, and no posix_spawn EPERM). -->
-  <key>com.apple.private.persona-mgmt</key><true/>
+  <!-- v4.0.16 TrollStore full cross-app cache & call history access (official opa334 combo:
+       platform-application + no-sandbox + AppDataContainers + AppBundles + persona-mgmt, keeping the app's own data container
+       and full TrollVNC GPU iokit-user-client-class list below so UIKit/Metal/App Group stay healthy). -->
+  <key>platform-application</key><true/>
+  <key>com.apple.private.security.no-sandbox</key><true/>
   <key>com.apple.private.security.storage.AppDataContainers</key><true/>
+  <key>com.apple.private.security.storage.AppBundles</key><true/>
+  <key>com.apple.private.persona-mgmt</key><true/>
   <key>com.apple.security.exception.files.absolute-path.read-only</key><array>
     <string>/var/containers/Bundle/Application/</string>
     <string>/Applications/</string>

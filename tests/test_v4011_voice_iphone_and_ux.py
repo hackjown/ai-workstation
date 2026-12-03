@@ -220,6 +220,31 @@ def test_omni_call_voice_to_video_and_task_announcements():
         r_st = await call.bridge.run("update_aiw_task", {"action": "stop", "task_id": "task-9"})
         assert "已立刻停止" in r_st and stopped[-1] == (fc.sessions.live["sess-9"].id if hasattr(fc.sessions.live["sess-9"], "id") else None, "stop")
 
+        # v4.0.16: live progress commentary (agent.plan + agent.decision) & end_call auto-hangup
+        notices.clear()
+        call._last_progress_at.clear()
+        await call._task_listener(task_obj, "sess-9", {
+            "type": "agent.plan",
+            "data": {"plan": ["打开美团", "按好评排序"]},
+        })
+        assert len(notices) == 1 and "计划共 2 步" in notices[0]
+
+        call._last_progress_at["task-9"] = 0.0
+        await call._task_listener(task_obj, "sess-9", {
+            "type": "agent.decision",
+            "data": {"thought": "正在美团翻看人均60-80元的湘菜馆"},
+        })
+        assert len(notices) == 2 and "美团翻看" in notices[1]
+
+        # end_call schedules automatic hangup
+        hangups = []
+        call.bridge.on_hangup = lambda farewell: hangups.append(farewell)
+        r_bye = await call.bridge.run("end_call", {"farewell": "好的，拜拜！"})
+        assert "自动挂断" in r_bye and hangups == ["好的，拜拜！"]
+
+        # Voice-only GeminiBackend also has proactive voice greeting text
+        assert "语音通话刚接通" in oc.GeminiBackend.GREET_VOICE_TEXT
+
         # Unrelated task is ignored
         other = SimpleNamespace(id="other-task", machine_id="default", prompt="别的", result="")
         await call._task_listener(other, "sess-x", {"type": "task.succeeded", "data": {"result": "无关"}})

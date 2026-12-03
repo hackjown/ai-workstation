@@ -96,6 +96,8 @@ final class DeviceBridge: NSObject, ObservableObject {
         send(["type": "hello", "device_id": deviceId, "platform": "ios", "name": UIDevice.current.name,
               "capabilities": caps, "features": features])
     }
+    /// v4.0.9: a 界面控制自检 run on the phone goes to the server too (GET /api/ui_control/selftest shows the last one)
+    func sendSelfTest(_ r: [String: Any]) { send(["type": "selftest", "result": r]) }
     private func send(_ obj: [String: Any]) {
         guard let d = try? JSONSerialization.data(withJSONObject: obj), let s = String(data: d, encoding: .utf8) else { return }
         task?.send(.string(s)) { _ in }
@@ -190,7 +192,7 @@ final class DeviceBridge: NSObject, ObservableObject {
         case "location_get": try need("location.read"); return try await locationGet()
         case "alarm_set": try need("alarm.write"); return try await alarmSet(a)
         case "shortcut_run": try need("shortcuts.run"); return try await shortcutRun(a)
-        case "ui_open_app", "ui_tree", "ui_tap", "ui_type", "ui_swipe", "ui_key", "ui_screenshot":   // v4.0.7
+        case "ui_open_app", "ui_tree", "ui_tap", "ui_type", "ui_swipe", "ui_key", "ui_screenshot", "ui_selftest":   // v4.0.7 / v4.0.9
             try need("ui.control"); return try await UIControl.shared.run(tool, a)
         default: throw BridgeError(msg: "这台手机不支持 \(tool)")
         }
@@ -599,8 +601,45 @@ struct DeviceCapsView: View {
                     LabeledContent("控件树权限", value: st.hasAXEntitlement ? "有" : "无")
                     LabeledContent("截屏权限", value: st.hasCaptureEntitlement ? "有" : "无")
                 }
+                UIControlSelfTestSection()
             }
         }
         .navigationTitle("设备能力").navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// v4.0.9 设置 › 设备能力 › 界面控制自检: injects a tap / a drag on aiw's own test window, AX-presses the button, opens
+/// 设置 and comes back, takes a screenshot and reads the tree; every item ✓/✗ with the raw error, one tap to copy.
+struct UIControlSelfTestSection: View {
+    @State private var running = false
+    @State private var result: [String: Any] = [:]
+    @State private var copied = false
+    var body: some View {
+        Section(header: Text("界面控制自检"), footer: Text("aiw 在前台时运行：会在 aiw 上弹出测试按钮和滑动区并自动注入点击/滑动，再打开「设置」后回来、截图、读控件树。约 10 秒，期间不要触摸屏幕。结果同时发给服务器，可以一键复制发给开发者。")) {
+            Button(running ? "自检中…" : "运行界面控制自检") {
+                running = true; copied = false
+                Task {
+                    let r = await UIControl.shared.selfTest()
+                    DeviceBridge.shared.sendSelfTest(r)
+                    await MainActor.run { result = r; running = false }
+                }
+            }.disabled(running)
+            if let items = result["items"] as? [[String: Any]] {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, it in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\((it["ok"] as? Bool == true) ? "✓" : "✗") \(it["name"] as? String ?? "")")
+                            .foregroundStyle((it["ok"] as? Bool == true) ? Color.green : Color.red)
+                        Text(it["detail"] as? String ?? "").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
+                }
+                Button(copied ? "已复制" : "复制诊断结果") {
+                    var text = result["text"] as? String ?? ""
+                    if let d = try? JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys]),
+                       let s = String(data: d, encoding: .utf8) { text += "\n\n" + s }
+                    UIPasteboard.general.string = text
+                    copied = true
+                }
+            }
+        }
     }
 }

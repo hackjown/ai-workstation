@@ -122,7 +122,8 @@ struct AiwBubble: View {
 struct BouncingDots: View {
     @Environment(\.accessibilityReduceMotion) private var still
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: still)) { ctx in
+        // v4.0.20: no 30 fps cap, up to 120 Hz on ProMotion
+        TimelineView(.animation(minimumInterval: 1 / 120, paused: still)) { ctx in
             let t = ctx.date.timeIntervalSinceReferenceDate
             HStack(spacing: 5) {
                 ForEach(0..<3, id: \.self) { i in

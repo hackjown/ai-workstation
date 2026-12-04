@@ -7,6 +7,7 @@ struct SettingsView: View {
     @State private var phoneTargets: [JSON] = []   // v4.0.8 「我的 iPhone」 (GET /api/task_targets)
     @AppStorage("appearance") private var appearance = "system"
     @AppStorage("mate") private var mate = true
+    @AppStorage(HighRefresh.key) private var force120 = false   // v4.0.20 (HighRefresh.swift)
     // 3.8.9: 主模型思考 = the server's models.thinking ("on" | "off"), the same setting as the web 深度思考 select
     @State private var thinking = false
     @State private var chatEngine = ""
@@ -100,6 +101,9 @@ struct SettingsView: View {
                 }
                 Section(footer: Text("对话标题旁的球球随任务状态变表情：接收、思考、操作、等你、完成、出错（形象仅供个人学习研究，非商用）")) {
                     Toggle("表情助手", isOn: $mate)
+                }
+                Section(footer: Text("ProMotion 屏幕空闲时也保持高刷（80–120Hz），更耗电；低电量模式或手机发热时 iOS 仍会降频，无法真正强制")) {
+                    Toggle("强制 120Hz", isOn: $force120)
                 }
                 Section(header: Text("外观"), footer: Text("跟随系统时，白天浅色、晚上深色，随 iPhone 的设置自动切换")) {
                     Picker("外观", selection: $appearance) {

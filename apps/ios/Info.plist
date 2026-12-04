@@ -16,6 +16,8 @@
   <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
   <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
   <key>UILaunchScreen</key><dict/>
+  <!-- v4.0.20: let animations run above 60 Hz on ProMotion iPhones (otherwise capped at 60) -->
+  <key>CADisableMinimumFrameDurationOnPhone</key><true/>
   <key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
   <key>UIStatusBarStyle</key><string>UIStatusBarStyleDarkContent</string>
   <key>UIViewControllerBasedStatusBarAppearance</key><true/>

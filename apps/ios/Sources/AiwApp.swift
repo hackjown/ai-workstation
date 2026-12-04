@@ -8,6 +8,7 @@ struct AiwApp: App {
     @StateObject private var api = API.shared
     @StateObject private var hub = Hub.shared
     @AppStorage("appearance") private var appearance = "system"
+    @AppStorage(HighRefresh.key) private var force120 = false   // v4.0.20 强制 120Hz (HighRefresh.swift)
     @Environment(\.scenePhase) private var phase
     var body: some Scene {
         WindowGroup {
@@ -21,7 +22,9 @@ struct AiwApp: App {
                 UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
                 UNUserNotificationCenter.current().delegate = NotifyDelegate.shared
                 if api.configured { hub.start(); DeviceBridge.shared.start() }
+                HighRefresh.shared.update(enabled: force120, foreground: phase != .background)
             }
+            .onChange(of: force120) { v in HighRefresh.shared.update(enabled: v, foreground: phase != .background) }
             .onChange(of: api.token) { _ in
                 api.configured ? hub.start() : hub.stop()
                 api.configured ? DeviceBridge.shared.restart() : DeviceBridge.shared.stop()   // v3.9.27 device bridge
@@ -33,6 +36,7 @@ struct AiwApp: App {
                 if p == .active { ImportCenter.shared.collectShared(); if api.configured { DeviceBridge.shared.enterForeground() } }   // v3.9.28: at once
                 // v3.9.27: iOS drops the socket anyway; calls queue on the server. v4.0.7: unless 控制 iPhone 界面 keeps it alive
                 if p == .background { DeviceBridge.shared.enterBackground() }
+                HighRefresh.shared.update(enabled: force120, foreground: p == .active)   // invalidated in the background
             }
         }
     }

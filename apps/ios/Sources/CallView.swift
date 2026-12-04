@@ -128,6 +128,7 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     @Published var thinking = false   // v4.0.17: the user finished a sentence / a tool runs, no answer yet (球球 思考)
     @Published var hearing = false    // v4.0.17: the user is talking (a partial user transcript)
     @Published var reconnecting = false
+    @Published var wechatChat = ""    // v4.0.19 微信陪聊模式: "陪聊中：张三" / "陪聊暂停：张三", "" when off
 
     /// v4.0.17: the call in progress (survives its CallView being torn down; cleared at finish)
     static var current: CallEngine?
@@ -612,6 +613,9 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
                 hearing = false; thinking = false
                 if o.b("final") && o.b("speak") { say(o.s("text")) }
             }
+        case "wechat_chat":   // v4.0.19 微信陪聊模式
+            let st = o.s("state")
+            wechatChat = (st == "active" || st == "paused") ? (st == "paused" ? "陪聊暂停：" : "陪聊中：") + o.s("contact") : ""
         case "tool":
             if o.s("status") == "running" && !talking { thinking = true }   // v3.9.38: no note on screen
         case "error":
@@ -954,6 +958,11 @@ struct CallView: View {
                     Text(String(format: "%02d:%02d", c.seconds / 60, c.seconds % 60))
                         .font(.footnote.monospacedDigit()).padding(.horizontal, 12).padding(.vertical, 4)
                         .background(Color.black.opacity(0.42)).clipShape(Capsule())
+                    if !c.wechatChat.isEmpty {
+                        Text(c.wechatChat)
+                            .font(.footnote).lineLimit(1).padding(.horizontal, 12).padding(.vertical, 4)
+                            .background(Color.green.opacity(0.42)).clipShape(Capsule())
+                    }
                 }
                 .padding(.top, 8)
                 Spacer()

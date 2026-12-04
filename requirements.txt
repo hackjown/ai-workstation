@@ -11,6 +11,7 @@ pyyaml>=6       # v3.9.27 OpenAPI import (YAML specs)
 asyncssh>=2.14
 paramiko>=3.4   # v3.9.17 ssh_exec tool
 tzdata
+pypinyin>=0.49   # v4.0.19 微信陪聊：语音识别的联系人名按拼音匹配（黄燕 → 黄艳）
 # dev / tests
 pytest>=8
 pytest-asyncio>=0.23

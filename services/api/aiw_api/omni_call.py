@@ -880,6 +880,32 @@ PHONE_TOOL_SPECS = [
             "required": ["action"]}}},
 ]
 
+# v4.0.19 微信陪聊模式: keep talking with one WeChat contact by voice (wechat_chat.py)
+WECHAT_CHAT_SPEC = {"type": "function", "function": {
+    "name": "wechat_chat",
+    "description": "微信陪聊模式：用户用「陪聊模式」指令时才用，例如「陪聊模式」「进入陪聊模式，跟黄艳聊」「陪聊模式跟置顶的聊」。"
+                   "action=start 进入（contact 填用户说的名字，同音错字没关系，会按拼音在微信里匹配；用户说「置顶的」「置顶消息」「第一条」"
+                   "时 contact 填「置顶」；说「就聊当前这个」时填「当前」）。用户只说「陪聊模式」没说跟谁时，先问「跟谁聊？」，不要调用。"
+                   "陪聊中对方的新消息会自动播报给你；用户口述回复时 action=send（先复述「回复黄艳：……，发吗？」，用户确认后带 confirmed=true）；"
+                   "用户说「转文字」时 action=voice_to_text；用户说「结束陪聊」「退出陪聊」时 action=stop。",
+    "parameters": {"type": "object", "properties": {
+        "action": {"type": "string", "enum": ["start", "send", "stop", "voice_to_text"],
+                   "description": "start 进入陪聊；send 发送回复；stop 结束陪聊；voice_to_text 把对方最近一条语音转成文字"},
+        "contact": {"type": "string", "description": "action=start 时：用户说的联系人名字（备注名/昵称），或「置顶」「当前」"},
+        "text": {"type": "string", "description": "action=send 时要发出的回复原文"},
+        "confirmed": {"type": "boolean", "description": "action=send 时，用户已口头确认发送这句为 true"}},
+        "required": ["action"]}}}
+
+WECHAT_CHAT_NOTE = (
+    "\n微信陪聊模式（wechat_chat 工具）：只有用户说「陪聊模式」这类指令（如「进入陪聊模式，跟黄艳聊」「陪聊模式，跟置顶的聊」）才进入，"
+    "普通的「帮我回个微信」仍用 create_aiw_task。用户只说「陪聊模式」没说跟谁，先问「跟谁聊？」；"
+    "说「置顶的」「置顶消息」「第一条」就 contact 填「置顶」。名字有同音错字也直接传，工具会在微信聊天列表里按拼音匹配；"
+    "工具返回有几个候选或「是不是某某」时，口头问用户，再用用户确认的名字重新 start。进入后告诉用户实际进入的是谁（「已进入和黄艳的聊天」）。"
+    "陪聊中会收到【微信陪聊】系统播报，按「黄艳说：……」原样念出来，再问一句「怎么回？」；"
+    "用户说出回复后，先简短复述「回复黄艳：……，发吗？」，用户说发/好/对后调用 wechat_chat(action=\"send\", text=原话, confirmed=true)，"
+    "成功后只说「已发送」；用户说「不回」「先不回」就安静等下一条；用户说「转文字」调用 action=\"voice_to_text\"；"
+    "用户说「结束陪聊」「退出陪聊」调用 action=\"stop\"。陪聊期间不要用 create_aiw_task 去发这些微信消息。")
+
 
 class ToolBridge:
     """Functions a call may use: tasks (auto/iPhone/VM), verbal confirmation, optional Home Assistant and iPhone quick actions."""
@@ -893,6 +919,9 @@ class ToolBridge:
         self.home = ""            # device names by room, for the instructions
         self.phone_id: Optional[str] = None      # v4.0.11: available ui.control iPhone target
         self.on_hangup: Optional[Callable[[str], None]] = None   # v4.0.16: end_call triggers delayed auto-hangup
+        self.wechat = None        # v4.0.19 微信陪聊: wechat_chat.WeChatChat while one runs
+        self.announce: Optional[Callable[[str], Awaitable[None]]] = None   # set by OmniCall (held while parked)
+        self.on_status: Optional[Callable[[dict], Awaitable[None]]] = None  # 「陪聊中：张三」 to the app
 
     async def prepare(self) -> str:
         """Prepare Home Assistant and iPhone UI control capabilities for this call (never fatal)."""
@@ -911,6 +940,8 @@ class ToolBridge:
                         "做完或需要确认时系统会自动播报给你；\n"
                         "- 收到系统播报「任务需要确认」时，立刻用一句话口头问用户是否同意，用户口头同意后调用 confirm_aiw_task(approve=true) 放行，不要让用户切回 App 点按钮。"
                     )
+                    if self.wechat_on():
+                        notes.append(WECHAT_CHAT_NOTE)
         except Exception as e:  # noqa: BLE001
             log.warning("omni phone prepare: %s", e)
             self.phone_id = None
@@ -941,7 +972,68 @@ class ToolBridge:
             out.extend(_ha.SPECS)
         if self.phone_id:
             out.extend(PHONE_TOOL_SPECS)
+            if self.wechat_on():
+                out.append(WECHAT_CHAT_SPEC)
         return out
+
+    def wechat_on(self) -> bool:
+        from . import wechat_chat as _wc
+        return _wc.enabled(getattr(self.chat, "store", None))
+
+    async def close(self):
+        """v4.0.19: the call ended - no 陪聊 poller may outlive it."""
+        w, self.wechat = self.wechat, None
+        if w is not None:
+            try:
+                await w.stop("call_end", quiet=True)
+            except Exception as e:  # noqa: BLE001
+                log.warning("omni wechat stop: %s", e)
+
+    async def _wechat(self, args: dict) -> str:
+        from . import device_bridge as _db, phone_target as _pt, wechat_chat as _wc
+        act = str(args.get("action") or "").strip().lower()
+        w = self.wechat
+        if act == "stop":
+            if w is None:
+                return "现在没有在陪聊"
+            return await w.stop("user")
+        if act == "send":
+            if w is None or w.state not in ("active", "paused"):
+                return "现在没在陪聊，先说「跟某某聊微信」开始"
+            text = str(args.get("text") or "").strip()
+            if not text:
+                return "没听清要回什么，请用户再说一遍"
+            store = getattr(self.chat, "store", None)
+            if _db.iphone_auto_mode(store) != "all" and not bool(args.get("confirmed")):
+                return (f"还没发。请先向用户复述「回复{w.contact}：{text[:80]}，发吗？」，"
+                        "用户说发/好/对后再调用 wechat_chat(action=\"send\", text=原话, confirmed=true)")
+            return await w.send(text)
+        if act == "voice_to_text":
+            if w is None or w.state not in ("active", "paused"):
+                return "现在没在陪聊"
+            return await w.voice_to_text()
+        if act != "start":
+            return f"不支持的动作：{act}"
+        if not self.wechat_on():
+            return "微信陪聊模式在设置里关掉了"
+        store = getattr(self.chat, "store", None)
+        pid = self.phone_id or (_pt.pick_phone(store) if store is not None else None)
+        if not pid:
+            return "当前没有可用的 iPhone 界面控制设备，请确认巨魔版 AIW 已打开设备能力"
+        hub = _db.existing_hub(store)
+        if hub is None:
+            return "设备桥未启动"
+
+        async def _say(text: str):
+            if self.announce is not None:
+                await self.announce(text)
+
+        async def _status(ev: dict):
+            if self.on_status is not None:
+                await self.on_status(ev)
+        if w is None:
+            w = self.wechat = _wc.WeChatChat(hub, _pt.device_of(pid) or "", _say, _status, store)
+        return await w.start(str(args.get("contact") or ""))
 
     async def run(self, name: str, args: Any) -> str:
         if isinstance(args, str):
@@ -970,6 +1062,8 @@ class ToolBridge:
                 return f"已安排自动挂断通话，请用一句话简短道别（例如“{farewell[:24]}”），马上会自动退出"
             if name == "iphone_quick_action":
                 return await self._iphone_quick(args)
+            if name == "wechat_chat":
+                return await self._wechat(args)
             if name.startswith("ha_") and self.ha is not None:
                 from . import home_assistant as _ha
                 return await _ha.run_tool(self.ha, name, args)
@@ -2500,6 +2594,10 @@ class OmniCall:
         self.send, self.chat, self.video = send, chat, video
         self.bridge = ToolBridge(chat)
         self.bridge.on_hangup = self.schedule_hangup
+        self.bridge.announce = lambda text: self.announce(text, hold=True)   # v4.0.19 微信陪聊
+        self.bridge.on_status = self._emit
+        self.parked = False                  # v4.0.19: the app's socket is gone, the call waits for resume
+        self.held_notices: list[str] = []    # 陪聊 messages that arrived while parked: spoken on resume
         self.backend: Any = None
         self.lines: list[tuple] = []
         self.started = time.time()
@@ -2804,8 +2902,12 @@ class OmniCall:
         self._task_listener = _on_ev
         sessions.listeners.append(_on_ev)
 
-    async def announce(self, text: str):
+    async def announce(self, text: str, hold: bool = False):
         if self.ended or not text:
+            return
+        if hold and self.parked:   # v4.0.19: nobody hears it now; the 陪聊 message is spoken when the app comes back
+            self.held_notices = (self.held_notices + [text])[-10:]
+            self.diag.ev(f"notice held while parked: {text[:60]}")
             return
         b = self.backend
         try:
@@ -2816,6 +2918,13 @@ class OmniCall:
             await self._emit({"type": "transcript", "role": "assistant", "text": text, "final": True, "speak": True})
         except Exception as e:  # noqa: BLE001
             self.diag.ev(f"announce error: {type(e).__name__}: {e}", warn=True)
+
+    async def resumed(self):
+        """v4.0.19: the app is back on the same call - say what was held meanwhile (one notice)."""
+        self.parked = False
+        held, self.held_notices = self.held_notices, []
+        if held:
+            await self.announce("（通话恢复）" + " ".join(held))
 
     async def on_audio(self, data: Any):
         pcm = b64d(data)
@@ -2872,6 +2981,10 @@ class OmniCall:
         self.diag.reason = reason
         if self.ticker is not None and self.ticker is not asyncio.current_task():
             self.ticker.cancel()
+        try:   # v4.0.19: no 陪聊 poller outlives the call
+            await self.bridge.close()
+        except Exception as e:  # noqa: BLE001
+            self.diag.ev(f"wechat chat stop: {type(e).__name__}: {e}", warn=True)
         if self._task_listener is not None:
             sessions = getattr(self.chat, "sessions", None) if self.chat is not None else None
             if sessions is not None and hasattr(sessions, "listeners"):
@@ -3124,6 +3237,7 @@ class CallLink:
 def park_call(token: str, call, link: CallLink, state: dict) -> None:
     grace = resume_grace()
     call.diag.ev(f"client socket dropped: call kept {grace:.0f}s for resume", warn=True)
+    call.parked = True   # v4.0.19: 陪聊 messages wait for the resume (a running 陪聊 keeps polling meanwhile)
 
     async def _expire():
         try:
@@ -3247,6 +3361,10 @@ def mount(app, store, secrets, chat, auth, ws_ok) -> None:
                 await link.send({**park["ready"], "resumed": True})
             except Exception:  # noqa: BLE001
                 pass
+            try:
+                await call.resumed()   # v4.0.19: held 陪聊 messages
+            except Exception as e:  # noqa: BLE001
+                call.diag.ev(f"resume notices: {e}", warn=True)
             st["last_msg"] = time.time()
             await _call_loop(ws, link, call, token, st, cfg)
             return

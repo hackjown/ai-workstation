@@ -179,7 +179,7 @@ function callView(st) {
   if (!el) { el = document.createElement("div"); el.id = "callView"; document.body.appendChild(el); }
   el.innerHTML = `<video id="callVideo" playsinline muted autoplay></video>
     <div class="call-orb" id="callOrb"><span class="mate" id="callMate" role="img" aria-label="球球"></span></div>
-    <div class="call-top"><span class="call-badge" id="callBadge">连接中…</span><span class="call-clock" id="callClock">00:00</span></div>
+    <div class="call-top"><span class="call-badge" id="callBadge">连接中…</span><span class="call-clock" id="callClock">00:00</span><span class="call-badge" id="callWx" hidden></span></div>
     <div class="call-caps" id="callCaps" onclick="callInterrupt()" title="点一下打断"><div class="cap-u" id="capU"></div><div class="cap-a" id="capA">正在接通…</div></div>
     <div class="call-bar">
       <button class="cbtn" id="callMute" onclick="callMute()" aria-label="静音">${icon("mic")}</button>
@@ -420,6 +420,14 @@ function callOn(m) {
     } else if (!CALL.mode || m.code === "disabled") callEnd(m.message || "通话没接通");
     else CALL.lastErr = m.message || "";
     if (m.code !== "no_mic") callMood("34");
+  } else if (m.type === "wechat_chat") {   // v4.0.19 微信陪聊模式: 「陪聊中：张三」 while it runs
+    const b = $("callWx");
+    if (b) {
+      const on = m.state === "active" || m.state === "paused";
+      b.hidden = !on;
+      b.textContent = on ? (m.state === "paused" ? "陪聊暂停：" : "陪聊中：") + (m.contact || "") : "";
+    }
+    callLog(`wechat_chat ${m.state} ${m.contact || ""} ${m.paused || ""}`);
   } else if (m.type === "ended") {
     const r = m.reason || "";
     callEnd(r !== "hangup" && r !== "disconnect" ? CALL.lastErr : "");

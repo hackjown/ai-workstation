@@ -748,7 +748,9 @@ class DeviceHub:
 
     def ui_status(self) -> dict:
         devs = [d for d in self.devices() if "ui.control" in (d.get("caps") or [])]
-        return {**ui_settings(self.store), "auto_approve": iphone_auto_mode(self.store), "devices": [{"id": d["id"], "name": d.get("name") or "", "online": d["online"],
+        from . import wechat_chat as _wc   # v4.0.19 微信陪聊模式 switch
+        return {**ui_settings(self.store), "auto_approve": iphone_auto_mode(self.store),
+                "wechat_chat": "on" if _wc.enabled(self.store) else "off", "devices": [{"id": d["id"], "name": d.get("name") or "", "online": d["online"],
                                                        "ios": (d.get("features") or {}).get("ios") or "",
                                                        "ui": (d.get("features") or {}).get("ui_control") or {},
                                                        "last_seen": d.get("last_seen")} for d in devs],

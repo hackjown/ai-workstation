@@ -153,6 +153,45 @@ function cloudRowsHTML(cloudList) {
       <button type="button" class="btn sm ghost" onclick="cloudSetup('${esc(c.id)}')">重装</button>
       <button type="button" class="btn sm ghost" style="color:var(--bad)" onclick="cloudRemove('${esc(c.id)}')">移除</button></div></div>`; }).join("");
 }
+/* v4.0.21 全部电脑: every computer with its state, 设为默认, and on an offline one 「把任务交给…」 (POST
+   /api/machines/{id}/handover {to}: its queued tasks, routines, automations, watches, check-ins, webhooks, engine chats,
+   小红书 and the default computer move to the picked one). A request for an offline / gone computer already goes to
+   the default one by itself (the chat shows 「原电脑「X」离线，已改用「Y」」). */
+async function loadAllPcs() {
+  const box = $("sAllPcs");
+  if (!box) return;
+  let ms = [];
+  try { ms = await api("GET", "/api/machines"); } catch (e) { box.querySelector(".small").textContent = e.message; return; }
+  const state = {};
+  await Promise.all(ms.map(async (m) => {
+    try { const d = await api("GET", `/api/machines/${encodeURIComponent(m.id)}`); state[m.id] = d.agent && d.agent.ok ? "on" : d.agent && d.agent.paused ? "sleep" : "off"; }
+    catch (e) { state[m.id] = "off"; }
+  }));
+  const chip = (st) => st === "on" ? '<span class="chip ok">在线</span>' : st === "sleep" ? '<span class="chip">休眠</span>' : '<span class="chip bad">离线</span>';
+  box.innerHTML = `<div class="rw head"><div class="k">全部电脑 · 默认电脑与离线转移</div><div class="small">发给离线或已删除电脑的消息会自动改用默认电脑</div></div>` +
+    ms.map((m) => {
+      const others = ms.filter((o) => o.id !== m.id);
+      const hand = state[m.id] === "off" && others.length ? `<select class="btn sm" aria-label="把任务交给" onchange="if(this.value){handoverMachine('${esc(m.id)}', this.value);this.value=''}">
+          <option value="">把任务交给…</option>${others.map((o) => `<option value="${esc(o.id)}">${esc(o.name || o.id)}${state[o.id] === "on" ? "（在线）" : ""}</option>`).join("")}</select>` : "";
+      return `<div class="rw"><div class="k"><div class="mach"><span class="ic">${icon("monitor")}</span><div><b>${esc(m.name || m.id)}</b>${curBadge(m.id)}${m.is_default ? '<span class="curb">默认</span>' : ""}<span class="mono idl">${esc(m.id)}</span></div></div></div>
+        <div class="v">${chip(state[m.id])}</div>
+        <div class="t">${m.is_default ? "" : `<button type="button" class="btn sm ghost" onclick="setDefaultMachine('${esc(m.id)}')">设为默认</button>`}${hand}</div></div>`;
+    }).join("");
+}
+async function setDefaultMachine(id) {
+  try { const r = await api("PUT", "/api/default_machine", { machine_id: id }); toast("默认电脑：" + (r.name || id)); loadAllPcs(); }
+  catch (e) { toast(e.message); }
+}
+async function handoverMachine(from, to) {
+  const ms = S.machines || [], nm = (id) => ((ms.find((m) => m.id === id) || {}).name || id);
+  if (!confirm(`把「${nm(from)}」的排队任务、定时任务、自动化、价格监控、签到等都交给「${nm(to)}」？`)) { loadAllPcs(); return; }
+  try {
+    const r = await api("POST", `/api/machines/${encodeURIComponent(from)}/handover`, { to });
+    if (MID === from) pickMachine(to);
+    alert(r.text || `已转移 ${r.total || 0} 项`);
+  } catch (e) { toast("没能转移：" + e.message); }
+  loadAllPcs(); loadMachines();
+}
 async function renameMachine(id, cur) {
   const n = prompt("给这台电脑起个名字（留空恢复默认名，如「云电脑 1」）", cur || "");
   if (n === null) return;
@@ -272,6 +311,7 @@ loadSettings = async function () {
 
   <section class="grp" id="g-pc">
     <div class="grp-h"><h2>${secNo("g-pc")}电脑</h2><span class="sub">Agent 在这些电脑上操作，聊天里随时切换</span></div>
+    <div class="rows" id="sAllPcs"><div class="rw head"><div class="k">全部电脑 · 默认电脑与离线转移</div><div class="small">读取中…</div></div></div>
     <form class="rows" id="sVmNet" onsubmit="saveVmNet(event)">
       <div class="rw head"><div class="k">本地虚拟机${localM ? " · " + esc(localM.name) : ""}</div><div>${localUp == null ? '<span class="chip">未配置</span>' : pill(localUp, "已连接", "未连接")}</div></div>
       ${localM ? localNameRow(localM) : ""}
@@ -413,6 +453,7 @@ loadSettings = async function () {
   fetchModels(false);
   connFilter(S.connCat || "全部");
   updResume();
+  loadAllPcs();   // v4.0.21 全部电脑: 默认电脑 + 「把任务交给…」
   checkSkillMachines(); loadSkillUpdates(false);
   if (S.skillJob && !S.skillJob.done) pollSkillJob();
 };

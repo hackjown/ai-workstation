@@ -455,6 +455,7 @@ async function submitPrompt(e) {
   try {
     const mid = chosenMid || taskMachine();
     const r = await api("POST", "/api/tasks", { prompt: p, machine_id: mid, thread_id: S.threadId, isolated: iso && !isPhoneTarget(mid) });
+    if (r.machine_fallback) adoptMachineFallback(r.machine_fallback);   // v4.0.21: the picked computer is offline / gone
     localStorage.removeItem(draftKey());
     if (iso) { localStorage.removeItem("aiw_iso"); $("isoToggle").checked = false; }
     S.threadId = r.thread_id; localStorage.setItem("aiw_thread", r.thread_id);
@@ -887,6 +888,22 @@ async function refreshMachine() {
     $("pcTitle").textContent = (up ? "电脑已连接" : "电脑未连接") + " · " + (m.name || MID);
     $("pcSub").textContent = `VM ${vm}${m.vm && m.vm.ip ? " · " + m.vm.ip : ""}${m.vm && m.vm.mem_bytes ? " · " + Math.round(m.vm.mem_bytes / 1073741824) + " GB" : ""} · 浏览器、终端、文件和完整桌面`;
   } catch (e) { $("pillAgent").textContent = "API 错误"; $("pillAgent").className = "chip bad"; }
+}
+
+/* v4.0.21 the server used another computer (machine_fallback {to, to_id, text}) because the picked one is offline or
+   no longer exists: follow it so the next message does not carry the dead id again. A phone target is kept. */
+function adoptMachineFallback(fb) {
+  let to = String((fb && (fb.to_id || fb.to)) || "");
+  if (to.startsWith("auto:")) to = to.slice(5);
+  if (!to || isPhoneTarget(to) || to === MID) return;
+  MID = to; localStorage.setItem("aiw_machine", to);
+  for (const sid of ["machineSel", "machineSel2"]) { const s = $(sid); if (s) s.value = to; }
+  if (typeof renderTargetSel === "function") renderTargetSel();
+}
+/* an older server answers 404 "machine not found" for a stale computer id: use its first computer, the caller retries */
+async function resetStaleMachine() {
+  try { const ms = await api("GET", "/api/machines"); const m = ms.find((x) => x.is_default) || ms[0]; if (m) adoptMachineFallback({ to: m.id }); }
+  catch (e) { /* keep it */ }
 }
 
 /* ---------------------------------------------------------------- machine picker */

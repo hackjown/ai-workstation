@@ -27,6 +27,7 @@ final class HomeChat: ObservableObject {
     @Published var loaded = false
     @Published var stream: String? = nil       // the reply being streamed ("" = still waiting)
     @Published var streamNote = ""
+    @Published var machineNote = ""   // v4.0.21 「原电脑「X」离线，已改用「Y」」 (the last send's computer swap)
     @Published var sending = false
     @Published var err = ""
     @Published var agent = "小秘"
@@ -182,7 +183,7 @@ final class HomeChat: ObservableObject {
     /// POST /api/chat/send as an event stream: user → route → delta… → message | task → done.
     @MainActor func sendNow(_ text: String, attachments: [JSON], mode: String) async -> Bool {
         guard !sending else { return false }
-        sending = true; err = ""
+        sending = true; err = ""; machineNote = ""
         leaveStage()
         defer { sending = false; stream = nil; streamNote = "" }
         let tmp: JSON = ["id": "tmp-\(Date().timeIntervalSince1970)", "role": "user", "kind": "text",
@@ -190,13 +191,16 @@ final class HomeChat: ObservableObject {
         msgs.append(tmp); bottomTick += 1
         stream = ""
         guard let u = API.shared.url("/api/chat/send") else { return false }
-        var r = URLRequest(url: u, timeoutInterval: 300)
-        r.httpMethod = "POST"
-        r.setValue("Bearer \(API.shared.token)", forHTTPHeaderField: "Authorization")
-        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        r.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        let body: JSON = ["text": text, "attachments": attachments, "machine_id": API.shared.taskMachine, "mode": mode, "stream": true]
-        r.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        func request() -> URLRequest {   // v4.0.21: rebuilt for the one retry after a stale computer id
+            var r = URLRequest(url: u, timeoutInterval: 300)
+            r.httpMethod = "POST"
+            r.setValue("Bearer \(API.shared.token)", forHTTPHeaderField: "Authorization")
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            r.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            let body: JSON = ["text": text, "attachments": attachments, "machine_id": API.shared.taskMachine, "mode": mode, "stream": true]
+            r.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            return r
+        }
         // v3.9.20: leaving the app right after 发送 used to cut the stream and show 发送失败 although the server
         // already had the message (it finishes the reply on its own). Ask iOS for background time, and on a
         // dropped stream check the server before calling it a failure.
@@ -208,9 +212,17 @@ final class HomeChat: ObservableObject {
         var accepted = false
         let sentAt = Date()
         do {
-            let (bytes, resp) = try await URLSession.shared.bytes(for: r)
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            var (bytes, resp) = try await URLSession.shared.bytes(for: request())
+            var code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 404 {
+                // v4.0.21: an older server answers 404 "machine not found" when the picked computer is gone:
+                // drop the stale pick (the server's default / first computer instead) and send once more
+                await API.shared.resetStaleMachine()
+                (bytes, resp) = try await URLSession.shared.bytes(for: request())
+                code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            }
             if code == 401 { throw APIError(message: "令牌不对或已失效") }
+            if code == 503 { throw APIError(message: "没有在线的电脑") }
             if code >= 400 { throw APIError(message: "发送失败（\(code)）") }
             var event = "message"
             var acc = ""
@@ -222,7 +234,10 @@ final class HomeChat: ObservableObject {
                 switch event {
                 case "user": accepted = true; upsert(obj, stick: true)
                 case "route": if obj.s("route") == "task" { streamNote = obj.b("skill") ? "正在把技能交给电脑…" : "正在交给电脑…" }
-                case "status": if acc.isEmpty { streamNote = obj.s("text") }
+                case "status":
+                    if acc.isEmpty { streamNote = obj.s("text") }
+                    let fb = obj.o("machine_fallback")   // v4.0.21 原电脑离线/不存在，已改用…: follow the computer used
+                    if !fb.isEmpty { API.shared.adoptFallback(fb); machineNote = obj.s("text") }
                 case "delta": acc += obj.s("text"); stream = acc; bottomTick += 1
                 case "message", "task":
                     stream = nil; upsert(obj, stick: true)
@@ -482,6 +497,7 @@ struct HomeChatView: View {
                     }
                     if m.loaded && m.msgs.isEmpty { HomeChatEmpty(agent: m.agent) { text = $0; focused = true } }
                     messageRows
+                    if !m.machineNote.isEmpty { Text(m.machineNote).font(.footnote).foregroundColor(.orange) }
                     if !m.err.isEmpty { Text(m.err).font(.footnote).foregroundColor(.red) }
                     if !voice.error.isEmpty { Text(voice.error).font(.footnote).foregroundColor(.orange) }
                     Color.clear.frame(height: 1).id("end")

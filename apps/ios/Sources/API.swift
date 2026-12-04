@@ -44,6 +44,38 @@ final class API: ObservableObject {
         if target == "auto" { return "auto:\(machine)" }
         return machine
     }
+    /// v4.0.21: the server used another computer because the picked one is offline or gone (machine_fallback
+    /// {to, to_id, text}): follow it, so the next message doesn't carry the dead id again. A phone target is kept.
+    func adoptFallback(_ fb: JSON) {
+        var to = fb.s("to_id").isEmpty ? fb.s("to") : fb.s("to_id")
+        if to.hasPrefix("auto:") { to = String(to.dropFirst(5)) }
+        guard !to.isEmpty, !API.isPhoneTarget(to), !target.hasPrefix("iphone:") else { return }
+        if Thread.isMainThread { if machine != to { setMachine(to) } }
+        else { DispatchQueue.main.async { if self.machine != to { self.setMachine(to) } } }
+    }
+    /// v4.0.21: an older server answers 404 "machine not found" for a stale computer id: switch to its default
+    /// (else first) computer, or to none so the server picks its own, and let the caller retry once.
+    func resetStaleMachine() async {
+        let ms = (try? await list("/api/machines")) ?? []
+        let pick = (ms.first { $0.b("is_default") } ?? ms.first)?.s("id") ?? ""
+        await MainActor.run { self.setMachine(pick) }
+    }
+    static func isStaleMachine(_ e: Error) -> Bool { (e as? APIError)?.message == "machine not found" }
+    /// POST /api/tasks with the picked computer; follows a server-side fallback, and retries once after an old
+    /// server's 404 "machine not found".
+    func postTask(_ body: JSON) async throws -> JSON {
+        var b = body
+        do {
+            let r = try await obj("POST", "/api/tasks", b)
+            let fb = r.o("machine_fallback")
+            if !fb.isEmpty { adoptFallback(fb) }
+            return r
+        } catch let e where API.isStaleMachine(e) {
+            await resetStaleMachine()
+            b["machine_id"] = taskMachine
+            return try await obj("POST", "/api/tasks", b)
+        }
+    }
     static func isPhoneTarget(_ id: String) -> Bool { id.hasPrefix("iphone:") && id.count > 7 }
     static func isAutoTarget(_ id: String) -> Bool { id == "auto" || id.hasPrefix("auto:") }
     func signOut() { save(server: server, token: "") }

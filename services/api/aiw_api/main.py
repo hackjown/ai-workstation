@@ -347,9 +347,11 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
     chat = _chat.Chat(store, sessions, notifier, settings, secrets)
     app.state.chat = chat
     _chat.mount(app, chat, auth)
+    from . import machine_fallback as _mfb   # v4.0.21: the default computer (kv default_machine, else the first)
     from . import bots as _bots   # v3.9.57 引擎对话: agy (then Codex) sessions the user or AIW 管家 talks to
     app.state.bots = _bots.Bots(store, sessions, notifier, llm=lambda: chat.llm("chat"),
-                                default_machine=lambda: settings.machines[0].id if settings.machines else "ai-linux-001",
+                                default_machine=lambda: (_mfb.configured_default(store, settings)
+                                                         or (settings.machines[0].id if settings.machines else "ai-linux-001")),
                                 secrets=secrets)
     scheduler.bots = app.state.bots
     _bots.mount(app, app.state.bots, auth, chat)
@@ -425,17 +427,24 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
             raise HTTPException(400, "empty prompt")
         from . import phone_target as _pt
         req_mid = body.machine_id
+        from . import machine_fallback as _mf
         if _pt.is_auto(req_mid):
-            default_mid = (store.machines()[0]["id"] if store.machines() else (settings.machines[0].id if settings.machines else "ai-linux-001"))
+            default_mid = (_mf.configured_default(store, settings) or (store.machines()[0]["id"] if store.machines() else (settings.machines[0].id if settings.machines else "ai-linux-001")))
             req_mid, _ = _pt.resolve_target(store, body.prompt, req_mid, fallback_machine=default_mid)
             req_mid = req_mid or default_mid
         phone = _pt.is_phone(req_mid)
+        fb = None
         if phone:   # v4.0.8 「我的 iPhone」: a reserved id (iphone:<device_id>), checked against the phone's ui.control
             err = _pt.check(store, req_mid)
             if err:
                 raise HTTPException(400, err)
-        elif not store.machine(req_mid):
-            raise HTTPException(404, "machine not found")
+        else:   # v4.0.21: an unknown / offline computer -> the default one (never 404 "machine not found")
+            try:
+                req_mid, fb = await _mf.resolve(sessions, req_mid or _mf.configured_default(store, settings), settings)
+            except _mf.NoMachineOnline as e:
+                raise HTTPException(503, str(e))
+            if not req_mid:
+                raise HTTPException(503, "没有在线的电脑")
         try:
             mid, notice = req_mid, None
             if phone:
@@ -460,9 +469,12 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
             res = await sessions.submit(body.prompt.strip(), mid, body.thread_id, max_steps=body.max_steps,
                                         timeout_s=body.timeout_s, isolated=body.isolated, link_thread=not body.new_task,
                                         model=body.model, effort=body.effort,
-                                        context_extra=(_roles.CONTINUE_ON_BACKUP if notice and notice.get("continue") else None))
+                                        context_extra=(_roles.CONTINUE_ON_BACKUP if notice and notice.get("continue") else None),
+                                        machine_note=fb)
             if notice:
                 res = {**res, "backup_vm": notice, "notice": _roles.notice_text(notice)}
+            if fb:
+                res = {**res, "machine_fallback": fb, "notice": (fb["text"] + "。" + res["notice"]) if res.get("notice") else fb["text"]}
             return res
         except RuntimeError as e:
             raise HTTPException(409, str(e))
@@ -506,10 +518,20 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
             err = _pt.check(store, body.machine_id)
             if err:
                 raise HTTPException(400, err)
-        elif body.machine_id and not store.machine(body.machine_id):
-            raise HTTPException(404, "machine not found")
+        fb = None
+        if body.machine_id and not _pt.is_phone(body.machine_id):   # v4.0.21: stale / offline computer -> the default
+            from . import machine_fallback as _mf
+            try:
+                body.machine_id, fb = await _mf.resolve_request(sessions, body.machine_id, settings)
+            except _mf.NoMachineOnline as e:
+                raise HTTPException(503, str(e))
+            if _pt.is_auto(body.machine_id):
+                body.machine_id = _pt.auto_fallback(body.machine_id)
         try:
-            return await sessions.continue_task(task_id, body.text, body.attachments, body.machine_id)
+            res = await sessions.continue_task(task_id, body.text, body.attachments, body.machine_id)
+            if fb and isinstance(res, dict):
+                res = {**res, "machine_fallback": fb, "notice": fb["text"]}
+            return res
         except KeyError:
             raise HTTPException(404)
         except RuntimeError as e:
@@ -2032,7 +2054,46 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
     # ------------------------------------------------------------- machines
     @app.get("/api/machines", dependencies=[Depends(auth)])
     async def machines():
-        return store.machines()
+        from . import machine_fallback as _mf
+        d = _mf.configured_default(store, settings)
+        return [{**m, "is_default": m["id"] == d} for m in store.machines()]
+
+    @app.get("/api/default_machine", dependencies=[Depends(auth)])
+    async def default_machine_get():
+        """v4.0.21: the computer a request without one (or with a gone / offline one) goes to."""
+        from . import machine_fallback as _mf
+        d = _mf.configured_default(store, settings)
+        return {"machine_id": d, "name": _mf.name_of(store, d) if d else None, "set": bool(store.kv_get(_mf.KEY, None))}
+
+    @app.put("/api/default_machine", dependencies=[Depends(auth)])
+    async def default_machine_put(body: dict = Body(...)):
+        from . import machine_fallback as _mf
+        mid = str((body or {}).get("machine_id") or "").strip() or None
+        try:
+            _mf.set_default(store, mid)
+        except KeyError:
+            raise HTTPException(404, "no such computer")
+        return await default_machine_get()
+
+    @app.post("/api/machines/{mid}/handover", dependencies=[Depends(auth)])
+    async def machine_handover(mid: str, body: dict = Body(...)):
+        """v4.0.21 「把任务交给…」: rebind everything bound to computer `mid` (queued tasks, routines, automations,
+        price watches, check-ins, webhooks, engine chats / defaults, 小红书, roles, the default computer) to body.to.
+        body.restart_interrupted=true also restarts its interrupted runs on the target (as continuations)."""
+        from . import machine_fallback as _mf
+        to = str((body or {}).get("to") or "").strip()
+        if not to:
+            raise HTTPException(400, "to is required")
+        if not store.machine(to):
+            raise HTTPException(404, "target computer not found")
+        if to == mid:
+            raise HTTPException(400, "不能交给同一台电脑")
+        try:
+            return await _mf.handover(sessions, mid, to, settings, restart_interrupted=bool((body or {}).get("restart_interrupted")))
+        except KeyError:
+            raise HTTPException(404, "target computer not found")
+        except ValueError as e:
+            raise HTTPException(400, str(e))
 
     @app.put("/api/machines/{mid}/name", dependencies=[Depends(auth)])
     async def rename_machine(mid: str, body: dict):

@@ -468,6 +468,8 @@ struct ComputerSheet: View {
     @State private var renaming: JSON? = nil
     @State private var viewing: DiagTarget? = nil   // 3.8.6: 查看 = this computer's desktop full screen, no task
     @State private var newName = ""
+    @State private var handoverText: String? = nil   // v4.0.21 「把任务交给…」 result
+    @State private var handingOver = ""
 
     var locals: [JSON] { machines.filter { $0.s("provider") != "instabox" } }
     var clouds: [JSON] { machines.filter { $0.s("provider") == "instabox" }.sorted { $0.d("order") < $1.d("order") } }
@@ -509,6 +511,9 @@ struct ComputerSheet: View {
             TakeoverView(liveSession: nil, machineId: t.id, wake: true, title: machineTitle(t.id)) { viewing = nil }
                 .environmentObject(api)
         }
+        .alert("把任务交给…", isPresented: Binding(get: { handoverText != nil }, set: { if !$0 { handoverText = nil } })) {
+            Button("好") { handoverText = nil }
+        } message: { Text(handoverText ?? "") }
         .alert("重命名电脑", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField(renaming?.s("default_name") ?? "名称", text: $newName)
             Button("取消", role: .cancel) { renaming = nil }
@@ -540,8 +545,24 @@ struct ComputerSheet: View {
                         Text("当前").font(.caption2.weight(.bold)).foregroundColor(.white)
                             .padding(.horizontal, 6).padding(.vertical, 2).background(amber).clipShape(RoundedRectangle(cornerRadius: 5))
                     }
+                    if m.b("is_default") { Text("默认").font(.caption2).foregroundColor(.secondary) }
                     Spacer(minLength: 4)
                     connChip(c)
+                }
+                if c == .offline && machines.count > 1 {
+                    // v4.0.21: an offline computer's queued tasks, routines, automations, watches… go to another one
+                    Menu {
+                        ForEach(machines.filter { $0.s("id") != id }.indices, id: \.self) { i in
+                            let o = machines.filter { $0.s("id") != id }[i]
+                            Button((o.s("name").isEmpty ? o.s("id") : o.s("name")) + (conn(o) == .online ? "（在线）" : "")) {
+                                Task { await handover(id, o.s("id")) }
+                            }
+                        }
+                    } label: {
+                        Label(handingOver == id ? "正在转移…" : "把任务交给…", systemImage: "arrowshape.turn.up.right")
+                            .font(.subheadline)
+                    }
+                    .tint(amber).disabled(!handingOver.isEmpty)
                 }
                 HStack(spacing: 8) {
                     Text(spec(m, cloud)).font(.subheadline).foregroundColor(.secondary).lineLimit(1)
@@ -622,6 +643,16 @@ struct ComputerSheet: View {
                 else { detail[id] = ["agent": ["ok": false]] }
             }
         }
+    }
+    /// v4.0.21 POST /api/machines/{id}/handover {to}: rebinds what the offline computer had, shows the summary
+    func handover(_ from: String, _ to: String) async {
+        handingOver = from; defer { handingOver = "" }
+        do {
+            let r = try await api.obj("POST", "/api/machines/\(from)/handover", ["to": to])
+            if api.machine == from { use(to) }
+            handoverText = r.s("text").isEmpty ? "已转移 \(Int(r.d("total"))) 项" : r.s("text")
+            machines = try await api.list("/api/machines")
+        } catch { handoverText = "没能转移：\(error.localizedDescription)" }
     }
     func rename(_ id: String, _ name: String) async {
         do {

@@ -95,7 +95,7 @@ def test_api_targets_and_task_creation_checks(tmp_path):
         r = c.post("/api/tasks", json={"prompt": "x", "machine_id": "iphone:ts"}, headers=h)
         assert r.status_code == 400 and "关闭" in r.json()["detail"]
         assert c.get("/api/task_targets", headers=h).json() == {"targets": []}
-        assert c.post("/api/tasks", json={"prompt": "x", "machine_id": "no-such"}, headers=h).status_code == 404
+        assert c.post("/api/tasks", json={"prompt": "x", "machine_id": "no-such"}, headers=h).status_code == 503   # v4.0.21: no computer at all -> 没有在线的电脑 (was 404)
 
 
 # ------------------------------------------------------------------ the loop: tools + prompt

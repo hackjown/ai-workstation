@@ -8,6 +8,10 @@ back through wechat_chat(action="send") = device ui_type(text, index=<input fiel
 
 Bubble labels (WeChat iOS AX, unverified on a real phone beyond task-b24): 「我,你好」 = mine, 「张三,在吗」 = theirs;
 a timestamp is its own button 「14:32」 / 「昨天 14:32」; a voice bubble's text has 语音 and the seconds; an image 图片.
+v4.0.20: after 「转文字」 the transcript is attached to the SAME voice bubble (its label becomes e.g.
+「黄艳,语音 5秒,你好在吗」; separators , ， and the order are taken loosely). parse_voice() splits it into seconds +
+transcript; a voice bubble's diff key is (sender, 语音+seconds) so a conversion (voice_to_text or the user on the
+phone) never makes it a new message - only its transcript is told, once.
 
 All phone calls of one chat (poll reads, the start steps, send) are serialised by one lock: the poller skips a round
 while start / send / voice_to_text hold it, so tree reads never overlap and the phone's tree indexes stay valid.
@@ -123,6 +127,14 @@ TIME_RE = re.compile(r"^(?:(?:昨天|前天|今天|星期[一二三四五六日�
 _BUBBLE_RE = re.compile(r"^(?P<s>[^,，:：\n]{1,40}?)(?:[,，]|说[:：])\s*(?P<t>.+)$", re.S)
 _VOICE_RE = re.compile(r"语音")
 _SECS_RE = re.compile(r"(\d{1,3})\s*(?:秒|s\b|\"|″|”|'')")
+_SECS_UNIT = r"(?:秒|s\b|\"|″|”|'')"
+_VOICE_WORD = r"[\[【]?语音(?:消息)?[\]】]?"
+_VOICE_HEAD_RE = re.compile(r"^\s*(?:" + _VOICE_WORD + r"\s*[:：]?\s*(?P<a>\d{1,3})\s*" + _SECS_UNIT +
+                            r"|(?P<b>\d{1,3})\s*" + _SECS_UNIT + r"\s*" + _VOICE_WORD + r")" + r"(?P<rest>.*)$", re.S)
+_VOICE_TAIL_RE = re.compile(r"^(?P<rest>.*?)(?:" + _VOICE_WORD + r"\s*[:：]?\s*(?P<a>\d{1,3})\s*" + _SECS_UNIT +
+                            r"|(?P<b>\d{1,3})\s*" + _SECS_UNIT + r"\s*" + _VOICE_WORD + r")\s*$", re.S)
+_SEP_STRIP = " \t\n,，、;；:：|"
+_NOT_TRANSCRIPT = {"转文字", "转换为文字", "转换中", "正在转换", "正在转文字", "转文字中", "未读", "Convert to Text"}
 _RECALL_RE = re.compile(r"^(?P<s>.{1,40}?)撤回了一条消息")
 _COUNT_RE = re.compile(r"\s*[（(]\d{1,4}[)）]\s*$")
 NOT_TITLES = {"返回", "更多", "聊天信息", "微信", "通讯录", "发现", "我", "搜索", "取消", "关闭", "Back", "More"}
@@ -140,21 +152,62 @@ def bare_title(s: str) -> str:
 class Msg:
     sender: str
     text: str
-    kind: str = "text"     # text | voice | image | video | sticker | file | recall
+    kind: str = "text"     # text | voice | voice_text (voice + transcript) | image | video | sticker | file | recall
     secs: int = 0
     index: int = -1        # the node's tree index in the read it came from
     mine: bool = False
+    transcript: str = ""   # voice_text: the 转文字 result attached to the bubble (语音 prefix stripped)
+
+    @property
+    def is_voice(self) -> bool:
+        return self.kind in ("voice", "voice_text")
 
     @property
     def key(self) -> tuple:
+        """The diff key. A voice bubble is keyed by sender + seconds (its place in the sequence tells two apart), not
+        its label, which changes when it is converted to text."""
+        if self.is_voice:
+            return (self.sender, f"[语音]{self.secs}秒")
         return (self.sender, self.text)
+
+    @property
+    def tkey(self) -> tuple:
+        """A converted voice's transcript identity (told once)."""
+        return (self.sender, self.secs, norm(self.transcript))
+
+
+def parse_voice(text: str) -> Optional[tuple]:
+    """A voice bubble's text -> (seconds, transcript or ''); None when it is not a voice bubble.
+    「语音 5秒」, 「语音 5秒,你好在吗」, 「语音5"，你好」, 「你好在吗，语音 5秒」, 「5秒语音 你好」, 「[语音]」."""
+    t = str(text or "").strip()
+    if not _VOICE_RE.search(t):
+        return None
+    for rx, head in ((_VOICE_HEAD_RE, True), (_VOICE_TAIL_RE, False)):
+        m = rx.match(t)
+        if not m:
+            continue
+        rest = m.group("rest") or ""
+        # head form: the token must end at a separator / space / the end ("语音 5秒钟" is not 5 s + "钟")
+        if head and rest and rest[0] not in _SEP_STRIP and not re.match(r"\s", rest[0]):
+            continue
+        if not head and rest and rest[-1] not in _SEP_STRIP and not re.match(r"\s", rest[-1]):
+            continue
+        secs = int(m.group("a") or m.group("b") or 0)
+        tr = rest.strip(_SEP_STRIP)
+        if tr in _NOT_TRANSCRIPT or tr.rstrip(".。…") in _NOT_TRANSCRIPT:
+            tr = ""
+        return secs, tr
+    if len(t) <= 12:   # 「语音」 / 「[语音]」 with no seconds (old rule)
+        m = _SECS_RE.search(t)
+        return (int(m.group(1)) if m else 0), ""
+    return None
 
 
 def classify(text: str) -> tuple[str, int]:
     t = text.strip()
-    if _VOICE_RE.search(t) and (_SECS_RE.search(t) or len(t) <= 12):
-        m = _SECS_RE.search(t)
-        return "voice", int(m.group(1)) if m else 0
+    v = parse_voice(t)
+    if v is not None:
+        return ("voice_text" if v[1] else "voice"), v[0]
     bare = t.strip("[]【】 ")
     if bare in ("图片", "照片") or t.startswith("[图片]"):
         return "image", 0
@@ -246,7 +299,8 @@ def read_page(r: Any, contact: str = "") -> Page:
         if not mine and norm(s) not in names and not p.group:
             continue   # 「返回,微信」-like labels of ordinary controls
         kind, secs = classify(t)
-        p.msgs.append(Msg(s, t, kind, secs, n.i, mine))
+        tr = (parse_voice(t) or (0, ""))[1] if kind == "voice_text" else ""
+        p.msgs.append(Msg(s, t, kind, secs, n.i, mine, tr))
     return p
 
 
@@ -417,6 +471,8 @@ def describe(m: Msg) -> str:
     who = m.sender
     if m.kind == "voice":
         return f"{who}发来一条{f' {m.secs} 秒' if m.secs else ''}语音"
+    if m.kind == "voice_text":
+        return f"{who}发来一条{f' {m.secs} 秒' if m.secs else ''}语音：{m.transcript[:300]}"
     if m.kind == "image":
         return f"{who}发来一张图片"
     if m.kind == "video":
@@ -454,6 +510,12 @@ class WeChatChat:
         self.stopped_why = ""
         self._nodes: list = []
         self.no_overlap = 0
+        self.heard: set = set()      # Msg.tkey of voice transcripts already told (or on screen at start)
+
+    def _mark_heard(self, msgs: list):
+        for m in msgs:
+            if m.kind == "voice_text":
+                self.heard.add(m.tkey)
 
     # ---------------------------------------------------------------- phone
     def _online(self) -> bool:
@@ -525,7 +587,9 @@ class WeChatChat:
             if p.title and (mode != "name" or name_score(self.contact, p.title) < SCORE_EXACT):
                 self.contact = p.title   # the name WeChat shows, not the one speech recognition heard
             self.baseline = [m.key for m in p.msgs][-MAX_BASELINE:]
-            self.last_voice = next((m for m in reversed(p.msgs) if not m.mine and m.kind == "voice"), None)
+            self.heard = set()
+            self._mark_heard(p.msgs)   # transcripts already on screen are history too
+            self.last_voice = next((m for m in reversed(p.msgs) if not m.mine and m.is_voice), None)
         self.state, self.fails, self.last_new, self.no_overlap = "active", 0, time.time(), 0
         self.task = asyncio.create_task(self._loop())
         await self._emit_status()
@@ -708,32 +772,48 @@ class WeChatChat:
             self.no_overlap += 1
             if self.no_overlap >= NO_OVERLAP_REBASE:
                 self.baseline, self.no_overlap = cur[-MAX_BASELINE:], 0
+                self._mark_heard(p.msgs)
             return []
         self.no_overlap = 0
-        if not new_keys:
-            return []
         n = len(new_keys)
         new_msgs = p.msgs[len(p.msgs) - n:] if n <= len(p.msgs) else list(p.msgs)
         if [m.key for m in new_msgs] != list(new_keys):   # no-overlap case: pick them by key
             ks = set(new_keys)
             new_msgs = [m for m in p.msgs if m.key in ks]
+        # a voice bubble already seen that has gained a transcript (converted on the phone): tell only the transcript
+        new_ids = {id(m) for m in new_msgs}
+        converted = [m for m in p.msgs if id(m) not in new_ids and not m.mine and m.kind == "voice_text"
+                     and m.tkey not in self.heard]
+        self._mark_heard(converted)
+        if converted:
+            self.last_voice = converted[-1]
+            await self._announce_transcripts(converted)
+        if not new_keys:
+            return converted
         self.baseline = (self.baseline + list(new_keys))[-MAX_BASELINE:]
         self.last_new = time.time()
         theirs = [m for m in new_msgs if not m.mine]
+        self._mark_heard(theirs)
         if theirs:
             await self._announce_msgs(theirs)
-        return theirs
+        return converted + theirs
+
+    async def _announce_transcripts(self, msgs: list):
+        said = "；".join(f"{m.sender}刚才那条{f' {m.secs} 秒' if m.secs else ''}语音转出来是：{m.transcript[:300]}"
+                        for m in msgs[-MAX_ANNOUNCE:])
+        await self._say(f"【微信陪聊】{said}。请原样念给用户：「{said}」，再问一句「怎么回？」。"
+                        "用户说出回复后，按陪聊规则复述确认再调用 wechat_chat(action=\"send\")；用户说不回就等下一条。")
 
     async def _announce_msgs(self, msgs: list):
         more = len(msgs) - MAX_ANNOUNCE
         shown = msgs[-MAX_ANNOUNCE:]
         said = "；".join(describe(m) for m in shown)
-        voices = [m for m in shown if m.kind == "voice"]
+        voices = [m for m in shown if m.is_voice]
         if voices:
             self.last_voice = voices[-1]
         s = "【微信陪聊】" + (f"（还有 {more} 条更早的没念）" if more > 0 else "") + f"新消息——{said}。"
         s += f"请先原样念给用户：「{said}」，再问一句「怎么回？」。"
-        if voices:
+        if any(m.kind == "voice" for m in voices):
             s += "如果用户说「转文字」，调用 wechat_chat(action=\"voice_to_text\")。"
         s += "用户说出回复后，按陪聊规则复述确认再调用 wechat_chat(action=\"send\")；用户说不回或先不回就等下一条。"
         await self._say(s)
@@ -772,6 +852,19 @@ class WeChatChat:
         return "已发送。请只简短说一句「已发送」，然后等对方回复"
 
     # ---------------------------------------------------------------- voice to text (best effort)
+    @staticmethod
+    def _same_voice(msgs: list, v: Msg, near: int) -> Optional[Msg]:
+        """The bubble on screen that is voice `v`: same sender + seconds, the closest tree index to `near`."""
+        c = [m for m in msgs if m.is_voice and not m.mine and m.sender == v.sender and m.secs == v.secs]
+        if not c:
+            return None
+        return min(reversed(c), key=lambda m: abs(m.index - near)) if near >= 0 else c[-1]
+
+    def _told(self, v: Msg, m: Msg) -> str:
+        self.heard.add(m.tkey)
+        self.last_voice = m
+        return f"转好了：{v.sender}说「{m.transcript[:300]}」。请念给用户，再问怎么回"
+
     async def voice_to_text(self) -> str:
         v = self.last_voice
         if v is None:
@@ -780,9 +873,11 @@ class WeChatChat:
             p = await self._page()
             if p is None or not on_chat(p, self.contact):
                 return "现在不在聊天页，转不了文字"
-            bubble = next((m for m in reversed(p.msgs) if m.key == v.key), None)
+            bubble = self._same_voice(p.msgs, v, v.index)
             if bubble is None:
                 return "屏幕上找不到那条语音了"
+            if bubble.kind == "voice_text":   # already converted (on the phone, or earlier)
+                return self._told(v, bubble)
             await self._tap(bubble.index, long_ms=800)
             await asyncio.sleep(0.4)
             r = await self._tree()
@@ -791,21 +886,39 @@ class WeChatChat:
             if item is None:
                 return "长按后没找到「转文字」菜单，请用户在手机上长按语音选转文字"
             await self._tap(item.i)
-            await asyncio.sleep(2.5)
-            p2 = await self._page()
+            # the transcript lands on the SAME bubble's label: poll up to ~4 s for it
+            deadline = time.monotonic() + 4.0
+            p2: Optional[Page] = None
+            while True:
+                await asyncio.sleep(0.5)
+                p2 = await self._page()
+                if p2 is not None:
+                    b2 = self._same_voice(p2.msgs, v, bubble.index)
+                    if b2 is not None and b2.kind == "voice_text":
+                        return self._told(v, b2)
+                if time.monotonic() >= deadline:
+                    break
             if p2 is None:
                 return "已点转文字，但读不到结果，请看手机"
-            # the transcript is a new text node under the voice bubble
-            before = {(m.sender, m.text) for m in p.msgs}
-            got = [m for m in p2.msgs if m.key not in before and not m.mine]
+            # fallbacks: the transcript as a new text node under the voice bubble
+            before = {m.key for m in p.msgs}
+            got = [m for m in p2.msgs if m.key not in before and not m.mine and not m.is_voice]
             if got:
                 self.baseline = (self.baseline + [m.key for m in got])[-MAX_BASELINE:]
                 return f"转好了：{v.sender}说「{got[-1].text[:300]}」。请念给用户，再问怎么回"
             r2 = await self._tree()
             nodes2 = nodes_from_result(r2) if r2 else []
             old = {n.label for n in nodes}
-            texts = [n.label for n in nodes2 if n.label and n.label not in old and n.role in ("text", "element")
-                     and not TIME_RE.match(n.label) and len(n.label) >= 2]
+            texts = []
+            for n in nodes2:
+                if not n.label or n.label in old or n.role not in ("text", "element") or TIME_RE.match(n.label):
+                    continue
+                bm = _BUBBLE_RE.match(n.label)
+                body = bm.group("t").strip() if bm else n.label
+                pv = parse_voice(body)
+                body = pv[1] if pv is not None else body   # a 「名字,语音 N秒,…」 label: only its transcript
+                if len(body) >= 2:
+                    texts.append(body)
             if texts:
                 return f"转好了：{v.sender}说「{texts[-1][:300]}」。请念给用户，再问怎么回"
             return "已点转文字，但还没读到文字，请用户看一下手机"
@@ -850,5 +963,5 @@ class WeChatChat:
             log.warning("wechat chat announce: %s", e)
 
 
-__all__ = ["WeChatChat", "parse_tree", "read_page", "on_chat", "diff_new", "describe", "classify", "enabled",
+__all__ = ["WeChatChat", "parse_tree", "read_page", "on_chat", "diff_new", "describe", "classify", "parse_voice", "enabled",
            "nodes_from_result", "Msg", "Page", "Node", "TIME_RE", "WECHAT"]

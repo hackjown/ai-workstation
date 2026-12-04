@@ -569,7 +569,8 @@ class AgentLoop:
             except Exception as e:  # noqa: BLE001
                 __import__("logging").getLogger("aiw.loop").warning("dev rollback: %s", e)
         if (self.task.status == TaskStatus.SUCCEEDED and self.plan_steps and len(self.plan_done) < len(self.plan_steps)
-                and os.environ.get("AIW_PLAN_AUTOTICK", "0") == "1"):   # aiw-fix-1: only what was really done is ticked
+                and (os.environ.get("AIW_PLAN_AUTOTICK", "0") == "1"   # aiw-fix-1: only what was really done is ticked
+                     or getattr(self, "_phone", False))):   # v4.0.18: an iPhone task's done ticks the whole plan
             self.plan_done = set(range(len(self.plan_steps)))
             await self.emit(EventType.PLAN_UPDATE, done=sorted(self.plan_done), note=None)
         ev = {TaskStatus.SUCCEEDED: EventType.TASK_FINISHED}.get(self.task.status, EventType.TASK_FAILED)
@@ -675,6 +676,16 @@ class AgentLoop:
             self._plan_fallback = bool(getattr(steps, "fallback", False))   # v3.9.26: no gate on a heuristic split
             self.plan_steps = list(steps)
             await self.emit(EventType.PLAN, plan=self.plan_steps, done=sorted(self.plan_done))
+
+    def _args_optional(self, tool: str) -> bool:
+        """v4.0.18: True when the tool takes no required argument, so a call with {} is valid (device_ui_screenshot,
+        device_ui_tree, device_ui_cache_scan, ...): no 「参数为空」 error event for it."""
+        spec = (getattr(self, "extra_tools", None) or {}).get(tool)
+        if not spec:
+            return False
+        schema = spec[0] if isinstance(spec, (tuple, list)) and spec else {}
+        params = (schema or {}).get("parameters") or {}
+        return not (params.get("required") or [])
 
     def _v3924_prepare(self, req) -> None:
         """v3.9.24: per-model context compression (8) and the prompt trace (7) for this step's request."""
@@ -956,7 +967,8 @@ class AgentLoop:
                         raise
                     req.screenshot_b64 = None  # a smaller request is more likely to get through
                     await asyncio.sleep(min(60, 5 * 3 ** attempt))
-            if decision.tool and not decision.args and decision.tool not in ("screenshot", "done", "fail"):
+            if decision.tool and not decision.args and decision.tool not in ("screenshot", "done", "fail") \
+                    and not self._args_optional(decision.tool):   # v4.0.18: device_ui_screenshot() is a valid call
                 raw = decision.raw or {}
                 try:
                     m = raw["choices"][0]["message"]
@@ -1061,7 +1073,7 @@ class AgentLoop:
                 continue
             # v3.9.19: the checklist is ticked as the work goes, not all at the end
             if self.plan_steps and decision.tool == "done" and len(self.plan_done) < len(self.plan_steps) \
-                    and not getattr(self, "_plan_fallback", False) \
+                    and not getattr(self, "_plan_fallback", False) and not getattr(self, "_phone", False) \
                     and self._plan_rejects < 1 and os.environ.get("AIW_PLAN_GATE", "1") != "0":
                 self._plan_rejects += 1
                 await self.emit(EventType.DECISION, thought=decision.thought, tool=decision.tool, args=decision.args)
@@ -1135,7 +1147,7 @@ class AgentLoop:
                             "report only when it works or when you need another decision (ask_user with options).")
                     continue
             if self.plan_steps and decision.tool not in ("update_plan", "screenshot", "done", "fail") \
-                    and len(self.plan_done) < len(self.plan_steps):
+                    and len(self.plan_done) < len(self.plan_steps) and not getattr(self, "_phone", False):   # v4.0.18: no PLAN CHECK nudge on a phone
                 self._since_plan += 1
                 if self._since_plan >= int(os.environ.get("AIW_PLAN_NUDGE", "6")):
                     self._since_plan = 0

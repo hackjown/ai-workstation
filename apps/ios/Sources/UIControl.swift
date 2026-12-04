@@ -133,7 +133,11 @@ final class UIControl {
         case "ui_swipe": r = try swipe(a)
         default: r = try key(a["key"] as? String ?? "")
         }
-        if let pre = pre { r.merge(verifyAfter(pre, wait: tool == "ui_open_app" ? 0.15 : 0.4)) { old, _ in old } }
+        if let pre = pre {
+            // v4.0.18: open_app waits (≤2 s) for the app's own content, not just the status bar
+            r.merge(verifyAfter(pre, wait: tool == "ui_open_app" ? 0.15 : 0.3,
+                                contentWait: tool == "ui_open_app" ? Self.openContentWait : 0)) { old, _ in old }
+        }
         return r
     }
     static func int(_ v: Any?) -> Int? { DeviceBridge.number(v).map { Int($0) } }
@@ -141,10 +145,61 @@ final class UIControl {
     // ------------------------------------------------------------------ verification (v4.0.9)
     struct Snap { let nodes: [Node]; let fg: String; let pix: [UInt8] }
     /// a cheap look at the screen: the AX tree (≤200 nodes), the foreground bundle and a coarse luminance grid
+    /// v4.0.18: the "before" look gets a short read budget and no empty-retry (it is only compared); the "after"
+    /// look gets the full budget and the empty-tree retries (it becomes the tree the model works with)
     private func snapshot(store: Bool) -> Snap {
-        let r = (try? readNodes(maxDepth: 25, maxNodes: 200)) ?? ([], "", 0)
+        let r = (try? readNodes(maxDepth: 25, maxNodes: 200, budget: store ? Self.readBudget : Self.preReadBudget,
+                                retries: store ? Self.emptyRetries : 0)) ?? ([], "", 0)
         if store && !r.0.isEmpty { lastNodes = r.0 }
         return Snap(nodes: r.0, fg: frontBundle() ?? "", pix: pixelSig())
+    }
+
+    // ------------------------------------------------------------------ speed (v4.0.18)
+    /// per AX message timeout (seconds): 4.0.17 used 2 (system wide) / 3 (app), and a children walk where every
+    /// attribute hit it stacked up to 17-21 s per read on a real phone (WeChat right after launch / mid animation)
+    static let axMsgTimeout: Float = 0.5
+    /// one app-level list read (explorerElements / visibleElements) may take a little longer than one attribute
+    static let axListTimeout: Float = 1.0
+    /// a whole tree read stops walking after this many seconds and returns what it has (partial)
+    static let readBudget: Double = 2.5
+    static let preReadBudget: Double = 1.2
+    /// an empty tree (mid transition) is read again after a short pause, at most this many times
+    static let emptyRetries = 2
+    static let emptyRetryWait: Double = 0.3
+    /// screen settled = two pixel signatures in a row differ by less than this (1 %), checked every 0.12 s, ≤ settleMax
+    static let stableDiff: Double = 0.01
+    static let settleMax: Double = 1.2
+    /// ui_open_app: wait up to this long for nodes below the status bar (the app's own content)
+    static let openContentWait: Double = 2.0
+    /// labels of a send button (input bar or the keyboard's return key) ui_type enter=true presses
+    static let sendLabels: Set<String> = ["发送", "發送", "Send", "send", "SEND"]
+
+    /// set on the main thread while readNodes walks; copy() answers nil after it, so a slow app cannot stall a read
+    private var readDeadline: Date?
+    private var lastReadPartial = false
+    private func pastDeadline() -> Bool {
+        guard let d = readDeadline else { return false }
+        return Date() >= d
+    }
+    /// true when some node lies below the status bar (status bar items end at y ≈ 54 pt)
+    static func hasContent(_ nodes: [Node]) -> Bool {
+        nodes.contains { $0.frame.maxY > 60 && $0.frame.height > 0 }
+    }
+    /// wait until the screen stops moving (two signatures in a row < stableDiff apart), at most maxWait seconds.
+    /// Without the capture entitlement there is nothing to compare: returns at once (the caller's fixed wait stands).
+    private func waitStable(maxWait: Double) -> (ms: Int, stable: Bool) {
+        let t0 = Date()
+        var prev = pixelSig()
+        guard !prev.isEmpty else { return (0, false) }
+        while Date().timeIntervalSince(t0) < maxWait {
+            Thread.sleep(forTimeInterval: 0.12)
+            let cur = pixelSig()
+            if Self.pixDiff(prev, cur) < Self.stableDiff {
+                return (Int(Date().timeIntervalSince(t0) * 1000), true)
+            }
+            prev = cur
+        }
+        return (Int(Date().timeIntervalSince(t0) * 1000), false)
     }
     static func signature(_ nodes: [Node]) -> String {
         nodes.map { "\($0.label)|\($0.value)|\(Int($0.frame.minX)),\(Int($0.frame.minY)),\(Int($0.frame.width)),\(Int($0.frame.height))" }
@@ -158,9 +213,21 @@ final class UIControl {
     }
     /// read the screen again after an action and say whether anything changed. The tree comes back compact (≤60
     /// lines, ≤3000 chars) and becomes the one ui_tap's index refers to, so the model needs no extra ui_tree call.
-    private func verifyAfter(_ pre: Snap, wait: Double) -> [String: Any] {
+    /// v4.0.18: after the short fixed wait, wait for the screen to settle (pixel diff, ≤1.2 s) before reading the
+    /// tree, so a push / keyboard animation is not read half way; contentWait > 0 (open_app) keeps reading until the
+    /// tree has more than the status bar.
+    private func verifyAfter(_ pre: Snap, wait: Double, contentWait: Double = 0) -> [String: Any] {
+        let t0 = Date()
         Thread.sleep(forTimeInterval: wait)
-        let post = snapshot(store: true)
+        let settle = waitStable(maxWait: Self.settleMax)
+        var post = snapshot(store: true)
+        if contentWait > 0 {
+            let end = t0.addingTimeInterval(contentWait)
+            while !Self.hasContent(post.nodes) && Date() < end {
+                Thread.sleep(forTimeInterval: 0.25)
+                post = snapshot(store: true)
+            }
+        }
         let treeChanged = Self.signature(pre.nodes) != Self.signature(post.nodes)
         let fgChanged = !pre.fg.isEmpty && !post.fg.isEmpty && pre.fg != post.fg
         let pd = Self.pixDiff(pre.pix, post.pix)
@@ -176,6 +243,9 @@ final class UIControl {
         if shown < lines.count { text += "\n…（还有 \(lines.count - shown) 个元素，要全部请调用 ui_tree）" }
         out["tree"] = text
         out["tree_count"] = lines.count
+        out["settle_ms"] = settle.ms
+        out["verify_ms"] = Int(Date().timeIntervalSince(t0) * 1000)
+        if lastReadPartial { out["tree_partial"] = true }
         if !changed { out["note"] = "界面没有变化，注入可能未生效，不要重复同样操作" }
         return out
     }
@@ -367,7 +437,7 @@ final class UIControl {
     private static func attr(_ n: Int) -> UnsafeRawPointer { UnsafeRawPointer(bitPattern: n)! }
 
     private func copy(_ el: AXRef, _ n: Int) -> AnyObject? {
-        guard let f = ax.copy else { return nil }
+        guard let f = ax.copy, !pastDeadline() else { return nil }
         var out: UnsafeMutableRawPointer?
         guard f(el, Self.attr(n), &out) == 0, let o = out else { return nil }
         return Unmanaged<AnyObject>.fromOpaque(o).takeRetainedValue()
@@ -421,7 +491,7 @@ final class UIControl {
     private func appElement() -> (AXRef?, Int32) {
         guard let sw = ax.sysWide?() else { return (nil, 0) }
         defer { Unmanaged<AnyObject>.fromOpaque(sw).release() }
-        _ = ax.timeout?(sw, 2)
+        _ = ax.timeout?(sw, Self.axMsgTimeout)   // v4.0.18: was 2 s per message
         guard let at = ax.appAt else { return (nil, 0) }
         let s = screen
         for p in [CGPoint(x: s.width / 2, y: s.height / 2), CGPoint(x: s.width / 2, y: s.height / 4)] {
@@ -429,7 +499,7 @@ final class UIControl {
             if at(sw, &app, Float(p.x), Float(p.y)) == 0, let a = app {
                 var pid: Int32 = 0
                 _ = ax.pid?(a, &pid)
-                _ = ax.timeout?(a, 3)
+                _ = ax.timeout?(a, Self.axListTimeout)   // v4.0.18: was 3 s; lowered to axMsgTimeout for the walk
                 return (a, pid)
             }
         }
@@ -439,42 +509,71 @@ final class UIControl {
     /// the frontmost app's nodes (explorerElements → visibleElements → children walk → ObjC AXElement)
     /// Runs AXRuntime / AXElement queries on the main thread inside Objective-C @try/@catch so
     /// iOS 17's `_handleNonMainThreadCallback` never throws an uncaught NSException.
-    private func readNodes(maxDepth: Int, maxNodes: Int) throws -> ([Node], String, Int32) {
+    /// v4.0.18: one read has a time budget (readBudget): past it copy() answers nil, the walk stops and the nodes read
+    /// so far come back (lastReadPartial). Each AX message times out after axMsgTimeout. An empty tree (an app still
+    /// launching, a push animation) is read again after emptyRetryWait, at most `retries` times.
+    private func readNodes(maxDepth: Int, maxNodes: Int, budget: Double = UIControl.readBudget,
+                           retries: Int = UIControl.emptyRetries) throws -> ([Node], String, Int32) {
         if !automationOn { prepareNow() }
-        let (res, ex) = safeObjC(onMainThread: true) { () -> ([Node], String, Int32) in
-            var nodes: [Node] = []
-            var source = ""
-            let (app, p) = self.appElement()
-            var pid = p
-            if let app = app {
-                defer { Unmanaged<AnyObject>.fromOpaque(app).release() }
-                for (attr, name) in [(3022, "explorerElements"), (3015, "visibleElements")] {
-                    let els = self.elements(self.copy(app, attr))
-                    if !els.isEmpty {
-                        nodes = els.prefix(maxNodes).map { self.node($0, depth: 0) }
-                        source = name
-                        break
-                    }
-                }
-                if nodes.isEmpty {   // walk the children (5001) depth-first
-                    source = "children"
-                    self.walk(app, depth: 0, maxDepth: maxDepth, maxNodes: maxNodes, into: &nodes)
-                }
+        let started = Date()
+        var attempt = 0
+        var got: ([Node], String, Int32) = ([], "", 0)
+        var partial = false
+        while true {
+            let (res, ex) = safeObjC(onMainThread: true) { () -> ([Node], String, Int32, Bool) in
+                self.readDeadline = Date().addingTimeInterval(budget)
+                return self.readOnce(maxDepth: maxDepth, maxNodes: maxNodes)
             }
-            if nodes.isEmpty, let objc = self.objcElements(maxNodes) { nodes = objc.0; source = "AXElement"; if pid == 0 { pid = objc.1 } }
-            nodes = nodes.filter { !($0.label.isEmpty && $0.value.isEmpty && $0.frame == .zero) }
-            return (nodes, source, pid)
+            readDeadline = nil   // also when an ObjC exception skipped the end of the block (main.sync orders this write)
+            if let ex = ex {
+                throw Fail(msg: "读取无障碍控件树异常（已安全兜底）：\(ex)")
+            }
+            if let r = res { got = (r.0, r.1, r.2); partial = r.3 } else { got = ([], "", 0); partial = false }
+            // retry only a quick empty answer (mid transition); a read that already used its budget would just repeat it
+            if !got.0.isEmpty || attempt >= retries || Date().timeIntervalSince(started) > budget { break }
+            attempt += 1
+            Thread.sleep(forTimeInterval: Self.emptyRetryWait)
         }
-        if let ex = ex {
-            throw Fail(msg: "读取无障碍控件树异常（已安全兜底）：\(ex)")
-        }
-        let (nodes, source, pid) = res ?? ([], "", 0)
+        lastReadPartial = partial
+        let (nodes, source, pid) = got
         if nodes.isEmpty {
             if ax.copy == nil && NSClassFromString("AXElement") == nil { throw Fail(msg: "AXRuntime 私有接口不可用（这台 iOS 上符号不存在）") }
             throw Fail(msg: hasAXEntitlement ? "读不到无障碍控件树（前台 App 没有暴露无障碍信息）：用 ui_screenshot 截图兜底"
                                              : "没有 com.apple.accessibility.api 权限，读不到控件树：用 ui_screenshot 截图兜底")
         }
         return (nodes, source, pid)
+    }
+    /// the frontmost app's nodes (explorerElements → visibleElements → children walk → ObjC AXElement), once.
+    /// Must run on the main thread inside safeObjC (iOS 17's `_handleNonMainThreadCallback` throws otherwise).
+    private func readOnce(maxDepth: Int, maxNodes: Int) -> ([Node], String, Int32, Bool) {
+        var nodes: [Node] = []
+        var source = ""
+        let (app, p) = appElement()
+        var pid = p
+        if let app = app {
+            defer { Unmanaged<AnyObject>.fromOpaque(app).release() }
+            for (attr, name) in [(3022, "explorerElements"), (3015, "visibleElements")] {
+                let els = elements(copy(app, attr))
+                if !els.isEmpty {
+                    _ = ax.timeout?(app, Self.axMsgTimeout)
+                    for e in els.prefix(maxNodes) {
+                        if pastDeadline() { break }
+                        nodes.append(node(e, depth: 0))
+                    }
+                    source = name
+                    break
+                }
+            }
+            if nodes.isEmpty && source.isEmpty && !pastDeadline() {   // walk the children (5001) depth-first
+                source = "children"
+                _ = ax.timeout?(app, Self.axMsgTimeout)
+                walk(app, depth: 0, maxDepth: maxDepth, maxNodes: maxNodes, into: &nodes)
+            }
+        }
+        if nodes.isEmpty && !pastDeadline(), let objc = objcElements(maxNodes) { nodes = objc.0; source = "AXElement"; if pid == 0 { pid = objc.1 } }
+        let partial = pastDeadline()
+        nodes = nodes.filter { !($0.label.isEmpty && $0.value.isEmpty && $0.frame == .zero) }
+        return (nodes, source, pid, partial)
     }
     private func render(_ nodes: [Node]) -> ([String], [[String: Any]]) {
         var lines: [String] = []
@@ -494,7 +593,9 @@ final class UIControl {
         return (lines, json)
     }
     private func tree(maxDepth: Int, maxNodes: Int) throws -> [String: Any] {
+        let t0 = Date()
         let (nodes, source, pid) = try readNodes(maxDepth: maxDepth, maxNodes: maxNodes)
+        let readMs = Int(Date().timeIntervalSince(t0) * 1000)
         lastNodes = nodes
         let (lines, json) = render(nodes)
         var out: [String: Any] = ["count": nodes.count, "source": source, "pid": Int(pid),
@@ -502,6 +603,8 @@ final class UIControl {
                                   "note": "坐标是屏幕点（左上角原点）；ui_tap 用 index 点元素（优先无障碍点击）"]
         if let b = frontBundle() { out["bundle_id"] = b }
         if nodes.count <= 120 { out["nodes"] = json }
+        out["read_ms"] = readMs
+        if lastReadPartial { out["partial"] = true; out["note"] = "控件树读取超时，只返回了已读到的部分（界面可能还在加载/动画）" }
         return out
     }
     private func prepareNow() {
@@ -510,9 +613,9 @@ final class UIControl {
         if let f: SetB = Self.sym("_AXSApplicationAccessibilitySetEnabled") { f(1) }
     }
     private func walk(_ el: AXRef, depth: Int, maxDepth: Int, maxNodes: Int, into nodes: inout [Node]) {
-        guard depth <= maxDepth, nodes.count < maxNodes else { return }
+        guard depth <= maxDepth, nodes.count < maxNodes, !pastDeadline() else { return }
         for k in elements(copy(el, 5001)) {
-            guard nodes.count < maxNodes else { return }
+            guard nodes.count < maxNodes, !pastDeadline() else { return }
             let n = node(k, depth: depth)
             if !n.label.isEmpty || !n.value.isEmpty || n.traits != 0 { nodes.append(n) }
             walk(Unmanaged.passUnretained(k).toOpaque(), depth: depth + 1, maxDepth: maxDepth, maxNodes: maxNodes, into: &nodes)
@@ -528,10 +631,12 @@ final class UIControl {
         for k in ["explorerElements", "visibleElements"] {
             if let a = kv(app, k) as? [NSObject], !a.isEmpty { list = a; break }
         }
-        let nodes = list.prefix(maxNodes).map { e -> Node in
+        var nodes: [Node] = []
+        for e in list.prefix(maxNodes) {
+            if pastDeadline() { break }
             let t = (kv(e, "traits") as? NSNumber)?.uint64Value ?? 0
-            return Node(role: Self.role(t), label: str(kv(e, "label")), value: str(kv(e, "value")),
-                        frame: (kv(e, "frame") as? NSValue)?.cgRectValue ?? .zero, traits: t, depth: 0, ref: e)
+            nodes.append(Node(role: Self.role(t), label: str(kv(e, "label")), value: str(kv(e, "value")),
+                              frame: (kv(e, "frame") as? NSValue)?.cgRectValue ?? .zero, traits: t, depth: 0, ref: e))
         }
         return nodes.isEmpty ? nil : (nodes, pid)
     }
@@ -626,6 +731,7 @@ final class UIControl {
         }
         let o = targetPair?.0
         let before = targetPair?.1 ?? ""
+        lastTypeTarget = o
         if let o = o {
             let (sent, _) = safeObjC(onMainThread: true) { () -> Bool in
                 let sel = NSSelectorFromString("insertText:")
@@ -829,7 +935,7 @@ final class UIControl {
         if let n = target, longMs == nil, mode != "touch" {
             if let m = axPress(n) {
                 methods.append(m)
-                if let pre = pre { post = verifyAfter(pre, wait: 0.4) }
+                if let pre = pre { post = verifyAfter(pre, wait: 0.3) }
                 if pre == nil || post["changed"] as? Bool == true || mode == "ax" {
                     return what.merging(["tapped": true, "method": m, "x": Int(p.x), "y": Int(p.y)]) { a, _ in a }
                         .merging(post) { a, _ in a }
@@ -846,7 +952,7 @@ final class UIControl {
         methods.append("touch")
         var out = what.merging(["tapped": true, "x": Int(p.x), "y": Int(p.y), "long": hold > 0.2,
                                 "method": methods.joined(separator: "+"), "sender": Self.hex(touchSender)]) { a, _ in a }
-        if let pre = pre { out.merge(verifyAfter(pre, wait: 0.4)) { a, _ in a } } else { Thread.sleep(forTimeInterval: 0.3) }
+        if let pre = pre { out.merge(verifyAfter(pre, wait: 0.3)) { a, _ in a } } else { Thread.sleep(forTimeInterval: 0.3) }
         return out
     }
 
@@ -910,9 +1016,11 @@ final class UIControl {
             guard i >= 0, i < lastNodes.count else { throw Fail(msg: "没有序号 \(i) 的元素：先调用 ui_tree") }
             n = lastNodes[i]
         }
+        lastTypeTarget = nil
         if let m = axInsert(text, n) {
-            if enter { try needHID(); keyPress(0x07, 0x28) }
-            return ["typed": text.count, "enter": enter, "method": m]
+            var out: [String: Any] = ["typed": text.count, "enter": enter, "method": m]
+            if enter { out.merge(submit(text, field: n)) { a, _ in a } }
+            return out
         }
         try needHID()
         let old: String? = DispatchQueue.main.sync { UIPasteboard.general.string }
@@ -923,9 +1031,96 @@ final class UIControl {
         keyPress(0x07, 0x19)                                                                                 // V
         if let u = hid.keyboard?(kCFAllocatorDefault, mach_absolute_time(), 0x07, 0xE3, 0, 0) { send(u, sender: Self.keySender) }   // ⌘ up
         Thread.sleep(forTimeInterval: 0.3)
-        if enter { keyPress(0x07, 0x28) }
+        var out: [String: Any] = ["typed": text.count, "enter": enter, "method": "paste"]
+        if enter { out.merge(submit(text, field: n)) { a, _ in a } }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if let o = old { UIPasteboard.general.string = o } }
-        return ["typed": text.count, "enter": enter, "method": "paste"]
+        return out
+    }
+
+    // ------------------------------------------------------------------ ui_type enter=true (v4.0.18)
+    /// the element ui_type wrote into (axInsert's target), read back by submit()
+    private var lastTypeTarget: NSObject?
+    /// the text now in the field ui_type wrote into; nil = unreadable
+    private func fieldText(_ n: Node?) -> String? {
+        let (v, _) = safeObjC(onMainThread: true) { () -> String? in
+            if let o = self.lastTypeTarget {
+                let s = self.str(self.kv(o, "value"))
+                if !s.isEmpty { return s }
+            }
+            if let r = n?.ref, !self.isObjC(r) { return self.str(self.copy(Unmanaged.passUnretained(r).toOpaque(), 2006)) }
+            if let r = n?.ref as? NSObject { return self.str(self.kv(r, "value")) }
+            if let o = self.focusedObject() { return self.str(self.kv(o, "value")) }
+            return self.lastTypeTarget == nil ? nil : ""
+        }
+        return v ?? nil
+    }
+    /// a 发送 / Send button in the current tree (the chat input bar's or the keyboard's return key), enabled
+    private func findSendButton() -> Node? {
+        guard let r = try? readNodes(maxDepth: 25, maxNodes: 300, budget: Self.preReadBudget, retries: 0) else { return nil }
+        let hits = r.0.filter { n in
+            Self.sendLabels.contains(n.label.trimmingCharacters(in: .whitespacesAndNewlines)) && n.traits & (1 << 8) == 0
+        }
+        // the lowest one on screen: the keyboard's return key / the input bar, not a 发送 menu entry higher up
+        return hits.max { $0.frame.maxY < $1.frame.maxY }
+    }
+    private func pressNode(_ n: Node) -> String? {
+        if let m = axPress(n) { return m }
+        guard hid.ok, n.frame.width > 0, n.frame.height > 0 else { return nil }
+        touchTap(CGPoint(x: n.frame.midX, y: n.frame.midY))
+        return "touch"
+    }
+    /// v4.0.18 (task-b24: WeChat kept 你好 in the field after an AX set-value + return key, the model spent 3 more steps
+    /// finding 发送): after typing with enter=true, send for real and say whether it went out.
+    ///   1) a 发送/Send button in the tree is pressed; 2) none (an AX set value does not raise the keyboard): the field
+    ///   is pressed to focus it and the tree is searched again; 3) the return key. After each try the field is read:
+    ///   cleared = sent. Returns send_method, sent (true / false; absent when the field cannot be read), field_value.
+    private func submit(_ text: String, field n: Node?) -> [String: Any] {
+        let probe = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(8))
+        // "cleared" only proves something when the field held the text before: otherwise sent stays unknown
+        let verifiable = !probe.isEmpty && (fieldText(n)?.contains(probe) ?? false)
+        func cleared() -> Bool? {
+            guard verifiable, let v = fieldText(n) else { return nil }
+            return !v.contains(probe)
+        }
+        func result(_ how: String, _ sent: Bool?) -> [String: Any] {
+            var out: [String: Any] = ["send_method": how]
+            if let sent = sent { out["sent"] = sent }
+            if let v = fieldText(n) { out["field_value"] = String(v.prefix(60)) }
+            return out
+        }
+        // a search box submits with the return key; no 发送 button hunt there
+        let search = n.map { $0.role == "searchField" || $0.label.contains("搜索") || $0.label.lowercased().contains("search") } ?? false
+        var tried: [String] = []
+        if !search {
+            if let b = findSendButton(), let m = pressNode(b) {
+                Thread.sleep(forTimeInterval: 0.35)
+                let c = cleared()
+                if c != false { return result("send_button(\(m))", c) }
+                tried.append("send_button")
+            }
+            if let f = n, f.ref != nil, pressNode(f) != nil {   // focus the field: the keyboard (and its 发送 key) comes up
+                Thread.sleep(forTimeInterval: 0.5)
+                if let b = findSendButton(), let m = pressNode(b) {
+                    Thread.sleep(forTimeInterval: 0.35)
+                    let c = cleared()
+                    if c != false { return result("focus+send_button(\(m))", c) }
+                    tried.append("focus+send_button")
+                }
+            }
+        }
+        guard hid.ok else {
+            var out = result(tried.isEmpty ? "none" : tried.joined(separator: "→"), tried.isEmpty ? nil : false)
+            out["send_note"] = "没能按回车（没有按键注入权限）：如果是发消息，看 tree 找「发送」按钮再点"
+            return out
+        }
+        keyPress(0x07, 0x28)
+        Thread.sleep(forTimeInterval: 0.35)
+        let c = cleared()
+        var out = result((tried + ["enter_key"]).joined(separator: "→"), c)
+        if c == false && !search {
+            out["send_note"] = "按了回车，输入框里仍有文字：如果是发消息，可能没发出，看 tree 找「发送」按钮再点"
+        }
+        return out
     }
 
     // ------------------------------------------------------------------ screenshot

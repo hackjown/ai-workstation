@@ -230,6 +230,15 @@ def task_tools(store, machine_id: str, extra: dict, hub=None) -> tuple[dict, Opt
     return tools, None
 
 
+def startup_extras(store, secrets) -> dict:
+    """v4.0.18: what an iPhone task takes from the integrations: nothing. task_tools keeps only web_search /
+    web_fetch / doc_ask / session_search from the extras (plus this phone's device_ui_* from the hub), and
+    integrations.load_tools never yields one of those names (HTTP tools are ext_*, MCP tools mcp_*, connectors
+    their own prefixes, the bridge's copies device_* which narrow() drops). load_tools spent up to 8 s per MCP server
+    and an OAuth refresh per connection before the first step (task-b24: 15 s), so an iPhone task skips it."""
+    return {}
+
+
 def online(store, machine_id: str, hub=None) -> bool:
     h = _hub(store, hub)
     return bool(h is not None and device_of(machine_id) in h.online)
@@ -237,4 +246,4 @@ def online(store, machine_id: str, hub=None) -> bool:
 
 __all__ = ["PREFIX", "AUTO_PREFIX", "LABEL", "is_phone", "device_of", "is_auto", "auto_fallback", "wants_phone",
            "pick_phone", "resolve_target", "PhoneTargetError", "NoComputerProvider", "computer", "targets",
-           "check", "label", "task_tools", "online"]
+           "check", "label", "task_tools", "startup_extras", "online"]

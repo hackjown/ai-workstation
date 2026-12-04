@@ -104,7 +104,7 @@ TOOLS: dict[str, tuple] = {
                 "（无障碍输入失败时自动改用粘贴）。会先请用户确认",
                 {"text": {"type": "string", "description": "要输入的文字，最长 2000 字"},
                  "index": {"type": "integer", "description": "输入框在 ui_tree 里的序号，可选"},
-                 "enter": {"type": "boolean", "description": "输入后按回车/发送键，默认否"}}, ["text"]),
+                 "enter": {"type": "boolean", "description": "输入后发送：自动点「发送」按钮（找不到才按回车），返回 sent 表示输入框是否已清空（已发出），默认否"}}, ["text"]),
     "ui_swipe": ("ui.control", True, "在 iPhone 屏幕上滑动：从 (x1,y1) 到 (x2,y2)，或给 direction（up/down/left/right，从屏幕中间滑）。会先请用户确认",
                  {"x1": {"type": "number"}, "y1": {"type": "number"}, "x2": {"type": "number"}, "y2": {"type": "number"},
                   "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
@@ -334,6 +334,13 @@ def ui_action_result(tool: str, r: dict) -> dict:
             tried = "；".join(str(x) for x in (out.get("tried") or []))
             return {"ok": False, "error": f"没有打开 {bid}：当前前台是 {fg or '未知'}" + (f"（尝试过：{tried}）" if tried else ""),
                     "foreground": fg, **({"tree": out["tree"]} if out.get("tree") else {})}
+    if tool == "ui_type" and out.get("enter"):   # v4.0.18: the phone says whether the text really went out
+        if out.get("sent") is True:
+            out["note"] = f"已发出（{out.get('send_method') or '发送'}，输入框已清空），不用再截图核对"
+            if out.get("changed") is False:   # the field emptied: that is a change even if the tree read missed it
+                out["changed"] = True
+        elif out.get("sent") is False:
+            out["warning"] = out.get("send_note") or "回车/发送后输入框仍有文字：如果是发消息，可能没发出，看 tree 找「发送」按钮再点"
     if tool in UI_ACTIONS and out.get("changed") is False:
         out["warning"] = NO_CHANGE_NOTE
         out.setdefault("note", NO_CHANGE_NOTE)

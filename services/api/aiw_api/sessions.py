@@ -48,6 +48,24 @@ class _NoComputerExtras(Exception):
     """v4.0.8: skips a block of computer-only task tools for an iPhone task."""
 
 
+# v4.0.18 startup timing: task id -> {phase: ms since the task row started}, filled by _start_task_row and the runner,
+# logged for every task and shown on an iPhone task's 「目标：我的 iPhone」 event (task-b24 waited 15 s for it)
+_STARTUP: dict = {}
+
+
+def _mark(task_id: str, phase: str, t0: Optional[float] = None) -> None:
+    rec = _STARTUP.setdefault(task_id, {"_t0": time.monotonic()})
+    rec[phase] = int((time.monotonic() - (t0 if t0 is not None else rec["_t0"])) * 1000)
+    if len(_STARTUP) > 200:   # never grows: a task that never reached its runner drops out
+        for k in list(_STARTUP)[:100]:
+            _STARTUP.pop(k, None)
+
+
+def startup_ms(task_id: str, pop: bool = False) -> dict:
+    rec = (_STARTUP.pop(task_id, None) if pop else _STARTUP.get(task_id)) or {}
+    return {k: v for k, v in rec.items() if not k.startswith("_")}
+
+
 @dataclass
 class LiveSession:
     id: str
@@ -514,11 +532,14 @@ class SessionManager:
         return out
 
     async def _start_task_row(self, row: dict, allow_busy: bool = False) -> LiveSession:
+        _STARTUP.pop(row["id"], None)
+        _mark(row["id"], "row")
         if getattr(self, "memory", None) is not None:   # embeds the request when an embedding model is set
             try:
                 await self.memory.prepare(row.get("prompt") or "")
             except Exception as e:  # noqa: BLE001
                 log.warning("memory prepare: %s", e)
+            _mark(row["id"], "memory_prepare")
         from . import continuation as _cont
         from . import devflow as _dfa
         run_prompt, resume, chain_ids = row["prompt"], "", set()
@@ -543,6 +564,7 @@ class SessionManager:
             except Exception as e:  # noqa: BLE001  a broken history never blocks the run
                 log.warning("resume context: %s", e)
         ctx = self.build_context(row.get("thread_id"), exclude_task=row["id"], query=run_prompt, exclude=chain_ids)
+        _mark(row["id"], "context")
         extra_ctx = self.store.kv_get(f"task_ctx:{row['id']}")
         if extra_ctx:
             ctx = (ctx + "\n\n" if ctx else "") + extra_ctx
@@ -558,6 +580,7 @@ class SessionManager:
                     self.store.kv_set(f"task_lessons:{row['id']}", ids)
             except Exception as e:  # noqa: BLE001
                 log.warning("lessons block: %s", e)
+        _mark(row["id"], "lessons")
         if row.get("parent_id"):
             ctx = _child_note(self.store.task(row["parent_id"]) or {}) + ("\n\n" + ctx if ctx else "")
         steps, secs = row.get("max_steps"), row.get("timeout_s")
@@ -1125,7 +1148,12 @@ class SessionManager:
                     await self._run_fast(task, sid, live, emit, confirm, ask)
                 # integrations (MCP servers) are loaded here, off the request path: POST /api/tasks returns at once
                 from .integrations import load_tools
+                _mark(task.id, "runner")
                 try:
+                    if phone:   # v4.0.18: an iPhone task keeps none of the MCP / connector / http tools (phone_target
+                        # .task_tools narrows them away), so they are not loaded at all: no MCP round trips, no OAuth refresh
+                        extra = _pt.startup_extras(self.store, self.secrets)
+                        raise _NoComputerExtras()
                     extra = await load_tools(self.store, self.secrets) if self.secrets else {}
                     from .integrations import gate_tools   # v3.9.41: Adobe tools only for creative requests
                     extra = gate_tools(extra, task.prompt or "")
@@ -1143,6 +1171,7 @@ class SessionManager:
                 except Exception as e:  # noqa: BLE001
                     log.warning("integrations unavailable: %s", e)
                     extra = {}
+                _mark(task.id, "integrations")
                 try:  # the 开发 skill's way onto the user's deploy server (only when one is set up)
                     from . import deployer
                     if self.secrets and deployer.cfg(self.store).get("host") and not phone:
@@ -1250,6 +1279,7 @@ class SessionManager:
                                                   data={"text": "找到跑通过的自动化配方，先直接重放", "automation_replay": True}))
                     except Exception as e:  # noqa: BLE001
                         log.warning("automation: %s", e)
+                _mark(task.id, "tools")
                 if phone:   # v4.0.8: only device_ui_* (this phone) + side-effect free tools; a clear end when none
                     extra, perr = _pt.task_tools(self.store, task.machine_id, extra, self._device_hub())
                     if perr:
@@ -1260,7 +1290,9 @@ class SessionManager:
                             "text": "你的 iPhone 现在不在线：已发通知，请在 iPhone 上打开 aiw App 并保持前台；每一步最多等 "
                                     f"{int(getattr(self._device_hub(), 'ttl', 300))} 秒", "target": "iphone", "offline": True}))
                     else:
-                        await emit(AgentEvent(session_id=sid, type=EventType.MESSAGE, data={"text": "目标：我的 iPhone（不使用电脑）", "target": "iphone"}))
+                        _mark(task.id, "ready")
+                        await emit(AgentEvent(session_id=sid, type=EventType.MESSAGE, data={
+                            "text": "目标：我的 iPhone（不使用电脑）", "target": "iphone", "startup_ms": startup_ms(task.id)}))
                 async with hold:
                     home = None
                     try:   # 3.8.5: the task's attachments + earlier runs' files onto THIS computer, real paths in the prompt
@@ -1374,6 +1406,8 @@ class SessionManager:
                             return await self.dispatch(_live, items, timeout_s, _emit)
                         loop.dispatcher = _dispatcher
                     live.loop = loop
+                    _mark(task.id, "loop")
+                    log.info("task %s startup ms: %s", task.id, startup_ms(task.id, pop=True))
                     try:
                         t = await loop.run()
                     finally:

@@ -44,6 +44,11 @@ device_ui_swipe / device_ui_key / device_ui_screenshot 操作：
   （index 点击 / 换个元素 / open_app）。连续 2 次操作界面都没变化，就停下用 fail 报告“触摸注入未生效”（附上最后的返回），
   不要继续乱滑乱点。
 - 已经拿到用户要的信息（比如设置首页有哪些项）就立刻用 done 把看到的内容写清楚，不要多做。
+- 发消息：device_ui_type(text, index=输入框序号, enter=true) 会自动点「发送」按钮（找不到才按回车），返回 sent=true
+  表示输入框已清空、消息已发出；sent=true 就不要再截图/读树核对，直接 done。sent=false 时看返回的 tree 找「发送」点一下。
+- 速度（v4.0.18，优先于上面关于 note_finding / update_plan / PLAN 清单的通用要求）：iPhone 任务不需要记账——
+  不要调用 note_finding，也不必调用 update_plan 勾清单；目标达成（动作返回的 tree 里已能看到结果）就直接调用 done，
+  done 会自动把清单全部勾上。每一步都直接做下一个界面操作。
 - 扫描/清理系统与应用缓存：直接用 device_ui_cache_scan（先扫描并汇报各 App 与系统缓存大小），需要清理时再用 device_ui_cache_clean（传具体 ids 或 all=true，只清安全缓存目录，不用去点设置界面）。
 - 电话控制与陌生电话拦截：如果设备开了「全面控制电话（巨魔）」，直接用 device_phone_status（看当前通话与拦截策略）、device_phone_rules（开关陌生来电拦截 / 自动接听外放提示音 / 管理黑白名单与话术）、device_phone_control（拨号 / 接听 / 挂断 / 静音 / 免提 / 发送 DTMF 按键音转人工 / 播放提示音）、device_phone_history（读取最近通话记录）。
 - 手机不在线（工具返回“设备不在线/超过等待时间”）时：不要反复重试，用 ask_user 告诉用户“请在 iPhone 上打开 aiw App（巨魔版）保持前台”，

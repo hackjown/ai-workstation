@@ -1094,6 +1094,8 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
                   "omni_gemini_proactive_video",
                   # v4.0.7 iPhone 界面控制（巨魔）: on | off (empty = on) and each | task (empty = each)
                   "ui_control", "ui_control_confirm",
+                  # v4.0.17 iPhone 操作直接放行（不弹确认）: off | safe (仅中低风险) | all (全部); empty = off
+                  "iphone_auto_approve",
                   # v3.9.33 model provider list: "<slot>_provider" = a provider id per model slot (empty = 默认)
                   *_pv.PROVIDER_FIELDS)
 
@@ -1168,7 +1170,8 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
                     raise HTTPException(400, f"{k} must be low, high or api (empty = default)")
         for k, ok in (("omni_gemini_barge_in", ("auto", "on", "off")), ("omni_echo_gate", ("on", "off")),   # v3.9.37
                       ("omni_gemini_proactive_video", ("auto", "on", "off")),   # v4.0.4
-                      ("ui_control", ("on", "off")), ("ui_control_confirm", ("each", "task"))):   # v4.0.7
+                      ("ui_control", ("on", "off")), ("ui_control_confirm", ("each", "task")),   # v4.0.7
+                      ("iphone_auto_approve", ("off", "safe", "all"))):   # v4.0.17
             if m.get(k) is not None:
                 m[k] = str(m[k]).strip().lower() or None
                 if m[k] is not None and m[k] not in ok:

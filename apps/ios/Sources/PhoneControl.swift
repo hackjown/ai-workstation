@@ -53,6 +53,8 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
     @Published var whitelist: [String] = []
     @Published var greetingText: String = "您好，机主现在不方便接听，如果是快递或外卖请放在门口或驿站，推销请勿打扰，重要事项请发短信，谢谢。"
     @Published var autoHangupAfterPlay: Bool = true
+    /// v4.0.17: 黑名单始终拦截 - the blacklist works in every mode (also 关闭), default on
+    @Published var blacklistAlways: Bool = true
     @Published var logs: [CallLogEntry] = []
     @Published var isRecordingGreeting: Bool = false
     @Published var isPlayingTest: Bool = false
@@ -67,6 +69,8 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
     private var handledCallUUIDs: Set<String> = []
     private var shouldHangupAfterSpeech = false
     private var tuLoaded = false
+    private var tuCenter: NSObject?          // v4.0.17: created once on main at startMonitoring (main thread only)
+    private var polling: Set<String> = []    // v4.0.17: CXCall uuids whose TU call is being polled (q only)
 
     private let kMode = "phone_ctrl_mode"
     private let kBlack = "phone_ctrl_blacklist"
@@ -74,6 +78,7 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
     private let kGreet = "phone_ctrl_greeting"
     private let kAutoHangup = "phone_ctrl_auto_hangup"
     private let kLogs = "phone_ctrl_logs"
+    private let kBlackAlways = "phone_ctrl_black_always"
 
     var greetingFileURL: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -94,6 +99,7 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
         whitelist = ud.stringArray(forKey: kWhite) ?? []
         if let g = ud.string(forKey: kGreet), !g.isEmpty { greetingText = g }
         if ud.object(forKey: kAutoHangup) != nil { autoHangupAfterPlay = ud.bool(forKey: kAutoHangup) }
+        if ud.object(forKey: kBlackAlways) != nil { blacklistAlways = ud.bool(forKey: kBlackAlways) }
         if let d = ud.data(forKey: kLogs), let arr = try? JSONDecoder().decode([CallLogEntry].self, from: d) {
             logs = arr
         }
@@ -107,17 +113,26 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
         ud.set(whitelist, forKey: kWhite)
         ud.set(greetingText, forKey: kGreet)
         ud.set(autoHangupAfterPlay, forKey: kAutoHangup)
+        ud.set(blacklistAlways, forKey: kBlackAlways)
         if let d = try? JSONEncoder().encode(Array(logs.prefix(50))) { ud.set(d, forKey: kLogs) }
         hasCustomRecording = FileManager.default.fileExists(atPath: greetingFileURL.path)
     }
 
     // MARK: - Monitoring
+    /// v4.0.17: screening is on when a mode is set, or when 黑名单始终拦截 is on and the blacklist has entries
+    var screeningActive: Bool { mode != .off || (blacklistAlways && !blacklist.isEmpty) }
+
     func startMonitoring() {
         guard !monitoring else { return }
         monitoring = true
         observer.setDelegate(self, queue: q)
         _ = loadTelephonyUtilities()
-        // Also observe TUCallCenter call status changes if available
+        // v4.0.17: create TUCallCenter on the main thread now (its first sharedInstance often has an empty call list and
+        // it only starts posting status notifications once it exists), so the first ring already finds the call
+        onMain { () -> Void in
+            _ = self.tuCallCenter()
+            _ = self.tuCallsMain()
+        }
         let nc = NotificationCenter.default
         for name in ["TUCallCenterCallStatusChangedInternalNotification", "TUCallCenterCallStatusChangedNotification"] {
             nc.addObserver(self, selector: #selector(onTUCallChanged(_:)), name: Notification.Name(name), object: nil)
@@ -132,28 +147,59 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
     }
 
     @objc private func onTUCallChanged(_ n: Notification) {
-        q.async { self.evaluateIncomingCalls() }
+        q.async { _ = self.evaluateIncomingCalls() }
     }
 
     func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
+        let id = call.uuid.uuidString
         if call.hasEnded {
-            handledCallUUIDs.remove(call.uuid.uuidString)
+            handledCallUUIDs.remove(id)
+            polling.remove(id)
             return
         }
-        if !call.isOutgoing && !call.hasConnected && !call.hasEnded {
-            q.asyncAfter(deadline: .now() + 0.25) {
-                self.evaluateIncomingCalls(cxUUID: call.uuid.uuidString)
-            }
+        // v4.0.17: CXCall is the ringing signal (!outgoing, !connected, !ended); the TUCall is then polled every
+        // 200 ms for up to ~3 s (it often appears a moment later, with its number filled in later still)
+        if !call.isOutgoing && !call.hasConnected && !polling.contains(id) {
+            guard DeviceBridge.shared.enabled("phone.control"), screeningActive else { return }
+            polling.insert(id)
+            KeepAlive.shared.holdBackground(10)
+            pollIncoming(cxUUID: id, attempt: 0)
         }
     }
 
-    // MARK: - TelephonyUtilities Private API Bridge (safe ObjC @try)
+    /// v4.0.17: one look at the TU calls; again 200 ms later until handled, the call stopped ringing or ~3 s passed
+    private func pollIncoming(cxUUID: String, attempt: Int) {
+        q.asyncAfter(deadline: .now() + (attempt == 0 ? 0.05 : 0.2)) {
+            guard self.polling.contains(cxUUID) else { return }
+            let stillRinging = self.observer.calls.contains { $0.uuid.uuidString == cxUUID && !$0.hasConnected && !$0.hasEnded }
+            if !stillRinging { self.polling.remove(cxUUID); return }
+            let r = self.evaluateIncomingCalls(cxUUID: cxUUID, lastTry: attempt >= 14)
+            if r != .notFound || attempt >= 14 {
+                self.polling.remove(cxUUID)
+                if r == .notFound {
+                    self.recordEvent(number: "未知号码", action: "diag",
+                                     reason: "来电约 3 秒内没从系统电话服务（TUCallCenter）取到响铃的通话，共查 \(attempt + 1) 次，未能判断是否拦截", notify: false)
+                }
+                return
+            }
+            self.pollIncoming(cxUUID: cxUUID, attempt: attempt + 1)
+        }
+    }
+
+    // MARK: - TelephonyUtilities Private API Bridge (safe ObjC @try, main thread)
     private func loadTelephonyUtilities() -> Bool {
         if tuLoaded { return true }
         let h1 = dlopen("/System/Library/PrivateFrameworks/TelephonyUtilities.framework/TelephonyUtilities", RTLD_NOW | RTLD_GLOBAL)
         let h2 = dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_NOW | RTLD_GLOBAL)
         tuLoaded = (h1 != nil || h2 != nil)
         return tuLoaded
+    }
+
+    /// v4.0.17: every TUCallCenter / TUCall call runs on the main thread (TelephonyUtilities is not thread safe; the
+    /// 4.0.9 crash was AX on a background thread). Already on main: run inline, never sync onto main (deadlock).
+    private func onMain<T>(_ body: () -> T) -> T {
+        if Thread.isMainThread { return body() }
+        return DispatchQueue.main.sync(execute: body)
     }
 
     private func safeObjC<T>(_ body: () -> T) -> (T?, String?) {
@@ -163,68 +209,109 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
         return (result, nsErr as String?)
     }
 
+    /// call on main only
     private func tuCallCenter() -> NSObject? {
         _ = loadTelephonyUtilities()
+        if let cc = tuCenter { return cc }
         let (obj, _) = safeObjC { () -> NSObject? in
             guard let cls = NSClassFromString("TUCallCenter") as? NSObject.Type else { return nil }
             let sel = NSSelectorFromString("sharedInstance")
             guard cls.responds(to: sel), let u = cls.perform(sel) else { return nil }
             return u.takeUnretainedValue() as? NSObject
         }
-        return obj ?? nil
+        tuCenter = obj ?? nil
+        return tuCenter
     }
 
-    private func tuCalls() -> [NSObject] {
+    /// call on main only
+    private func tuCallsMain() -> [NSObject] {
         guard let cc = tuCallCenter() else { return [] }
         let (list, _) = safeObjC { () -> [NSObject] in
-            for name in ["currentAudioAndVideoCalls", "currentCalls", "displayedCalls"] {
+            var out: [NSObject] = []
+            for name in ["currentAudioAndVideoCalls", "currentCalls", "displayedCalls", "currentAudioCalls"] {
                 let sel = NSSelectorFromString(name)
                 if cc.responds(to: sel), let arr = cc.perform(sel)?.takeUnretainedValue() as? [NSObject], !arr.isEmpty {
-                    return arr
+                    out = arr; break
                 }
             }
             let incSel = NSSelectorFromString("incomingCall")
-            if cc.responds(to: incSel), let c = cc.perform(incSel)?.takeUnretainedValue() as? NSObject {
-                return [c]
+            if cc.responds(to: incSel), let c = cc.perform(incSel)?.takeUnretainedValue() as? NSObject, !out.contains(where: { $0 === c }) {
+                out.insert(c, at: 0)
             }
-            return []
+            return out
         }
         return list ?? []
     }
 
+    private func tuCalls() -> [NSObject] { onMain { self.tuCallsMain() } }
+
+    /// v4.0.17: one property of a private object, only if its getter exists, inside @try; nil when it cannot be read
+    private func prop(_ o: NSObject, _ keys: [String]) -> Any? {
+        for k in keys {
+            guard o.responds(to: NSSelectorFromString(k)) else { continue }
+            var v: Any?
+            var nsErr: NSString?
+            _ = AIWObjCTry({ v = o.value(forKey: k) }, &nsErr)
+            if nsErr == nil, let v = v, !(v is NSNull) { return v }
+        }
+        return nil
+    }
+    private func propString(_ o: NSObject, _ keys: [String]) -> String {
+        if let s = prop(o, keys) as? String { return s }
+        if let s = prop(o, keys) as? NSString { return s as String }
+        return ""
+    }
+    private func propBool(_ o: NSObject, _ keys: [String]) -> Bool? {
+        if let n = prop(o, keys) as? NSNumber { return n.boolValue }
+        if let b = prop(o, keys) as? Bool { return b }
+        return nil
+    }
+    private func propInt(_ o: NSObject, _ keys: [String]) -> Int? {
+        if let n = prop(o, keys) as? NSNumber { return n.intValue }
+        if let i = prop(o, keys) as? Int { return i }
+        return nil
+    }
+
+    /// v4.0.17: each key read on its own (it used to be one @try for all: one missing key gave [:], status 0, never a
+    /// match). Runs on main.
     private func callInfo(_ call: NSObject) -> [String: Any] {
-        let (d, _) = safeObjC { () -> [String: Any] in
+        onMain { () -> [String: Any] in
+            var info: [String: Any] = [:]
             var number = ""
-            let hSel = NSSelectorFromString("handle")
-            if call.responds(to: hSel), let h = call.perform(hSel)?.takeUnretainedValue() as? NSObject {
-                let vSel = NSSelectorFromString("value")
-                if h.responds(to: vSel), let v = h.perform(vSel)?.takeUnretainedValue() as? String { number = v }
+            var src = ""
+            if let h = prop(call, ["handle"]) as? NSObject {
+                for k in ["normalizedValue", "value"] {
+                    let v = propString(h, [k])
+                    if v.contains(where: { $0.isNumber }) { number = v; src = "handle.\(k)"; break }
+                }
             }
             if number.isEmpty {
-                let dSel = NSSelectorFromString("destinationID")
-                if call.responds(to: dSel), let v = call.perform(dSel)?.takeUnretainedValue() as? String { number = v }
+                for k in ["destinationID", "callerNameFromNetwork", "displayName"] {
+                    let v = propString(call, [k])
+                    if v.contains(where: { $0.isNumber }) { number = v; src = k; break }
+                }
             }
-            var displayName = ""
-            let nSel = NSSelectorFromString("displayName")
-            if call.responds(to: nSel), let v = call.perform(nSel)?.takeUnretainedValue() as? String { displayName = v }
-            var uid = ""
-            let uSel = NSSelectorFromString("callUUID")
-            if call.responds(to: uSel), let v = call.perform(uSel)?.takeUnretainedValue() as? String { uid = v }
-            let status = (call.value(forKey: "status") as? Int) ?? 0
-            let incoming = (call.value(forKey: "isIncoming") as? Bool) ?? false
-            let outgoing = (call.value(forKey: "isOutgoing") as? Bool) ?? false
-            let muted = (call.value(forKey: "isUplinkMuted") as? Bool) ?? false
-            return [
-                "uuid": uid,
-                "number": number,
-                "display_name": displayName,
-                "status": status,   // 1 active, 2 held, 3 dialing, 4 incoming/ringing, 5 disconnecting, 6 disconnected
-                "incoming": incoming,
-                "outgoing": outgoing,
-                "muted": muted,
-            ]
+            info["number"] = number
+            info["number_source"] = src
+            info["display_name"] = propString(call, ["displayName", "callerNameFromNetwork"])
+            info["uuid"] = propString(call, ["callUUID", "uniqueProxyIdentifier"])
+            if let st = propInt(call, ["status", "callStatus"]) { info["status"] = st }   // 1 active 2 held 3 dialing 4 ringing 5 disconnecting 6 disconnected
+            if let v = propBool(call, ["isIncoming", "incoming"]) { info["incoming"] = v }
+            if let v = propBool(call, ["isOutgoing", "outgoing"]) { info["outgoing"] = v }
+            if let v = propBool(call, ["isConnected", "hasConnected", "connected"]) { info["connected"] = v }
+            if let v = propBool(call, ["isUplinkMuted", "uplinkMuted"]) { info["muted"] = v }
+            return info
         }
-        return d ?? [:]
+    }
+
+    /// v4.0.17: ringing = status 4, or incoming and not connected and not disconnecting/ended
+    private func isRinging(_ info: [String: Any]) -> Bool {
+        let st = info["status"] as? Int
+        if st == 4 { return true }
+        if let st = st, [1, 2, 5, 6].contains(st) { return false }
+        let inc = (info["incoming"] as? Bool) ?? ((info["outgoing"] as? Bool).map { !$0 } ?? false)
+        let conn = (info["connected"] as? Bool) ?? false
+        return inc && !conn
     }
 
     // MARK: - Screening Logic
@@ -269,46 +356,63 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
         return found
     }
 
-    private func evaluateIncomingCalls(cxUUID: String? = nil) {
-        guard DeviceBridge.shared.enabled("phone.control"), mode != .off else { return }
+    enum EvalResult { case handled, skipped, notFound, noNumber }
+
+    /// Runs on q. TU calls are read on main (callInfo / tuCalls hop there).
+    @discardableResult
+    private func evaluateIncomingCalls(cxUUID: String? = nil, lastTry: Bool = true) -> EvalResult {
+        guard DeviceBridge.shared.enabled("phone.control"), screeningActive else { return .skipped }
         let calls = tuCalls()
-        let ringing = calls.first {
-            let info = callInfo($0)
-            let st = (info["status"] as? Int) ?? 0
-            let inc = (info["incoming"] as? Bool) ?? false
-            return inc && st == 4
+        var ringing: (NSObject, [String: Any])?
+        for c in calls {
+            let info = callInfo(c)
+            if isRinging(info) { ringing = (c, info); break }
         }
-        guard let call = ringing else { return }
-        let info = callInfo(call)
+        if ringing == nil, cxUUID != nil {
+            // CXCallObserver says it rings: the one incoming, not connected TU call is it even without a status
+            let cands = calls.map { ($0, callInfo($0)) }.filter {
+                (($0.1["incoming"] as? Bool) ?? false) && !(($0.1["connected"] as? Bool) ?? false)
+            }
+            if cands.count == 1 { ringing = cands[0] }
+        }
+        guard let found = ringing else { return .notFound }
+        let call = found.0, info = found.1
         let uid = (info["uuid"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? cxUUID ?? UUID().uuidString
-        guard !handledCallUUIDs.contains(uid) else { return }
+        guard !handledCallUUIDs.contains(uid) else { return .skipped }
         let rawNumber = (info["number"] as? String) ?? ""
         let norm = Self.normalizeNumber(rawNumber)
+        if norm.isEmpty && !lastTry { return .noNumber }   // the number often arrives a moment later: look again
 
-        // Whitelist & Contacts always allowed
+        // Whitelist always allowed
         if matchesList(norm, list: whitelist) != nil {
             handledCallUUIDs.insert(uid)
-            return
+            return .handled
         }
         if let hit = matchesList(norm, list: blacklist) {
             handledCallUUIDs.insert(uid)
-            _ = disconnectTUCall(call)
-            recordEvent(number: rawNumber.isEmpty ? "未知号码" : rawNumber, action: "blocked", reason: "命中黑名单 \(hit)")
-            return
+            let (ok, how) = disconnectTUCall(call)
+            recordEvent(number: rawNumber.isEmpty ? "未知号码" : rawNumber, action: ok ? "blocked" : "block_failed",
+                        reason: "命中黑名单 \(hit)（\(how)）")
+            if ok { verifyHungUp(uid: uid, number: rawNumber, hit: hit) }
+            return .handled
         }
-        if mode == .blacklist {
-            return
+        if mode == .off || mode == .blacklist {
+            handledCallUUIDs.insert(uid)
+            if norm.isEmpty && !blacklist.isEmpty {
+                recordEvent(number: "未知/隐藏号码", action: "diag", reason: "取不到来电号码（已试 handle.normalizedValue / value / destinationID / callerNameFromNetwork），无法匹配黑名单", notify: false)
+            }
+            return .handled
         }
         if isInContacts(norm) {
             handledCallUUIDs.insert(uid)
-            return
+            return .handled
         }
         // Stranger call!
         handledCallUUIDs.insert(uid)
         let displayNum = rawNumber.isEmpty ? "未知/隐藏号码" : rawNumber
         if mode == .blockStranger {
-            _ = disconnectTUCall(call)
-            recordEvent(number: displayNum, action: "blocked", reason: "陌生来电自动拦截")
+            let (ok, how) = disconnectTUCall(call)
+            recordEvent(number: displayNum, action: ok ? "blocked" : "block_failed", reason: "陌生来电自动拦截（\(how)）")
         } else if mode == .autoAnswerPlay {
             _ = answerTUCall(call)
             recordEvent(number: displayNum, action: "auto_answered", reason: "陌生来电自动接听并免提播报")
@@ -317,9 +421,32 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
                 self.playGreeting(text: nil, hangupAfter: self.autoHangupAfterPlay)
             }
         }
+        return .handled
     }
 
-    private func recordEvent(number: String, action: String, reason: String) {
+    /// v4.0.17: 0.8 s after a blacklist hang-up: still ringing -> try disconnectAllCalls once and say so in the log
+    private func verifyHungUp(uid: String, number: String, hit: String) {
+        q.asyncAfter(deadline: .now() + 0.8) {
+            let still = self.tuCalls().contains {
+                let i = self.callInfo($0)
+                return ((i["uuid"] as? String) ?? "") == uid && self.isRinging(i)
+            }
+            guard still else { return }
+            let ok: Bool = self.onMain { () -> Bool in
+                guard let cc = self.tuCallCenter() else { return false }
+                let (r, _) = self.safeObjC { () -> Bool in
+                    let sel = NSSelectorFromString("disconnectAllCalls")
+                    if cc.responds(to: sel) { _ = cc.perform(sel); return true }
+                    return false
+                }
+                return r ?? false
+            }
+            self.recordEvent(number: number.isEmpty ? "未知号码" : number, action: ok ? "blocked" : "block_failed",
+                             reason: "命中黑名单 \(hit)：首次挂断后仍在响铃，已改用 disconnectAllCalls\(ok ? "" : "（不可用）")", notify: false)
+        }
+    }
+
+    private func recordEvent(number: String, action: String, reason: String, notify: Bool = true) {
         let now = Date().timeIntervalSince1970
         let entry = CallLogEntry(id: UUID().uuidString, number: number, action: action, reason: reason, at: now)
         DispatchQueue.main.async {
@@ -327,6 +454,8 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
             if self.logs.count > 50 { self.logs = Array(self.logs.prefix(50)) }
             self.saveConfig()
         }
+        NSLog("aiw phone: \(action) \(number) \(reason)")
+        guard notify else { return }
         DeviceBridge.shared.sendPhoneEvent([
             "number": number,
             "action": action,
@@ -335,37 +464,65 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
         ])
     }
 
-    // MARK: - Call Control Primitives
+    // MARK: - Call Control Primitives (main thread, @try)
     private func answerTUCall(_ call: NSObject) -> Bool {
-        guard let cc = tuCallCenter() else { return false }
-        let (ok, _) = safeObjC { () -> Bool in
-            let sel = NSSelectorFromString("answerCall:")
-            if cc.responds(to: sel) { _ = cc.perform(sel, with: call); return true }
-            let sel2 = NSSelectorFromString("answerCallWithHoldFrontmostCall:")
-            if cc.responds(to: sel2) { _ = cc.perform(sel2, with: call); return true }
-            return false
+        onMain { () -> Bool in
+            guard let cc = self.tuCallCenter() else { return false }
+            let (ok, _) = self.safeObjC { () -> Bool in
+                let sel = NSSelectorFromString("answerCall:")
+                if cc.responds(to: sel) { _ = cc.perform(sel, with: call); return true }
+                let sel2 = NSSelectorFromString("answerCallWithHoldFrontmostCall:")
+                if cc.responds(to: sel2) { _ = cc.perform(sel2, with: call); return true }
+                return false
+            }
+            return ok ?? false
         }
-        return ok ?? false
     }
 
-    private func disconnectTUCall(_ call: NSObject) -> Bool {
-        guard let cc = tuCallCenter() else { return false }
-        let (ok, _) = safeObjC { () -> Bool in
-            let sel = NSSelectorFromString("disconnectCall:")
-            if cc.responds(to: sel) { _ = cc.perform(sel, with: call); return true }
-            let sel2 = NSSelectorFromString("disconnectCurrentCallAndActivateHeld")
-            if cc.responds(to: sel2) { _ = cc.perform(sel2); return true }
-            return false
+    /// v4.0.17: (ok, which selector) - tries disconnectCall:, the call's own disconnect, disconnectCurrentCallAndActivateHeld,
+    /// then disconnectAllCalls; the name goes into 拦截记录 so a failure can be traced
+    private func disconnectTUCall(_ call: NSObject) -> (Bool, String) {
+        onMain { () -> (Bool, String) in
+            guard let cc = self.tuCallCenter() else { return (false, "TUCallCenter 不可用") }
+            var tried: [String] = []
+            let attempts: [(String, () -> Bool)] = [
+                ("disconnectCall:", {
+                    let sel = NSSelectorFromString("disconnectCall:")
+                    guard cc.responds(to: sel) else { return false }
+                    _ = cc.perform(sel, with: call); return true
+                }),
+                ("TUCall.disconnect", {
+                    let sel = NSSelectorFromString("disconnect")
+                    guard call.responds(to: sel) else { return false }
+                    _ = call.perform(sel); return true
+                }),
+                ("disconnectCurrentCallAndActivateHeld", {
+                    let sel = NSSelectorFromString("disconnectCurrentCallAndActivateHeld")
+                    guard cc.responds(to: sel) else { return false }
+                    _ = cc.perform(sel); return true
+                }),
+                ("disconnectAllCalls", {
+                    let sel = NSSelectorFromString("disconnectAllCalls")
+                    guard cc.responds(to: sel) else { return false }
+                    _ = cc.perform(sel); return true
+                }),
+            ]
+            for (name, f) in attempts {
+                let (r, err) = self.safeObjC(f)
+                if r == true && err == nil { return (true, "已用 \(name) 挂断") }
+                tried.append(err != nil ? "\(name) 异常 \(err!.prefix(60))" : "\(name) 不可用")
+            }
+            return (false, "挂断失败：" + tried.joined(separator: "；"))
         }
-        return ok ?? false
     }
 
     func dial(number: String) -> (Bool, String) {
         let cleaned = number.filter { $0.isNumber || "+*#,;".contains($0) }
         guard !cleaned.isEmpty else { return (false, "号码为空") }
         // Try TUCallCenter first (direct dial without confirmation dialog when entitled), fallback to tel://
-        if let cc = tuCallCenter() {
-            let (ok, _) = safeObjC { () -> Bool in
+        let direct: Bool = onMain { () -> Bool in   // v4.0.17: TelephonyUtilities on the main thread only
+            guard let cc = self.tuCallCenter() else { return false }
+            let (ok, _) = self.safeObjC { () -> Bool in
                 if let reqCls = NSClassFromString("TUDialRequest") as? NSObject.Type,
                    let hCls = NSClassFromString("TUHandle") as? NSObject.Type,
                    let pmSel = Optional(NSSelectorFromString("providerManager")),
@@ -398,8 +555,9 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
                 }
                 return false
             }
-            if ok == true { return (true, "已通过系统电话服务直拨 \(cleaned)") }
+            return ok == true
         }
+        if direct { return (true, "已通过系统电话服务直拨 \(cleaned)") }
         guard let url = URL(string: "tel://" + cleaned) else { return (false, "号码格式不对") }
         DispatchQueue.main.async { UIApplication.shared.open(url, options: [:], completionHandler: nil) }
         return (true, "已拉起系统拨号 \(cleaned)")
@@ -407,7 +565,7 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
 
     func answerActive() -> (Bool, String) {
         let calls = tuCalls()
-        if let inc = calls.first(where: { (callInfo($0)["status"] as? Int) == 4 }) {
+        if let inc = calls.first(where: { isRinging(callInfo($0)) }) {
             if answerTUCall(inc) { return (true, "已接听来电") }
         }
         return (false, "当前没有正在响铃的来电（或缺少电话服务私有权限）")
@@ -416,29 +574,34 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
     func hangupAll() -> (Bool, String) {
         let calls = tuCalls()
         if calls.isEmpty {
-            if let cc = tuCallCenter() {
-                let (ok, _) = safeObjC { () -> Bool in
+            let ok: Bool = onMain { () -> Bool in
+                guard let cc = self.tuCallCenter() else { return false }
+                let (r, _) = self.safeObjC { () -> Bool in
                     let sel = NSSelectorFromString("disconnectAllCalls")
                     if cc.responds(to: sel) { _ = cc.perform(sel); return true }
                     return false
                 }
-                if ok == true { return (true, "已挂断") }
+                return r == true
             }
-            return (false, "当前没有进行中的通话")
+            return ok ? (true, "已挂断") : (false, "当前没有进行中的通话")
         }
         var n = 0
-        for c in calls { if disconnectTUCall(c) { n += 1 } }
-        return (n > 0, n > 0 ? "已挂断 \(n) 通电话" : "挂断失败")
+        var last = ""
+        for c in calls { let r = disconnectTUCall(c); last = r.1; if r.0 { n += 1 } }
+        return (n > 0, n > 0 ? "已挂断 \(n) 通电话" : last)
     }
 
     func setMuted(_ mute: Bool) -> (Bool, String) {
         let calls = tuCalls()
         guard let active = calls.first else { return (false, "当前没有进行中的通话") }
-        let (ok, _) = safeObjC { () -> Bool in
-            active.setValue(mute, forKey: "uplinkMuted")
-            return true
+        let ok: Bool = onMain { () -> Bool in
+            let (r, err) = self.safeObjC { () -> Bool in
+                active.setValue(mute, forKey: "uplinkMuted")
+                return true
+            }
+            return r == true && err == nil
         }
-        return (ok ?? false, mute ? "已静音麦克风" : "已取消静音")
+        return (ok, ok ? (mute ? "已静音麦克风" : "已取消静音") : "系统通话对象不支持静音")
     }
 
     func setSpeaker(_ on: Bool) {
@@ -452,7 +615,7 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
         let calls = tuCalls()
         guard let active = calls.first else { return (false, "当前没有进行中的通话，无法发送按键音") }
         let sel = NSSelectorFromString("playDTMFToneForKey:")
-        guard active.responds(to: sel) else { return (false, "当前系统通话对象不支持发送 DTMF") }
+        guard onMain({ active.responds(to: sel) }) else { return (false, "当前系统通话对象不支持发送 DTMF") }
         var sent = 0
         for ch in digits {
             if ch == "," || ch == ";" {
@@ -460,11 +623,13 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
                 continue
             }
             guard let ascii = ch.asciiValue else { continue }
-            _ = safeObjC {
-                typealias DTMFFn = @convention(c) (NSObject, Selector, UInt8) -> Void
-                if let imp = class_getMethodImplementation(type(of: active), sel) {
-                    let fn = unsafeBitCast(imp, to: DTMFFn.self)
-                    fn(active, sel, ascii)
+            onMain { () -> Void in
+                _ = self.safeObjC {
+                    typealias DTMFFn = @convention(c) (NSObject, Selector, UInt8) -> Void
+                    if let imp = class_getMethodImplementation(type(of: active), sel) {
+                        let fn = unsafeBitCast(imp, to: DTMFFn.self)
+                        fn(active, sel, ascii)
+                    }
                 }
             }
             sent += 1
@@ -653,6 +818,9 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
             "monitoring": monitoring,
             "mode": mode.rawValue,
             "mode_label": mode.label,
+            "blacklist_always": blacklistAlways,
+            "screening": screeningActive,
+            "keepalive": KeepAlive.shared.running,
             "blacklist": blacklist,
             "whitelist": whitelist,
             "greeting_text": greetingText,
@@ -715,8 +883,9 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
                 }
                 DispatchQueue.main.sync {
                     self.mode = m
+                    if let ba = a["blacklist_always"] as? Bool { self.blacklistAlways = ba }
                     self.saveConfig()
-                    if m != .off { self.startMonitoring() }
+                    self.startMonitoring()
                 }
                 return ["ok": true, "mode": m.rawValue, "mode_label": m.label]
             case "add_blacklist":
@@ -791,6 +960,15 @@ struct PhoneControlSection: View {
 
 struct PhoneControlSettingsView: View {
     @ObservedObject var pc = PhoneControl.shared
+    static func actionLabel(_ a: String) -> String {
+        switch a {
+        case "blocked": return "已拦截"
+        case "auto_answered": return "已自动接听"
+        case "block_failed": return "拦截失败"
+        case "diag": return "排查信息"
+        default: return a
+        }
+    }
     @State private var newBlack = ""
     @State private var newWhite = ""
     @State private var recErr = ""
@@ -803,10 +981,12 @@ struct PhoneControlSettingsView: View {
                         Text(m.label).tag(m)
                     }
                 }
-                .onChange(of: pc.mode) { m in
+                .onChange(of: pc.mode) { _ in
                     pc.saveConfig()
-                    if m != .off { pc.startMonitoring() }
+                    pc.startMonitoring()
                 }
+                Toggle("黑名单始终拦截（任何模式下都生效）", isOn: $pc.blacklistAlways)
+                    .onChange(of: pc.blacklistAlways) { _ in pc.saveConfig(); pc.startMonitoring() }
             }
 
             Section(header: Text("自动接听语音 / 录音（外放模式）"),
@@ -837,7 +1017,8 @@ struct PhoneControlSettingsView: View {
                 }
             }
 
-            Section(header: Text("黑名单（支持完整号码或号段前缀如 400 / 95）")) {
+            Section(header: Text("黑名单（支持完整号码或号段前缀如 400 / 95）"),
+                    footer: Text("aiw 需要在后台存活才能拦截（打开「全面控制电话」后自动静音保活）。拦截记录里的「排查信息 / 拦截失败」会写明取号来源和用了哪种挂断方式。")) {
                 HStack {
                     TextField("输入号码或前缀", text: $newBlack).keyboardType(.phonePad)
                     Button("添加") {
@@ -886,9 +1067,9 @@ struct PhoneControlSettingsView: View {
                             HStack {
                                 Text(it.number).font(.subheadline.weight(.medium))
                                 Spacer()
-                                Text(it.action == "blocked" ? "已拦截" : "已自动接听")
+                                Text(Self.actionLabel(it.action))
                                     .font(.caption)
-                                    .foregroundStyle(it.action == "blocked" ? .red : .orange)
+                                    .foregroundStyle(it.action == "blocked" ? .red : (it.action == "auto_answered" ? .orange : .secondary))
                             }
                             Text(it.reason).font(.caption).foregroundStyle(.secondary)
                         }

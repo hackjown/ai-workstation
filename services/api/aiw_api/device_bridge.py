@@ -348,6 +348,123 @@ def ui_settings(store) -> dict:
             "confirm": m.get("ui_control_confirm") or "each"}
 
 
+# v4.0.17 「iPhone 操作直接放行（不弹确认）」: kv models.iphone_auto_approve = off (default) | safe | all.
+#   off   每步按原来的确认方式（ui_control_confirm）弹确认卡
+#   safe  仅中低风险放行：打开 App、点击、输入、滑动、按键、接听/挂断/静音等直接执行；高风险（拨号/发短信/删提醒/清缓存、
+#         点到「支付/付款/转账/删除…」按钮、输入像支付密码的数字）仍弹确认
+#   all   全部放行：iPhone 上的一切 device_* 操作都不再确认
+# Applies to iPhone-target tasks (machine_id iphone:…) and to tasks a voice call started (sessions.confirm).
+IPHONE_AUTO_MODES = ("off", "safe", "all")
+RISK_LOW, RISK_MEDIUM, RISK_HIGH = 1, 3, 4
+HIGH_RISK_RE = re.compile(
+    r"支付|付款|付钱|买单|转账|红包|购买|立即购买|下单|提交订单|确认订单|去结算|结算|充值|提现|还款|借款|贷款|"
+    r"删除|清空|卸载|注销|解绑|退出登录|恢复出厂|抹掉|"
+    r"\bpay\b|payment|purchase|checkout|transfer|delete|erase|uninstall", re.I)
+_PIN_RE = re.compile(r"^\s*\d{4,8}\s*$")
+_TREE_LINE_RE = re.compile(r"^\[(\d+)\]\s*(.*?)(?:\((-?\d+),(-?\d+),(\d+),(\d+)\))?(?:\s+tap)?\s*$")
+
+
+_CALL_TASKS: dict[str, float] = {}   # v4.0.17: task id -> when a voice call created it (bounded)
+
+
+def mark_call_task(task_id: str) -> None:
+    if not task_id:
+        return
+    _CALL_TASKS[str(task_id)] = time.time()
+    if len(_CALL_TASKS) > 200:
+        for k in sorted(_CALL_TASKS, key=_CALL_TASKS.get)[:len(_CALL_TASKS) - 200]:
+            _CALL_TASKS.pop(k, None)
+
+
+def is_call_task(task_id: Any) -> bool:
+    return bool(task_id) and str(task_id) in _CALL_TASKS
+
+
+def iphone_auto_mode(store) -> str:
+    m = (store.kv_get("models", {}) or {}) if store is not None else {}
+    v = str(m.get("iphone_auto_approve") or "off").strip().lower()
+    return v if v in IPHONE_AUTO_MODES else "off"
+
+
+def _tree_label(tree: str, index: Any = None, x: Any = None, y: Any = None) -> str:
+    """The line of the last tree the phone sent that an ui_tap points at (by index, else the smallest frame holding x,y)."""
+    if not tree:
+        return ""
+    best, area = "", None
+    for ln in str(tree).splitlines():
+        mt = _TREE_LINE_RE.match(ln.strip())
+        if not mt:
+            continue
+        if index is not None:
+            try:
+                if int(mt.group(1)) == int(index):
+                    return mt.group(2)
+            except (TypeError, ValueError):
+                return ""
+            continue
+        if x is None or y is None or mt.group(3) is None:
+            continue
+        try:
+            fx, fy, fw, fh = (int(mt.group(i)) for i in (3, 4, 5, 6))
+            px, py = float(x), float(y)
+        except (TypeError, ValueError):
+            continue
+        if fx <= px <= fx + fw and fy <= py <= fy + fh and (area is None or fw * fh < area):
+            best, area = mt.group(2), fw * fh
+    return best
+
+
+def device_risk(tool: str, args: Any, tree: str = "") -> tuple:
+    """(level, why) of one device tool call: RISK_LOW (reads), RISK_MEDIUM (ordinary iPhone operations), RISK_HIGH."""
+    t = tool[len("device_"):] if tool.startswith("device_") else tool
+    a = args if isinstance(args, dict) else {}
+    spec = TOOLS.get(t)
+    if spec is None:
+        return RISK_HIGH, "未知设备工具"
+    if not spec[1]:
+        return RISK_LOW, "只读"
+    if t in ("phone_call", "sms_send"):
+        return RISK_HIGH, "打电话/发短信"
+    if t == "reminders_delete":
+        return RISK_HIGH, "删除数据"
+    if t == "ui_cache_clean":
+        return RISK_HIGH, "删除缓存数据"
+    if t == "phone_control":
+        if str(a.get("action") or "").lower() == "dial":
+            return RISK_HIGH, "拨打电话"
+        return RISK_MEDIUM, "通话控制"
+    if t == "phone_rules":
+        return (RISK_LOW, "只读") if str(a.get("op") or "get").lower() == "get" else (RISK_MEDIUM, "修改拦截规则")
+    if t == "ui_type":
+        text = str(a.get("text") or "")
+        if _PIN_RE.match(text):
+            return RISK_HIGH, "输入疑似支付/锁屏密码"
+        if HIGH_RISK_RE.search(text) and a.get("enter"):
+            return RISK_HIGH, "输入并提交高风险内容"
+        return RISK_MEDIUM, "输入文字"
+    if t == "ui_tap":
+        lab = _tree_label(tree, a.get("index"), a.get("x"), a.get("y"))
+        if lab and HIGH_RISK_RE.search(lab):
+            return RISK_HIGH, f"点击高风险按钮 {lab[:40]}"
+        return RISK_MEDIUM, "点击"
+    return RISK_MEDIUM, "界面操作"
+
+
+def iphone_auto_approve(store, tool: str, args: Any, tree: str = "") -> tuple:
+    """(approve_without_card, why) for a device_* call under the 「iPhone 操作直接放行」 setting."""
+    if not str(tool or "").startswith("device_"):
+        return False, ""
+    mode = iphone_auto_mode(store)
+    if mode == "off":
+        return False, ""
+    level, why = device_risk(tool, args, tree)
+    if mode == "all":
+        return True, f"全部放行（{why}）"
+    if level < RISK_HIGH:
+        return True, f"中低风险放行（{why}）"
+    return False, f"高风险仍需确认（{why}）"
+
+
 class DeviceHub:
     def __init__(self, store, notifier=None, ttl: Optional[float] = None):
         self.store, self.notifier = store, notifier
@@ -355,6 +472,7 @@ class DeviceHub:
         self.online: dict[str, dict] = {}       # device_id -> {send, platform, caps, name, features}
         self.pending: dict[str, dict] = {}      # call id -> {tool, args, cap, expires, future, sent_to}
         self.fast_ttl = float(os.environ.get("AIW_DEVICE_FAST_TTL", "8"))
+        self.ui_trees: dict[str, str] = {}      # v4.0.17: device_id -> the last control tree it sent (risk of ui_tap)
         self._reload()
 
     # ------------------------------------------------------------- persistence (v3.9.28)
@@ -472,6 +590,7 @@ class DeviceHub:
                 return {"ok": False, "error": err, "bad_args": True}
             res = await self._call(tool, args, ttl, device_id, fast)
             self._ui_last(tool, res)
+            self._keep_tree(device_id, res)
             return res
         if cap == "phone.control":
             err, args = validate_phone(tool, args or {})
@@ -479,6 +598,18 @@ class DeviceHub:
                 return {"ok": False, "error": err, "bad_args": True}
             return await self._call(tool, args, ttl, device_id, fast)
         return await self._call(tool, args, ttl, device_id, fast)
+
+    def _keep_tree(self, device_id: str, res: dict):
+        r = res.get("result") if isinstance(res, dict) and res.get("ok") else None
+        if isinstance(r, dict):
+            tree = r.get("tree") if isinstance(r.get("tree"), str) else r.get("text") if isinstance(r.get("text"), str) else None
+            if tree:
+                key = device_id or str(res.get("device") or "")
+                self.ui_trees[key] = tree[:20000]
+                self.ui_trees[""] = tree[:20000]
+
+    def last_tree(self, device_id: str = "") -> str:
+        return self.ui_trees.get(device_id or "", "") or self.ui_trees.get("", "")
 
     def _ui_last(self, tool: str, res: dict):
         try:
@@ -610,7 +741,7 @@ class DeviceHub:
 
     def ui_status(self) -> dict:
         devs = [d for d in self.devices() if "ui.control" in (d.get("caps") or [])]
-        return {**ui_settings(self.store), "devices": [{"id": d["id"], "name": d.get("name") or "", "online": d["online"],
+        return {**ui_settings(self.store), "auto_approve": iphone_auto_mode(self.store), "devices": [{"id": d["id"], "name": d.get("name") or "", "online": d["online"],
                                                        "ios": (d.get("features") or {}).get("ios") or "",
                                                        "ui": (d.get("features") or {}).get("ui_control") or {},
                                                        "last_seen": d.get("last_seen")} for d in devs],
@@ -729,4 +860,5 @@ def mount(app, hub: DeviceHub, auth, ws_ok) -> None:
 
 __all__ = ["DeviceHub", "TOOLS", "UI_TOOLS", "PHONE_TOOLS", "validate_ui", "validate_phone", "ui_settings",
            "ui_screenshot_result", "ui_action_result", "SELFTEST_TOOL", "NO_CHANGE_NOTE", "hub_for",
-           "existing_hub", "mount", "Any"]
+           "existing_hub", "mount", "Any", "iphone_auto_mode", "iphone_auto_approve", "mark_call_task", "is_call_task", "device_risk",
+           "IPHONE_AUTO_MODES", "HIGH_RISK_RE", "RISK_LOW", "RISK_MEDIUM", "RISK_HIGH"]

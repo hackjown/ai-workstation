@@ -47,6 +47,19 @@ import CoreImage
 // timeline shows them. Nothing about the mic or the echo canceller is written on the call screen any more (the user
 // asked for no reminder texts): only an error that ends the call is shown; the rest is in 通话诊断.
 
+// v4.0.17 (field report: the call's voice dropped once aiw switched to another app for an iPhone task, the task went on):
+// the call could only die on its first hiccup - (1) the session was not mixable, so the app aiw opened (video, music,
+// WeChat voice) interrupted it; the engine stopped, and when no interruption-ended came the engine was never restarted,
+// iOS then suspended the silent background app and the socket dropped; (2) any socket failure ran finish() at once and
+// the server ended the call on the disconnect. Now: .mixWithOthers on the .playAndRecord/.voiceChat session; an engine
+// watchdog (every second: a stopped engine is re-activated and restarted, also on interruption-ended and on coming back
+// to the foreground); a socket that fails or stops answering pings reconnects with backoff and sends
+// {"type":"resume","token"} so the server re-attaches the SAME call (omni_call.py keeps a dropped call parked for
+// AIW_OMNI_RESUME_S, default 60 s); only 挂断 / a spoken goodbye / the server's "ended" ends it. The engine lives in
+// CallEngine.current, so a CallView that SwiftUI tears down by accident does not hang up (HomeChat re-presents it).
+// The middle of a voice call is the 球球 (MateView, mate.html) whose face follows the call: 接通中, 聆听, 听你说,
+// 思考, 说话, 出错.
+
 /// v3.9.37 echo gate on 40 ms chunks of 16 kHz pcm16 (see call.js callEchoGate for the same rule).
 struct EchoGate {
     var on = true
@@ -112,6 +125,21 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     @Published var ended = false
     @Published var error = ""
     @Published var seconds = 0
+    @Published var thinking = false   // v4.0.17: the user finished a sentence / a tool runs, no answer yet (球球 思考)
+    @Published var hearing = false    // v4.0.17: the user is talking (a partial user transcript)
+    @Published var reconnecting = false
+
+    /// v4.0.17: the call in progress (survives its CallView being torn down; cleared at finish)
+    static var current: CallEngine?
+    private(set) var started = false
+    private var userHungUp = false
+    private var resumeToken = ""
+    private var reconnectTries = 0
+    private var reconnectSince: Date?
+    private let linkLock = NSLock()   // guards task + linkUp (audio thread sends, main reconnects)
+    private var linkUp = false
+    private var lastPong = Date()
+    private var watchdogAt: TimeInterval = 0
 
     let capture = AVCaptureSession()
     private let engine = AVAudioEngine()
@@ -160,6 +188,9 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
 
     // MARK: start / stop
     func start(video: Bool) {
+        guard !started else { return }
+        started = true
+        CallEngine.current = self
         cameraOn = video
         KeepAlive.shared.enterCall()
         AVAudioSession.sharedInstance().requestRecordPermission { ok in
@@ -182,7 +213,7 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     private func begin() {
         do {
             let s = AVAudioSession.sharedInstance()
-            try s.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
+            try Self.setCallCategory()
             try s.setActive(true)
             try startAudio(voiceProcessing: true)
         } catch {
@@ -193,9 +224,15 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         if cameraOn { startCamera() }
         connect()
         clock = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.seconds += 1 }
-        pinger = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in self?.send(["type": "ping"]) }
+        pinger = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in self?.send(["type": "ping"]); self?.checkLink() }
         micChecker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.checkMic() }
         UIApplication.shared.isIdleTimerDisabled = true
+    }
+
+    /// v4.0.17: mixable, so another app's audio (the app aiw opened for an iPhone task) does not interrupt the call
+    static func setCallCategory() throws {
+        try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat,
+                                                        options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers])
     }
 
     /// v3.9.36: (re)builds the input tap and starts the engine. The input format is read after voice processing is
@@ -299,7 +336,9 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
                 self.autoRestarts.append(now)
             }
             do {
-                try? AVAudioSession.sharedInstance().setActive(true)
+                let ses = AVAudioSession.sharedInstance()
+                if ses.category != .playAndRecord { try? Self.setCallCategory() }   // v4.0.17: someone changed it
+                try? ses.setActive(true)
                 try self.startAudio(voiceProcessing: voiceProcessing ?? self.vpOn, why: why)
             } catch {
                 self.micLock.lock()   // let the stall ladder try again later instead of pausing for good
@@ -320,7 +359,7 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
                   let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             if type == .began {
-                self.reportAudio("engine", why: "interruption began")
+                self.reportAudio("engine", why: "interruption began")   // the watchdog restarts it when it can
             } else {
                 self.scheduleRestart("interruption")
             }
@@ -336,6 +375,17 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
                 break   // .categoryChange / .override come from our own setup
             }
         })
+        // v4.0.17: back in front (or the media server restarted): a stopped engine starts again at once
+        observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self, !self.ended else { return }
+            if !self.engine.isRunning { self.scheduleRestart("foreground (engine stopped)") }
+            if !self.linkUp && !self.reconnecting { self.reconnect("foreground") }
+        })
+        observers.append(nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: .main) { [weak self] _ in
+            guard let self = self, !self.ended else { return }
+            try? Self.setCallCategory()
+            self.scheduleRestart("media services reset")
+        })
         observers.append(nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
             guard let self = self, !self.ended else { return }
             self.scheduleRestart(self.engine.isRunning ? "config" : "config (engine stopped)")
@@ -349,6 +399,15 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     private func checkMic() {
         guard !ended, !restartPending else { return }   // never escalate twice on one stall
         let now = ProcessInfo.processInfo.systemUptime
+        // v4.0.17 watchdog: an engine stopped by an interruption that never "ended" (another app took the audio while
+        // aiw drove it) is restarted every 2 s until it runs again - otherwise iOS suspends the app and the call drops
+        if !engine.isRunning {
+            if now - watchdogAt >= 2 {
+                watchdogAt = now
+                scheduleRestart("watchdog (engine stopped)")
+            }
+            return
+        }
         micLock.lock()
         let started = audioStartAt, last = lastTapAt, taps = tapCount
         micLock.unlock()
@@ -370,6 +429,7 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
 
     func hangup() {
         guard !ended else { return }
+        userHungUp = true
         send(["type": "hangup"])
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
             if let s = self, !s.ended { s.finish() }   // the server answers "ended" after saving the transcript
@@ -387,12 +447,20 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         videoQueue.async { if self.capture.isRunning { self.capture.stopRunning() } }
-        task?.cancel(with: .normalClosure, reason: nil)
-        task = nil
+        linkLock.lock()
+        let t = task
+        task = nil; linkUp = false
+        linkLock.unlock()
+        t?.cancel(with: .normalClosure, reason: nil)
+        reconnecting = false
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         UIApplication.shared.isIdleTimerDisabled = false
+        if CallEngine.current === self { CallEngine.current = nil }
         KeepAlive.shared.leaveCall()
     }
+
+    /// v4.0.17: the view went away without 挂断 (SwiftUI rebuilt the screen behind the cover): the call goes on
+    var userEnded: Bool { userHungUp || ended }
 
     private func fail(_ msg: String) {
         error = msg
@@ -401,26 +469,95 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
 
     // MARK: socket
     private func connect() {
+        openSocket(first: ["type": "start", "video": cameraOn, "client": "ios", "ua": Self.ua])
+    }
+
+    private static var ua: String {
+        let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?"
+        return "aiw-ios/\(ver) iOS \(UIDevice.current.systemVersion) \(UIDevice.current.model)"
+    }
+
+    /// v4.0.17: a new socket whose first message is start (a new call) or resume (the same call after a drop). Nothing
+    /// else goes out on it before that first message (linkUp), so the server always sees start / resume first.
+    private func openSocket(first: JSON) {
         guard let u = API.shared.wsURL("/ws/omni-call") else { fail("服务器地址不对"); return }
         let t = URLSession.shared.webSocketTask(with: u)
         t.maximumMessageSize = 4 * 1024 * 1024
-        task = t
+        linkLock.lock()
+        let old = task
+        task = t; linkUp = false
+        linkLock.unlock()
+        old?.cancel(with: .goingAway, reason: nil)
         t.resume()
-        let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?"
-        let ua = "aiw-ios/\(ver) iOS \(UIDevice.current.systemVersion) \(UIDevice.current.model)"
-        send(["type": "start", "video": cameraOn, "client": "ios", "ua": ua])
+        if let d = try? JSONSerialization.data(withJSONObject: first), let s = String(data: d, encoding: .utf8) {
+            t.send(.string(s)) { _ in }
+        }
+        linkLock.lock()
+        if task === t { linkUp = true }
+        linkLock.unlock()
+        lastPong = Date()
         if isMuted { send(["type": "mute", "on": true]) }
         receive(t)
     }
 
     private func send(_ obj: JSON) {
-        guard let t = task, let d = try? JSONSerialization.data(withJSONObject: obj), let s = String(data: d, encoding: .utf8) else { return }
+        linkLock.lock()
+        let t = linkUp ? task : nil
+        linkLock.unlock()
+        guard let t = t, let d = try? JSONSerialization.data(withJSONObject: obj), let s = String(data: d, encoding: .utf8) else { return }
         t.send(.string(s)) { _ in }
+    }
+
+    /// v4.0.17: the socket dropped (background, network change) but nobody hung up: reconnect with backoff
+    /// (0.5, 1, 2, 4 … 8 s) and resume the same call; give up after ~55 s (the server keeps the call ~60 s).
+    private func reconnect(_ why: String) {
+        guard !ended, !userHungUp else { return }
+        guard !resumeToken.isEmpty else {   // never got ready: nothing to resume
+            if mode.isEmpty && error.isEmpty { error = "通话没接通" }
+            finish(); return
+        }
+        if reconnectSince == nil { reconnectSince = Date() }
+        if Date().timeIntervalSince(reconnectSince!) > 55 {
+            if error.isEmpty { error = "网络断开太久，通话已结束" }
+            finish(); return
+        }
+        reconnecting = true
+        linkLock.lock(); linkUp = false; linkLock.unlock()
+        let wait = min(8, 0.5 * pow(2, Double(reconnectTries)))
+        reconnectTries += 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let self = self, !self.ended, !self.userHungUp else { return }
+            self.openSocket(first: ["type": "resume", "token": self.resumeToken, "client": "ios", "ua": Self.ua,
+                                    "video": self.cameraOn, "why": String(why.prefix(60))])
+        }
+    }
+
+    /// v4.0.17: every 10 s with the app ping: a socket that stopped answering for 25 s is treated as dropped
+    private func checkLink() {
+        guard !ended, !reconnecting else { return }
+        linkLock.lock()
+        let t = linkUp ? task : nil
+        linkLock.unlock()
+        guard let t = t else { return }
+        t.sendPing { [weak self] err in
+            DispatchQueue.main.async {
+                guard let self = self, !self.ended else { return }
+                if err == nil { self.lastPong = Date() }
+            }
+        }
+        if Date().timeIntervalSince(lastPong) > 25 {
+            reportAudio("engine", why: "socket silent 25s, reconnect")
+            t.cancel(with: .goingAway, reason: nil)   // its receive fails -> reconnect
+        }
     }
 
     private func receive(_ t: URLSessionWebSocketTask) {
         t.receive { [weak self] r in
             guard let self = self else { return }
+            self.linkLock.lock()
+            let current = self.task === t
+            self.linkLock.unlock()
+            guard current else { return }   // v4.0.17: an old socket replaced by a reconnect
             switch r {
             case .success(let m):
                 var data: Data?
@@ -436,10 +573,9 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
                 self.receive(t)
             case .failure:
                 DispatchQueue.main.async {
-                    if !self.ended {
-                        if self.mode.isEmpty && self.error.isEmpty { self.error = "通话没接通" }
-                        self.finish()
-                    }
+                    guard !self.ended else { return }
+                    if self.userHungUp { self.finish(); return }
+                    self.reconnect("socket failed")   // v4.0.17: was finish() - the call ended on any hiccup
                 }
             }
         }
@@ -448,6 +584,14 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     private func on(_ o: JSON) {
         switch o.s("type") {
         case "ready":
+            let resumed = o.b("resumed")
+            if !o.s("resume_token").isEmpty { resumeToken = o.s("resume_token") }
+            reconnecting = false; reconnectTries = 0; reconnectSince = nil; lastPong = Date()
+            if resumed {   // v4.0.17: the same call after a drop - keep the captions, tell 通话诊断
+                if !engine.isRunning { scheduleRestart("resumed (engine stopped)") }
+                reportAudio("resume", why: "resumed")
+                return
+            }
             mode = o.s("mode"); model = o.s("model")   // v3.9.38: a ready note is in 通话诊断, not on screen
             // v3.9.37 防回声: the server's echo_gate (absent = on), and a local override
             let off = (o["echo_gate"] as? Bool) == false || UserDefaults.standard.string(forKey: "aiw.call.echoGate") == "off"
@@ -458,16 +602,18 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
             botText = "已接通，说话吧"
         case "speech_started":
             stopPlayback()
+            hearing = true; thinking = false
         case "transcript":
             if o.s("role") == "user" {
                 userText = o.s("text")
-                if o.b("final") { botText = "" }
+                if o.b("final") { botText = ""; hearing = false; thinking = true } else { hearing = true }
             } else {
                 botText = o.s("text")
+                hearing = false; thinking = false
                 if o.b("final") && o.b("speak") { say(o.s("text")) }
             }
         case "tool":
-            break   // v3.9.38: no note on screen (the model says it; the server logs the tool call)
+            if o.s("status") == "running" && !talking { thinking = true }   // v3.9.38: no note on screen
         case "error":
             // v3.9.38: only an error that ends the call is shown (before ready, disabled, or at "ended" below); the
             // rest - no_mic included - stays in 通话诊断. no_mic still nudges the restart ladder when the tap is silent.
@@ -483,6 +629,7 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
                 }
             }
         case "ended":
+            userHungUp = true   // v4.0.17: the server ended it: never reconnect
             // v3.9.35: a call the server ended (model gone, quota, no response…) stays on screen with the reason
             // instead of closing at once, so the user sees why; a normal hang-up still closes the view
             let r = o.s("reason")
@@ -604,7 +751,7 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         micLock.lock()
         playEndAt = max(ProcessInfo.processInfo.systemUptime, playEndAt) + dur
         micLock.unlock()
-        DispatchQueue.main.async { self.pending += 1; self.talking = true }
+        DispatchQueue.main.async { self.pending += 1; self.talking = true; self.thinking = false; self.hearing = false }
         player.scheduleBuffer(buf, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             guard let s = self else { return }
             s.playLock.lock()
@@ -775,7 +922,23 @@ struct CallCameraPreview: UIViewRepresentable {
 
 struct CallView: View {
     var video: Bool = true
-    @StateObject private var c = CallEngine()
+    @StateObject private var c: CallEngine
+    init(video: Bool = true) {
+        self.video = video
+        // v4.0.17: a call still in progress (its view was torn down without 挂断) is picked up again, not restarted
+        let live = CallEngine.current.flatMap { $0.ended ? nil : $0 }
+        _c = StateObject(wrappedValue: live ?? CallEngine())
+    }
+
+    /// v4.0.17 the 球球's face (mate-map ids): 01 接通中, 31 听你说, 30 思考, 39 说话, 34 出错, 02 聆听
+    private var mood: String {
+        if !c.error.isEmpty { return "34" }
+        if c.mode.isEmpty || c.reconnecting { return "01" }
+        if c.talking { return "39" }
+        if c.thinking { return "30" }
+        if c.hearing { return "31" }
+        return "02"
+    }
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
 
@@ -795,11 +958,13 @@ struct CallView: View {
                 .padding(.top, 8)
                 Spacer()
                 if !c.cameraOn {
-                    Image(systemName: "waveform.circle.fill")
-                        .font(.system(size: 120))
-                        .foregroundStyle(Color(red: 0.78, green: 0.46, blue: 0.09))
-                        .scaleEffect(c.talking ? 1.08 : 1.0)
-                        .animation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true), value: c.talking)
+                    // v4.0.17: the real 球球 (MateView = mate.html, the home's white face in the amber ring), its face
+                    // following the call, breathing a little bigger while it talks
+                    MateView(status: "", threadId: nil, bus: false, animate: true, mood: mood)
+                        .frame(width: 168, height: 168)
+                        .scaleEffect(c.talking ? 1.06 : 1.0)
+                        .animation(c.talking ? .easeInOut(duration: 0.6).repeatForever(autoreverses: true) : .easeOut(duration: 0.3),
+                                   value: c.talking)
                         .accessibilityLabel("球球")
                 }
                 Spacer()
@@ -833,8 +998,9 @@ struct CallView: View {
             }
             .foregroundColor(.white)
         }
-        .onAppear { c.start(video: video) }
-        .onDisappear { c.hangup(); c.finish() }
+        .onAppear { c.start(video: video) }   // no-op for a call that is already running
+        // v4.0.17: only a hang-up ends the call; a view SwiftUI tears down by itself leaves it running (HomeChat shows it again)
+        .onDisappear { if c.userEnded { c.finish() } }
         .onChange(of: scenePhase) { p in c.setBackgrounded(p == .background) }
         .onChange(of: c.ended) { e in if e && c.error.isEmpty { dismiss() } }
     }

@@ -364,7 +364,9 @@ def _recv_until(ws, t, limit=80):
     raise AssertionError(t)
 
 
-def test_upstream_closed_on_hangup_and_on_client_drop_and_calls_api(app):
+def test_upstream_closed_on_hangup_and_on_client_drop_and_calls_api(app, monkeypatch):
+    # v4.0.17: a dropped app socket parks the call for AIW_OMNI_RESUME_S before it ends (resume); short here
+    monkeypatch.setenv("AIW_OMNI_RESUME_S", "0.3")
     up = Up()
     app.state.secrets.put("omni_gemini_key", "AIzaT")
     set_models(app, omni_mode="gemini", omni_gemini_url=up.url)

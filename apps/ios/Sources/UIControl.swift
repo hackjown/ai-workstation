@@ -1519,9 +1519,53 @@ final class KeepAlive {
     func leaveCall() {
         DispatchQueue.main.async {
             self.inCall = false
-            if DeviceBridge.shared.enabled("ui.control"), UIApplication.shared.applicationState == .background {
+            // v4.0.17: 全面控制电话 needs the keep-alive as much as 控制 iPhone 界面 (it used to stay off after a call)
+            if self.wanted, UIApplication.shared.applicationState == .background {
                 self.start()
             }
+        }
+    }
+
+    /// v4.0.17: someone needs aiw alive in the background (控制 iPhone 界面 or 全面控制电话 with screening on)
+    var wanted: Bool { DeviceBridge.shared.uiControlOn || DeviceBridge.shared.phoneControlOn }
+
+    /// v4.0.17: an incoming call interrupts even a mixable session, and the silent loop stops with it - without this
+    /// the app could be suspended while the phone rings, before the blacklist check ran. A background task gives the
+    /// check (and the hang-up) its few seconds; the loop resumes when the interruption ends (observe()).
+    private var holdTask: UIBackgroundTaskIdentifier = .invalid
+    func holdBackground(_ seconds: TimeInterval = 8) {
+        let go = {
+            if self.holdTask == .invalid {
+                self.holdTask = UIApplication.shared.beginBackgroundTask(withName: "aiw.phone.screen") { [weak self] in
+                    guard let self = self else { return }
+                    if self.holdTask != .invalid { UIApplication.shared.endBackgroundTask(self.holdTask); self.holdTask = .invalid }
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+                guard let self = self, self.holdTask != .invalid else { return }
+                UIApplication.shared.endBackgroundTask(self.holdTask); self.holdTask = .invalid
+            }
+        }
+        if Thread.isMainThread { go() } else { DispatchQueue.main.async(execute: go) }
+    }
+
+    private var observing = false
+    /// v4.0.17: resume the silent loop after an interruption (a phone call, Siri, another app) ends
+    private func observe() {
+        guard !observing else { return }
+        observing = true
+        NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
+            guard let self = self, !self.inCall, self.player != nil,
+                  let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
+            try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
+            try? AVAudioSession.sharedInstance().setActive(true)
+            if self.player?.isPlaying != true { self.player?.play() }
+        }
+        NotificationCenter.default.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self, !self.inCall, self.player != nil else { return }
+            self.player = nil
+            self.start()
         }
     }
 
@@ -1591,6 +1635,7 @@ final class KeepAlive {
             if self.bgTask == .invalid {
                 self.bgTask = UIApplication.shared.beginBackgroundTask(withName: "aiw.ui.control") { [weak self] in self?.endTask() }
             }
+            self.observe()
             guard !self.inCall else { return }
             guard self.player?.isPlaying != true else { return }
             do {

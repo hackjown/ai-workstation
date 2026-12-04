@@ -1312,6 +1312,7 @@ function uiCtlHTML(st) {
   return `<div class="rw head"><div class="k">iPhone 界面控制（巨魔）<small>让 Agent 读取其他 App（如微信）的控件、点击/输入/滑动、打开 App、截屏</small></div><div>${pill(!!st.enabled, "已允许", "已关闭")}</div></div>
     ${row("允许 Agent 使用", "关闭后服务器不再给 Agent 这些工具", `<label class="v24-sw"><input type="checkbox" id="uicOn" ${st.enabled ? "checked" : ""} onchange="uiCtlSave()"/>开启</label>`)}
     ${row("确认方式", "点击/输入/滑动/打开 App 前的确认卡", `<div class="segsw"><label><input type="radio" name="uicConfirm" value="each" ${st.confirm !== "task" ? "checked" : ""} onchange="uiCtlSave()">每步都确认</label><label><input type="radio" name="uicConfirm" value="task" ${st.confirm === "task" ? "checked" : ""} onchange="uiCtlSave()">本任务内确认一次</label></div>`)}
+    ${row("iPhone 操作直接放行（不弹确认）", "iPhone 任务与语音通话里发起的手机操作直接执行，不再弹确认卡；「仅中低风险」时拨号/发短信/删除/清缓存、点到支付·转账·删除类按钮、输入疑似支付密码仍会确认", `<div class="segsw"><label><input type="radio" name="uicAuto" value="off" ${(st.auto_approve || "off") === "off" ? "checked" : ""} onchange="uiCtlSave()">关闭（按上面的确认方式）</label><label><input type="radio" name="uicAuto" value="safe" ${st.auto_approve === "safe" ? "checked" : ""} onchange="uiCtlSave()">仅中低风险放行</label><label><input type="radio" name="uicAuto" value="all" ${st.auto_approve === "all" ? "checked" : ""} onchange="uiCtlSave()">全部放行</label></div>`)}
     ${row("说明", "", `<span class="small">需要 iOS 14–17.0 并用巨魔（TrollStore）安装 aiw，不用电脑激活、不走 XCTest/WDA。操作时会占用前台（目标 App 要切到前面）。用自动化操作微信等 App 有被风控/封号的风险，请自行判断。重启手机后打开一次 aiw 即恢复。</span>`)}
     ${devRows}
     ${row("最近一次调用", "", `<span class="small" id="uicLast">${lastTxt}</span>`, `<button type="button" class="btn sm" onclick="uiCtlLoad()">刷新</button>`)}`;
@@ -1323,8 +1324,10 @@ async function uiCtlLoad(el) {
 }
 async function uiCtlSave() {
   const on = $("uicOn"), mode = document.querySelector('input[name="uicConfirm"]:checked');
+  const auto = document.querySelector('input[name="uicAuto"]:checked');   // v4.0.17
   try {
-    await api("PATCH", "/api/settings/models", { ui_control: on && on.checked ? "on" : "off", ui_control_confirm: mode ? mode.value : "each" });
+    await api("PATCH", "/api/settings/models", { ui_control: on && on.checked ? "on" : "off", ui_control_confirm: mode ? mode.value : "each",
+      iphone_auto_approve: auto ? auto.value : "off" });
     toast("已保存"); uiCtlLoad();
   } catch (e) { toast(e.message); }
 }

@@ -83,6 +83,7 @@ import json
 import logging
 import os
 import re
+import secrets as secrets_mod
 import time
 import wave
 from array import array
@@ -997,6 +998,11 @@ class ToolBridge:
         if not d.get("task_id"):
             return "没能交给 aiw：" + str((card or {}).get("text") or "")[:120]
         self.tasks.append(d["task_id"])
+        try:   # v4.0.17: its iPhone steps may run without a card (设置「iPhone 操作直接放行」)
+            from . import device_bridge as _db
+            _db.mark_call_task(d["task_id"])
+        except Exception:  # noqa: BLE001
+            pass
         on_phone = _pt.is_phone(d.get("machine_id"))
         where = "你的 iPhone" if on_phone else "电脑"
         return f"已交给 aiw，完成后推送（在{where}执行，任务「{d.get('title') or goal[:20]}」，id {d['task_id']}，有进展或需要确认时会自动播报）"
@@ -3071,6 +3077,96 @@ def client_audio_report(diag, msg: dict) -> None:
     diag.ev(f"client audio {rep.get('event') or '-'}: " + " ".join(parts), warn=rep.get("vp") is False)
 
 
+# ---------------------------------------------------------------------------------------------------------- resume
+# v4.0.17: a call whose app socket dropped is parked (its model connection, transcript and tasks stay) for
+# AIW_OMNI_RESUME_S seconds (default 60; 0 = the old behaviour, a drop ends the call). The app reconnects with
+# {"type":"resume","token":<ready.resume_token>} and gets {"type":"ready",...,"resumed":true}; events the call emitted
+# meanwhile (transcripts, tool notes; not audio) are delivered then. Only 挂断, a spoken goodbye (end_call), the call's
+# limits or the parking timeout end it.
+_PARKED: dict = {}
+
+
+def resume_grace() -> float:
+    return max(0.0, _env_f("AIW_OMNI_RESUME_S", 60.0))
+
+
+class CallLink:
+    """The call's way to its app: the current socket, or none while the call is parked (then non-audio events wait)."""
+    MAX_HELD = 100
+
+    def __init__(self, ws=None):
+        self.ws = ws
+        self.lock = asyncio.Lock()
+        self.held: list = []
+
+    async def send(self, obj: dict):
+        ws = self.ws
+        if ws is None:
+            if obj.get("type") not in ("audio", "speech_started") and len(self.held) < self.MAX_HELD:
+                self.held.append(obj)
+            return
+        async with self.lock:
+            await ws.send_text(json.dumps(obj, ensure_ascii=False))
+
+    def detach(self):
+        self.ws = None
+
+    async def attach(self, ws):
+        self.ws = ws
+        held, self.held = self.held, []
+        for obj in held:
+            try:
+                await self.send(obj)
+            except Exception:  # noqa: BLE001
+                break
+
+
+def park_call(token: str, call, link: CallLink, state: dict) -> None:
+    grace = resume_grace()
+    call.diag.ev(f"client socket dropped: call kept {grace:.0f}s for resume", warn=True)
+
+    async def _expire():
+        try:
+            dw = asyncio.ensure_future(call.dead_evt.wait())
+            try:
+                await asyncio.wait({dw}, timeout=grace)
+            finally:
+                if not dw.done():
+                    dw.cancel()
+            p = _PARKED.get(token)
+            if p is None or p.get("call") is not call:
+                return   # resumed meanwhile
+            _PARKED.pop(token, None)
+            _ACTIVE.discard(id(call))
+            call.diag.ev("not resumed in time" if not call.dead else f"ended while parked ({call.dead})")
+            await call.finish(call.dead or "disconnect")
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:  # noqa: BLE001
+            log.warning("omni park expire: %s", e)
+
+    _PARKED[token] = {"call": call, "link": link, "token": token, "state": state, "ready": state.get("ready") or {},
+                      "at": time.time(), "task": asyncio.ensure_future(_expire())}
+
+
+def take_parked(token: str) -> Optional[dict]:
+    if not token:
+        return None
+    p = _PARKED.pop(token, None)
+    if p is None:
+        return None
+    t = p.get("task")
+    if t is not None and not t.done():
+        t.cancel()
+    call = p["call"]
+    if call.ended or call.dead:
+        if not call.ended:
+            _ACTIVE.discard(id(call))
+            asyncio.ensure_future(call.finish(call.dead or "disconnect"))
+        return None
+    return p
+
+
 async def _noop_emit(_ev: dict):
     return None
 
@@ -3108,18 +3204,15 @@ def mount(app, store, secrets, chat, auth, ws_ok) -> None:
             await ws.close(code=4401)
             return
         await ws.accept()
-        lock = asyncio.Lock()
+        link = CallLink(ws)
         call: Optional[OmniCall] = None
-
-        async def send(obj: dict):
-            async with lock:
-                await ws.send_text(json.dumps(obj, ensure_ascii=False))
+        token = ""
 
         async def bye(reason: str, message: str = "", code: str = ""):
             try:
                 if message:
-                    await send({"type": "error", "message": message, **({"code": code} if code else {})})
-                await send({"type": "ended", "reason": reason})
+                    await link.send({"type": "error", "message": message, **({"code": code} if code else {})})
+                await link.send({"type": "ended", "reason": reason})
                 await ws.close()
             except Exception:  # noqa: BLE001
                 pass
@@ -3130,95 +3223,133 @@ def mount(app, store, secrets, chat, auth, ws_ok) -> None:
             log.warning("omni call from %s refused: %s", peer, disabled_message(cfg))
             await bye("disabled", disabled_message(cfg), "disabled")
             return
+        try:
+            first = json.loads(await asyncio.wait_for(ws.receive_text(), 20))
+        except (asyncio.TimeoutError, ValueError):
+            await bye("no_start", "没有收到 start")
+            return
+        except Exception:  # noqa: BLE001  gone before saying anything
+            return
+        if not isinstance(first, dict):
+            first = {}
+        if first.get("type") == "resume":
+            # v4.0.17: the app lost its socket (background, network change) and comes back to the SAME call
+            park = take_parked(str(first.get("token") or ""))
+            if park is None:
+                await bye("resume_failed", "通话已经结束，无法恢复", "resume_failed")
+                return
+            call, link, token, st = park["call"], park["link"], park["token"], park["state"]
+            call.diag.ev(f"client resumed after {time.time() - park['at']:.1f}s"
+                         + (f" ({str(first.get('why'))[:60]})" if first.get("why") else ""))
+            call.diag.bump("resumes")
+            await link.attach(ws)
+            try:
+                await link.send({**park["ready"], "resumed": True})
+            except Exception:  # noqa: BLE001
+                pass
+            st["last_msg"] = time.time()
+            await _call_loop(ws, link, call, token, st, cfg)
+            return
         if len(_ACTIVE) >= int(_env_f("AIW_OMNI_MAX_CALLS", 2)):
             log.warning("omni call from %s refused: busy (%d active)", peer, len(_ACTIVE))
             await bye("busy", "已经有通话在进行，先挂断那一个", "busy")
             return
+        if first.get("type") != "start":
+            await bye("no_start", "第一条消息必须是 start")
+            return
+        diag = CallDiag(peer)
+        # v3.9.36: which client (ios | web, from the start message) and its User-Agent, so a silent-mic call
+        # can be traced to the app or the browser
+        diag.client = re.sub(r"[^a-z0-9_.-]", "", str(first.get("client") or "").lower())[:16] or "?"
+        try:
+            ua_h = ws.headers.get("user-agent", "") if getattr(ws, "headers", None) is not None else ""
+        except Exception:  # noqa: BLE001
+            ua_h = ""
+        diag.ua = re.sub(r"\s+", " ", str(first.get("ua") or ua_h or ""))[:160]
+        diag.ev(f"call from {peer or '?'}: client={diag.client} video={bool(first.get('video', True))} mode={cfg['mode']}"
+                f" slot={cfg['model'] or '-'} gemini_route={bool(cfg.get('gemini_route'))}"
+                + (f" ua={diag.ua}" if diag.ua else ""))
+
+        def _record(row: dict, _app=app):   # v3.9.38: token_usage via the app's Usage (set up by v3924)
+            u = getattr(_app.state, "usage", None)
+            if u is not None:
+                u.record(row)
+        call = OmniCall(cfg, link.send, chat, video=bool(first.get("video", True)), voice=first.get("voice"), diag=diag,
+                        usage_sink=_record)
+        _ACTIVE.add(id(call))
+        try:
+            ready = await call.start()
+        except Exception as e:  # noqa: BLE001
+            diag.ev(f"not connected: {str(e)[:300]}", warn=True)
+            diag.last_error = f"通话没接通：{str(e)[:200]}"
+            _ACTIVE.discard(id(call))
+            await call.finish("failed")
+            await bye("failed", diag.last_error)
+            return
+        token = secrets_mod.token_urlsafe(18)
+        grace = resume_grace()
+        if grace > 0:
+            ready = {**ready, "resume_token": token, "resume_s": int(grace)}
+        try:
+            await link.send(ready)
+        except Exception:  # noqa: BLE001
+            pass
+        call.start_ticker()
+        st = {"ready": ready, "deadline": call.started + cfg["max_seconds"], "last_msg": time.time(),
+              "no_mic_warned": _env_f("AIW_OMNI_NO_MIC_S", 5.0) <= 0, "client_muted": False, "mic_t0": time.time()}
+        await _call_loop(ws, link, call, token, st, cfg)
+
+    async def _call_loop(ws, link: "CallLink", call: "OmniCall", token: str, st: dict, cfg: dict):
+        """The call's message loop on one socket. A hang-up / the end / an error finishes the call; a dropped socket
+        (v4.0.17) parks it for resume_grace() seconds so the app can come back with {"type":"resume","token"}."""
         reason = "hangup"
         window, count, dropped = int(time.time()), 0, 0
         recv: Optional[asyncio.Task] = None
         dead_wait: Optional[asyncio.Task] = None
-        diag = CallDiag(peer)
+        diag = call.diag
+        no_mic_s = _env_f("AIW_OMNI_NO_MIC_S", 5.0)
+        lost = False
         try:
-            try:
-                first = json.loads(await asyncio.wait_for(ws.receive_text(), 20))
-            except (asyncio.TimeoutError, ValueError):
-                await bye("no_start", "没有收到 start")
-                return
-            if first.get("type") != "start":
-                await bye("no_start", "第一条消息必须是 start")
-                return
-            # v3.9.36: which client (ios | web, from the start message) and its User-Agent, so a silent-mic call
-            # can be traced to the app or the browser
-            diag.client = re.sub(r"[^a-z0-9_.-]", "", str(first.get("client") or "").lower())[:16] or "?"
-            try:
-                ua_h = ws.headers.get("user-agent", "") if getattr(ws, "headers", None) is not None else ""
-            except Exception:  # noqa: BLE001
-                ua_h = ""
-            diag.ua = re.sub(r"\s+", " ", str(first.get("ua") or ua_h or ""))[:160]
-            diag.ev(f"call from {peer or '?'}: client={diag.client} video={bool(first.get('video', True))} mode={cfg['mode']}"
-                    f" slot={cfg['model'] or '-'} gemini_route={bool(cfg.get('gemini_route'))}"
-                    + (f" ua={diag.ua}" if diag.ua else ""))
-            def _record(row: dict, _app=app):   # v3.9.38: token_usage via the app's Usage (set up by v3924)
-                u = getattr(_app.state, "usage", None)
-                if u is not None:
-                    u.record(row)
-            call = OmniCall(cfg, send, chat, video=bool(first.get("video", True)), voice=first.get("voice"), diag=diag,
-                            usage_sink=_record)
-            _ACTIVE.add(id(call))
-            try:
-                ready = await call.start()
-            except Exception as e:  # noqa: BLE001
-                diag.ev(f"not connected: {str(e)[:300]}", warn=True)
-                diag.last_error = f"通话没接通：{str(e)[:200]}"
-                await bye("failed", diag.last_error)
-                return
-            await send(ready)
-            call.start_ticker()
-            deadline = call.started + cfg["max_seconds"]
             dead_wait = asyncio.ensure_future(call.dead_evt.wait())
-            last_msg = time.time()
             # v3.9.36: a client that sends camera frames (or nothing) but no microphone audio - an iOS Safari
             # AudioContext left suspended, a dead AVAudioEngine tap - gets told once, and the timeline says so
-            no_mic_s = _env_f("AIW_OMNI_NO_MIC_S", 5.0)
-            no_mic_warned, client_muted, mic_t0 = no_mic_s <= 0, False, time.time()
             while True:
-                if not no_mic_warned and not client_muted and time.time() - mic_t0 >= no_mic_s:
-                    no_mic_warned = True
+                if not st["no_mic_warned"] and not st["client_muted"] and time.time() - st["mic_t0"] >= no_mic_s:
+                    st["no_mic_warned"] = True
                     if diag.n.get("audio_in", 0) == 0:
-                        diag.ev(f"no audio from client {time.time() - mic_t0:.0f}s after ready"
+                        diag.ev(f"no audio from client {time.time() - st['mic_t0']:.0f}s after ready"
                                 f" (frames={diag.n.get('frames_in', 0)} client={diag.client})", warn=True)
-                        await send({"type": "error", "code": "no_mic", "message": NO_MIC_MSG})
-                left = deadline - time.time()
+                        await link.send({"type": "error", "code": "no_mic", "message": NO_MIC_MSG})
+                left = st["deadline"] - time.time()
                 if left <= 0:
                     reason = "max_length"
-                    await send({"type": "error", "message": f"通话已到 {int(cfg['max_seconds'] // 60)} 分钟上限，自动挂断",
-                                "code": "max_length"})
+                    await link.send({"type": "error", "message": f"通话已到 {int(cfg['max_seconds'] // 60)} 分钟上限，自动挂断",
+                                     "code": "max_length"})
                     break
                 if call.dead:   # v3.9.35: the upstream is gone for good - hang up now, not at the next client message
                     reason = call.dead
                     break
                 if recv is None:
                     recv = asyncio.ensure_future(ws.receive_text())
-                wait = min(cfg["idle_s"] - (time.time() - last_msg), left)
-                if not no_mic_warned and not client_muted:   # wake up for the no-mic check
-                    wait = min(wait, max(0.05, mic_t0 + no_mic_s - time.time()))
+                wait = min(cfg["idle_s"] - (time.time() - st["last_msg"]), left)
+                if not st["no_mic_warned"] and not st["client_muted"]:   # wake up for the no-mic check
+                    wait = min(wait, max(0.05, st["mic_t0"] + no_mic_s - time.time()))
                 done, _ = await asyncio.wait({recv, dead_wait}, timeout=max(0.0, wait),
                                              return_when=asyncio.FIRST_COMPLETED)
                 if recv not in done:
                     if call.dead:
                         reason = call.dead
                         break
-                    if time.time() >= deadline:
+                    if time.time() >= st["deadline"]:
                         continue   # the top of the loop says "上限" and hangs up
-                    if time.time() - last_msg < cfg["idle_s"]:
+                    if time.time() - st["last_msg"] < cfg["idle_s"]:
                         continue
                     reason = "idle"
-                    await send({"type": "error", "message": "很久没收到声音，通话已挂断", "code": "idle"})
+                    await link.send({"type": "error", "message": "很久没收到声音，通话已挂断", "code": "idle"})
                     break
                 t_recv, recv = recv, None
                 raw = t_recv.result()   # WebSocketDisconnect / a closed socket raises here
-                last_msg = time.time()
+                st["last_msg"] = time.time()
                 now = int(time.time())
                 if now != window:
                     window, count = now, 0
@@ -3227,12 +3358,14 @@ def mount(app, store, secrets, chat, auth, ws_ok) -> None:
                     dropped += 1
                     if dropped > 600:
                         reason = "rate_limit"
-                        await send({"type": "error", "message": "消息太多，通话已挂断", "code": "rate_limit"})
+                        await link.send({"type": "error", "message": "消息太多，通话已挂断", "code": "rate_limit"})
                         break
                     continue
                 try:
                     msg = json.loads(raw)
                 except ValueError:
+                    continue
+                if not isinstance(msg, dict):
                     continue
                 t = msg.get("type")
                 if t == "audio":
@@ -3244,9 +3377,9 @@ def mount(app, store, secrets, chat, auth, ws_ok) -> None:
                 elif t == "interrupt":
                     await call.interrupt()
                 elif t == "mute":   # v3.9.36: a muted client sends no audio on purpose - no no_mic warning then
-                    client_muted = bool(msg.get("on"))
-                    if not client_muted:
-                        mic_t0 = time.time()   # give the unmuted mic its own few seconds
+                    st["client_muted"] = bool(msg.get("on"))
+                    if not st["client_muted"]:
+                        st["mic_t0"] = time.time()   # give the unmuted mic its own few seconds
                 elif t == "client_audio":   # v3.9.37: the client's audio path (vp on/off, echo gate) into the timeline
                     client_audio_report(diag, msg)
                 elif t == "hangup":
@@ -3256,7 +3389,10 @@ def mount(app, store, secrets, chat, auth, ws_ok) -> None:
                     reason = call.dead
                     break
         except WebSocketDisconnect:
-            reason = "disconnect"
+            reason, lost = "disconnect", True
+        except RuntimeError as e:   # starlette: receive on a socket that is already closed
+            reason, lost = "disconnect", True
+            diag.ev(f"socket closed: {e}", warn=True)
         except Exception as e:  # noqa: BLE001
             diag.ev(f"call loop error {type(e).__name__}: {e}", warn=True)
             reason = "error"
@@ -3264,14 +3400,21 @@ def mount(app, store, secrets, chat, auth, ws_ok) -> None:
             for t in (recv, dead_wait):
                 if t is not None and not t.done():
                     t.cancel()
-            if call is not None:
-                _ACTIVE.discard(id(call))
-                await call.finish(reason)
-            else:
-                diag.reason, diag.ended_at = reason, time.time()
-        await bye(reason)
+        if lost and token and not call.dead and not call.ended and resume_grace() > 0:
+            # v4.0.17: the app's socket dropped (it was in the background driving another app, or the network
+            # changed) - keep the call and its model connection, wait for the app to resume it
+            link.detach()
+            park_call(token, call, link, st)
+            return
+        _ACTIVE.discard(id(call))
+        await call.finish(reason)
+        try:
+            await link.send({"type": "ended", "reason": reason})
+            await ws.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
-__all__ = ["gemini4_name", "proactive_video_on", "gemini_voice_list", "fetch_gemini_voices", "is_gemini_voice",
+__all__ = ["CallLink", "park_call", "take_parked", "resume_grace", "_PARKED", "gemini4_name", "proactive_video_on", "gemini_voice_list", "fetch_gemini_voices", "is_gemini_voice",
            "voices_base", "client_audio_report", "realtime_input_config", "barge_in_on", "echo_gate_on", "CallDiag", "CALLS", "setup_logging", "vad_config", "OmniCall", "RealtimeBackend", "TurnBackend", "GeminiBackend", "probe_gemini", "gemini_url_for", "ws_open", "EnergyVAD", "ToolBridge", "config", "probe", "mount",
            "realtime_url_for", "realtime_model_for", "TOOL_SPECS", "VOICES"]

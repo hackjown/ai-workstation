@@ -53,7 +53,10 @@ final class DeviceBridge: NSObject, ObservableObject {
         UserDefaults.standard.set(on, forKey: "devcap_" + cap)
         if on { Task { await self.requestPermission(cap) } }
         if cap == "ui.control" { on ? UIControl.shared.prepare() : (phoneControlOn ? () : KeepAlive.shared.stop()) }
-        if cap == "phone.control" { on ? PhoneControl.shared.startMonitoring() : PhoneControl.shared.stopMonitoring() }
+        if cap == "phone.control" {
+            if on { PhoneControl.shared.startMonitoring() }
+            else { PhoneControl.shared.stopMonitoring(); if !uiControlOn { KeepAlive.shared.stop() } }   // v4.0.17: release
+        }
         if alive { sendHello() }
     }
     var alarmKitAvailable: Bool {
@@ -82,7 +85,11 @@ final class DeviceBridge: NSObject, ObservableObject {
     var uiControlOn: Bool { enabled("ui.control") && UIControl.shared.available }
     var phoneControlOn: Bool { enabled("phone.control") && UIControl.shared.available }
     func enterBackground() {
-        if (uiControlOn || phoneControlOn) && alive { KeepAlive.shared.start() } else { stop() }
+        // v4.0.17: 全面控制电话 keeps aiw alive even when the device socket is not up (the blacklist runs on the phone);
+        // the socket itself stays only while one of the two is on, as before
+        let keep = uiControlOn || phoneControlOn
+        if keep { KeepAlive.shared.start() }
+        if !(keep && alive) { stop() }
     }
     func enterForeground() { KeepAlive.shared.stop(); connectNow() }
     func stop() { alive = false; task?.cancel(with: .goingAway, reason: nil); task = nil; DispatchQueue.main.async { self.online = false } }
@@ -611,12 +618,54 @@ struct DeviceCapsView: View {
                     LabeledContent("控件树权限", value: st.hasAXEntitlement ? "有" : "无")
                     LabeledContent("截屏权限", value: st.hasCaptureEntitlement ? "有" : "无")
                 }
+                IPhoneAutoApproveSection()
                 UIControlSelfTestSection()
                 UIControlCacheSection()
                 PhoneControlSection()
             }
         }
         .navigationTitle("设备能力").navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// v4.0.17 「iPhone 操作直接放行（不弹确认）」: server kv models.iphone_auto_approve = off | safe | all (default off).
+/// iPhone tasks and tasks a voice call started run their iPhone steps without the confirm card; safe keeps the card for
+/// dialing / SMS / deleting / cache cleaning, taps on 支付·转账·删除 buttons and PIN-like input.
+struct IPhoneAutoApproveSection: View {
+    @State private var mode = "off"
+    @State private var loaded = false
+    @State private var saving = false
+    @State private var err = ""
+    static let options: [(String, String)] = [("off", "关闭（按确认方式弹卡）"), ("safe", "仅中低风险放行"), ("all", "全部放行")]
+    var body: some View {
+        Section(header: Text("iPhone 操作直接放行（不弹确认）"),
+                footer: Text(err.isEmpty ? "开启后，iPhone 任务和语音通话里让 aiw 操作手机时直接执行，不再弹确认卡（时间线上仍有记录）。「仅中低风险放行」时，拨号/发短信/删除/清缓存、点到支付·转账·删除类按钮、输入疑似支付密码仍会确认。默认关闭。" : err)) {
+            Picker("放行范围", selection: Binding(get: { mode }, set: { v in Task { await save(v) } })) {
+                ForEach(Self.options, id: \.0) { o in Text(o.1).tag(o.0) }
+            }
+            .disabled(!loaded || saving)
+        }
+        .task { await load() }
+    }
+    func load() async {
+        do {
+            let m = try await API.shared.obj("GET", "/api/settings/models")
+            let v = m.s("iphone_auto_approve")
+            await MainActor.run { mode = ["safe", "all"].contains(v) ? v : "off"; loaded = true; err = "" }
+        } catch {
+            await MainActor.run { err = "读不到服务器设置：" + error.localizedDescription }
+        }
+    }
+    func save(_ v: String) async {
+        let before = mode
+        await MainActor.run { mode = v; saving = true }
+        do {
+            let m = try await API.shared.obj("PATCH", "/api/settings/models", ["iphone_auto_approve": v])
+            let got = m.s("iphone_auto_approve")
+            await MainActor.run { mode = ["safe", "all"].contains(got) ? got : "off"; saving = false; err = "" }
+        } catch {
+            await MainActor.run { mode = before; saving = false; err = "没能保存：" + error.localizedDescription }
+        }
     }
 }
 

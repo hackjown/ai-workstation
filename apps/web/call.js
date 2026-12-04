@@ -190,7 +190,7 @@ function callView(st) {
   el.classList.add("on");
   el.onpointerdown = callTapResume;   // v3.9.36
   document.body.classList.add("in-call");
-  try { if (window.AiwMate && AiwMate.create) { CALL.mate = AiwMate.create($("callMate"), { eyeScale: 1.7 }); CALL.mate.set("02"); } } catch (e) { CALL.mate = null; }
+  try { if (window.AiwMate && AiwMate.create) { CALL.mate = AiwMate.create($("callMate"), { eyeScale: 1.7 }); callMood("01"); } } catch (e) { CALL.mate = null; }
   CALL.t0 = Date.now();
   CALL.clockT = setInterval(() => { const s = Math.floor((Date.now() - CALL.t0) / 1000); const c = $("callClock"); if (c) c.textContent = `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`; }, 1000);
   if (navigator.mediaDevices.enumerateDevices) navigator.mediaDevices.enumerateDevices().then((d) => { if (d.filter((x) => x.kind === "videoinput").length > 1) { const b = $("callFlip"); if (b) b.hidden = false; } }).catch(() => {});
@@ -385,8 +385,16 @@ function callConnect(st) {
   ws.onclose = () => { if (!CALL.ended) callEnd(CALL.mode ? "" : "通话没接通"); };
 }
 
+/* v4.0.17 the call's 球球 follows the call: 01 接通中, 02 聆听, 31 听你说, 30 思考, 32 办事, 39 说话, 34 出错 (mate-map ids) */
+function callMood(id) {
+  if (!CALL.mate || CALL.moodId === id) return;
+  CALL.moodId = id;
+  try { CALL.mate.set(id); } catch (e) { /* the face is decoration */ }
+}
+
 function callOn(m) {
   if (m.type === "ready") {
+    callMood("02");
     CALL.mode = m.mode;
     if (m.echo_gate === false) { CALL.gateOn = false; if (CALL.gate) CALL.gate.stats.on = false; }   // v3.9.37 防回声 off
     callGateReport("start", "start");
@@ -398,10 +406,11 @@ function callOn(m) {
   } else if (m.type === "speech_started") {
     callStopPlayback();
   } else if (m.type === "transcript") {
-    if (m.role === "user") { CALL.caps.user = m.text; $("capU").textContent = m.text; if (m.final) $("capA").textContent = ""; }
+    if (m.role === "user") { CALL.caps.user = m.text; $("capU").textContent = m.text; if (m.final) $("capA").textContent = ""; callMood(m.final ? "30" : "31"); }
     else { CALL.caps.assistant = m.text; $("capA").textContent = m.text; if (m.final && m.speak) callSpeak(m.text); }
   } else if (m.type === "tool") {
     callLog(`tool ${m.name} ${m.status}${m.text ? ": " + m.text : ""}`);   // v3.9.38: no toast during the call
+    if (m.status === "running" && !CALL.sources.size) callMood("32");
   } else if (m.type === "error") {
     // v3.9.38: only an error that ends the call is shown - before ready / disabled at once, otherwise when "ended"
     // arrives; no_mic and the rest are logged (the server keeps them in 通话诊断)
@@ -410,6 +419,7 @@ function callOn(m) {
       if (CALL.ctx && CALL.ctx.state !== "running") callAudioGate(true);
     } else if (!CALL.mode || m.code === "disabled") callEnd(m.message || "通话没接通");
     else CALL.lastErr = m.message || "";
+    if (m.code !== "no_mic") callMood("34");
   } else if (m.type === "ended") {
     const r = m.reason || "";
     callEnd(r !== "hangup" && r !== "disconnect" ? CALL.lastErr : "");
@@ -427,9 +437,10 @@ function callPlay(b64) {
   CALL.sources.add(s);
   s.onended = () => {
     CALL.sources.delete(s);
-    if (!CALL.sources.size) { CALL.playEndAt = Date.now(); $("callView")?.classList.remove("talking"); callGateReport("turn", "turn"); }
+    if (!CALL.sources.size) { CALL.playEndAt = Date.now(); $("callView")?.classList.remove("talking"); callGateReport("turn", "turn"); callMood("02"); }
   };
   $("callView").classList.add("talking");
+  callMood("39");
 }
 
 function callStopPlayback() {
@@ -439,6 +450,7 @@ function callStopPlayback() {
   if (was) CALL.playEndAt = Date.now();   // v3.9.37: the room still rings for a moment - the gate holds 300 ms more
   if (window.speechSynthesis) speechSynthesis.cancel();
   $("callView")?.classList.remove("talking");
+  callMood("31");   // barge-in: the user is talking
 }
 
 function callSpeak(text) {   // the model gave no audio for this answer (text-only model, no 朗读模型): the browser reads it
@@ -489,7 +501,7 @@ function callEnd(msg) {
   if (CALL.ws && CALL.ws.readyState <= 1) CALL.ws.close();
   if (CALL.wake) CALL.wake.release().catch(() => {});
   try { CALL.mate && CALL.mate.destroy(); } catch (e) { /* gone */ }
-  CALL.mate = null;
+  CALL.mate = null; CALL.moodId = "";
   Object.assign(CALL, { ws: null, ctx: null, mic: null, cam: null, node: null, src: null, sink: null, wake: null, mode: "", micT: null, audioAt: 0 });
   const el = $("callView"); if (el) { el.classList.remove("on", "cam", "talking"); el.innerHTML = ""; el.onpointerdown = null; }
   document.body.classList.remove("in-call");

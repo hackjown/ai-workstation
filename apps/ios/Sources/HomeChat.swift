@@ -589,6 +589,8 @@ struct HomeChatView: View {
         }
         .onChange(of: phase) { p in   // back in the foreground: what came in meanwhile, then the newest message
             if p != .active { voice.stop() }
+            // v4.0.17: a call still running whose screen went away comes back on screen
+            if p == .active, let cur = CallEngine.current, !cur.ended, !showCall { showCall = true }
             if p == .active { Task { await m.sync(); if !m.staged { pin.toEnd(follow: 2) } } }
         }
         .onChange(of: text) { t in draft = t; onText(t) }

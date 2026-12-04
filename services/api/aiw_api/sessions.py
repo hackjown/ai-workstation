@@ -953,6 +953,24 @@ class SessionManager:
             elif scope == "ui_control":   # v4.0.7 iPhone 界面控制 in 本任务内确认一次 mode
                 summary["scope_note"] = "本任务内允许 Agent 操作你的 iPhone 界面：同意一次，后面的点击/输入/滑动不再询问"
             brief = {"title": summary["title"], "risk": summary["risk"], "what": summary["what"]}
+            if str(tool).startswith("device_"):
+                # v4.0.17 「iPhone 操作直接放行」: an iPhone task, or a task a voice call started, runs its device_*
+                # steps without a card (safe: only medium / low risk; all: everything) - still on the timeline
+                try:
+                    from . import device_bridge as _dbm, phone_target as _ptm
+                    _mid = getattr(task, "machine_id", None)
+                    _on_phone = _ptm.is_phone(_mid)
+                    if _on_phone or _dbm.is_call_task(getattr(task, "id", None)):
+                        _hub = _dbm.existing_hub(self.store)
+                        _tree = _hub.last_tree(_ptm.device_of(_mid) if _on_phone else "") if _hub is not None else ""
+                        _ok, _why = _dbm.iphone_auto_approve(self.store, tool, payload, _tree)
+                        if _ok:
+                            await emit(AgentEvent(session_id=sid, type=EventType.CONFIRM_ANSWERED,
+                                                  data={"tool": tool, "approve": True, "by": "iphone_auto",
+                                                        "auto_reason": _why, **brief, "summary": summary}))
+                            return True
+                except Exception as e:  # noqa: BLE001  never blocks the normal card
+                    log.warning("iphone auto approve: %s", e)
             ext = getattr(self, "v3924", None)
             if ext is not None:   # v3.9.24 (3) 自动审核: deny rules win; allow rules / the review model; else the card
                 try:

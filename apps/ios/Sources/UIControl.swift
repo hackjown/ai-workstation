@@ -142,6 +142,43 @@ final class UIControl {
     }
     static func int(_ v: Any?) -> Int? { DeviceBridge.number(v).map { Int($0) } }
 
+    // ------------------------------------------------------------------ v4.0.22 自动解锁 (AutoUnlock.swift)
+    /// the screen's nodes now (lock screen = SpringBoard), as (label, frame); never stored as lastNodes, never logged
+    func lockScreenNodes() async throws -> [(label: String, frame: CGRect)] {
+        guard available else { throw Fail(msg: "没有巨魔权限") }
+        return try await withCheckedThrowingContinuation { (c: CheckedContinuation<[(label: String, frame: CGRect)], Error>) in
+            q.async {
+                do {
+                    let r = try self.readNodes(maxDepth: 25, maxNodes: 200, budget: Self.readBudget, retries: Self.emptyRetries)
+                    c.resume(returning: r.0.map { (label: $0.label, frame: $0.frame) })
+                } catch { c.resume(throwing: error) }
+            }
+        }
+    }
+    /// raw synthetic taps at screen points (the passcode keypad's keys): no AX press, no verification read, no result
+    /// carrying the points back - the caller holds the only copy. Stops at the first missing HID symbol.
+    func rawTaps(_ pts: [CGPoint], gap: Double = 0.22) async throws {
+        guard available else { throw Fail(msg: "没有巨魔权限") }
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            q.async {
+                do {
+                    try self.needHID()
+                    let s = self.screen
+                    if pts.contains(where: { $0.x < 0 || $0.y < 0 || $0.x > s.width || $0.y > s.height }) { throw Fail(msg: "按键位置不在屏幕内") }
+                    for p in pts { self.touchTap(p, hold: 0.07); Thread.sleep(forTimeInterval: gap) }
+                    c.resume(returning: ())
+                } catch { c.resume(throwing: error) }
+            }
+        }
+    }
+    /// wake the display like a button press (consumer page 0x0C, Menu 0x40), only used while the screen is off
+    func wakeKey() async {
+        guard available else { return }
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            q.async { if (try? self.needHID()) != nil { self.keyPress(0x0C, 0x40) }; c.resume() }
+        }
+    }
+
     // ------------------------------------------------------------------ verification (v4.0.9)
     struct Snap { let nodes: [Node]; let fg: String; let pix: [UInt8] }
     /// a cheap look at the screen: the AX tree (≤200 nodes), the foreground bundle and a coarse luminance grid
@@ -583,7 +620,18 @@ final class UIControl {
             let t = Self.tappable(n)
             var line = "[\(i)] \(String(repeating: " ", count: min(n.depth, 12)))\(n.role)"
             if !n.label.isEmpty { line += " \"\(n.label.prefix(80))\"" }
-            if !n.value.isEmpty && n.value != n.label { line += " value=\"\(n.value.prefix(60))\"" }
+            if !n.value.isEmpty && n.value != n.label {
+                // v4.0.22: an empty search / text field shows its placeholder as value: say it is empty, so the model
+                // does not take 「搜索」 for text in the box (or copy it into its query)
+                let entry = n.role == "searchField" || n.role == "textField"
+                if entry && Self.realFieldText(n.value, label: n.label, placeholder: "").isEmpty {
+                    line += " placeholder=\"\(n.value.prefix(30))\" (空)"
+                } else {
+                    line += " value=\"\(n.value.prefix(60))\""
+                }
+            } else if !n.value.isEmpty, n.role == "searchField" || n.role == "textField" {
+                line += " (空)"
+            }
             line += " (\(Int(f.minX)),\(Int(f.minY)),\(Int(f.width)),\(Int(f.height)))"
             if t { line += " tap" }
             lines.append(line)
@@ -722,7 +770,64 @@ final class UIControl {
         }
         return val ?? ""
     }
-    /// insert text through accessibility; nil when it did not land (the caller pastes instead)
+    // ------------------------------------------------------------------ v4.0.22 placeholder-aware typing
+    /// placeholders an empty text / search field reports as its AX value (UISearchBar's 「搜索」, Spotlight's 「搜索」,
+    /// WeChat's 「搜索」 …): such a value is NOT text in the field.
+    static let placeholderWords: Set<String> = ["搜索", "搜索框", "搜一搜", "搜索一下", "请输入", "输入", "search", "search field",
+                                                "type here", "enter text"]
+    /// v4.0.22 (user: searching 微信 put 「搜索微信」 in the box): the real text in a field. A value that is empty, equal
+    /// to the field's placeholder (AX placeholderValue) or label, or a known placeholder word (搜索 / Search …) is
+    /// the placeholder the field shows while empty, not content: it counts as "".
+    static func realFieldText(_ value: String, label: String, placeholder: String) -> String {
+        let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if v.isEmpty { return "" }
+        let ph = placeholder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lb = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (!ph.isEmpty && v == ph) || (!lb.isEmpty && v == lb) { return "" }
+        if placeholderWords.contains(v.lowercased()) { return "" }
+        return value
+    }
+    /// the field's AX placeholder (ObjC AXElement placeholderValue / placeholder), "" when unreadable
+    private func axPlaceholder(_ o: NSObject?) -> String {
+        guard let o = o else { return "" }
+        let (v, _) = safeObjC(onMainThread: true) { () -> String in
+            for k in ["placeholderValue", "placeholder"] {
+                let s = self.str(self.kv(o, k)); if !s.isEmpty { return s }
+            }
+            return ""
+        }
+        return v ?? ""
+    }
+    /// the field's label (ObjC AXElement label), for placeholder detection when there is no Node
+    private func axLabel(_ o: NSObject?, _ n: Node?) -> String {
+        if let n = n, !n.label.isEmpty { return n.label }
+        guard let o = o else { return "" }
+        let (v, _) = safeObjC(onMainThread: true) { () -> String in self.str(self.kv(o, "label")) }
+        return v ?? ""
+    }
+    /// set the field's AX value (C AXUIElementSetAttributeValue 2006, else ObjC setValue:) to exactly `text`
+    private func axSetValue(_ o: NSObject?, _ n: Node?, _ text: String) -> Bool {
+        if let r = n?.ref, !isObjC(r), let set = ax.set {
+            let (ok, _) = safeObjC(onMainThread: true) { () -> Bool in
+                set(Unmanaged.passUnretained(r).toOpaque(), Self.attr(2006), text as CFString) == 0
+            }
+            if ok == true { return true }
+        }
+        if let o = o {
+            let (ok, _) = safeObjC(onMainThread: true) { () -> Bool in
+                let sel = NSSelectorFromString("setValue:")
+                guard o.responds(to: sel) else { return false }
+                _ = o.perform(sel, with: text as NSString)
+                return true
+            }
+            return ok == true
+        }
+        return false
+    }
+    /// insert text through accessibility; nil when it did not land (the caller pastes instead).
+    /// v4.0.22: ui_type REPLACES what the field holds. The field's placeholder (「搜索」 in an empty search box, which
+    /// AX reports as its value) is never treated as text: 4.0.21 wrote before + text = 「搜索微信」 through the AX
+    /// set-value fallback. Existing real text is replaced (set value = text), not appended to with insertText:.
     private func axInsert(_ text: String, _ n: Node?) -> String? {
         let (targetPair, _) = safeObjC(onMainThread: true) { () -> (NSObject?, String) in
             let o = n.flatMap { self.axObject($0.ref) } ?? self.focusedObject()
@@ -730,9 +835,28 @@ final class UIControl {
             return (o, before)
         }
         let o = targetPair?.0
-        let before = targetPair?.1 ?? ""
+        let rawBefore = targetPair?.1 ?? ""
+        let placeholder = axPlaceholder(o)
+        let label = axLabel(o, n)
+        let before = Self.realFieldText(rawBefore, label: label, placeholder: placeholder)
         lastTypeTarget = o
-        if let o = o {
+        lastTypePlaceholder = placeholder.isEmpty ? (rawBefore != before ? rawBefore : "") : placeholder
+        lastTypeLabel = label
+        /// what the field holds now, with its placeholder counted as empty
+        func now() -> String { Self.realFieldText(axValue(o, n?.ref), label: label, placeholder: lastTypePlaceholder) }
+        /// the field holds exactly the text (a placeholder / old text glued in front of it does not count)
+        func landed() -> Bool {
+            let v = now().trimmingCharacters(in: .whitespacesAndNewlines)
+            let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return v == t || (t.count > 60 && v.hasPrefix(String(t.prefix(60))))
+        }
+        // 1) the field already holds real text: replace it with a set value first (insertText: would append)
+        if !before.isEmpty, axSetValue(o, n, text) {
+            Thread.sleep(forTimeInterval: 0.25)
+            if landed() { return "ax_set_value" }
+        }
+        // 2) an empty field (placeholder only): insertText: like the keyboard does
+        if let o = o, before.isEmpty {
             let (sent, _) = safeObjC(onMainThread: true) { () -> Bool in
                 let sel = NSSelectorFromString("insertText:")
                 guard o.responds(to: sel) else { return false }
@@ -742,19 +866,18 @@ final class UIControl {
             }
             if sent == true {
                 Thread.sleep(forTimeInterval: 0.25)
-                let v = axValue(o, n?.ref)
-                if v != before && v.contains(text.prefix(8)) { return "ax_insert" }
+                if landed() { return "ax_insert" }
+                // something landed but not exactly the text (e.g. 「搜索微信」): overwrite it with the text alone
+                if now().contains(String(text.prefix(8))), axSetValue(o, n, text) {
+                    Thread.sleep(forTimeInterval: 0.25)
+                    if landed() { return "ax_insert+set_value" }
+                }
             }
         }
-        if let r = n?.ref, !isObjC(r), let set = ax.set {
-            let (setOK, _) = safeObjC(onMainThread: true) { () -> Bool in
-                let el = Unmanaged.passUnretained(r).toOpaque()
-                return set(el, Self.attr(2006), (before + text) as CFString) == 0
-            }
-            if setOK == true {
-                Thread.sleep(forTimeInterval: 0.25)
-                if axValue(nil, r).contains(text.prefix(8)) { return "ax_set_value" }
-            }
+        // 3) set value = the text alone (never before + text: before may be the 「搜索」 placeholder)
+        if axSetValue(o, n, text) {
+            Thread.sleep(forTimeInterval: 0.25)
+            if landed() { return "ax_set_value" }
         }
         return nil
     }
@@ -1028,6 +1151,8 @@ final class UIControl {
         Thread.sleep(forTimeInterval: 0.15)
         if let d = hid.keyboard?(kCFAllocatorDefault, mach_absolute_time(), 0x07, 0xE3, 1, 0) { send(d, sender: Self.keySender) }   // ⌘ down
         Thread.sleep(forTimeInterval: 0.03)
+        keyPress(0x07, 0x04)   // v4.0.22 ⌘A first: the paste replaces what the field holds instead of appending to it
+        Thread.sleep(forTimeInterval: 0.05)
         keyPress(0x07, 0x19)                                                                                 // V
         if let u = hid.keyboard?(kCFAllocatorDefault, mach_absolute_time(), 0x07, 0xE3, 0, 0) { send(u, sender: Self.keySender) }   // ⌘ up
         Thread.sleep(forTimeInterval: 0.3)
@@ -1040,6 +1165,9 @@ final class UIControl {
     // ------------------------------------------------------------------ ui_type enter=true (v4.0.18)
     /// the element ui_type wrote into (axInsert's target), read back by submit()
     private var lastTypeTarget: NSObject?
+    /// v4.0.22 the placeholder / label of that field, so a placeholder read back is not taken for text
+    private var lastTypePlaceholder = ""
+    private var lastTypeLabel = ""
     /// the text now in the field ui_type wrote into; nil = unreadable
     private func fieldText(_ n: Node?) -> String? {
         let (v, _) = safeObjC(onMainThread: true) { () -> String? in
@@ -1052,7 +1180,9 @@ final class UIControl {
             if let o = self.focusedObject() { return self.str(self.kv(o, "value")) }
             return self.lastTypeTarget == nil ? nil : ""
         }
-        return v ?? nil
+        guard let raw = v ?? nil else { return nil }
+        // v4.0.22: an emptied field reads back its placeholder (「搜索」); that is "", not text
+        return Self.realFieldText(raw, label: n?.label ?? lastTypeLabel, placeholder: lastTypePlaceholder)
     }
     /// a 发送 / Send button in the current tree (the chat input bar's or the keyboard's return key), enabled
     private func findSendButton() -> Node? {
@@ -1752,15 +1882,30 @@ final class KeepAlive {
         NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
             guard let self = self, !self.inCall, self.player != nil,
                   let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                  AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
-            try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
-            try? AVAudioSession.sharedInstance().setActive(true)
-            if self.player?.isPlaying != true { self.player?.play() }
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            if type == .began {
+                // v4.0.22: the loop is down until the interruption ends - hold aiw with location meanwhile
+                if UIApplication.shared.applicationState != .active { LocationKeepAlive.shared.begin("音频被打断（来电 / Siri / 其他 App）") }
+                return
+            }
+            self.tryResumeAudio("打断结束")
         }
         NotificationCenter.default.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self = self, !self.inCall, self.player != nil else { return }
             self.player = nil
             self.start()
+        }
+    }
+
+    /// v4.0.22: (re)start the silent loop after an interruption; once it plays, the location fallback stops
+    func tryResumeAudio(_ why: String) {
+        DispatchQueue.main.async {
+            if self.inCall { LocationKeepAlive.shared.end("通话音频接管保活"); return }
+            guard self.player != nil else { LocationKeepAlive.shared.end("保活已停止"); return }
+            try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
+            try? AVAudioSession.sharedInstance().setActive(true)
+            if self.player?.isPlaying != true { self.player?.play() }
+            if self.player?.isPlaying == true { LocationKeepAlive.shared.end("音频保活已恢复（\(why)）") }
         }
     }
 
@@ -1840,11 +1985,18 @@ final class KeepAlive {
                 p.numberOfLoops = -1; p.volume = 0
                 p.play()
                 self.player = p
-            } catch { NSLog("aiw keepalive: \(error)") }
+                if p.isPlaying { LocationKeepAlive.shared.end("音频保活已启动") }
+                else if UIApplication.shared.applicationState != .active { LocationKeepAlive.shared.begin("静音音频没有播放") }
+            } catch {
+                NSLog("aiw keepalive: \(error)")
+                // v4.0.22: the loop could not start (another app holds the audio): location keeps aiw alive meanwhile
+                if UIApplication.shared.applicationState != .active { LocationKeepAlive.shared.begin("静音音频启动失败") }
+            }
         }
     }
     func stop() {
         releaseScreenAwake()
+        LocationKeepAlive.shared.end("后台保活关闭")
         DispatchQueue.main.async {
             guard self.player != nil else { self.endTask(); return }
             self.player?.stop(); self.player = nil

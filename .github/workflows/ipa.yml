@@ -22,6 +22,13 @@ jobs:
         run: |
           set -o pipefail
           bash apps/ios/build-ipa.sh 2>&1 | tee /tmp/build.log
+      - name: Show signed entitlements of the built app (ldid -e)
+        run: |
+          rm -rf /tmp/ipa && mkdir -p /tmp/ipa && unzip -q -o apps/ios/AIWorkstation.ipa -d /tmp/ipa
+          echo "== ldid -e Payload/AIW.app/AIW =="; ldid -e /tmp/ipa/Payload/AIW.app/AIW
+          ldid -e /tmp/ipa/Payload/AIW.app/AIW > /tmp/aiw-ents.plist
+          echo "== callservicesd =="; /usr/libexec/PlistBuddy -c "Print :com.apple.telephonyutilities.callservicesd" /tmp/aiw-ents.plist || true
+          ldid -e /tmp/ipa/Payload/AIW.app/AIW | grep -q "<string>access-calls</string>" || { echo "::error::access-calls missing in the shipped binary"; exit 1; }
       - name: Report build error
         if: failure()
         continue-on-error: true

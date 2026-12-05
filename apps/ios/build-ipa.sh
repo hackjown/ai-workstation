@@ -61,6 +61,23 @@ build_share() {
 if [ "${AIW_SHARE:-1}" = "1" ]; then
   if build_share; then echo "AiwShare.appex embedded"; else echo "::warning::AiwShare extension failed to build; the IPA ships without it"; rm -rf $APP/PlugIns; fi
 fi
+# v4.0.22 「录制操作」 ReplayKit broadcast upload extension (Broadcast/): PlugIns/AiwBroadcast.appex, bundle id
+# com.hackjown.aiworkstation.broadcast, same App Group. Optional like AiwShare (AIW_BROADCAST=0 skips it); the app's
+# 录制操作 falls back to uploading a screen recording from Photos when it is missing.
+BEXT=$APP/PlugIns/AiwBroadcast.appex
+build_broadcast() {
+  mkdir -p $BEXT || return 1
+  xcrun --sdk iphoneos swiftc -target arm64-apple-ios16.0 -sdk "$SDK" -O -parse-as-library -application-extension \
+    -module-name AiwBroadcast Broadcast/*.swift -o $BEXT/AiwBroadcast -Xlinker -e -Xlinker _NSExtensionMain || return 1
+  cp Broadcast/Info.plist $BEXT/ || return 1
+  for k in CFBundleShortVersionString CFBundleVersion; do
+    /usr/libexec/PlistBuddy -c "Set :$k $(/usr/libexec/PlistBuddy -c "Print :$k" Info.plist)" $BEXT/Info.plist || return 1
+  done
+  "$LDID" -SBroadcast/entitlements.plist $BEXT/AiwBroadcast || return 1
+}
+if [ "${AIW_BROADCAST:-1}" = "1" ]; then
+  if build_broadcast; then echo "AiwBroadcast.appex embedded"; else echo "::warning::AiwBroadcast extension failed to build; the IPA ships without it"; rm -rf $BEXT; fi
+fi
 # v4.0.11 TrollStore root helper (aiwhelper): safe system & app cache scan/clean (no-sandbox helper; main app stays sandboxed)
 if [ -f Helper/aiwhelper.m ]; then
   xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$SDK" -fobjc-arc -O2 \
@@ -80,5 +97,16 @@ for e in com.apple.accessibility.api com.apple.private.hid.client.event-dispatch
          com.apple.developer.healthkit com.apple.security.application-groups; do
   if "$LDID" -e $APP/AIW | grep -q "<key>$e</key>"; then echo "entitlement ok: $e"; else echo "::error::entitlement missing after ldid: $e"; exit 1; fi
 done
+# v4.0.22 全面控制电话: callservicesd must see an ARRAY with access-calls / modify-calls (a <true/> grants nothing)
+"$LDID" -e $APP/AIW > $OUT/AIW-entitlements.plist
+python3 - $OUT/AIW-entitlements.plist <<'PY'
+import plistlib, sys
+d = plistlib.load(open(sys.argv[1], 'rb'))
+v = d.get('com.apple.telephonyutilities.callservicesd')
+need = {'access-calls', 'modify-calls'}
+if not isinstance(v, list) or not need.issubset(v):
+    print('::error::callservicesd entitlement wrong after ldid: %r' % (v,)); sys.exit(1)
+print('entitlement ok: com.apple.telephonyutilities.callservicesd = %s' % ', '.join(v))
+PY
 (cd $OUT && zip -qry ../AIWorkstation.ipa Payload)
 echo "OK -> $(pwd)/AIWorkstation.ipa"

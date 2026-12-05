@@ -5,6 +5,8 @@
   <key>get-task-allow</key><true/>
   <key>com.apple.developer.healthkit</key><true/>
   <key>com.apple.developer.healthkit.access</key><array/>
+  <!-- v4.0.22 自动解锁: the lock-screen passcode is a Keychain item of this app only (AutoUnlock.swift) -->
+  <key>keychain-access-groups</key><array><string>com.hackjown.aiworkstation</string></array>
   <key>com.apple.security.application-groups</key><array><string>group.com.hackjown.aiworkstation</string></array>
   <!-- v4.0.7 控制 iPhone 界面（巨魔）(UIControl.swift). TrollStore keeps ldid-fakesigned entitlements; none of these
        is one of the three it cannot grant (cs.debugger / dynamic-codesigning / skip-library-validation). The app stays
@@ -46,7 +48,19 @@
     <string>/var/mobile/Library/Caches/</string>
     <string>/var/mobile/tmp/</string></array>
   <!-- v4.0.12 全面控制电话（巨魔）：来电状态监听、接听/挂断/静音/DTMF（TelephonyUtilities） -->
-  <key>com.apple.telephonyutilities.callservicesd</key><true/>
+  <!-- v4.0.22: callservicesd reads this entitlement as an ARRAY of access strings (every Apple client - InCallService,
+       MobilePhone, SpringBoard, Preferences - ships it that way). The old <true/> granted none of them, so callservicesd
+       never sent this process any calls: TUCallCenter.currentCalls stayed empty and blacklist hang-up never ran.
+       Values from InCallService / SpringBoard / Preferences (newosxbook.com ent DB, iOS 18). -->
+  <key>com.apple.telephonyutilities.callservicesd</key><array>
+    <string>access-calls</string>
+    <string>modify-calls</string>
+    <string>screen-calls</string>
+    <string>access-call-providers</string>
+    <string>modify-call-providers</string>
+    <string>access-call-capabilities</string>
+    <string>modify-call-capabilities</string>
+    <string>access-moments</string></array>
   <key>com.apple.telephonyutilities.callservicesdaemon.voip</key><true/>
   <key>com.apple.coretelephony.Calls.allow</key><true/>
   <key>com.apple.CommCenter.fine-grained</key><array><string>spi</string><string>phone</string></array>
@@ -67,6 +81,9 @@
     <string>com.apple.telephonyutilities.callservicesdaemon.callcapabilities</string>
     <string>com.apple.telephonyutilities.callservicesdaemon.callprovidermanager</string>
     <string>com.apple.telephonyutilities.callservicesdaemon.voip</string>
+    <string>com.apple.telephonyutilities.callservicesdaemon.conversationmanager</string>
+    <string>com.apple.telephonyutilities.callservicesdaemon.callhistorymanager</string>
+    <string>com.apple.incoming-call-filter-server</string>
     <string>com.apple.CommCenter.coretelephony.xpc</string>
     <string>com.apple.CallHistorySyncHelper</string></array>
 </dict></plist>

@@ -40,6 +40,9 @@ device_ui_swipe / device_ui_key / device_ui_screenshot 操作：
   - 若**发消息/联系某人**没找到原字但在页面/搜索里看到了唯一或明显的同音联系人（如没找到「黄燕」，但聊天列表里有「黄艳」），立刻调用 ask_user 问一句「没找到『黄燕』，但看到微信里有『黄艳』，是发给『黄艳』吗？」，不要盲目乱发也不要空转耗尽步数。
 - 点击：device_ui_tap 优先给 index（最近一次 tree 里的序号，会先做无障碍点击，不行再注入触摸）；给 x、y 时是 iPhone 的屏幕
   “点”坐标（point，左上角为原点），不是截图像素（截图像素 ÷ scale）。输入：device_ui_type（可给输入框的 index）。
+- 搜索：点开搜索框后 device_ui_type(text=关键词, index=搜索框序号)，text 只写要搜的词本身（搜微信就是「微信」），
+  不要把「搜索」「搜」「Search」写进 text；搜索框 tree 里的 placeholder="搜索" (空) 是占位文字，不是框里已有的字。
+  ui_type 会替换框里原有的文字，不用先删。
 - 每步看返回的 changed：changed=false 表示界面没有变化（注入可能未生效），不要重复同样的操作，换一种方法
   （index 点击 / 换个元素 / open_app）。连续 2 次操作界面都没变化，就停下用 fail 报告“触摸注入未生效”（附上最后的返回），
   不要继续乱滑乱点。

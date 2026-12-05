@@ -101,6 +101,11 @@ def normalize_step(st) -> Optional[dict]:
         out = {"kind": "desktop", "op": "type", "text": str(st["text"])[:1000]}
     elif kind == "desktop" and op == "keypress" and _s(st.get("key")):
         out = {"kind": "desktop", "op": "keypress", "key": _s(st["key"])[:40]}
+    elif kind == "phone":   # v4.0.22 手机定时操作 (phone_steps.py)
+        from . import phone_steps as _ps
+        out = _ps.normalize(st) or {}
+        if not out:
+            return None
     elif kind == "agent" and _s(st.get("tool")):
         out = {"kind": "agent", "tool": _s(st["tool"]), "args": st.get("args") if isinstance(st.get("args"), dict) else {}}
     else:
@@ -155,11 +160,14 @@ def placeholders_of(plan: list[dict]) -> set:
 
 
 def directly_runnable(plan: list[dict], have: set) -> bool:
-    return bool(plan) and all(st["kind"] in ("shell", "browser", "desktop") for st in plan) and placeholders_of(plan) <= have
+    return bool(plan) and all(st["kind"] in ("shell", "browser", "desktop", "phone") for st in plan) and placeholders_of(plan) <= have
 
 
 def describe(st: dict) -> str:
     k = st.get("kind")
+    if k == "phone":
+        from . import phone_steps as _ps
+        return _ps.describe(st)
     if k == "shell":
         return f"shell `{st['command'][:120]}`"
     if k == "browser":

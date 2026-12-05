@@ -758,7 +758,7 @@ async function automationVersions(aid) {
 }
 async function addRoutine(e) {
   e.preventDefault(); const f = e.target;
-  try { await api("POST", "/api/routines", { name: f.name.value, prompt: f.prompt.value, schedule: f.schedule.value, machine_id: MID, bot: f.bot ? f.bot.value : "" }); f.reset(); toast("例程已添加"); loadRoutines(); }
+  try { await api("POST", "/api/routines", { name: f.name.value, prompt: f.prompt.value, schedule: f.schedule.value, machine_id: (f.target && f.target.value) || MID, bot: f.bot ? f.bot.value : "" }); f.reset(); toast("例程已添加"); loadRoutines(); }
   catch (err) { toast(err.message); }
 }
 async function runRoutine(id) { const r = await api("POST", `/api/routines/${id}/run`); openBotResult(r.conv_id || r.thread_id); }

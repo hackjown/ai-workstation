@@ -28,7 +28,7 @@ device_ui_swipe / device_ui_key / device_ui_screenshot 操作：
   设置 com.apple.Preferences、微信 com.tencent.xin、Safari com.apple.mobilesafari、相机 com.apple.camera、
   照片 com.apple.mobileslideshow、信息 com.apple.MobileSMS、电话 com.apple.mobilephone、日历 com.apple.mobilecal、
   提醒事项 com.apple.reminders、备忘录 com.apple.mobilenotes、地图 com.apple.Maps、App Store com.apple.AppStore、
-  支付宝 com.alipay.iphoneclient、淘宝 com.taobao.taobao4iphone、抖音 com.ss.iphone.ugc.Aweme、小红书 com.xingin.discover、
+  淘宝 com.taobao.taobao4iphone、抖音 com.ss.iphone.ugc.Aweme、小红书 com.xingin.discover、
   美团 com.meituan.imeituan、京东 com.360buy.jdmobile。
 - 看屏幕：靠控件树。device_ui_tree 给出序号、角色、label、frame；每个动作（open_app / tap / type / swipe / key）的返回里
   已经带了动作后的新控件树 tree、前台 App foreground 和 changed，不用再单独调用 ui_tree。
@@ -224,3 +224,32 @@ def hidden_builtins() -> tuple:
 
 def allowed(tool: Optional[str], extra: dict) -> bool:
     return bool(tool) and (tool in KEEP_BUILTINS or tool in (extra or {}))
+
+
+# v4.0.23 安全限制 (aiw_api/phone_safety.py + the phone's PhoneSafety.swift): a device call refused because it would touch
+# a bank / payment / securities app or a payment screen ends the iPhone task at once, whatever the confirm mode.
+SAFETY_MARKS = ("REFUSED 安全限制", "安全限制：aiw 不会操作银行/支付/证券类 App", "安全限制：检测到支付/转账界面")
+SAFETY_STOP = "安全限制：aiw 不会操作银行/支付/证券类 App（也不会在支付/转账界面操作），任务已停止。"
+
+
+def safety_refused(res: Any) -> bool:
+    if isinstance(res, dict):
+        if res.get("refused") and res.get("safety", True):
+            return True
+        return any(m in str(res.get("error") or "") for m in SAFETY_MARKS)
+    return any(m in str(res or "") for m in SAFETY_MARKS)
+
+
+PROMPT += ("- 安全限制（不可关闭）：绝不打开或操作银行、支付（支付宝/云闪付/PayPal 等）、证券/股票/基金、加密货币、钱包类 App，"
+           "也不在任何 App 的支付/转账/输入支付密码界面操作；工具返回 REFUSED 安全限制 时立刻用 fail 结束任务并告诉用户原因，不要重试或绕过。\n")
+
+_guard_feed = Guard.feed
+
+
+def _safety_feed(self, tool: str, ok: bool, res: Any, args: Optional[dict] = None):
+    if str(tool or "").startswith("device_") and safety_refused(res):
+        return None, SAFETY_STOP
+    return _guard_feed(self, tool, ok, res, args)
+
+
+Guard.feed = _safety_feed   # type: ignore[method-assign]

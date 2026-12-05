@@ -269,6 +269,12 @@ def parse_repair(raw: str, allowed_ph: set, setup: list[str], failed: dict) -> t
     return steps, reason
 
 
+def _refused(out) -> bool:
+    """v4.0.23: a step the phone-safety layer refused (bank / payment / securities app): never repaired."""
+    from .phone_safety import is_refusal
+    return is_refusal(out)
+
+
 class Replayer:
     """Runs a plan on one computer, step by step, repairing a failed step with one model call per attempt."""
 
@@ -370,7 +376,7 @@ class Replayer:
                 outputs.append(out)
                 i += 1
                 continue
-            if plan[i]["kind"] == "agent" or self.llm is None or len(changes) >= self.max_repaired:
+            if _refused(out) or plan[i]["kind"] == "agent" or self.llm is None or len(changes) >= self.max_repaired:
                 return {"ok": False, "plan": plan, "changes": changes, "failed_step": i - shift + 1, "error": out,
                         "attempts": attempts, "outputs": outputs}
             fixed, earlier, err = False, [], out
@@ -384,6 +390,9 @@ class Replayer:
                 good, outs, last = True, [], ""
                 for s in steps:
                     s_ok, s_out = await self.run_step(s)
+                    if _refused(s_out):   # v4.0.23 安全限制: a repair that hits a denied app ends the run
+                        return {"ok": False, "plan": plan, "changes": changes, "failed_step": i - shift + 1,
+                                "error": s_out, "attempts": attempts, "outputs": outputs, "refused": True}
                     outs.append(s_out)
                     last = s_out
                     if not s_ok:

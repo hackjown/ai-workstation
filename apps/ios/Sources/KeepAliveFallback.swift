@@ -4,7 +4,7 @@ import CoreLocation
 import AVFoundation
 
 /// v4.0.22 排查信息 log shared by 自动解锁 and the background keep-alive: a small ring buffer in UserDefaults (≤200 lines),
-/// shown in 设置 › 例程 › 📱 手机自动化 › 自动解锁与后台保活 and appended to 全面控制电话 › 自检. Never put a passcode,
+/// shown in 设置 › 📱 手机自动化 / 例程 › 自动解锁与后台保活（也在 设置 › 设备能力、全面控制电话 页，和对话页右上角「＋」› 例程 › 📱 手机自动化） and appended to 全面控制电话 › 自检. Never put a passcode,
 /// a digit position or a tap point in here.
 enum AiwDiag {
     private static let key = "aiw.diag.lines"

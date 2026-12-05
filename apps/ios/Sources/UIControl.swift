@@ -102,6 +102,7 @@ final class UIControl {
     // ------------------------------------------------------------------ dispatch
     func run(_ tool: String, _ a: [String: Any]) async throws -> [String: Any] {
         guard available else { throw Fail(msg: "这个安装包不是巨魔（TrollStore）安装的，没有界面控制所需的私有权限") }
+        if let why = PhoneSafety.precheck(tool, a, front: { self.frontBundle() }) { throw Fail(msg: why) }   // v4.0.23 安全限制
         return try await withCheckedThrowingContinuation { (c: CheckedContinuation<[String: Any], Error>) in
             q.async {
                 do { c.resume(returning: try self.runSync(tool, a)) } catch { c.resume(throwing: error) }

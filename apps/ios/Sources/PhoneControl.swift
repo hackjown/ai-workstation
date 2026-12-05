@@ -1259,6 +1259,7 @@ struct PhoneControlSettingsView: View {
 
     var body: some View {
         Form {
+            AutoUnlockEntrySection()   // v4.0.23: 自动解锁与后台保活 also reachable here (PhoneEntries.swift)
             Section(header: Text("陌生来电处理策略"), footer: Text(pc.mode.shortDesc)) {
                 Picker("处理模式", selection: $pc.mode) {
                     ForEach(PhoneControl.ScreenMode.allCases) { m in

@@ -152,7 +152,10 @@ final class DeviceBridge: NSObject, ObservableObject {
             DispatchQueue.main.async { self.lastCall = tool }
             Task {
                 do {
+                    // v4.0.23 安全限制 (PhoneSafety.swift): no bank / payment app; a denied app's tree / screenshot never leaves
+                    if let why = PhoneSafety.precheckCall(tool, args) { self.send(["type": "result", "id": id, "ok": false, "error": why]); return }
                     let r = try await self.run(tool, args)
+                    if let why = PhoneSafety.refusal(tool: tool, result: r) { self.send(["type": "result", "id": id, "ok": false, "error": why]); return }
                     self.send(["type": "result", "id": id, "ok": true, "result": r])
                 } catch {
                     self.send(["type": "result", "id": id, "ok": false, "error": "\(error.localizedDescription)"])
@@ -633,6 +636,8 @@ struct DeviceCapsView: View {
                 UIControlSelfTestSection()
                 UIControlCacheSection()
                 PhoneControlSection()
+                AutoUnlockEntrySection()   // v4.0.23 (PhoneEntries.swift)
+                PhoneSafetyNoteSection()
             }
         }
         .navigationTitle("设备能力").navigationBarTitleDisplayMode(.inline)

@@ -7,7 +7,7 @@ import UIKit
 /// (https://github.com/JosssphZhou/poki, AGPL-3.0) and the never-retry rule of pinky's Unlocker / wda_power.go
 /// (https://github.com/DIYgod/pinky, Apache-2.0, © its authors).
 ///
-/// - The user turns it on in 设置 › 例程 › 📱 手机自动化 › 自动解锁与后台保活 and types the lock-screen passcode there.
+/// - The user turns it on in 设置 › 📱 手机自动化 / 例程 › 自动解锁与后台保活（也在 设置 › 设备能力、全面控制电话 页，和对话页右上角「＋」› 例程 › 📱 手机自动化） and types the lock-screen passcode there.
 ///   The passcode lives ONLY in this iPhone's Keychain (kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, not
 ///   synchronizable): never in UserDefaults, never sent to the server, never logged, never in 排查信息.
 /// - The server only asks "unlock now" (device tool ui_unlock, no arguments carry a secret); the phone does the rest:

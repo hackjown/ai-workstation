@@ -74,6 +74,7 @@ final class PhoneRecorder: ObservableObject {
     private var timer: Timer?
     private var t0 = Date()
     private var lastTree = "", lastBundle = ""
+    private var deniedAt: [Double] = []   // v4.0.23: when a bank / payment app was in front (its frames are dropped)
     private var busy = false, flushing = false
     private var lastFlush = Date.distantPast
 
@@ -101,9 +102,12 @@ final class PhoneRecorder: ObservableObject {
     @MainActor private func tick() async {
         guard running, !busy else { return }
         busy = true; defer { busy = false }
+        // v4.0.23 安全限制: while a bank / payment app is in front nothing is sampled, and its keyframes are dropped
+        if UIControl.shared.available, PhoneSafety.frontDenied(UIControl.shared.frontBundle()) { deniedAt.append(Date().timeIntervalSince1970) }
         if UIControl.shared.available, let r = try? await UIControl.shared.run("ui_tree", ["max_depth": 25, "max_nodes": 150]) {
             let text = (r["text"] as? String) ?? "", bundle = (r["bundle_id"] as? String) ?? ""
-            if text != lastTree || bundle != lastBundle {
+            if PhoneSafety.paymentUI(text) || PhoneSafety.frontDenied(bundle) { deniedAt.append(Date().timeIntervalSince1970); lastTree = text }
+            else if text != lastTree || bundle != lastBundle {
                 lastTree = text; lastBundle = bundle
                 buffer.append(["t": Date().timeIntervalSince(t0), "bundle_id": bundle, "tree": String(text.prefix(6000))])
                 snaps += 1
@@ -120,6 +124,9 @@ final class PhoneRecorder: ObservableObject {
             guard let d = try? Data(contentsOf: dir.appendingPathComponent(n)) else { continue }
             sent.insert(n)
             let ts = Double(n.dropFirst().dropLast(4)) ?? Date().timeIntervalSince1970
+            if deniedAt.contains(where: { abs($0 - ts) < 2.0 }) || PhoneSafety.paymentUI(lastTree) {   // v4.0.23
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(n)); continue
+            }
             buffer.append(["t": ts - t0.timeIntervalSince1970, "bundle_id": lastBundle, "jpeg_b64": d.base64EncodedString()])
             frames += 1
         }

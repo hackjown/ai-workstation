@@ -21,7 +21,7 @@ APT="sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recomme
 sudo apt-get update
 # 1) desktop core: just enough XFCE for windows, a panel and a file manager
 $APT xfce4-session xfwm4 xfce4-panel xfdesktop4 xfce4-settings xfconf thunar xfce4-terminal \
-  tigervnc-standalone-server tigervnc-tools dbus-x11 at-spi2-core adwaita-icon-theme \
+  tigervnc-standalone-server tigervnc-tools dbus-x11 at-spi2-core gir1.2-atspi-2.0 python3-gi adwaita-icon-theme \
   novnc websockify qemu-guest-agent ca-certificates
 # 2) agent tools + document stack
 $APT python3 python3-venv python3-pip git curl ffmpeg xdotool x11-utils x11-xserver-utils wmctrl scrot xclip \
@@ -55,6 +55,10 @@ VM_AGENT_FILES_ROOT=$H/workspace
 VM_AGENT_WORKDIR=$H/workspace
 PYTHONPATH=$REPO/protocols:$REPO/vm-agent
 DISPLAY=:1
+GTK_MODULES=gail:atk-bridge
+QT_ACCESSIBILITY=1
+ACCESSIBILITY_ENABLED=1
+NO_AT_BRIDGE=0
 ENV
 umask 022
 
@@ -88,6 +92,10 @@ Environment=HOME=$H
 Environment=XDG_RUNTIME_DIR=/run/user/$UID_
 Environment=XDG_SESSION_TYPE=x11
 Environment=XDG_CURRENT_DESKTOP=XFCE
+Environment=GTK_MODULES=gail:atk-bridge
+Environment=QT_ACCESSIBILITY=1
+Environment=ACCESSIBILITY_ENABLED=1
+Environment=NO_AT_BRIDGE=0
 ExecStartPre=/bin/sh -c 'for i in \$(seq 1 30); do xdpyinfo -display :1 >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1'
 ExecStart=/usr/bin/dbus-launch --exit-with-session /usr/bin/startxfce4
 ExecStartPost=-/bin/sh -c 'sleep 3; xset -display :1 s off; xset -display :1 s noblank; exit 0'

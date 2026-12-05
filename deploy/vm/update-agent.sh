@@ -27,6 +27,23 @@ say "Python 依赖"
 [ -x "$V/bin/python" ] || { echo "ERROR: venv: $V is missing (run the setup script first)"; exit 1; }
 "$V/bin/pip" install -q -r "$R/vm-agent/requirements.txt" 2>&1 | tail -n 3
 
+say "桌面无障碍控件树 (AT-SPI2)"
+if ! /usr/bin/python3 -c 'import gi; gi.require_version("Atspi","2.0"); from gi.repository import Atspi' >/dev/null 2>&1; then
+  if sudo -n true 2>/dev/null; then
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends at-spi2-core gir1.2-atspi-2.0 python3-gi 2>&1 | tail -n 3 || true
+  else
+    echo "   提示：缺少 python3-gi / gir1.2-atspi-2.0；如需启用桌面控件树请运行: sudo apt-get install -y at-spi2-core gir1.2-atspi-2.0 python3-gi"
+  fi
+fi
+if [ -f "$S/vm-agent.env" ]; then
+  grep -q '^GTK_MODULES=' "$S/vm-agent.env" || echo 'GTK_MODULES=gail:atk-bridge' >> "$S/vm-agent.env"
+  grep -q '^QT_ACCESSIBILITY=' "$S/vm-agent.env" || echo 'QT_ACCESSIBILITY=1' >> "$S/vm-agent.env"
+  grep -q '^ACCESSIBILITY_ENABLED=' "$S/vm-agent.env" || echo 'ACCESSIBILITY_ENABLED=1' >> "$S/vm-agent.env"
+  grep -q '^NO_AT_BRIDGE=' "$S/vm-agent.env" || echo 'NO_AT_BRIDGE=0' >> "$S/vm-agent.env"
+fi
+( cd "$R" && PYTHONPATH="$R/protocols:$R/vm-agent" "$V/bin/python" -c \
+  'import json; from vm_agent.heartbeat.heartbeat import health; print("   atspi:", json.dumps(health("x11").get("atspi")))' ) || true
+
 say "这台电脑上报的 BrowserOS"
 ( cd "$R" && PYTHONPATH="$R/protocols:$R/vm-agent" "$V/bin/python" -c \
   'import json; from vm_agent.heartbeat.heartbeat import health; print("   " + json.dumps(health("x11").get("browseros")))' ) || true

@@ -1084,6 +1084,16 @@ def _summarize(tool: str, p: dict, reason: str, created: Optional[set]) -> dict:
     if tool in ("click", "double_click", "right_click"):
         return {"title": "确认：点击屏幕上的一个位置", "what": f"在桌面坐标 ({p.get('x')}, {p.get('y')}) 处点击。",
                 "impact": [], "risks": ["可能会提交或付款（看思考说明）"], "sev": MED, "category": "account"}
+    if tool == "desktop_ui_tap":
+        where = f"控件 [{p.get('index')}]" if p.get("index") is not None else f"桌面坐标 ({p.get('x')}, {p.get('y')})"
+        return {"title": f"确认：点击桌面{where}", "what": f"在 Linux 桌面窗口里点击{where}。",
+                "impact": [], "risks": ["会触发该桌面控件的操作"], "sev": MED, "category": "account"}
+    if tool == "desktop_ui_type":
+        where = f"桌面控件 [{p.get('index')}]" if p.get("index") is not None else "当前桌面输入框"
+        text = str(p.get("text") or "")
+        return {"title": f"确认：在{where}输入文字",
+                "what": f"在{where}里输入「{_mask(text, secret)}」" + ("并回车。" if p.get("enter") else "。"),
+                "impact": [], "risks": ["会把这些内容输入到桌面应用"], "sev": MED, "category": "account"}
     if tool in ("browser_open", "browser_navigate", "bos_navigate", "files_download"):
         url = str(p.get("url") or "")
         name, host = site_of(url)

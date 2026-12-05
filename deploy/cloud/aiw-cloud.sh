@@ -25,7 +25,7 @@ do_install() {
   if ! command -v librecad >/dev/null || ! command -v xclip >/dev/null; then
     sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq >>"$LOG" 2>&1
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv git curl xdotool x11-utils x11-xserver-utils \
-      wmctrl scrot fonts-noto-cjk librecad xclip >>"$LOG" 2>&1 || { echo "FAILED apt" > "$ST"; return 1; }
+      wmctrl scrot fonts-noto-cjk librecad xclip at-spi2-core gir1.2-atspi-2.0 python3-gi >>"$LOG" 2>&1 || { echo "FAILED apt" > "$ST"; return 1; }
   fi
   step office
   if ! command -v soffice >/dev/null && [ -z "${AIW_NO_OFFICE:-}" ]; then
@@ -104,6 +104,10 @@ VM_AGENT_FILES_ROOT=$HOME/workspace
 VM_AGENT_WORKDIR=$HOME/workspace
 PYTHONPATH=$R/protocols:$R/vm-agent
 DISPLAY=$DISP
+GTK_MODULES=gail:atk-bridge
+QT_ACCESSIBILITY=1
+ACCESSIBILITY_ENABLED=1
+NO_AT_BRIDGE=0
 ENV
   umask 022
   screen_size

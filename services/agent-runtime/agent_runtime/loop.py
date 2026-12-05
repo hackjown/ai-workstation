@@ -197,6 +197,8 @@ class AgentLoop:
         self._secrets: dict[str, str] = {}  # form values the model only sees as {{key}}
         self.bos_enabled = False  # set by the session manager when this computer has BrowserOS switched on
         self._bos_hist: list[int] = []  # history indexes of BrowserOS results (older snapshots get trimmed)
+        self._ui_hist: list[int] = []   # history indexes of desktop_ui_* results (older trees get trimmed)
+        self._ui_tree_ok = False        # True when the latest desktop_ui_* call returned a usable AT-SPI2 tree
         self.subagent_llm = subagent_llm
         # set by the API's session manager when other computers can take work: async (items, timeout_s) -> results.
         # None (a child task, a single computer, tests) hides the dispatch tool.
@@ -870,6 +872,10 @@ class AgentLoop:
                          and not (self._last_tool == "bos_tabs" and getattr(self, "_bos_front", False)))
             if bos_blind and not blind:
                 blind = True
+            ui_blind = (self.step > 1 and self._last_tool in ("desktop_ui_tree", "desktop_ui_tap", "desktop_ui_type")
+                        and getattr(self, "_ui_tree_ok", False))
+            if ui_blind and not blind:
+                blind = True
             if self._phone:   # v4.0.8: no computer screen; a device_ui_screenshot image comes in as _ext_image below
                 before, shown = None, self._last_shown
                 if self.step == 1:
@@ -1451,6 +1457,10 @@ class AgentLoop:
                         self._bos_page = int(pg)
                     self._bos_step = self.step
                 self._trim_bos(len(self.history) - 1)
+            if outcome.action in ("computer.ui_tree", "computer.ui_tap", "computer.ui_type"):
+                rdict = outcome.result if isinstance(outcome.result, dict) else {}
+                self._ui_tree_ok = bool(outcome.success and rdict.get("ok", True) and int(rdict.get("count") or 0) > 0)
+                self._trim_ui_tree(len(self.history) - 1)
             self._last_ok = ((decision.tool, repr(sorted(decision.args.items()))), self.step) if outcome.success else None
             self._fresh = after if (after and outcome.success) else None
             if decision.tool == "image_edit" and outcome.success:
@@ -2472,6 +2482,16 @@ class AgentLoop:
                 self.history[i] = line[:500] + " …[older BrowserOS output trimmed; refs from it are stale: take a new bos_snapshot]"
         self._bos_hist = self._bos_hist[-(keep + 30):]
 
+    def _trim_ui_tree(self, idx: int) -> None:
+        """Keep the newest desktop_ui_* trees whole; shrink older ones (their indexes are stale)."""
+        self._ui_hist = [i for i in self._ui_hist if i < len(self.history)] + [idx]
+        keep = int(os.environ.get("AIW_UI_TREE_KEEP", "2"))
+        for i in self._ui_hist[:-keep]:
+            line = self.history[i]
+            if len(line) > 500 and "[older desktop UI tree trimmed" not in line:
+                self.history[i] = line[:320] + " …[older desktop UI tree trimmed; indexes are stale: call desktop_ui_tree]"
+        self._ui_hist = self._ui_hist[-(keep + 30):]
+
     def _fill_secrets(self, tool: str, args: dict) -> dict:
         if tool == "bos_act" and self._secrets and "{{" in repr(args):
             out, hit = dict(args), False
@@ -2496,7 +2516,7 @@ class AgentLoop:
             for k, v in self._secrets.items():
                 cmd = cmd.replace("{{" + k + "}}", v)
             return {**args, "command": cmd}
-        if tool != "type" or not self._secrets or "{{" not in str(args.get("text") or ""):
+        if tool not in ("type", "desktop_ui_type") or not self._secrets or "{{" not in str(args.get("text") or ""):
             return args
         text = str(args["text"])
         for k, v in self._secrets.items():
@@ -3979,6 +3999,20 @@ def _hist_line(step, decision, outcome, vmsg) -> str:
         res = " entries=" + ", ".join((e.get("name", "") + ("/" if e.get("dir") else "")) for e in ents[:60])
     elif outcome.action == "browser.network" and isinstance(outcome.result, dict):   # v3.9.17
         res = " result:\n" + _clip(outcome.result.get("text") or "", int(os.environ.get("AIW_NET_HIST_CHARS", "9000")))
+    elif outcome.action in ("computer.ui_tree", "computer.ui_tap", "computer.ui_type") and isinstance(outcome.result, dict):
+        if decision.tool == "desktop_ui_type" and isinstance(decision.args, dict) and decision.args.get("secret"):
+            args = {k: ("••••" if k == "text" else v) for k, v in args.items() if k != "secret"}
+        meta_parts = []
+        if outcome.result.get("method"):
+            meta_parts.append(f"method={outcome.result['method']}")
+        if "changed" in outcome.result:
+            meta_parts.append(f"changed={outcome.result['changed']}")
+        if outcome.result.get("hint"):
+            meta_parts.append(f"hint={outcome.result['hint']}")
+        tree_txt = outcome.result.get("tree") or ""
+        res = ((" " + " ".join(meta_parts)) if meta_parts else "") + (
+            "\n" + _clip(tree_txt, int(os.environ.get("AIW_UI_TREE_HIST_CHARS", "6000"))) if tree_txt else ""
+        )
     elif outcome.action == "browseros.call" and isinstance(outcome.result, dict):
         el = outcome.result.get("element")
         res = (f" on [{el}]" if el else "") + (

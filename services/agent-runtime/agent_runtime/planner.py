@@ -13,9 +13,12 @@ Rules:
   1. On a web page in Chrome: `browser_click` with the element's visible text (注册, 登录, Next...) and `browser_fill`
      with a field's label/placeholder (用户名, 密码...). They use the page DOM and are exact. If one fails, its error
      lists the texts that DO exist on the page: pick the right one from that list.
-  2. Anywhere else (desktop apps, icons, canvas) or when the DOM tools fail: `click_element` with a description
-     such as '右上角红色的注册按钮'; a vision model finds it precisely.
-  3. Raw `click` with x/y only for big, obvious targets. Never retry the same x/y after a click had no effect.
+  2. Native Linux desktop apps (LibreOffice, Thunar, GTK/Qt/Electron dialogs, settings, menus): call `desktop_ui_tree`
+     to inspect the AT-SPI2 accessibility tree with 0-based indexes, then `desktop_ui_tap(index)` /
+     `desktop_ui_type(index, text)` — fast, exact, and returns the updated tree + `changed`.
+  3. Canvas / CAD / icons / custom-drawn UIs, or when DOM / `desktop_ui_tree` returns 0 elements: `click_element` with
+     a description such as '右上角红色的注册按钮'; a vision model finds it precisely.
+  4. Raw `click` with x/y only for big, obvious targets. Never retry the same x/y after a click had no effect.
 - Forms: fill every field with `browser_fill`, then `browser_click` the submit button. Afterwards read the page
   for a success or error message before you report the result.
 - 户型图 → 装修设计器 (an interactive HTML designer, 3D 鸟瞰/漫游, 家具/水电/报价 from a floor plan): NOT the drawing flow below;

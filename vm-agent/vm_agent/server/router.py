@@ -12,6 +12,7 @@ from ..browser.playwright import Browser
 from ..computer import keyboard, mouse, remote_input
 from ..computer.desktop import DesktopBackend
 from ..computer.screenshot import screenshot
+from ..computer.ui_tree import DesktopUITree
 from .. import files as files_pkg
 from ..files import read as fread, transfer, write as fwrite
 from ..heartbeat.heartbeat import health
@@ -25,6 +26,7 @@ class Router:
         self.b = backend
         self.browser = Browser(backend)
         self.bos = BrowserOS(getattr(backend, "env", None))
+        self.ui = DesktopUITree(backend)
         self.max_w = screenshot_max_width
         # GUI input must be serialized: two concurrent clicks would interleave.
         self._input_lock = asyncio.Lock()
@@ -45,6 +47,26 @@ class Router:
             A.CLOSE_APP: lambda p: b.close_app(p["name"]),
             A.CURSOR: self._cursor,
             A.SCREEN_SIZE: self._size,
+            A.UI_TREE: lambda p: self.ui.read_tree(
+                app=str(p.get("app") or ""),
+                all_windows=bool(p.get("all_windows", False)),
+                max_depth=int(p.get("max_depth") or 16),
+                max_nodes=int(p.get("max_nodes") or 220),
+            ),
+            A.UI_TAP: lambda p: self.ui.tap(
+                index=p.get("index"),
+                x=p.get("x"),
+                y=p.get("y"),
+                double=bool(p.get("double", False)),
+                right=bool(p.get("right", False)),
+            ),
+            A.UI_TYPE: lambda p: self.ui.type_text(
+                text=str(p["text"]),
+                index=p.get("index"),
+                clear=bool(p.get("clear", False)),
+                enter=bool(p.get("enter", False)),
+                secret=bool(p.get("secret", False)),
+            ),
             A.SHELL_EXEC: lambda p: executor.run(p["command"], p.get("cwd"), p.get("timeout", 60)),
             A.SHELL_KILL: lambda p: executor.kill_all(),
             A.BROWSER_OPEN: lambda p: self.browser.open(p.get("url")),
@@ -106,7 +128,7 @@ class Router:
         handler = self.handlers[cmd.type]
         gui = (cmd.type.startswith("computer.") or cmd.type.startswith("browser.")) and cmd.type != A.BROWSER_NETWORK.value
         try:
-            if gui and cmd.type not in (A.SCREENSHOT.value, A.CURSOR.value, A.SCREEN_SIZE.value):
+            if gui and cmd.type not in (A.SCREENSHOT.value, A.CURSOR.value, A.SCREEN_SIZE.value, A.UI_TREE.value):
                 async with self._input_lock:
                     result = await asyncio.wait_for(handler(cmd.payload), cmd.timeout)
             else:
@@ -125,6 +147,8 @@ class Router:
             err = None
             if cmd.type == A.BROWSEROS_CALL.value and result.get("is_error"):
                 ok, err = False, (result.get("text") or "BrowserOS error")[:4000]
+            if cmd.type in (A.UI_TAP.value, A.UI_TYPE.value) and isinstance(result, dict) and result.get("ok") is False:
+                ok, err = False, str(result.get("error") or "desktop UI action failed")[:1000]
             return CommandResult(id=cmd.id, success=ok, result=result, observation=obs, error=err,
                                  duration_ms=int((time.monotonic() - t0) * 1000))
         except asyncio.TimeoutError:

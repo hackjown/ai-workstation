@@ -283,7 +283,7 @@ class PolicyEngine:
         return Decision(RiskLevel.L2 if action == "files.download" else RiskLevel.L0, "network access")
 
     def _typing(self, action, p):
-        if action == "computer.type" and SENSITIVE_PATH.search(p.get("text", "")):
+        if action in ("computer.type", "computer.ui_type") and SENSITIVE_PATH.search(p.get("text", "")):
             return Decision(RiskLevel.L2, "typing sensitive-looking text")
         return None
 

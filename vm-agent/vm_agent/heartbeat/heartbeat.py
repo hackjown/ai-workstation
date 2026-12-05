@@ -22,7 +22,16 @@ def health(backend_name: str) -> dict:
         "arch": platform.machine(),
         "agent_rev": os.environ.get("AIW_REV"),
         "browseros": _browseros(),
+        "atspi": _atspi(),
     }
+
+
+def _atspi() -> dict:
+    try:
+        from ..computer.ui_tree import status as ui_status
+        return ui_status()
+    except Exception as e:  # noqa: BLE001 - health must always answer
+        return {"available": False, "error": str(e)[:200]}
 
 
 def _browseros() -> dict:

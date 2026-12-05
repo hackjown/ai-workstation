@@ -13,7 +13,8 @@ sudo apt-get update
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
   xfce4 xfce4-goodies lightdm lightdm-gtk-greeter \
   python3 python3-venv python3-pip git curl ffmpeg xdotool x11-utils wmctrl scrot \
-  x11vnc novnc websockify qemu-guest-agent fonts-noto-cjk librecad xclip
+  x11vnc novnc websockify qemu-guest-agent fonts-noto-cjk librecad xclip \
+  at-spi2-core gir1.2-atspi-2.0 python3-gi
 sudo systemctl enable --now qemu-guest-agent
 
 # Google Chrome (falls back to apt/snap chromium if download fails)
@@ -75,7 +76,18 @@ VM_AGENT_FILES_ROOT=$HOME/workspace
 VM_AGENT_WORKDIR=$HOME/workspace
 PYTHONPATH=$REPO/protocols:$REPO/vm-agent
 DISPLAY=:0
+GTK_MODULES=gail:atk-bridge
+QT_ACCESSIBILITY=1
+ACCESSIBILITY_ENABLED=1
+NO_AT_BRIDGE=0
 ENV
+# Enable AT-SPI2 accessibility bridge for desktop apps launched in the XFCE session
+cat > ~/.xsessionrc <<'XRC'
+export GTK_MODULES=gail:atk-bridge
+export QT_ACCESSIBILITY=1
+export ACCESSIBILITY_ENABLED=1
+export NO_AT_BRIDGE=0
+XRC
 
 # user-level systemd services (start after the graphical login)
 mkdir -p ~/.config/systemd/user

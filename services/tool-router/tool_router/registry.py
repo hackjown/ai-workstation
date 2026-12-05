@@ -35,6 +35,28 @@ TOOLS: list[ToolSpec] = [
              {"dx": {"type": "integer"}, "dy": {"type": "integer"}, **_xy()}, ["dx", "dy"]),
     ToolSpec("open_app", "computer.open_app", "Launch an app: chrome, terminal, files, editor.", {"name": {"type": "string"}}, ["name"]),
     ToolSpec("close_app", "computer.close_app", "Close an app by name.", {"name": {"type": "string"}}, ["name"]),
+    ToolSpec("desktop_ui_tree", "computer.ui_tree",
+             "Read the Linux desktop accessibility UI tree (AT-SPI2) of the active window (GTK/Qt/Electron/LibreOffice/"
+             "Thunar/dialogs). Returns indexed controls `[0] button \"保存\" (x,y,w,h)` so you can act with "
+             "desktop_ui_tap(index) / desktop_ui_type(index, text) without guessing screenshot coordinates. "
+             "If a window returns 0 elements (Canvas/CAD/custom-drawn), fall back to click_element.",
+             {"app": {"type": "string", "description": "optional app name substring filter, e.g. 'libreoffice' or 'thunar'"},
+              "all_windows": {"type": "boolean", "description": "include all visible windows instead of only the active window"},
+              "max_depth": {"type": "integer"}, "max_nodes": {"type": "integer"}}),
+    ToolSpec("desktop_ui_tap", "computer.ui_tap",
+             "Click a Linux desktop UI control by its `index` from the latest desktop_ui_tree (tries AT-SPI2 native Action "
+             "first, falls back to exact center mouse click) or by screen coordinates (x, y). Returns `changed` and a "
+             "refreshed compact UI tree.",
+             {"index": {"type": "integer", "description": "0-based element index from the latest desktop_ui_tree"},
+              "x": {"type": "integer"}, "y": {"type": "integer"},
+              "double": {"type": "boolean"}, "right": {"type": "boolean"}}),
+    ToolSpec("desktop_ui_type", "computer.ui_type",
+             "Type text into a Linux desktop input control by its `index` from desktop_ui_tree (or at the current focus). "
+             "Set clear=true to replace existing text and enter=true to press Return afterwards. Returns `changed` and a "
+             "refreshed compact UI tree.",
+             {"text": {"type": "string"},
+              "index": {"type": "integer", "description": "optional 0-based input element index from desktop_ui_tree"},
+              "clear": {"type": "boolean"}, "enter": {"type": "boolean"}}, ["text"]),
     ToolSpec("shell", "shell.exec", "Run a shell command in the VM (non-root user). Returns stdout/stderr. Default time "
              "limit 60 s (installs 300 s, ffmpeg/TTS 600 s, renders 1800 s); pass timeout (seconds, up to 3600) for "
              "anything longer instead of starting it again.",

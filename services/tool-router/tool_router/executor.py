@@ -94,7 +94,9 @@ class ToolExecutor:
 
         if spec.action in SETTLE:
             payload.setdefault("settle", SETTLE[spec.action] * float(os.environ.get("AIW_SETTLE_SCALE", "1")))
-        observe = spec.action not in ("computer.screenshot", "shell.exec", "browser.network") and not spec.action.startswith("files.")
+        observe = (spec.action not in ("computer.screenshot", "computer.ui_tree", "computer.ui_tap", "computer.ui_type",
+                                       "shell.exec", "browser.network")
+                   and not spec.action.startswith("files."))
         t_out = float(args.get("timeout") or _default_timeout(spec.action, payload))
         if spec.action == "shell.exec":
             # the VM kills the command at payload["timeout"] (60 s when absent): pip got 300 s here but died at 60 s,
@@ -170,7 +172,7 @@ class ToolExecutor:
 
 
 import re as _re0
-_SAFE_REPEAT = {"files.read", "files.list", "computer.screenshot"}
+_SAFE_REPEAT = {"files.read", "files.list", "computer.screenshot", "computer.ui_tree"}
 _TRANSIENT = _re0.compile(r"timeout|timed out|connection|reset by peer|broken pipe|eof|temporar|unavailable|"
                           r"\b50[234]\b|bad gateway|websocket|not connected", _re0.I)
 

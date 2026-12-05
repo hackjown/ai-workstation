@@ -15,6 +15,7 @@ U=$(id -un); H=$HOME; GEOMETRY=${GEOMETRY:-1600x900}
 
 sudo apt-get update
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tigervnc-standalone-server tigervnc-tools dbus-x11 x11-utils \
+  at-spi2-core gir1.2-atspi-2.0 python3-gi \
   python3-pip python3-openpyxl python3-bs4 wmctrl python3-docx python3-matplotlib fonts-noto-cjk imagemagick x11-apps scrot
 python3 -m pip install -q --user --break-system-packages python-pptx || true
 
@@ -54,6 +55,10 @@ Environment=HOME=$H
 Environment=XDG_RUNTIME_DIR=/run/user/$(id -u)
 Environment=XDG_SESSION_TYPE=x11
 Environment=XDG_CURRENT_DESKTOP=XFCE
+Environment=GTK_MODULES=gail:atk-bridge
+Environment=QT_ACCESSIBILITY=1
+Environment=ACCESSIBILITY_ENABLED=1
+Environment=NO_AT_BRIDGE=0
 ExecStartPre=/bin/sh -c 'for i in \$(seq 1 30); do xdpyinfo -display :1 >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1'
 ExecStart=/usr/bin/dbus-launch --exit-with-session /usr/bin/startxfce4
 ExecStartPost=-/bin/sh -c 'sleep 3; xset -display :1 s off; xset -display :1 s noblank; pkill -u \$USER -f xfce4-screensaver; exit 0'

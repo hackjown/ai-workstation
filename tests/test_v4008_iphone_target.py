@@ -18,7 +18,8 @@ import httpx
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-UI = ["ui_open_app", "ui_tree", "ui_tap", "ui_type", "ui_swipe", "ui_key", "ui_screenshot", "ui_cache_scan", "ui_cache_clean"]
+UI = ["ui_open_app", "ui_tree", "ui_tap", "ui_type", "ui_swipe", "ui_key", "ui_screenshot", "ui_cache_scan", "ui_cache_clean",
+      "ui_draw", "ui_drag", "ui_pinch", "ui_slider"]   # v4.0.23 画面模式
 VM_TOOLS = {"screenshot", "click", "double_click", "type", "keypress", "scroll", "open_app", "shell", "browser_open",
             "browser_navigate", "files_write", "files_read", "send_file", "bos_act", "bos_navigate", "request_takeover",
             "dispatch", "delegate", "cad_command", "image_edit", "read_file", "grep"}

@@ -47,7 +47,7 @@ final class UIControl {
         ["trollstore": isTrollStore, "hid": hasHIDEntitlement, "ax": hasAXEntitlement, "capture": hasCaptureEntitlement,
          "ios": UIDevice.current.systemVersion, "keepalive": KeepAlive.shared.running,
          "touch_sender": UserDefaults.standard.string(forKey: "uictl_sender") ?? "auto", "touch_coords": touchCoords,
-         "touch_calibrated": touchCalibrated,
+         "touch_calibrated": touchCalibrated, "canvas": 1,   // v4.0.23: ui_draw / ui_drag / ui_pinch + region_change
          "selftest": UserDefaults.standard.string(forKey: "uictl_selftest_summary") ?? ""]
     }
     static func hex(_ v: UInt64) -> String { String(format: "0x%016llX", v) }
@@ -96,7 +96,7 @@ final class UIControl {
             return CGSize(width: min(b.width, b.height), height: max(b.width, b.height))
         }
     }
-    private var nativeScale: Double { onMain { Double(UIScreen.main.nativeScale) } }
+    var nativeScale: Double { onMain { Double(UIScreen.main.nativeScale) } }
     private var nativeBoundsSize: CGSize { onMain { UIScreen.main.nativeBounds.size } }
 
     // ------------------------------------------------------------------ dispatch
@@ -110,7 +110,7 @@ final class UIControl {
     }
 
     /// v4.0.9: tools that act on the screen; each is followed by a verification read (changed / foreground / tree)
-    static let actionTools: Set<String> = ["ui_open_app", "ui_tap", "ui_type", "ui_swipe", "ui_key"]
+    static let actionTools: Set<String> = ["ui_open_app", "ui_tap", "ui_type", "ui_swipe", "ui_key", "ui_draw", "ui_drag", "ui_pinch"]
 
     private func runSync(_ tool: String, _ a: [String: Any]) throws -> [String: Any] {
         KeepAlive.shared.touchScreenAwake()
@@ -124,13 +124,17 @@ final class UIControl {
         }
         guard Self.actionTools.contains(tool) else { throw Fail(msg: "不支持的界面工具 \(tool)") }
         let verify = (a["verify"] as? Bool) ?? true
-        if tool == "ui_tap" { return try tapVerified(a, verify: verify) }
+        let cpre = canvasPre(tool, a)   // v4.0.23 画面模式 (CanvasGestures.swift): full-detail pixels before the action
+        if tool == "ui_tap" { var r = try tapVerified(a, verify: verify); canvasPost(cpre, &r); return r }
         let pre = verify ? snapshot(store: false) : nil
         var r: [String: Any]
         switch tool {
         case "ui_open_app": r = try openApp(a["bundle_id"] as? String ?? "")
         case "ui_type": r = try type(a)
         case "ui_swipe": r = try swipe(a)
+        case "ui_draw": r = try drawStrokes(a)
+        case "ui_drag": r = try dragPath(a)
+        case "ui_pinch": r = try pinch(a)
         default: r = try key(a["key"] as? String ?? "")
         }
         if let pre = pre {
@@ -138,6 +142,7 @@ final class UIControl {
             r.merge(verifyAfter(pre, wait: tool == "ui_open_app" ? 0.15 : 0.3,
                                 contentWait: tool == "ui_open_app" ? Self.openContentWait : 0)) { old, _ in old }
         }
+        canvasPost(cpre, &r)
         return r
     }
     static func int(_ v: Any?) -> Int? { DeviceBridge.number(v).map { Int($0) } }
@@ -883,7 +888,7 @@ final class UIControl {
     }
 
     // ------------------------------------------------------------------ HID (touch + keys)
-    private struct HID {
+    struct HID {
         typealias Create = @convention(c) (CFAllocator?) -> UnsafeMutableRawPointer?
         typealias Digitizer = @convention(c) (CFAllocator?, UInt64, UInt32, UInt32, UInt32, UInt32, UInt32,
                                               Double, Double, Double, Double, Double, UInt8, UInt8, UInt32) -> UnsafeMutableRawPointer?
@@ -901,7 +906,7 @@ final class UIControl {
         var ok: Bool { client != nil && digitizer != nil && finger != nil && append != nil && dispatch != nil && setInt != nil }
     }
     private static let iokit = ["/System/Library/Frameworks/IOKit.framework/IOKit"]
-    private lazy var hid: HID = {
+    lazy var hid: HID = {
         var h = HID()
         let create: HID.Create? = Self.sym("IOHIDEventSystemClientCreate", Self.iokit)
         h.client = create?(kCFAllocatorDefault)
@@ -911,7 +916,7 @@ final class UIControl {
         h.setSender = Self.sym("IOHIDEventSetSenderID"); h.dispatch = Self.sym("IOHIDEventSystemClientDispatchEvent")
         return h
     }()
-    private func needHID() throws {
+    func needHID() throws {
         guard hid.ok else { throw Fail(msg: "IOHIDEventSystemClient 不可用（缺少私有符号或 com.apple.private.hid.client.event-dispatch 权限）") }
     }
 
@@ -920,7 +925,7 @@ final class UIControl {
     // the touch-screen service's registry id > 0x8000000817319372 (ZXTouch / IOS13-SimulateTouch / TrollVNC).
     static let knownSenders: [UInt64] = [0x8000000817319372, 0x8000000817319371, 0x000000010000027F]
     private var observedSender: UInt64 = 0
-    private var injecting = false
+    var injecting = false
     var touchCalibrated: Bool { UserDefaults.standard.string(forKey: "uictl_sender") != nil }
     var touchCoords: String { UserDefaults.standard.string(forKey: "uictl_coords") ?? "norm" }
     var touchSender: UInt64 {
@@ -977,17 +982,17 @@ final class UIControl {
         DispatchQueue.main.async { sched(c, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) }
     }
 
-    private func send(_ ev: UnsafeMutableRawPointer, sender: UInt64? = nil) {
+    func send(_ ev: UnsafeMutableRawPointer, sender: UInt64? = nil) {
         hid.setSender?(ev, sender ?? touchSender)
         if let c = hid.client { hid.dispatch?(c, ev) }
         Unmanaged<AnyObject>.fromOpaque(ev).release()
     }
-    private enum Phase { case down, move, up }
+    enum Phase { case down, move, up }
     /// one hand (parent) event with one finger (child). v4.0.9 fixes, after WebKit HIDEventGenerator / TrollVNC
     /// STHIDEventGenerator / ZXTouch: IsDisplayIntegrated is field 0xB0019 (4.0.8 wrote 0xB0018 = ChildEventMask,
     /// so the event never belonged to the screen); range = touch on the parent; Range|Touch|Identity on down/up,
     /// Position on move, the same mask on parent and finger; x / y normalised 0…1 (or pixels, by calibration).
-    private func touch(_ phase: Phase, _ p: CGPoint, sender: UInt64? = nil, coords: String? = nil) {
+    func touch(_ phase: Phase, _ p: CGPoint, sender: UInt64? = nil, coords: String? = nil) {
         let s = screen
         var x = Double(min(max(p.x / s.width, 0), 1)), y = Double(min(max(p.y / s.height, 0), 1))
         if (coords ?? touchCoords) == "pixel" {
@@ -1255,8 +1260,8 @@ final class UIControl {
 
     // ------------------------------------------------------------------ screenshot
     typealias Render = @convention(c) (UInt32, CFString?, UnsafeMutableRawPointer, Int32, Int32) -> Void
-    private lazy var renderFn: Render? = Self.sym("CARenderServerRenderDisplay", ["/System/Library/Frameworks/QuartzCore.framework/QuartzCore"])
-    private func makeSurface() -> (IOSurfaceRef, Int, Int, Int)? {
+    lazy var renderFn: Render? = Self.sym("CARenderServerRenderDisplay", ["/System/Library/Frameworks/QuartzCore.framework/QuartzCore"])
+    func makeSurface() -> (IOSurfaceRef, Int, Int, Int)? {
         let nb = nativeBoundsSize
         let w = Int(min(nb.width, nb.height)), h = Int(max(nb.width, nb.height))
         let bpr = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, w * 4)

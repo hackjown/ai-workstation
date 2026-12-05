@@ -187,20 +187,41 @@ def main():
                     comp.grab_focus()
             except Exception:
                 pass
-            if clear:
-                ok = bool(ed.set_text_contents(text))
-            else:
-                cur = ""
+            def _read_cur():
                 try:
                     ti = node.get_text_iface()
-                    if ti is not None:
-                        cc = ti.get_character_count()
-                        if cc > 0:
-                            cur = ti.get_text(0, min(cc, 4096)) or ""
+                    if ti is None:
+                        return ""
+                    cc = ti.get_character_count()
+                    if cc > 0:
+                        return ti.get_text(0, min(cc, 4096)) or ""
+                    return ti.get_text(0, -1) or ""
                 except Exception:
-                    cur = ""
-                ok = bool(ed.set_text_contents(cur + text))
-            print(json.dumps({"ok": ok, "method": "atspi_editable_text"}))
+                    return ""
+            cur = _read_cur()
+            target = text if clear else (cur + text)
+            ok = False
+            try:
+                ok = bool(ed.set_text_contents(target))
+            except Exception:
+                ok = False
+            after_txt = _read_cur()
+            if (not ok or (target and after_txt != target)) and hasattr(ed, "insert_text"):
+                try:
+                    if clear and cur and hasattr(ed, "delete_text"):
+                        ed.delete_text(0, len(cur))
+                    pos = 0 if clear else len(_read_cur())
+                    ok2 = bool(ed.insert_text(pos, text, len(text.encode("utf-8"))))
+                    after_txt = _read_cur()
+                    ok = ok or ok2
+                except Exception:
+                    pass
+            # If AT-SPI reported ok but the field's text didn't actually update (some GTK/Qt widgets ignore EditableText),
+            # signal ok=False so caller falls back to X11 click + keyboard type.
+            if target and after_txt == cur and after_txt != target:
+                print(json.dumps({"ok": False, "error": "EditableText did not change value"}))
+            else:
+                print(json.dumps({"ok": ok, "method": "atspi_editable_text", "value": after_txt[:120]}))
         except Exception as e:
             print(json.dumps({"ok": False, "error": str(e)}))
         return
@@ -243,7 +264,11 @@ def main():
             if comp is None:
                 return (0, 0, 0, 0)
             ext = comp.get_extents(Atspi.CoordType.SCREEN)
-            return (int(ext.x), int(ext.y), int(ext.width), int(ext.height))
+            x, y, w, h = int(ext.x), int(ext.y), int(ext.width), int(ext.height)
+            # GTK collapsed/hidden menu items report INT32_MIN (-2147483648) or garbage bounds
+            if abs(x) > 100000 or abs(y) > 100000 or w < 0 or h < 0 or w > 100000 or h > 100000:
+                return (0, 0, 0, 0)
+            return (x, y, w, h)
         except Exception:
             return (0, 0, 0, 0)
 
@@ -251,7 +276,7 @@ def main():
         if role_raw == "password text":
             try:
                 ti = obj.get_text_iface()
-                if ti is not None and ti.get_character_count() > 0:
+                if ti is not None and (ti.get_character_count() > 0 or bool(ti.get_text(0, -1))):
                     return "••••"
             except Exception:
                 pass
@@ -262,6 +287,10 @@ def main():
                 cc = ti.get_character_count()
                 if 0 < cc <= 4096:
                     t = (ti.get_text(0, min(cc, 200)) or "").strip()
+                    if t:
+                        return t
+                else:
+                    t = (ti.get_text(0, -1) or "").strip()[:200]
                     if t:
                         return t
         except Exception:
@@ -513,6 +542,9 @@ def normalize_nodes(raw_nodes: list[dict[str, Any]], max_nodes: int = 220) -> li
         y = int(r.get("y") or 0)
         w = int(r.get("w") or 0)
         h = int(r.get("h") or 0)
+        # Drop GTK collapsed/offscreen items with INT32_MIN (-2147483648) or absurd coordinates
+        if abs(x) > 100000 or abs(y) > 100000 or w < 0 or h < 0 or w > 100000 or h > 100000:
+            continue
         actions = [str(a).lower() for a in (r.get("actions") or []) if a]
         states = [str(s).lower() for s in (r.get("states") or []) if s]
 
@@ -520,8 +552,8 @@ def normalize_nodes(raw_nodes: list[dict[str, Any]], max_nodes: int = 220) -> li
         if role in ("panel", "filler", "scroll_pane", "viewport", "split_pane", "layered_pane",
                     "root_pane", "glass_pane", "grouping", "section", "separator") and not (name or value or actions):
             continue
-        # Skip elements with invalid bounds unless they support direct AT-SPI actions
-        if (w <= 0 or h <= 0) and not actions:
+        # Skip collapsed menu items / hidden controls that have zero bounding box
+        if (w <= 0 or h <= 0) and (role in ("menu_item", "check_menu_item", "radio_menu_item") or not actions):
             continue
 
         cx = x + w // 2 if w > 0 else x

@@ -154,11 +154,12 @@ input[type=checkbox]:disabled{opacity:.4}
 details.steps summary{font:500 12px var(--mono);color:var(--dim);gap:6px}
 details.steps summary svg{width:14px;height:14px}
 .steplist{margin-top:6px;gap:0;font-size:13px;border-top:1px solid var(--line)}
-.steplist .s{display:grid;grid-template-columns:68px minmax(0,1fr) auto;gap:10px;align-items:baseline;padding:6px 0;border-radius:0;background:transparent;border-bottom:1px solid var(--line3)}
+.steplist .s{display:grid;grid-template-columns:76px minmax(0,1fr) auto;gap:8px;align-items:baseline;padding:7px 0;border-radius:0;background:transparent;border-bottom:1px solid var(--line3)}
+.steplist .s.has-sub{border-bottom:0;padding-bottom:3px}
 .steplist .s:last-child{border-bottom:0}
-.steplist .s b{font:600 12px var(--sans);color:var(--mute)}
-.steplist .s span{color:var(--text);font:400 13px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.steplist .s .ms{font:500 12px var(--mono);color:var(--dim);margin:0;white-space:nowrap;text-align:right}
+.steplist .s b{font:600 12px var(--sans);color:var(--mute);min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.steplist .s span{min-width:0;color:var(--text);font:400 12.5px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.steplist .s .ms{font:500 11.5px var(--mono);color:var(--dim);margin:0;white-space:nowrap;text-align:right}
 .steplist .s.err{background:transparent}.steplist .s.err b,.steplist .s.err span{color:var(--bad)}
 .steplist .s.sub{margin-left:0;background:transparent;padding-left:14px}
 .filecard{background:var(--bg);border:1px solid var(--line);border-radius:var(--r-md);padding:9px 12px;gap:12px}
@@ -453,16 +454,16 @@ input:not([type=checkbox]):not([type=radio]):focus,select:focus,textarea:focus{b
 .thinklive .tt{max-height:8.4em;overflow:hidden;display:flex;flex-direction:column-reverse;margin-top:6px;
   -webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 2.2em);mask-image:linear-gradient(to bottom,transparent 0,#000 2.2em)}
 .thinklive .tt div{white-space:pre-wrap;font-size:12.5px;line-height:1.4;color:var(--text2,var(--mute))}
-.steplist details.why{border-bottom:1px solid var(--line3);padding:0 0 6px 78px;margin-top:-1px}
-.steplist details.why summary{list-style:none;cursor:pointer;font:500 11.5px var(--sans);color:var(--mute);display:inline-flex;align-items:center;gap:4px}
+.steplist details.why{border-bottom:1px solid var(--line3);padding:2px 0 8px 84px;margin-top:0}
+.steplist details.why summary{list-style:none;cursor:pointer;font:500 11.5px var(--sans);color:var(--mute);display:inline-flex;align-items:center;gap:4px;user-select:none}
 .steplist details.why summary::-webkit-details-marker{display:none}
 .steplist details.why summary .chev{width:11px;height:11px;transition:transform .2s}
 .steplist details.why[open] summary .chev{transform:rotate(90deg)}
 .steplist details.why summary:hover{color:var(--acc)}
 .steplist details.why .th{margin:6px 0 2px;font-size:12.5px;color:var(--text)}
-.steplist details.why pre{margin:6px 0 0;white-space:pre-wrap;word-break:break-word;font:12px/1.5 var(--sans);color:var(--mute);max-height:22em;overflow:auto;
-  border-left:2px solid var(--accLine);padding-left:10px}
-@media (max-width:760px){.steplist details.why{padding-left:0}}
+.steplist details.why pre{margin:6px 0 0;white-space:pre-wrap;word-break:break-word;font:12px/1.55 var(--sans);color:var(--mute);max-height:22em;overflow:auto;
+  border-left:2px solid var(--accLine);padding:6px 10px;border-radius:6px;background:var(--panel2,rgba(127,127,127,.06))}
+@media (max-width:760px){.steplist .s{grid-template-columns:64px minmax(0,1fr) auto;gap:6px}.steplist details.why{padding-left:0}}
 
 /* ======================================================= send / stop: round amber button (direction A) */
 .send{width:40px;height:40px;border-radius:50%;background:var(--acc);color:#141414;transition:transform .15s,box-shadow .25s,background-color .2s}
@@ -516,7 +517,8 @@ input:not([type=checkbox]):not([type=radio]):focus,select:focus,textarea:focus{b
 .threads button:hover .thdel{display:flex}
 .threads .thdel:hover{color:var(--bad)}
 @media (hover:none){.threads .thdel{display:flex;opacity:.6}}
-.steplist .thinl{margin:-2px 0 0;padding:0 0 8px 78px;font-size:12.5px;line-height:1.5;color:var(--mute);white-space:pre-wrap;word-break:break-word;border-bottom:1px solid var(--line3)}
+.steplist .thinl{margin:0;padding:2px 0 8px 84px;font-size:12.5px;line-height:1.55;color:var(--mute);white-space:pre-wrap;word-break:break-word;border-bottom:1px solid var(--line3)}
+.steplist .thinl.has-why{border-bottom:0;padding-bottom:4px}
 .steplist .thinl+details.why{border-top:0}
 .imgprev{display:block;margin:8px 0 4px;max-width:min(560px,100%);border:1px solid var(--line);border-radius:var(--r-sm);overflow:hidden;background:var(--panel)}
 .imgprev img{display:block;width:100%;height:auto}

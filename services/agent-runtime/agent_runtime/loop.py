@@ -1082,6 +1082,8 @@ class AgentLoop:
                     and not getattr(self, "_plan_fallback", False) and not getattr(self, "_phone", False) \
                     and self._plan_rejects < 1 and os.environ.get("AIW_PLAN_GATE", "1") != "0":
                 self._plan_rejects += 1
+                if (decision.args or {}).get("summary"):
+                    self._last_done_summary = str(decision.args.get("summary") or "").strip()
                 await self.emit(EventType.DECISION, thought=decision.thought, tool=decision.tool, args=decision.args)
                 await self.emit(EventType.VALIDATION, success=False, change=0.0, message="拒绝 done：清单还有未勾选的步骤")
                 self.history.append(f"{self.step}. done REJECTED: plan steps not ticked")
@@ -2350,6 +2352,11 @@ class AgentLoop:
     async def _write_report(self) -> str:
         """The report a model that would not stop collecting did not write: from the findings board (one short model
         call without tools, AIW_REPORT_TIMEOUT s; the board itself when that fails)."""
+        # If the model already produced a complete done summary earlier (e.g. deferred once by the plan-tick gate),
+        # prefer that over synthesizing a generic ops report.
+        prev_done = str(getattr(self, "_last_done_summary", "") or "").strip()
+        if len(prev_done) >= 40:
+            return prev_done + self.guard.tail()
         base = self.guard.synth_report()
         if not self.findings.live():
             steps = _es.recent_done(self.history, 8)
@@ -2360,13 +2367,20 @@ class AgentLoop:
         try:
             facts = self.findings.report() or "（无）"
             facts += "\n\n最近的步骤和输出（节选）：\n" + "\n".join(_clip(h, 1500) for h in self.history[-8:])
+            sys_prompt = (
+                "你是运维诊断助手。只根据给出的已确认事实直接输出一份简短的中文诊断报告正文：结论（主因按影响排序）、关键数据、"
+                "建议怎么处理（可直接执行的命令）、还可以深挖的方向。不要编造事实，严禁输出任何内部思考草稿或元分析。"
+                if self.guard.diagnostic else
+                "根据已执行的步骤和已确认事实，直接向用户输出最终中文结果汇报（简洁清晰、只基于事实，严禁输出任何思考草稿或自我分析）。"
+            )
             txt = await asyncio.wait_for(self.llm.complete(
-                "你是运维诊断助手。只根据给出的已确认事实写一份简短的中文诊断报告：结论（主因按影响排序）、关键数据、"
-                "建议怎么处理（可直接执行的命令）、还可以深挖的方向。不要编造事实里没有的数据。",
+                sys_prompt,
                 f"用户的问题：{(self.task.prompt or '')[:600]}\n\n已确认事实：\n{facts}\n\n模型最后的判断：{self.guard.last_thought[:800]}",
-                1200), float(os.environ.get("AIW_REPORT_TIMEOUT", "60")))
+                2000), float(os.environ.get("AIW_REPORT_TIMEOUT", "60")))
             txt = str(txt or "").strip()
-            if len(txt) > 40:
+            # Guard against thinking models leaking raw scratchpad reasoning into content
+            looks_like_draft = bool(re.match(r"^(我们需要|我需要|让我|先分析|注意用户|用户要求.*但当前)", txt))
+            if len(txt) > 40 and not looks_like_draft:
                 return txt + self.guard.tail()
         except (StopRequested, asyncio.CancelledError):
             raise

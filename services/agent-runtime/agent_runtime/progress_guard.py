@@ -30,6 +30,7 @@ DIAG_TASK = re.compile(
     r"调查|对比|对照|比较|审计|评估|报告|\b(diagnos|investigat|analy[sz]|troubleshoot|why|audit|inspect|check)\w*", re.I)
 MAKE_TASK = re.compile(r"画|绘制|生成|制作|做一个|做个|写一个|写个|开发|实现|部署|安装|下单|购买|注册|发布|发帖|修图|剪辑|渲染|"
                        r"转成|转换|改成|装修|设计|订(票|机票|酒店|餐)|预订|预约|发送|发给|回复|填写|提交|上传|删除|修复|修好|修改|"
+                       r"新建|创建|建立|重命名|移动|复制|粘贴|保存|导出|关闭|切换|点开|点击|输入|界面操作|"
                        r"重启|迁移|备份|配置|登录|签到|领取|抢|draw|build|deploy|install|create|generate|render|book|send|fix|"
                        # v3.9.20 task-62c: 「看看这个网址，能不能复刻」 is building, not a diagnosis
                        r"复刻|仿站|仿一个|仿做|克隆|还原|逆向|破解|抓包|爬取|跑通|打通|搭建|搭一个|做出来|"

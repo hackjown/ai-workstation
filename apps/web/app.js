@@ -82,9 +82,17 @@ const S = { view: "chat", threadId: localStorage.getItem("aiw_thread") || null, 
   evs: {}, evSt: {}, sock: {}, think: {}, profile: {}, notes: [], attach: [], take: false, agentFails: 0, actFilter: "all", tasks: [], automated: {} };
 const TOOL_CN = { screenshot: "截图", click: "点击", double_click: "双击", right_click: "右键", move: "移动鼠标", drag: "拖动", type: "输入文字",
   keypress: "按键", scroll: "滚动", open_app: "打开应用", close_app: "关闭应用", shell: "执行命令", browser_open: "打开浏览器",
-  browser_navigate: "打开网址", browser_back: "后退", browser_forward: "前进", files_list: "列文件", files_read: "读文件", files_write: "写文件",
-  files_download: "下载", send_file: "发送文件", done: "完成", fail: "放弃", update_plan: "更新计划", ask_user: "提问", remember: "记住",
-  delegate: "交给助手", dispatch: "分派到多台电脑" };
+  browser_navigate: "打开网址", browser_back: "后退", browser_forward: "前进", browser_click: "点网页", browser_fill: "填表单",
+  browser_network: "抓网络", click_element: "精准点击",
+  desktop_ui_tree: "读控件树", desktop_ui_tap: "点控件", desktop_ui_type: "控件输入",
+  device_ui_tree: "手机控件", device_ui_tap: "点手机", device_ui_type: "手机输入", device_ui_swipe: "滑动手机",
+  device_ui_key: "手机按键", device_ui_open_app: "打开App", device_ui_screenshot: "手机截屏",
+  bos_tabs: "标签页", bos_navigate: "打开网页", bos_snapshot: "读页面树", bos_act: "操作页面", bos_read: "读页面",
+  bos_grep: "搜页面", bos_diff: "看变化", bos_wait: "等待页面", bos_upload: "上传文件",
+  files_list: "列文件", files_read: "读文件", files_write: "写文件", files_patch: "改文件", files_download: "下载",
+  send_file: "发送文件", read_file: "读文件", grep: "搜代码", glob: "找文件", read_image: "看图片", image_edit: "修图",
+  generate_image: "生图", verify_html: "校验网页", note_finding: "记事实", done: "完成", fail: "放弃",
+  update_plan: "更新计划", ask_user: "提问", remember: "记住", delegate: "交给助手", dispatch: "分派到多台电脑" };
 const STATUS_CN = { queued: ["排队中", "warn"], running: ["进行中", "live"], paused: ["已暂停", "warn"], takeover: ["你在操作", "warn"],
   waiting_confirm: ["等你确认", "warn"], waiting_input: ["等你回答", "warn"], succeeded: ["完成", "ok"], failed: ["失败", "bad"],
   stopped: ["已停止", "bad"], interrupted: ["被中断", "bad"], cancelled: ["已取消", ""], pending: ["等待", ""] };
@@ -321,11 +329,17 @@ function renderTask(t) {
   }
   html += renderKids(t, evs);
   if (steps.length) {
-    html += `<details class="steps" data-k="steps:${esc(t.id)}" ${liveNow ? "open" : ""}><summary>${icon("chev", "chev")}${steps.length} 个操作</summary><div class="steplist">${steps.slice(-40).map((s, i) =>
-      `<div class="s ${s.ok === false ? "err" : ""} ${s.sub ? "sub" : ""}"><b>${esc(s.tool === "message" ? "说明" : s.tool === "vision" ? "看屏幕" : toolName(s.tool))}</b><span>${esc(stepText(s))}${(s.ms || s.tms || s.wms) ? `<em class="ms" title="思考 = 模型耗时，工具 = 执行耗时，等确认 = 等你点允许">${stepTimes(s)}${s.tok ? ` · ${s.tok} tok` : ""}${s.tries > 1 ? ` · 重试${s.tries - 1}` : ""}</em>` : ""}</span></div>`
-      // the step's thought shows inline; only the long reasoning stays folded
-      + (s.thought && s.tool !== "message" && s.tool !== "vision" ? `<p class="thinl">${esc(s.thought)}</p>` : "")
-      + (s.why ? `<details class="why" data-k="why:${esc(t.id)}:${i}"><summary>${icon("chev", "chev")}思考过程</summary><pre>${esc(s.why)}</pre></details>` : "")).join("")}</div></details>`;
+    html += `<details class="steps" data-k="steps:${esc(t.id)}" ${liveNow ? "open" : ""}><summary>${icon("chev", "chev")}${steps.length} 个操作</summary><div class="steplist">${steps.slice(-40).map((s, i) => {
+      const lbl = s.tool === "message" ? "说明" : s.tool === "vision" ? "看屏幕" : toolName(s.tool);
+      const txt = stepText(s);
+      const hasThought = !!(s.thought && s.tool !== "message" && s.tool !== "vision");
+      const hasWhy = !!s.why;
+      const meta = (s.ms || s.tms || s.wms) ? `<em class="ms" title="思考 = 模型耗时，工具 = 执行耗时，等确认 = 等你点允许">${stepTimes(s)}${s.tok ? ` · ${s.tok} tok` : ""}${s.tries > 1 ? ` · 重试${s.tries - 1}` : ""}</em>` : "";
+      return `<div class="s ${s.ok === false ? "err" : ""} ${s.sub ? "sub" : ""} ${hasThought || hasWhy ? "has-sub" : ""}"><b title="${esc(lbl)}">${esc(lbl)}</b><span title="${esc(txt)}">${esc(txt)}</span>${meta}</div>`
+        // the step's thought shows inline; only the long reasoning stays folded
+        + (hasThought ? `<p class="thinl ${hasWhy ? "has-why" : ""}">${esc(s.thought)}</p>` : "")
+        + (hasWhy ? `<details class="why" data-k="why:${esc(t.id)}:${i}"><summary>${icon("chev", "chev")}思考过程</summary><pre>${esc(s.why)}</pre></details>` : "");
+    }).join("")}</div></details>`;
   }
   const fq = t.pending_question && liveNow && t.pending_question.form;
   if (fq && fq.kind === "form") {
@@ -382,9 +396,13 @@ function stepText(s) {
   if (s.tool === "message" || s.tool === "vision") return s.thought || "";
   const a = s.args || {};
   if (s.tool === "dispatch" && Array.isArray(a.tasks)) return a.tasks.map((x) => `${x.machine || "auto"}: ${x.goal || ""}`).join(" ｜ ").slice(0, 200);
-  let t = a.command || a.url || a.text || a.key || a.name || a.path || a.goal || a.question || (a.x != null ? `(${a.x}, ${a.y})` : "");
-  if (!t && s.args) t = JSON.stringify(s.args);
-  if (s.ok === false && s.err) t += " — " + s.err;
+  let t = "";
+  if (s.tool === "desktop_ui_tree") t = a.app ? `app=${a.app}` : (a.all_windows ? "全部窗口" : "当前窗口");
+  else if (s.tool === "desktop_ui_tap" || s.tool === "device_ui_tap") t = a.index != null ? `${a.double ? "双击 " : a.right ? "右键 " : ""}#${a.index}` : (a.x != null ? `(${a.x}, ${a.y})` : "");
+  else if (s.tool === "desktop_ui_type" || s.tool === "device_ui_type") t = (a.index != null ? `#${a.index} ← ` : "") + (a.text || "");
+  else t = a.command || a.url || a.target || a.text || a.key || a.name || a.path || a.goal || a.question || a.fact || (a.x != null ? `(${a.x}, ${a.y})` : "");
+  if (!t && s.args && Object.keys(s.args).length) t = JSON.stringify(s.args);
+  if (s.ok === false && s.err) t += (t ? " — " : "") + s.err;
   return String(t).slice(0, 200);
 }
 function scrollLatest(smooth) { const b = $("msgs"); S.stick = true; progScrollAt = Date.now(); b.scrollTo({ top: b.scrollHeight, behavior: smooth ? "smooth" : "auto" }); }

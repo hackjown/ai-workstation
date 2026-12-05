@@ -37,6 +37,9 @@ def test_normalize_and_format_prunes_containers_and_masks_passwords():
          "actions": ["click"], "states": ["enabled"], "app": "soffice", "window": "Writer", "path": [0, 0, 3]},
         # Zero-sized node with no actions should be dropped
         {"role_raw": "label", "name": "ghost", "value": "", "x": 0, "y": 0, "w": 0, "h": 0, "actions": [], "states": []},
+        # GTK collapsed menu item with INT32_MIN coordinates should be dropped
+        {"role_raw": "menu item", "name": "New Tab", "value": "", "x": -2147483648, "y": -2147483648, "w": 0, "h": 0,
+         "actions": ["click"], "states": []},
     ]
     nodes = normalize_nodes(raw)
     assert len(nodes) == 2
@@ -240,3 +243,22 @@ def test_deploy_scripts_have_valid_bash_syntax():
         assert proc.returncode == 0, f"bash -n failed on {s}: {proc.stderr}"
         txt = s.read_text()
         assert "at-spi2-core" in txt and "python3-gi" in txt, f"{s} missing AT-SPI2 packages"
+
+
+def test_gui_create_task_not_misclassified_as_ops_diagnosis():
+    from agent_runtime.progress_guard import ProgressGuard, is_diagnostic
+
+    prompt = (
+        "请在桌面上打开文件管理器（不要用 shell），通过桌面控件树（desktop_ui_tree）"
+        "查看当前窗口里的按钮和菜单，先告诉我你看到了哪些控件，然后通过界面操作新建一个名为 atspi_test 的文件夹，完成后回报结果。"
+    )
+    assert is_diagnostic(prompt) is False
+    # Pure diagnosis still recognized
+    assert is_diagnostic("ssh 到服务器排查一下为什么磁盘占用高") is True
+
+    # _write_report prefers an earlier valid done summary over scratchpad synthesis
+    dummy = object.__new__(AgentLoop)
+    dummy._last_done_summary = "伟少，做完了。已用桌面控件树新建 atspi_test 文件夹，截图已确认创建成功。"
+    dummy.guard = ProgressGuard(prompt)
+    out = asyncio.run(dummy._write_report())
+    assert "atspi_test" in out and "运维诊断" not in out

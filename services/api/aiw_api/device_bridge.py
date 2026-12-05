@@ -101,7 +101,8 @@ TOOLS: dict[str, tuple] = {
                 "x": {"type": "number"}, "y": {"type": "number"},
                 "long_ms": {"type": "integer", "description": "长按毫秒数，可选（300-5000）"}}, []),
     "ui_type": ("ui.control", True, "在 iPhone 的输入框里输入文字：给 index 直接对该输入框无障碍输入，不给则输入到当前聚焦的输入框"
-                "（无障碍输入失败时自动改用粘贴）。会先请用户确认",
+                "（无障碍输入失败时自动改用粘贴）。会替换输入框里原有的文字；输入框显示的「搜索」等占位文字不是内容。"
+                "往搜索框里输入时 text 只写关键词本身（搜微信就写「微信」，不要写「搜索微信」）。会先请用户确认",
                 {"text": {"type": "string", "description": "要输入的文字，最长 2000 字"},
                  "index": {"type": "integer", "description": "输入框在 ui_tree 里的序号，可选"},
                  "enter": {"type": "boolean", "description": "输入后发送：自动点「发送」按钮（找不到才按回车），返回 sent 表示输入框是否已清空（已发出），默认否"}}, ["text"]),
@@ -166,8 +167,9 @@ def _num(v) -> Optional[float]:
     return f if f == f and abs(f) != float("inf") else None
 
 
-def validate_ui(tool: str, a: dict) -> tuple[Optional[str], dict]:
-    """v4.0.7: check / normalise ui.* arguments before they reach the phone. (error, clean args)."""
+def validate_ui(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dict]:
+    """v4.0.7: check / normalise ui.* arguments before they reach the phone. (error, clean args).
+    tree (v4.0.22): the last ui tree of that phone; an ui_type into a search box gets clean_search_query(text)."""
     a = dict(a or {})
     if tool == "ui_open_app":
         b = str(a.get("bundle_id") or "").strip()
@@ -213,6 +215,8 @@ def validate_ui(tool: str, a: dict) -> tuple[Optional[str], dict]:
             if i is None or i < 0 or i != int(i):
                 return "index 要是 ui_tree 返回的非负整数序号", a
             out["index"] = int(i)
+        if search_target(tree, out.get("index")):   # v4.0.22: 「搜索微信」 → 「微信」 in a search box
+            out["text"] = clean_search_query(t)
         return None, out
     if tool == "ui_swipe":
         dur = _num(a.get("duration_ms"))
@@ -369,6 +373,54 @@ HIGH_RISK_RE = re.compile(
     r"\bpay\b|payment|purchase|checkout|transfer|delete|erase|uninstall", re.I)
 _PIN_RE = re.compile(r"^\s*\d{4,8}\s*$")
 _TREE_LINE_RE = re.compile(r"^\[(\d+)\]\s*(.*?)(?:\((-?\d+),(-?\d+),(\d+),(\d+)\))?(?:\s+tap)?\s*$")
+
+
+# v4.0.22 (user, real iPhone: searching 微信 put 「搜索微信」 in the box) — a search box takes the keyword alone.
+_SEARCH_PREFIX_RE = re.compile(
+    r"^\s*(?:请)?(?:帮我)?(?:搜索一下|搜一下|搜一搜|搜索|search\s+for\b|search\b|搜(?=[\s:：]))[\s:：,，]*", re.I)
+_QUOTE_PAIRS = (("「", "」"), ("『", "』"), ("“", "”"), ('"', '"'), ("'", "'"), ("《", "》"))
+
+
+def clean_search_query(text: str) -> str:
+    """The keyword a search box should get: a leading 「搜索」/「搜一下」/「搜：」/「search」 the model (or the user's
+    words) carried along is dropped, and quotes around the keyword come off. Text that is only the prefix stays."""
+    t = str(text or "")
+    m = _SEARCH_PREFIX_RE.match(t)
+    rest = t[m.end():] if m else t
+    rest = rest.strip()
+    for a, b in _QUOTE_PAIRS:
+        if len(rest) > len(a) + len(b) and rest.startswith(a) and rest.endswith(b):
+            rest = rest[len(a):-len(b)].strip()
+            break
+    return rest or t
+
+
+def _is_search_line(line: str) -> bool:
+    """A ui_tree line (as _tree_label returns it) of a search box: role searchField, or a text field / element whose
+    label or placeholder says 搜索 / Search."""
+    s = str(line or "").strip()
+    if not s:
+        return False
+    role = s.split(None, 1)[0]
+    if role == "searchField":
+        return True
+    return role in ("textField", "element") and bool(re.search(r"搜索|search", s, re.I))
+
+
+def search_target(tree: str, index: Any = None) -> bool:
+    """Whether an ui_type goes into a search box: the tree line at index, or (no index: the focused field) the
+    tree's only kind of text entry being search boxes."""
+    if not tree:
+        return False
+    if index is not None:
+        return _is_search_line(_tree_label(tree, index))
+    entries = []
+    for ln in str(tree).splitlines():
+        mt = _TREE_LINE_RE.match(ln.strip())
+        role = (mt.group(2).split() or [""])[0] if mt else ""
+        if role in ("searchField", "textField"):
+            entries.append(mt.group(2))
+    return bool(entries) and all(_is_search_line(e) for e in entries)
 
 
 _CALL_TASKS: dict[str, float] = {}   # v4.0.17: task id -> when a voice call created it (bounded)
@@ -592,7 +644,7 @@ class DeviceHub:
         if cap == "ui.control":
             if not ui_settings(self.store)["enabled"]:
                 return {"ok": False, "error": "「iPhone 界面控制」已在 设置 › 进阶 里关闭"}
-            err, args = validate_ui(tool, args or {})
+            err, args = validate_ui(tool, args or {}, self.last_tree(device_id) if tool == "ui_type" else "")
             if err:
                 return {"ok": False, "error": err, "bad_args": True}
             res = await self._call(tool, args, ttl, device_id, fast)

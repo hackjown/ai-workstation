@@ -583,7 +583,18 @@ final class UIControl {
             let t = Self.tappable(n)
             var line = "[\(i)] \(String(repeating: " ", count: min(n.depth, 12)))\(n.role)"
             if !n.label.isEmpty { line += " \"\(n.label.prefix(80))\"" }
-            if !n.value.isEmpty && n.value != n.label { line += " value=\"\(n.value.prefix(60))\"" }
+            if !n.value.isEmpty && n.value != n.label {
+                // v4.0.22: an empty search / text field shows its placeholder as value: say it is empty, so the model
+                // does not take 「搜索」 for text in the box (or copy it into its query)
+                let entry = n.role == "searchField" || n.role == "textField"
+                if entry && Self.realFieldText(n.value, label: n.label, placeholder: "").isEmpty {
+                    line += " placeholder=\"\(n.value.prefix(30))\" (空)"
+                } else {
+                    line += " value=\"\(n.value.prefix(60))\""
+                }
+            } else if !n.value.isEmpty, n.role == "searchField" || n.role == "textField" {
+                line += " (空)"
+            }
             line += " (\(Int(f.minX)),\(Int(f.minY)),\(Int(f.width)),\(Int(f.height)))"
             if t { line += " tap" }
             lines.append(line)
@@ -722,7 +733,64 @@ final class UIControl {
         }
         return val ?? ""
     }
-    /// insert text through accessibility; nil when it did not land (the caller pastes instead)
+    // ------------------------------------------------------------------ v4.0.22 placeholder-aware typing
+    /// placeholders an empty text / search field reports as its AX value (UISearchBar's 「搜索」, Spotlight's 「搜索」,
+    /// WeChat's 「搜索」 …): such a value is NOT text in the field.
+    static let placeholderWords: Set<String> = ["搜索", "搜索框", "搜一搜", "搜索一下", "请输入", "输入", "search", "search field",
+                                                "type here", "enter text"]
+    /// v4.0.22 (user: searching 微信 put 「搜索微信」 in the box): the real text in a field. A value that is empty, equal
+    /// to the field's placeholder (AX placeholderValue) or label, or a known placeholder word (搜索 / Search …) is
+    /// the placeholder the field shows while empty, not content: it counts as "".
+    static func realFieldText(_ value: String, label: String, placeholder: String) -> String {
+        let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if v.isEmpty { return "" }
+        let ph = placeholder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lb = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (!ph.isEmpty && v == ph) || (!lb.isEmpty && v == lb) { return "" }
+        if placeholderWords.contains(v.lowercased()) { return "" }
+        return value
+    }
+    /// the field's AX placeholder (ObjC AXElement placeholderValue / placeholder), "" when unreadable
+    private func axPlaceholder(_ o: NSObject?) -> String {
+        guard let o = o else { return "" }
+        let (v, _) = safeObjC(onMainThread: true) { () -> String in
+            for k in ["placeholderValue", "placeholder"] {
+                let s = self.str(self.kv(o, k)); if !s.isEmpty { return s }
+            }
+            return ""
+        }
+        return v ?? ""
+    }
+    /// the field's label (ObjC AXElement label), for placeholder detection when there is no Node
+    private func axLabel(_ o: NSObject?, _ n: Node?) -> String {
+        if let n = n, !n.label.isEmpty { return n.label }
+        guard let o = o else { return "" }
+        let (v, _) = safeObjC(onMainThread: true) { () -> String in self.str(self.kv(o, "label")) }
+        return v ?? ""
+    }
+    /// set the field's AX value (C AXUIElementSetAttributeValue 2006, else ObjC setValue:) to exactly `text`
+    private func axSetValue(_ o: NSObject?, _ n: Node?, _ text: String) -> Bool {
+        if let r = n?.ref, !isObjC(r), let set = ax.set {
+            let (ok, _) = safeObjC(onMainThread: true) { () -> Bool in
+                set(Unmanaged.passUnretained(r).toOpaque(), Self.attr(2006), text as CFString) == 0
+            }
+            if ok == true { return true }
+        }
+        if let o = o {
+            let (ok, _) = safeObjC(onMainThread: true) { () -> Bool in
+                let sel = NSSelectorFromString("setValue:")
+                guard o.responds(to: sel) else { return false }
+                _ = o.perform(sel, with: text as NSString)
+                return true
+            }
+            return ok == true
+        }
+        return false
+    }
+    /// insert text through accessibility; nil when it did not land (the caller pastes instead).
+    /// v4.0.22: ui_type REPLACES what the field holds. The field's placeholder (「搜索」 in an empty search box, which
+    /// AX reports as its value) is never treated as text: 4.0.21 wrote before + text = 「搜索微信」 through the AX
+    /// set-value fallback. Existing real text is replaced (set value = text), not appended to with insertText:.
     private func axInsert(_ text: String, _ n: Node?) -> String? {
         let (targetPair, _) = safeObjC(onMainThread: true) { () -> (NSObject?, String) in
             let o = n.flatMap { self.axObject($0.ref) } ?? self.focusedObject()
@@ -730,9 +798,28 @@ final class UIControl {
             return (o, before)
         }
         let o = targetPair?.0
-        let before = targetPair?.1 ?? ""
+        let rawBefore = targetPair?.1 ?? ""
+        let placeholder = axPlaceholder(o)
+        let label = axLabel(o, n)
+        let before = Self.realFieldText(rawBefore, label: label, placeholder: placeholder)
         lastTypeTarget = o
-        if let o = o {
+        lastTypePlaceholder = placeholder.isEmpty ? (rawBefore != before ? rawBefore : "") : placeholder
+        lastTypeLabel = label
+        /// what the field holds now, with its placeholder counted as empty
+        func now() -> String { Self.realFieldText(axValue(o, n?.ref), label: label, placeholder: lastTypePlaceholder) }
+        /// the field holds exactly the text (a placeholder / old text glued in front of it does not count)
+        func landed() -> Bool {
+            let v = now().trimmingCharacters(in: .whitespacesAndNewlines)
+            let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return v == t || (t.count > 60 && v.hasPrefix(String(t.prefix(60))))
+        }
+        // 1) the field already holds real text: replace it with a set value first (insertText: would append)
+        if !before.isEmpty, axSetValue(o, n, text) {
+            Thread.sleep(forTimeInterval: 0.25)
+            if landed() { return "ax_set_value" }
+        }
+        // 2) an empty field (placeholder only): insertText: like the keyboard does
+        if let o = o, before.isEmpty {
             let (sent, _) = safeObjC(onMainThread: true) { () -> Bool in
                 let sel = NSSelectorFromString("insertText:")
                 guard o.responds(to: sel) else { return false }
@@ -742,19 +829,18 @@ final class UIControl {
             }
             if sent == true {
                 Thread.sleep(forTimeInterval: 0.25)
-                let v = axValue(o, n?.ref)
-                if v != before && v.contains(text.prefix(8)) { return "ax_insert" }
+                if landed() { return "ax_insert" }
+                // something landed but not exactly the text (e.g. 「搜索微信」): overwrite it with the text alone
+                if now().contains(String(text.prefix(8))), axSetValue(o, n, text) {
+                    Thread.sleep(forTimeInterval: 0.25)
+                    if landed() { return "ax_insert+set_value" }
+                }
             }
         }
-        if let r = n?.ref, !isObjC(r), let set = ax.set {
-            let (setOK, _) = safeObjC(onMainThread: true) { () -> Bool in
-                let el = Unmanaged.passUnretained(r).toOpaque()
-                return set(el, Self.attr(2006), (before + text) as CFString) == 0
-            }
-            if setOK == true {
-                Thread.sleep(forTimeInterval: 0.25)
-                if axValue(nil, r).contains(text.prefix(8)) { return "ax_set_value" }
-            }
+        // 3) set value = the text alone (never before + text: before may be the 「搜索」 placeholder)
+        if axSetValue(o, n, text) {
+            Thread.sleep(forTimeInterval: 0.25)
+            if landed() { return "ax_set_value" }
         }
         return nil
     }
@@ -1028,6 +1114,8 @@ final class UIControl {
         Thread.sleep(forTimeInterval: 0.15)
         if let d = hid.keyboard?(kCFAllocatorDefault, mach_absolute_time(), 0x07, 0xE3, 1, 0) { send(d, sender: Self.keySender) }   // ⌘ down
         Thread.sleep(forTimeInterval: 0.03)
+        keyPress(0x07, 0x04)   // v4.0.22 ⌘A first: the paste replaces what the field holds instead of appending to it
+        Thread.sleep(forTimeInterval: 0.05)
         keyPress(0x07, 0x19)                                                                                 // V
         if let u = hid.keyboard?(kCFAllocatorDefault, mach_absolute_time(), 0x07, 0xE3, 0, 0) { send(u, sender: Self.keySender) }   // ⌘ up
         Thread.sleep(forTimeInterval: 0.3)
@@ -1040,6 +1128,9 @@ final class UIControl {
     // ------------------------------------------------------------------ ui_type enter=true (v4.0.18)
     /// the element ui_type wrote into (axInsert's target), read back by submit()
     private var lastTypeTarget: NSObject?
+    /// v4.0.22 the placeholder / label of that field, so a placeholder read back is not taken for text
+    private var lastTypePlaceholder = ""
+    private var lastTypeLabel = ""
     /// the text now in the field ui_type wrote into; nil = unreadable
     private func fieldText(_ n: Node?) -> String? {
         let (v, _) = safeObjC(onMainThread: true) { () -> String? in
@@ -1052,7 +1143,9 @@ final class UIControl {
             if let o = self.focusedObject() { return self.str(self.kv(o, "value")) }
             return self.lastTypeTarget == nil ? nil : ""
         }
-        return v ?? nil
+        guard let raw = v ?? nil else { return nil }
+        // v4.0.22: an emptied field reads back its placeholder (「搜索」); that is "", not text
+        return Self.realFieldText(raw, label: n?.label ?? lastTypeLabel, placeholder: lastTypePlaceholder)
     }
     /// a 发送 / Send button in the current tree (the chat input bar's or the keyboard's return key), enabled
     private func findSendButton() -> Node? {

@@ -683,7 +683,9 @@ class WeChatChat:
         nodes = nodes_from_result(r) if r else []
         field = next((n for n in nodes if n.role == "searchField"), None) or \
             next((n for n in nodes if n.role == "textField"), None)
-        t = await self._call("ui_type", {"text": heard, **({"index": field.i} if field else {}), "enter": False})
+        from .device_bridge import clean_search_query   # v4.0.22: the keyword alone (「搜索张三」 → 「张三」)
+        t = await self._call("ui_type", {"text": clean_search_query(heard), **({"index": field.i} if field else {}),
+                                         "enter": False})
         if not t.get("ok"):
             return f"搜索框输入失败：{str(t.get('error') or '')[:80]}，请手动打开和{heard}的聊天页"
         await asyncio.sleep(0.9)

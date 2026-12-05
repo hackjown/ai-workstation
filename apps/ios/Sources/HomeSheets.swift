@@ -291,7 +291,8 @@ struct RoutineSheet: View {
                         if !xhs.isEmpty && !xhs.o("settings").b("enabled") { xhsRow }
                     }
                 }
-                Section(footer: Text("例程按时在选定电脑上新建任务，结果进入历史对话。点一条打开它最近的对话，左滑可立即运行或删除。")) { EmptyView() }
+                PhoneAutomationSection()   // v4.0.22 手机自动化 + 录制操作 (PhoneSchedule.swift)
+                Section(footer: Text("例程按时在选定电脑（或「我的 iPhone」）上新建任务，结果进入历史对话。点一条打开它最近的对话，左滑可立即运行或删除。")) { EmptyView() }
             }
             .listStyle(.insetGrouped)
             .refreshable { await load() }
@@ -426,7 +427,7 @@ struct AddRoutineView: View {
                     if ["daily", "workday", "weekly"].contains(preset) { DatePicker("时间", selection: $time, displayedComponents: .hourAndMinute) }
                     if preset == "custom" { TextField("0 9 * * 1-5", text: $custom).textInputAutocapitalization(.never).autocorrectionDisabled() }
                 }
-                Section(header: Text("电脑")) {
+                Section(header: Text("在哪做")) {
                     Picker("在哪台电脑上做", selection: $machine) {
                         ForEach(machines.indices, id: \.self) { i in
                             Text(machines[i].s("name").isEmpty ? machines[i].s("id") : machines[i].s("name")).tag(machines[i].s("id"))
@@ -444,6 +445,9 @@ struct AddRoutineView: View {
             }
             .task {
                 machines = (try? await api.list("/api/machines")) ?? []
+                // v4.0.22: a routine can run on 我的 iPhone (phone task at the time; locked phone fails fast)
+                let phones = ((try? await api.obj("GET", "/api/task_targets")) ?? [:]).a("targets")
+                machines += phones.map { ["id": $0.s("id"), "name": "📱 " + ($0.s("label").isEmpty ? $0.s("name") : $0.s("label"))] as JSON }
                 if machine.isEmpty { machine = api.machine }
             }
         }

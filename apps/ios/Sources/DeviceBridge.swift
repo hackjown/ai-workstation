@@ -207,6 +207,8 @@ final class DeviceBridge: NSObject, ObservableObject {
         case "location_get": try need("location.read"); return try await locationGet()
         case "alarm_set": try need("alarm.write"); return try await alarmSet(a)
         case "shortcut_run": try need("shortcuts.run"); return try await shortcutRun(a)
+        case "ui_lock_state":   // v4.0.22 手机定时操作: lock state (+ wake) before a scheduled phone run (PhoneSchedule.swift)
+            try need("ui.control"); return await PhoneLock.state(a)
         case "ui_open_app", "ui_tree", "ui_tap", "ui_type", "ui_swipe", "ui_key", "ui_screenshot", "ui_selftest", "ui_cache_scan", "ui_cache_clean":   // v4.0.7 / v4.0.9 / v4.0.11
             try need("ui.control"); return try await UIControl.shared.run(tool, a)
         case "phone_status", "phone_control", "phone_rules", "phone_history":   // v4.0.12 全面控制电话（巨魔）

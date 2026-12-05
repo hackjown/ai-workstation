@@ -80,5 +80,16 @@ for e in com.apple.accessibility.api com.apple.private.hid.client.event-dispatch
          com.apple.developer.healthkit com.apple.security.application-groups; do
   if "$LDID" -e $APP/AIW | grep -q "<key>$e</key>"; then echo "entitlement ok: $e"; else echo "::error::entitlement missing after ldid: $e"; exit 1; fi
 done
+# v4.0.22 全面控制电话: callservicesd must see an ARRAY with access-calls / modify-calls (a <true/> grants nothing)
+"$LDID" -e $APP/AIW > $OUT/AIW-entitlements.plist
+python3 - $OUT/AIW-entitlements.plist <<'PY'
+import plistlib, sys
+d = plistlib.load(open(sys.argv[1], 'rb'))
+v = d.get('com.apple.telephonyutilities.callservicesd')
+need = {'access-calls', 'modify-calls'}
+if not isinstance(v, list) or not need.issubset(v):
+    print('::error::callservicesd entitlement wrong after ldid: %r' % (v,)); sys.exit(1)
+print('entitlement ok: com.apple.telephonyutilities.callservicesd = %s' % ', '.join(v))
+PY
 (cd $OUT && zip -qry ../AIWorkstation.ipa Payload)
 echo "OK -> $(pwd)/AIWorkstation.ipa"

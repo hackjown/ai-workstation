@@ -148,7 +148,8 @@ def test_v4012_ios_web_helper_wiring():
     assert "-lsqlite3" in build_sh
 
     ent = plistlib.loads((ios / "entitlements.plist").read_bytes())
-    assert ent.get("com.apple.telephonyutilities.callservicesd") is True
+    # v4.0.22: callservicesd reads it as an array of access strings (<true/> granted nothing)
+    assert "access-calls" in ent.get("com.apple.telephonyutilities.callservicesd", [])
     assert "com.apple.telephonyutilities.callservicesdaemon.callstatecontroller" in ent.get("com.apple.security.exception.mach-lookup.global-name", [])
 
     app_js = (web / "app.js").read_text(encoding="utf-8")

@@ -53,6 +53,8 @@ final class DeviceBridge: NSObject, ObservableObject {
         UserDefaults.standard.set(on, forKey: "devcap_" + cap)
         if on { Task { await self.requestPermission(cap) } }
         if cap == "ui.control" { on ? UIControl.shared.prepare() : (phoneControlOn ? () : KeepAlive.shared.stop()) }
+        // v4.0.22: the keep-alive's location fallback asks for permission once, here in the app (skipped if refused)
+        if on && (cap == "ui.control" || cap == "phone.control") { LocationKeepAlive.shared.requestIfUndetermined() }
         if cap == "phone.control" {
             if on { PhoneControl.shared.startMonitoring() }
             else { PhoneControl.shared.stopMonitoring(); if !uiControlOn { KeepAlive.shared.stop() } }   // v4.0.17: release
@@ -105,10 +107,15 @@ final class DeviceBridge: NSObject, ObservableObject {
         let caps = Self.caps.map { $0.0 }.filter { enabled($0) && ($0 != "alarm.write" || alarmKitAvailable) }
         var features: [String: Any] = ["alarmkit": alarmKitAvailable, "ios": UIDevice.current.systemVersion,
                                        "health_kinds": Self.healthKinds]
-        if UIControl.shared.available { features["ui_control"] = UIControl.shared.status }
+        if UIControl.shared.available {
+            features["ui_control"] = UIControl.shared.status
+            features["auto_unlock"] = AutoUnlock.shared.report   // v4.0.22: status only, never the passcode
+        }
         send(["type": "hello", "device_id": deviceId, "platform": "ios", "name": UIDevice.current.name,
               "capabilities": caps, "features": features])
     }
+    /// v4.0.22: re-announce the features (自动解锁 switched on / off)
+    func refreshHello() { if alive { sendHello() } }
     /// v4.0.9: a 界面控制自检 run on the phone goes to the server too (GET /api/ui_control/selftest shows the last one)
     func sendSelfTest(_ r: [String: Any]) { send(["type": "selftest", "result": r]) }
     /// v4.0.12: report a blocked or auto-answered stranger call to the server so AIW notifies the user
@@ -209,6 +216,8 @@ final class DeviceBridge: NSObject, ObservableObject {
         case "shortcut_run": try need("shortcuts.run"); return try await shortcutRun(a)
         case "ui_lock_state":   // v4.0.22 手机定时操作: lock state (+ wake) before a scheduled phone run (PhoneSchedule.swift)
             try need("ui.control"); return await PhoneLock.state(a)
+        case "ui_unlock":   // v4.0.22 自动解锁 (AutoUnlock.swift): no arguments; the passcode never leaves this phone
+            try need("ui.control"); return await AutoUnlock.shared.attempt()
         case "ui_open_app", "ui_tree", "ui_tap", "ui_type", "ui_swipe", "ui_key", "ui_screenshot", "ui_selftest", "ui_cache_scan", "ui_cache_clean":   // v4.0.7 / v4.0.9 / v4.0.11
             try need("ui.control"); return try await UIControl.shared.run(tool, a)
         case "phone_status", "phone_control", "phone_rules", "phone_history":   // v4.0.12 全面控制电话（巨魔）

@@ -670,6 +670,9 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
         out.append("CoreTelephony 旧函数：_CTCallCopyAllCalls\(ct.copyAll != nil ? "✓" : "✗") CTCallCopyAddress\(ct.copyAddress != nil ? "✓" : "✗") CTCallDisconnect\(ct.disconnect != nil ? "✓" : "✗") CTCallGetStatus\(ct.getStatus != nil ? "✓" : "✗")")
         out.append("phone.control 开关：\(DeviceBridge.shared.enabled("phone.control") ? "开" : "关") · 拦截生效：\(screeningActive ? "是" : "否") · 后台保活：\(KeepAlive.shared.running ? "运行中" : "未运行")")
         out.append("黑名单 \(blacklist.count) 条 · 白名单 \(whitelist.count) 条 · 模式：\(mode.label)")
+        out.append("后台保活兜底：\(LocationKeepAlive.shared.statusText)")   // v4.0.22
+        let keep = AiwDiag.lines("保活", last: 10)
+        if !keep.isEmpty { out.append("保活记录："); out += keep }
         out.append("")
         let ent = Self.callServicesEntitlement()
         if !ent.ok {
@@ -1409,6 +1412,7 @@ struct PhoneDiagSheet: View {
     let content: Content
     @Environment(\.dismiss) private var dismiss
     @State private var copied = false
+    init(content: Content) { self.content = content }   // v4.0.22: also opened from AutoUnlock.swift
 
     var body: some View {
         NavigationView {

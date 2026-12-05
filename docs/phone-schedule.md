@@ -28,3 +28,16 @@ AIW 不能输入锁屏密码：关闭锁屏密码，或 自动锁定=永不 并�
 ## 代码
 `services/api/aiw_api/phone_steps.py`（步骤 + 重放器）、`phone_schedule.py`（例程钩子、配方执行、录制、API）、
 `apps/web/phonesched.js`、`apps/ios/Sources/PhoneSchedule.swift`、`apps/ios/Broadcast/`（ReplayKit 广播上传扩展，build-ipa.sh 可选嵌入）。
+
+## v4.0.22 自动解锁 + 后台保活兜底
+
+- **自动解锁（可选，默认关）**：iOS App › 例程 › 📱 手机自动化 › 自动解锁与后台保活。输入 4/6 位数字锁屏密码 → 「保存密码并开启」。
+  密码只存在本机钥匙串（`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`，不同步 iCloud），不发服务器、不写日志、不进排查信息。
+  定时手机任务遇到锁屏且手机报告自动解锁已开启时，服务器调用一次 `ui_unlock`（无参数）；手机端：锁屏状态 → 唤醒 → 上滑 →
+  读锁屏无障碍树，必须同时看到「输入密码 / Enter Passcode」、10 个数字键各一次、还没开始输入（无「删除」）→ 按键位置注入点击 → 复查已解锁。
+  任何不确定都在输入前停止；输入一次仍锁屏就自动暂停（需重新保存密码），绝不重试；手机端 2 分钟内最多一次。
+  重启后首次解锁前钥匙串不可读 → 「需要首次解锁」。字母数字 / 非 4/6 位密码不支持。`POST /api/phone/check` 默认只报告（`unlock: true` 才解锁）。
+  思路参考 Poki（AGPL，仅借思路）与 pinky 的 Unlocker / wda_power.go（Apache-2.0），未复制代码。
+- **后台保活兜底**：静音音频保活被打断（来电、Siri、其他 App 占用音频、启动失败）且 App 在后台时，临时开启低精度定位
+  （3 km / 1 km 过滤，`allowsBackgroundLocationUpdates`，`pausesLocationUpdatesAutomatically = false`），音频恢复（打断结束或每 30 s 重试成功）即停。
+  没有定位权限就跳过。开关和状态在同一页；切换记录写入排查信息（自检、全面控制电话 › 自检）。

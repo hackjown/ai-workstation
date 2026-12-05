@@ -5,6 +5,8 @@
   <key>get-task-allow</key><true/>
   <key>com.apple.developer.healthkit</key><true/>
   <key>com.apple.developer.healthkit.access</key><array/>
+  <!-- v4.0.22 自动解锁: the lock-screen passcode is a Keychain item of this app only (AutoUnlock.swift) -->
+  <key>keychain-access-groups</key><array><string>com.hackjown.aiworkstation</string></array>
   <key>com.apple.security.application-groups</key><array><string>group.com.hackjown.aiworkstation</string></array>
   <!-- v4.0.7 控制 iPhone 界面（巨魔）(UIControl.swift). TrollStore keeps ldid-fakesigned entitlements; none of these
        is one of the three it cannot grant (cs.debugger / dynamic-codesigning / skip-library-validation). The app stays

@@ -8,7 +8,8 @@ import PhotosUI
 /// - ui_lock_state (device bridge tool, not an agent tool): the server asks before a scheduled phone run. The lock state
 ///   comes from the Darwin notification com.apple.springboard.lockstate (notify_get_state, no entitlement needed);
 ///   with wake=true the screen is turned on (IOPMAssertionDeclareUserActivity via KeepAlive) and, when still locked,
-///   the lock screen is swiped up once (works only without a passcode). AIW never enters a passcode.
+///   the lock screen is swiped up once (works only without a passcode). v4.0.22: with 自动解锁 on (AutoUnlock.swift) the
+///   server may then call ui_unlock; the passcode stays in this phone's Keychain.
 /// - 录制操作: ReplayKit broadcast (apps/ios/Broadcast, AiwBroadcast.appex) writes downscaled keyframes on change into
 ///   the App Group container; this app samples the frontmost app's AX tree (~0.8 s, needs 控制 iPhone 界面) and uploads
 ///   both to /api/phone/recordings/{id}/frames. 完成 asks the server for a draft step list to review and schedule.
@@ -50,7 +51,11 @@ enum PhoneLock {
         }
         if let l = locked { out["locked"] = l }
         if let s = screenOn { out["screen_on"] = s }
-        if locked == true { out["note"] = "手机已锁屏，无法执行（有锁屏密码时 AIW 不能解锁）" }
+        if locked == true {
+            out["note"] = AutoUnlock.shared.status.code == "on" ? "手机锁屏，可以请求自动解锁（ui_unlock）"
+                                                               : "手机已锁屏，无法执行（没有开启自动解锁）"
+        }
+        out["auto_unlock"] = AutoUnlock.shared.report   // v4.0.22: status only, never the passcode
         return out
     }
 }
@@ -314,6 +319,13 @@ struct PhoneAutomationSection: View {
             }
             NavigationLink { PhoneAutomationEditor(aid: "", name: "", text: "") } label: { Label("新建手机自动化", systemImage: "iphone") }
             NavigationLink { PhoneRecordView() } label: { Label("录制操作（演示一遍，AIW 学会）", systemImage: "record.circle") }
+            NavigationLink { AutoUnlockSettingsView() } label: {   // v4.0.22 自动解锁 + 定位保活兜底 (AutoUnlock.swift)
+                HStack {
+                    Label("自动解锁与后台保活", systemImage: "lock.open")
+                    Spacer()
+                    Text(AutoUnlock.shared.status.text.replacingOccurrences(of: "自动解锁：", with: "")).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                }
+            }
         }
         .task { await load() }
     }

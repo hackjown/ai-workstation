@@ -73,7 +73,7 @@
   <key>LSApplicationQueriesSchemes</key><array><string>shortcuts</string><string>dianping</string><string>imeituan</string><string>ctrip</string><string>qunariphone</string><string>fliggy</string><string>tctravel</string></array>
   <!-- v4.0.7 控制 iPhone 界面（巨魔）: a silent mixable audio loop keeps the device bridge connected while the agent
        drives another app (UIControl.swift KeepAlive); only played while that capability is on -->
-  <key>UIBackgroundModes</key><array><string>audio</string></array>
+  <key>UIBackgroundModes</key><array><string>audio</string><string>location</string></array>
   <key>NSAppTransportSecurity</key><dict>
     <key>NSAllowsArbitraryLoads</key><true/>
     <key>NSAllowsArbitraryLoadsInWebContent</key><true/>
@@ -91,6 +91,8 @@
   <key>NSHealthShareUsageDescription</key><string>让 Agent 读取步数、睡眠、心率、体能训练、活动能量、静息心率和心率变异性（HRV），回答你关于健康的问题、生成每日健康小结</string>
   <key>NSHealthUpdateUsageDescription</key><string>在你确认后记录饮水、体重和正念时长</string>
   <key>NSLocationWhenInUseUsageDescription</key><string>Agent 需要知道你在哪里时（附近的店、路线、天气），在你使用 App 时获取一次位置</string>
+  <key>NSLocationAlwaysAndWhenInUseUsageDescription</key><string>控制 iPhone 界面 / 全面控制电话 时，静音音频保活被来电等打断的那段时间，aiw 临时用低精度定位留在后台；音频恢复后立即停止，位置不会上传</string>
+  <key>NSLocationAlwaysUsageDescription</key><string>音频保活被打断时，aiw 临时用低精度定位留在后台；音频恢复后立即停止，位置不会上传</string>
   <key>NSAlarmKitUsageDescription</key><string>在你确认后让 Agent 帮你设闹钟</string>
   <key>NSLocalNetworkUsageDescription</key><string>连接局域网里的 Aiw 服务器</string>
 </dict></plist>

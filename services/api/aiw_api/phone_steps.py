@@ -277,7 +277,7 @@ class PhoneDriver:
         args = dict(args or {})
         self.calls.append((tool, args))
         try:
-            if tool == "ui_lock_state":   # not an agent tool: straight to the phone (an old app answers 不支持)
+            if tool in ("ui_lock_state", "ui_unlock"):   # not agent tools: straight to the phone (an old app answers 不支持)
                 r = await self.hub._call(tool, args, ttl or self.ttl, self.device_id, False, cap="ui.control")
             else:
                 r = await self.hub.call(tool, args, ttl=ttl or self.ttl, device_id=self.device_id)
@@ -315,6 +315,19 @@ class PhoneDriver:
             return {"locked": None, "error": err, "offline": offline}
         lk = res.get("locked")
         return {**res, "locked": bool(lk) if lk is not None else None}
+
+
+    async def unlock(self) -> dict:
+        """v4.0.22 自动解锁: ask the phone to unlock itself, once. No argument carries a secret: the passcode lives only in
+        the phone's Keychain (AutoUnlock.swift). -> {unlocked: bool, reason, error, typed}"""
+        ok, res, err = await self.call("ui_unlock", {}, ttl=float(os.environ.get("AIW_PHONE_UNLOCK_TTL", "45") or 45))
+        res = dict(res) if isinstance(res, dict) else {}
+        if not ok:
+            return {"unlocked": False, "reason": str(res.get("reason") or ("unsupported" if "不支持" in err else "error")),
+                    "error": str(res.get("error") or err or "手机没有完成解锁"), "typed": bool(res.get("typed")),
+                    "offline": bool(res.get("expired"))}
+        return {"unlocked": bool(res.get("unlocked")), "reason": str(res.get("reason") or ""),
+                "error": str(res.get("error") or ""), "typed": bool(res.get("typed"))}
 
 
 def _sleep_scale() -> float:

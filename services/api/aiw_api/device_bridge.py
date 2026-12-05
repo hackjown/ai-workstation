@@ -805,6 +805,7 @@ class DeviceHub:
                 "wechat_chat": "on" if _wc.enabled(self.store) else "off", "devices": [{"id": d["id"], "name": d.get("name") or "", "online": d["online"],
                                                        "ios": (d.get("features") or {}).get("ios") or "",
                                                        "ui": (d.get("features") or {}).get("ui_control") or {},
+                                                       "auto_unlock": (d.get("features") or {}).get("auto_unlock") or {},
                                                        "last_seen": d.get("last_seen")} for d in devs],
                 "last": self.store.kv_get("ui_control_last", None), "tools": list(UI_TOOLS),
                 "selftest": self.last_selftest()}

@@ -142,6 +142,43 @@ final class UIControl {
     }
     static func int(_ v: Any?) -> Int? { DeviceBridge.number(v).map { Int($0) } }
 
+    // ------------------------------------------------------------------ v4.0.22 自动解锁 (AutoUnlock.swift)
+    /// the screen's nodes now (lock screen = SpringBoard), as (label, frame); never stored as lastNodes, never logged
+    func lockScreenNodes() async throws -> [(label: String, frame: CGRect)] {
+        guard available else { throw Fail(msg: "没有巨魔权限") }
+        return try await withCheckedThrowingContinuation { (c: CheckedContinuation<[(label: String, frame: CGRect)], Error>) in
+            q.async {
+                do {
+                    let r = try self.readNodes(maxDepth: 25, maxNodes: 200, budget: Self.readBudget, retries: Self.emptyRetries)
+                    c.resume(returning: r.0.map { (label: $0.label, frame: $0.frame) })
+                } catch { c.resume(throwing: error) }
+            }
+        }
+    }
+    /// raw synthetic taps at screen points (the passcode keypad's keys): no AX press, no verification read, no result
+    /// carrying the points back - the caller holds the only copy. Stops at the first missing HID symbol.
+    func rawTaps(_ pts: [CGPoint], gap: Double = 0.22) async throws {
+        guard available else { throw Fail(msg: "没有巨魔权限") }
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            q.async {
+                do {
+                    try self.needHID()
+                    let s = self.screen
+                    if pts.contains(where: { $0.x < 0 || $0.y < 0 || $0.x > s.width || $0.y > s.height }) { throw Fail(msg: "按键位置不在屏幕内") }
+                    for p in pts { self.touchTap(p, hold: 0.07); Thread.sleep(forTimeInterval: gap) }
+                    c.resume(returning: ())
+                } catch { c.resume(throwing: error) }
+            }
+        }
+    }
+    /// wake the display like a button press (consumer page 0x0C, Menu 0x40), only used while the screen is off
+    func wakeKey() async {
+        guard available else { return }
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            q.async { if (try? self.needHID()) != nil { self.keyPress(0x0C, 0x40) }; c.resume() }
+        }
+    }
+
     // ------------------------------------------------------------------ verification (v4.0.9)
     struct Snap { let nodes: [Node]; let fg: String; let pix: [UInt8] }
     /// a cheap look at the screen: the AX tree (≤200 nodes), the foreground bundle and a coarse luminance grid
@@ -1845,15 +1882,30 @@ final class KeepAlive {
         NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
             guard let self = self, !self.inCall, self.player != nil,
                   let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                  AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
-            try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
-            try? AVAudioSession.sharedInstance().setActive(true)
-            if self.player?.isPlaying != true { self.player?.play() }
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            if type == .began {
+                // v4.0.22: the loop is down until the interruption ends - hold aiw with location meanwhile
+                if UIApplication.shared.applicationState != .active { LocationKeepAlive.shared.begin("音频被打断（来电 / Siri / 其他 App）") }
+                return
+            }
+            self.tryResumeAudio("打断结束")
         }
         NotificationCenter.default.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self = self, !self.inCall, self.player != nil else { return }
             self.player = nil
             self.start()
+        }
+    }
+
+    /// v4.0.22: (re)start the silent loop after an interruption; once it plays, the location fallback stops
+    func tryResumeAudio(_ why: String) {
+        DispatchQueue.main.async {
+            if self.inCall { LocationKeepAlive.shared.end("通话音频接管保活"); return }
+            guard self.player != nil else { LocationKeepAlive.shared.end("保活已停止"); return }
+            try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
+            try? AVAudioSession.sharedInstance().setActive(true)
+            if self.player?.isPlaying != true { self.player?.play() }
+            if self.player?.isPlaying == true { LocationKeepAlive.shared.end("音频保活已恢复（\(why)）") }
         }
     }
 
@@ -1933,11 +1985,18 @@ final class KeepAlive {
                 p.numberOfLoops = -1; p.volume = 0
                 p.play()
                 self.player = p
-            } catch { NSLog("aiw keepalive: \(error)") }
+                if p.isPlaying { LocationKeepAlive.shared.end("音频保活已启动") }
+                else if UIApplication.shared.applicationState != .active { LocationKeepAlive.shared.begin("静音音频没有播放") }
+            } catch {
+                NSLog("aiw keepalive: \(error)")
+                // v4.0.22: the loop could not start (another app holds the audio): location keeps aiw alive meanwhile
+                if UIApplication.shared.applicationState != .active { LocationKeepAlive.shared.begin("静音音频启动失败") }
+            }
         }
     }
     func stop() {
         releaseScreenAwake()
+        LocationKeepAlive.shared.end("后台保活关闭")
         DispatchQueue.main.async {
             guard self.player != nil else { self.endTask(); return }
             self.player?.stop(); self.player = nil

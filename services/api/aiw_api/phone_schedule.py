@@ -4,7 +4,8 @@ Built on the existing pieces, no new section:
   schedules   例程 routines whose machine_id is an iPhone target (iphone:<device>, phone_target.is_phone). The scheduler
               fires them like any routine; before the task starts the phone is checked here (check_phone): ui.control
               on and the phone known, and its lock state (ui_lock_state: the phone wakes the screen and, without a
-              passcode, swipes the lock screen away). A phone still locked fails fast: 「手机已锁屏，无法执行」 as the
+              passcode, swipes the lock screen away; v4.0.22 with 自动解锁 on in the iOS app, ui_unlock asks it to type the
+              passcode kept in its own Keychain). A phone still locked fails fast: 「手机已锁屏，无法执行」 as the
               routine's result, a push, nothing queued for hours. When the routine's agent task ends, the final screen
               is captured and posted with the result (on_task_event).
   procedures  自动化 recipes whose plan is phone steps (phone_steps.py): replayed by PhoneReplayer through the device
@@ -56,7 +57,9 @@ from . import phone_target as _pt
 log = logging.getLogger("aiw.phone_schedule")
 
 LOCK_HELP = ("需要手机在凌晨等无人时可用：① 设置 › 面容 ID 与密码 关闭锁屏密码（或用不需要密码的设备），"
-             "或 ② 设置 › 显示与亮度 › 自动锁定 设为「永不」并插着充电；aiw App 要在后台运行（设备能力 › 控制 iPhone 界面 打开，保活开启）。")
+             "或 ② 设置 › 显示与亮度 › 自动锁定 设为「永不」并插着充电，"
+             "或 ③ 在 aiw App › 例程 › 📱 手机自动化 › 自动解锁与后台保活 开启自动解锁（只支持 4/6 位数字密码，密码只存在这台手机的钥匙串里；"
+             "手机重启后要先手动解锁一次）；aiw App 要在后台运行（设备能力 › 控制 iPhone 界面 打开，保活开启）。")
 MAX_FRAMES = 40
 MAX_SNAPS = 400
 
@@ -75,9 +78,11 @@ def hub_of(store, hub=None):
 
 
 # ------------------------------------------------------------------ is the phone ready?
-async def check_phone(store, machine_id: str, hub=None, wake: bool = True) -> dict:
+async def check_phone(store, machine_id: str, hub=None, wake: bool = True, unlock: bool = True) -> dict:
     """{ok, locked, error, driver}. Fails fast on: not a phone / switch off / unknown phone / offline / locked.
-    Unknown lock state (an older aiw App without ui_lock_state) does not block the run."""
+    Unknown lock state (an older aiw App without ui_lock_state) does not block the run.
+    v4.0.22: a locked phone whose 自动解锁 is on (the user turned it on in the iOS app and saved the passcode there) is
+    asked to unlock itself once (ui_unlock, no secret in the request); unlock=False only reports."""
     if not _pt.is_phone(machine_id):
         return {"ok": False, "error": "不是 iPhone 目标"}
     err = _pt.check(store, machine_id, hub_of(store, hub))
@@ -91,8 +96,40 @@ async def check_phone(store, machine_id: str, hub=None, wake: bool = True) -> di
     if st.get("offline"):
         return {"ok": False, "error": "手机不在线：aiw App 没有连接服务器（需要在后台保活运行）", "driver": drv, "offline": True}
     if st.get("locked") is True:
-        return {"ok": False, "locked": True, "error": PS.LOCKED_TEXT, "driver": drv, "lock": st}
+        au = auto_unlock_state(h, _pt.device_of(machine_id), st)
+        if not (unlock and au.get("enabled")):
+            err = PS.LOCKED_TEXT
+            if au.get("status") == "needs_first_unlock":
+                err += "（自动解锁已开启，但手机重启后还没有手动解锁过一次）"
+            elif au.get("status") == "paused":
+                err += "（自动解锁已暂停：上次输入后仍是锁屏，请在 aiw App 里重新保存密码）"
+            return {"ok": False, "locked": True, "error": err, "driver": drv, "lock": st, "auto_unlock": au}
+        # v4.0.22 自动解锁: one request per run; the phone decides and types, the passcode never comes here
+        u = await drv.unlock()
+        log.info("phone auto-unlock: unlocked=%s reason=%s typed=%s", u.get("unlocked"), u.get("reason"), u.get("typed"))
+        if u.get("unlocked"):
+            st2 = await drv.lock_state(wake=False)
+            if st2.get("locked") is not True:
+                return {"ok": True, "locked": False, "driver": drv, "lock": st2, "unlocked": True, "auto_unlock": au}
+            u = {**u, "unlocked": False, "error": "手机报告已解锁，但复查仍是锁屏"}
+        err = PS.LOCKED_TEXT + "：自动解锁没有成功（" + (u.get("error") or u.get("reason") or "原因不明") + "）"
+        return {"ok": False, "locked": True, "error": err, "driver": drv, "lock": st, "auto_unlock": au,
+                "unlock": {k: u.get(k) for k in ("reason", "typed", "error")}}
     return {"ok": True, "locked": st.get("locked"), "driver": drv, "lock": st}
+
+
+def auto_unlock_state(hub, device_id: str, lock: Optional[dict] = None) -> dict:
+    """v4.0.22: what the phone said about 自动解锁 (status only: enabled / status code / text, never a secret). From the
+    lock-state answer first, else the device's hello features."""
+    au = (lock or {}).get("auto_unlock")
+    if not isinstance(au, dict):
+        au = {}
+        with contextlib.suppress(Exception):
+            on = (getattr(hub, "online", {}) or {}).get(device_id) or {}
+            feats = on.get("features") or next((d.get("features") or {} for d in hub.known()
+                                                if d.get("id") == device_id), {})
+            au = feats.get("auto_unlock") or {}
+    return {"enabled": bool(au.get("enabled")), "status": str(au.get("status") or "off"), "text": str(au.get("text") or "")}
 
 
 async def save_shot(drv: PS.PhoneDriver, sessions, name: str) -> Optional[str]:
@@ -593,7 +630,8 @@ def mount(app, store, sessions, auto, recs: Recordings, auth, vision=None) -> No
         mid = str((body or {}).get("machine_id") or "") or (_pt.pick_phone(store) or "")
         if not mid:
             return {"ok": False, "error": "没有 iPhone 目标", "help": LOCK_HELP}
-        r = await check_phone(store, mid, wake=bool((body or {}).get("wake", True)))
+        r = await check_phone(store, mid, wake=bool((body or {}).get("wake", True)),
+                              unlock=bool((body or {}).get("unlock", False)))   # v4.0.22: a manual check only reports
         r.pop("driver", None)
         return {**r, "machine_id": mid, "help": LOCK_HELP}
 

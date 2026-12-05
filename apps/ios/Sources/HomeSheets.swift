@@ -474,6 +474,7 @@ struct ComputerSheet: View {
     @State private var newName = ""
     @State private var handoverText: String? = nil   // v4.0.21 「把任务交给…」 result
     @State private var handingOver = ""
+    @State private var wakingIds: Set<String> = []
 
     var locals: [JSON] { machines.filter { $0.s("provider") != "instabox" } }
     var clouds: [JSON] { machines.filter { $0.s("provider") == "instabox" }.sorted { $0.d("order") < $1.d("order") } }
@@ -499,7 +500,7 @@ struct ComputerSheet: View {
                         ForEach(bosShown.indices, id: \.self) { i in bosRow(bosShown[i]) }
                     }
                 }
-                Section(footer: Text("云电脑空闲 30 分钟自动休眠，发任务时自动唤醒。名称在网页和 iOS 通用，留空恢复默认名。")) {
+                Section(footer: Text("云电脑空闲 30 分钟自动休眠，可直接点「开机」唤醒或发任务自动唤醒。名称在网页和 iOS 通用，留空恢复默认名。")) {
                     if let u = api.url("/") {
                         Link(destination: u) {
                             HStack { Spacer(); Label("添加云电脑（网页设置 › 电脑）", systemImage: "plus"); Spacer() }
@@ -571,6 +572,22 @@ struct ComputerSheet: View {
                 HStack(spacing: 8) {
                     Text(spec(m, cloud)).font(.subheadline).foregroundColor(.secondary).lineLimit(1)
                     Spacer(minLength: 4)
+                    if c == .asleep || c == .offline || wakingIds.contains(id) {
+                        Button {
+                            Task { await wakeMachine(id) }
+                        } label: {
+                            if wakingIds.contains(id) {
+                                HStack(spacing: 4) {
+                                    ProgressView().controlSize(.mini)
+                                    Text("唤醒中")
+                                }
+                            } else {
+                                Text("开机")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent).controlSize(.small).tint(amber)
+                        .disabled(wakingIds.contains(id))
+                    }
                     if cloud || hasDesktop(m) {
                         Button("查看") { viewing = DiagTarget(id: id) }
                             .buttonStyle(.bordered).controlSize(.small).tint(amber)
@@ -664,6 +681,22 @@ struct ComputerSheet: View {
             NotificationCenter.default.post(name: .aiwMachinesChanged, object: nil)
             machines = try await api.list("/api/machines")
         } catch { self.error = error.localizedDescription }
+    }
+    func wakeMachine(_ id: String) async {
+        guard !wakingIds.contains(id) else { return }
+        wakingIds.insert(id)
+        error = ""
+        defer { wakingIds.remove(id) }
+        do {
+            _ = try await api.obj("POST", "/api/machines/\(id)/start", nil, timeout: 120)
+            if let d = try? await api.obj("GET", "/api/machines/\(id)") {
+                detail[id] = d
+            }
+            NotificationCenter.default.post(name: .aiwMachinesChanged, object: nil)
+        } catch {
+            self.error = "开机失败：\(error.localizedDescription)"
+            if let d = try? await api.obj("GET", "/api/machines/\(id)") { detail[id] = d }
+        }
     }
     func bosSet(_ id: String, _ on: Bool) async {
         do { _ = try await api.obj("PUT", "/api/browseros/\(id)", ["enabled": on]) } catch { self.error = error.localizedDescription }

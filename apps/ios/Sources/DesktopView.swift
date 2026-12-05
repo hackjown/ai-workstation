@@ -29,6 +29,7 @@ struct DesktopPane: View {
     @State private var note = ""
     @State private var taking = false
     @State private var busy = false
+    @State private var waking = false
     @State private var machines: [JSON] = []
     @State private var grabbing = false
     @State private var keyboard = false
@@ -69,10 +70,21 @@ struct DesktopPane: View {
                 ZStack {
                     Color.black
                     if let img = image { Image(uiImage: img).resizable().scaledToFit() }
-                    else { ProgressView().tint(.white) }
+                    else if waking {
+                        VStack(spacing: 8) {
+                            ProgressView().tint(.white)
+                            Text("正在开机唤醒…").font(.caption).foregroundColor(.white.opacity(0.85))
+                        }
+                    } else if !note.isEmpty {
+                        VStack(spacing: 10) {
+                            Text(note).font(.caption).foregroundColor(.white.opacity(0.85))
+                            Button("开机唤醒") { Task { await wakeCurrent() } }
+                                .buttonStyle(.borderedProminent).controlSize(.small).tint(amber)
+                        }
+                    } else { ProgressView().tint(.white) }
                 }
                 .frame(maxWidth: .infinity).aspectRatio(16 / 10, contentMode: .fit)
-                .onTapGesture { Task { await takeover() } }
+                .onTapGesture { if image != nil { Task { await takeover() } } }
                 .transition(.opacity)
             }
         }
@@ -103,7 +115,7 @@ struct DesktopPane: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboard = true }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboard = false }
         .fullScreenCover(isPresented: $taking) {
-            TakeoverView(liveSession: liveSession) { Task { await handBack() } }
+            TakeoverView(liveSession: liveSession, wake: true) { Task { await handBack() } }
         }
     }
 
@@ -129,6 +141,18 @@ struct DesktopPane: View {
         let ok = (resp as? HTTPURLResponse)?.statusCode == 200
         let img = ok ? await Task.detached(priority: .utility) { aiwDecodeScreenshot(d, maxSide: 1280) }.value : nil
         if let img = img { image = img; note = "" } else { note = "电脑未就绪" }
+    }
+    func wakeCurrent() async {
+        guard !waking else { return }
+        waking = true; note = "正在开机唤醒…"
+        defer { waking = false }
+        do {
+            _ = try await api.obj("POST", "/api/machines/\(api.machine)/start", nil, timeout: 120)
+            note = ""
+            await grab()
+        } catch {
+            note = "开机失败：\(error.localizedDescription)"
+        }
     }
     func takeover() async {
         busy = true; defer { busy = false }
@@ -237,7 +261,7 @@ struct TakeoverView: View {
         do {
             mid = machineId ?? api.machine
             waking = wake
-            let d = try await api.obj("GET", "/api/machines/\(mid)/desktop?view_only=false" + (wake ? "&wake=1" : ""))
+            let d = try await api.obj("GET", "/api/machines/\(mid)/desktop?view_only=false" + (wake ? "&wake=1" : ""), nil, timeout: wake ? 120 : 30)
             waking = false
             let raw = d.s("novnc_url")
             if raw.isEmpty { err = d.b("paused") ? (wake ? "云电脑没能唤醒，稍后再试" : "云电脑暂停中，发个任务会自动唤醒") : "这台电脑没有桌面"; return }

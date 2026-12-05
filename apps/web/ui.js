@@ -86,9 +86,9 @@ function ensureEmpty(frame) {
     <div class="row"><button class="btn sm primary" onclick="vmOp('start')">开机</button><button class="btn sm" onclick="go('settings');setTimeout(()=>document.getElementById('g-pc')&&document.getElementById('g-pc').scrollIntoView(),300)">检查电脑设置</button></div></div>`);
 }
 const _loadDesktop = loadDesktop;
-loadDesktop = async function () {
+loadDesktop = async function (...args) {
   document.querySelectorAll(".deskframe").forEach(ensureEmpty);
-  await _loadDesktop();
+  await _loadDesktop(...args);
   const paused = /暂停/.test($("deskMode").textContent);
   document.querySelectorAll(".deskframe").forEach((fr) => {
     const src = fr.querySelector("iframe").getAttribute("src") || "";
@@ -96,8 +96,8 @@ loadDesktop = async function () {
     const visible = fr.offsetParent !== null;
     fr.classList.toggle("empty", empty && visible);
     fr.querySelector(".em-t").textContent = paused ? "云电脑已自动暂停" : "电脑画面未连接";
-    fr.querySelector(".em-p").textContent = paused ? "空闲 30 分钟后会自动暂停。发一个任务或点开机，它会自己醒来，大约 20 秒。"
-      : "可能是电脑没开机，或 VM 地址变了。点开机试试，或到设置 › 电脑检查 IP。";
+    fr.querySelector(".em-p").textContent = paused ? "空闲 30 分钟后会自动暂停。点击「开机」即可立即唤醒，大约 15–30 秒。"
+      : "可能是电脑没开机或云电脑离线。点击「开机」直接唤醒，或到设置 › 电脑检查。";
     const chip = fr.querySelector(".vfchip"); if (chip) chip.textContent = S.take ? "你在操作" : "观看中";
   });
   if (S.view === "chat") patchChat();
@@ -149,6 +149,7 @@ function cloudRowsHTML(cloudList) {
     return `<div class="rw"><div class="k"><div class="mach"><span class="ic">${icon("monitor")}</span><div><b>${esc(c.name)}</b>${curBadge(c.id)}<span class="mono">4 核 8G</span></div></div></div>
       <div class="v"><span class="mono idl">${esc(c.remote_id || c.id)}</span><span class="small">${esc((c.log || []).slice(-1)[0] || c.error || "空闲 30 分钟自动暂停，发任务时自动唤醒")}</span></div>
       <div class="t">${c.status === "error" ? '<span class="chip bad">出错</span>' : paused ? '<span class="chip">已暂停</span>' : ok ? '<span class="chip ok">已连接</span>' : `<span class="chip">${CLOUD_ST[c.status] || esc(c.status)}</span>`}
+      ${ok ? `<button type="button" class="btn sm${paused ? " primary" : ""}" onclick="vmOp('start','${esc(c.id)}',this)">开机</button>` : ""}
       ${useBtn(c.id)}${renameBtn(c.id, c.name)}
       <button type="button" class="btn sm ghost" onclick="cloudSetup('${esc(c.id)}')">重装</button>
       <button type="button" class="btn sm ghost" style="color:var(--bad)" onclick="cloudRemove('${esc(c.id)}')">移除</button></div></div>`; }).join("");
@@ -173,9 +174,10 @@ async function loadAllPcs() {
       const others = ms.filter((o) => o.id !== m.id);
       const hand = state[m.id] === "off" && others.length ? `<select class="btn sm" aria-label="把任务交给" onchange="if(this.value){handoverMachine('${esc(m.id)}', this.value);this.value=''}">
           <option value="">把任务交给…</option>${others.map((o) => `<option value="${esc(o.id)}">${esc(o.name || o.id)}${state[o.id] === "on" ? "（在线）" : ""}</option>`).join("")}</select>` : "";
+      const wakeBtn = state[m.id] !== "on" ? `<button type="button" class="btn sm primary" onclick="vmOp('start','${esc(m.id)}',this)">开机</button>` : "";
       return `<div class="rw"><div class="k"><div class="mach"><span class="ic">${icon("monitor")}</span><div><b>${esc(m.name || m.id)}</b>${curBadge(m.id)}${m.is_default ? '<span class="curb">默认</span>' : ""}<span class="mono idl">${esc(m.id)}</span></div></div></div>
         <div class="v">${chip(state[m.id])}</div>
-        <div class="t">${m.is_default ? "" : `<button type="button" class="btn sm ghost" onclick="setDefaultMachine('${esc(m.id)}')">设为默认</button>`}${hand}</div></div>`;
+        <div class="t">${wakeBtn}${m.is_default ? "" : `<button type="button" class="btn sm ghost" onclick="setDefaultMachine('${esc(m.id)}')">设为默认</button>`}${hand}</div></div>`;
     }).join("");
 }
 async function setDefaultMachine(id) {

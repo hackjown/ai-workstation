@@ -304,21 +304,46 @@ class CloudManager:
         self._state_cache[mid] = (time.time(), st)
         return st
 
-    async def _wake_remote(self, ib: InstaBox, rid: str, mid: str):
+    async def _wake_remote(self, ib: InstaBox, rid: str, mid: str) -> bool:
+        """Ensure the remote InstaBox VM is in `running` state. Returns True if a wake/wait occurred."""
         m = await ib.machine(rid)
-        st = m.get("state")
+        st = (m.get("state") or "").lower()
         if st == "running":
-            return
+            return False
         cd = _cooldown_left(m.get("cooldownUntil"))
         if cd > 0:  # a past cooldownUntil can linger on the record: only a future one blocks the start
             local = (datetime.now(timezone.utc) + timedelta(seconds=cd)).astimezone(timezone(timedelta(hours=8)))
             raise CloudError(f"InstaBox 连续运行满 8 小时后的强制冷却期，约 {int(cd // 60) + 1} 分钟后"
                              f"（北京时间 {local:%H:%M}）可再次启动 (cooldownUntil {m['cooldownUntil']})")
-        self._log(mid, f"waking the machine ({st})")
-        await ib.lifecycle(rid, "start" if st == "stopped" else "resume")
+        # If the VM is still mid-suspend/mid-stop, wait briefly before issuing resume/start
+        if st in ("suspending", "stopping", "pausing"):
+            self._log(mid, f"waiting for {st} to settle before waking")
+            for _ in range(15):
+                await asyncio.sleep(2)
+                m = await ib.machine(rid)
+                st = (m.get("state") or "").lower()
+                if st not in ("suspending", "stopping", "pausing"):
+                    break
+            if st == "running":
+                return True
+        if st not in ("starting", "resuming"):
+            primary = "start" if st in ("stopped", "off", "created") else "resume"
+            fallback = "resume" if primary == "start" else "start"
+            self._log(mid, f"waking the machine ({st or 'unknown'} -> {primary})")
+            try:
+                await ib.lifecycle(rid, primary)
+            except CloudError as e:
+                # Re-check state in case it transitioned concurrently (e.g. suspended -> stopped or already running)
+                m2 = await ib.machine(rid)
+                st2 = (m2.get("state") or "").lower()
+                if st2 == "running":
+                    return True
+                if st2 not in ("starting", "resuming"):
+                    self._log(mid, f"{primary} failed ({e}), retrying with {fallback} (state={st2})")
+                    await ib.lifecycle(rid, fallback)
         for _ in range(60):
             if (await ib.machine(rid)).get("state") == "running":
-                return
+                return True
             await asyncio.sleep(2)
         raise CloudError("InstaBox machine did not come back to running")
 
@@ -341,17 +366,20 @@ class CloudManager:
         if out.startswith("AGENT_STARTED") and self.on_change:
             self.on_change(mid)   # a fresh agent process: drop the old WebSocket
 
-    async def wake(self, mid: str):
-        """Make sure the machine runs and its agent answers (before a task, or when the user opens it)."""
+    async def wake(self, mid: str, lease_ttl: int = 300):
+        """Make sure the machine runs and its agent answers (before a task, or when the user opens/starts it)."""
         e = self.entry(mid) or {}
         if e.get("status") != "ready":
             raise CloudError(f"cloud machine {mid} is not set up yet ({e.get('status')})")
         lock = self._wake_locks.setdefault(mid, asyncio.Lock())
         async with lock:
             ib = self.client(mid)
-            await self._wake_remote(ib, e["remote_id"], mid)
-            await ib.lease(e["remote_id"], f"aiw-wake-{mid}", 300)   # don't fall asleep between wake and task start
+            woke = await self._wake_remote(ib, e["remote_id"], mid)
+            await ib.lease(e["remote_id"], f"aiw-wake-{mid}", lease_ttl)   # keep awake after wake / manual start
             await self._ensure_agent(ib, e["remote_id"], mid)
+            # Even when ensure returns AGENT_UP (resumed from RAM), any cached WebSocket from before suspend is dead.
+            if woke and self.on_change:
+                self.on_change(mid)
             self._state_cache.pop(mid, None)
 
     @contextlib.asynccontextmanager
@@ -385,10 +413,17 @@ class CloudManager:
         e = self.entry(mid) or {}
         ib = self.client(mid)
         if op == "start":
-            await self.wake(mid)
+            # Manual "开机": wake VM + ensure vm-agent + hold a 15-min lease + reset any stale WebSocket
+            await self.wake(mid, lease_ttl=LEASE_TTL)
+            if self.on_change:
+                self.on_change(mid)
         elif op == "stop":
             await ib.lifecycle(e["remote_id"], "suspend")
+            if self.on_change:
+                self.on_change(mid)
         elif op == "restart":
             await ib.lifecycle(e["remote_id"], "stop")
-            await self.wake(mid)
+            await self.wake(mid, lease_ttl=LEASE_TTL)
+            if self.on_change:
+                self.on_change(mid)
         self._state_cache.pop(mid, None)

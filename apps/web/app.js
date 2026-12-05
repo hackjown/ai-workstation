@@ -766,15 +766,16 @@ async function toggleRoutine(r) { await api("PUT", `/api/routines/${r.id}`, { na
 
 /* ---------------------------------------------------------------- computer */
 let deskLoaded = { small: null, big: null };
-async function loadDesktop() {
+async function loadDesktop(opts) {
   const viewOnly = !S.take;
+  const wake = !!(opts && opts.wake);
   try {
-    const d = await api("GET", `/api/machines/${MID}/desktop?view_only=${viewOnly}`);
+    const d = await api("GET", `/api/machines/${encodeURIComponent(MID)}/desktop?view_only=${viewOnly}${wake ? "&wake=1" : ""}`);
     const target = S.view === "computer" ? "big" : "small";
     const el = target === "big" ? $("deskBig") : $("desk");
     if (!d.novnc_url) {  // a paused cloud computer: nothing to show until a task or 开机 wakes it
       el.src = "about:blank"; deskLoaded[target] = null;
-      $("deskMode").textContent = "云电脑已自动暂停 · 发任务或点开机会自动唤醒"; return;
+      $("deskMode").textContent = "云电脑已自动暂停 · 点「开机」可立即唤醒"; return;
     }
     const url = d.external ? d.novnc_url : d.novnc_url + (TOKEN ? "&token=" + encodeURIComponent(TOKEN) : "");
     if (deskLoaded[target] !== url) { el.src = url; deskLoaded[target] = url; }
@@ -812,7 +813,7 @@ function setTake(on, quiet) {
     b.innerHTML = `<span class="dot"></span>你正在操作桌面${live ? "，Agent 已暂停" : ""}<button type="button" onclick="toggleTakeover()">${back}</button>`;
     el.appendChild(b);
   });
-  if (was !== on) { deskLoaded = { small: null, big: null }; loadDesktop(); }
+  if (was !== on) { deskLoaded = { small: null, big: null }; loadDesktop({ wake: on }); }
   deskTouch();
   if (!quiet && was !== on) toast(on ? (live ? "已接管：Agent 已暂停，你可以直接操作桌面" : "已接管：你可以直接操作桌面") : (live ? "已交还给 Agent，回到观看模式" : "已回到观看模式"));
 }
@@ -875,7 +876,61 @@ document.addEventListener("paste", (e) => {
   if (!t) return;
   e.preventDefault(); sendPaste(t, localStorage.getItem("aiw_paste_key") ?? "ctrl+v");
 });
-async function vmOp(op) { if (op !== "start" && !confirm("确定" + { stop: "关机", restart: "重启" }[op] + "？")) return; try { await api("POST", `/api/machines/${MID}/${op}`); toast("已发送"); refreshMachine(); } catch (e) { toast(e.message); } }
+const _vmBusy = {};
+async function vmOp(op, targetMid, btn) {
+  const id = targetMid || MID;
+  if (op !== "start" && !confirm("确定" + { stop: "关机", restart: "重启" }[op] + "？")) return;
+  if (_vmBusy[id]) { toast("正在处理中，请稍候…"); return; }
+  _vmBusy[id] = op;
+  const label = { start: "开机", restart: "重启", stop: "关机" }[op] || op;
+  const busyText = { start: "唤醒中…", restart: "重启中…", stop: "关机中…" }[op] || "处理中…";
+  const btns = [];
+  if (btn) btns.push(btn);
+  if (id === MID) {
+    document.querySelectorAll(`button[onclick*="vmOp('${op}')"]`).forEach((b) => { if (!btns.includes(b)) btns.push(b); });
+  }
+  const origText = new Map();
+  btns.forEach((b) => { origText.set(b, b.textContent); b.disabled = true; b.textContent = busyText; });
+  if (id === MID && (op === "start" || op === "restart")) {
+    const p = $("pillAgent");
+    if (p) { p.textContent = op === "start" ? "正在唤醒…" : "正在重启…"; p.className = "chip"; }
+    if ($("deskMode")) $("deskMode").textContent = "正在唤醒电脑，约 15–30 秒，请稍候…";
+    document.querySelectorAll(".deskempty .em-t").forEach((el) => { el.textContent = op === "start" ? "正在开机唤醒…" : "正在重启电脑…"; });
+    document.querySelectorAll(".deskempty .em-p").forEach((el) => { el.textContent = "云电脑唤醒通常需要 15–30 秒，完成后会自动显示桌面。"; });
+    toast(op === "start" ? "正在开机唤醒，请稍候…" : "正在重启电脑，请稍候…");
+  }
+  try {
+    const r = await api("POST", `/api/machines/${encodeURIComponent(id)}/${op}`);
+    if (id === MID) {
+      deskLoaded = { small: null, big: null };
+      S.agentFails = 0;
+      if (op === "stop") {
+        if ($("desk")) $("desk").src = "about:blank";
+        if ($("deskBig")) $("deskBig").src = "about:blank";
+      }
+      await refreshMachine();
+      await loadDesktop();
+      if (op === "start" || op === "restart") {
+        // Local PVE VMs boot asynchronously; re-check once agent/noVNC comes up
+        if (!r || !r.cloud) {
+          setTimeout(() => { refreshMachine(); loadDesktop(); }, 4000);
+          setTimeout(() => { refreshMachine(); loadDesktop(); }, 10000);
+        }
+      }
+    }
+    if (S.view === "settings") {
+      if (typeof loadAllPcs === "function") loadAllPcs();
+      if (typeof cloudRefresh === "function") cloudRefresh();
+    }
+    toast(op === "start" ? (r && r.cloud ? "云电脑已唤醒上线" : "已发送开机指令") : (op === "stop" ? "已关机/暂停" : "已重启"));
+  } catch (e) {
+    toast(`${label}失败：` + e.message);
+    if (id === MID) { await refreshMachine(); await loadDesktop(); }
+  } finally {
+    delete _vmBusy[id];
+    btns.forEach((b) => { b.disabled = false; if (origText.has(b)) b.textContent = origText.get(b); });
+  }
+}
 async function snapshot() { const n = prompt("快照名称（字母开头，字母数字-_）", "snap" + new Date().toISOString().slice(0, 10).replace(/-/g, "")); if (!n) return; try { await api("POST", `/api/machines/${MID}/snapshot`, { name: n }); toast("快照已创建"); } catch (e) { toast(e.message); } }
 async function refreshMachine() {
   try {

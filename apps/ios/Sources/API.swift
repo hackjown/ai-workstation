@@ -155,7 +155,9 @@ final class API: ObservableObject {
         return (obj as? JSON) ?? [:]
     }
     func list(_ path: String) async throws -> [JSON] { (try await call("GET", path) as? [JSON]) ?? [] }
-    func obj(_ method: String, _ path: String, _ body: Any? = nil) async throws -> JSON { (try await call(method, path, body) as? JSON) ?? [:] }
+    func obj(_ method: String, _ path: String, _ body: Any? = nil, timeout: TimeInterval = 30) async throws -> JSON {
+        (try await call(method, path, body, timeout: timeout) as? JSON) ?? [:]
+    }
 }
 
 final class UploadProgress: NSObject, URLSessionTaskDelegate {

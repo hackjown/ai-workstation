@@ -24,6 +24,12 @@ def fake_instabox(state):
             return httpx.Response(200, json={"id": "m_1", "state": state.get("vm", "running"), "cooldownUntil": None,
                                              "autoSuspendAfterSeconds": 1800, "maxRunMinutes": 480})
         if p.endswith("/resume"):
+            if state.get("fail_resume"):
+                state["vm"] = state.get("after_fail_resume", "stopped")
+                return httpx.Response(409, json={"error": {"code": "invalid_state", "message": "cannot resume"}})
+            state["vm"] = "running"
+            return httpx.Response(202, json={"id": "op1", "state": "queued", "machineId": "m_1"})
+        if p.endswith("/start"):
             state["vm"] = "running"
             return httpx.Response(202, json={"id": "op1", "state": "queued", "machineId": "m_1"})
         if p == "/v1/operations/op1":
@@ -34,7 +40,7 @@ def fake_instabox(state):
                 out = "INSTALLED"
             elif "ensure" in cmd:
                 assert body["envs"]["VM_AGENT_TOKEN"] == "agent-secret"
-                out = "AGENT_STARTED"
+                out = state.get("ensure_out", "AGENT_STARTED")
             else:
                 out = "INSTALLING start"
             return httpx.Response(200, json={"stdout": out, "stderr": "", "exitCode": 0})
@@ -45,6 +51,8 @@ def fake_instabox(state):
         if p.endswith("/ports"):
             return httpx.Response(200, json={"url": "https://8765-1.instabox.tech"})
         if "/activity-leases/" in p:
+            if m == "PUT":
+                state["last_lease_ttl"] = body.get("ttlSeconds")
             return httpx.Response(200, json={"id": "l"})
         return httpx.Response(404, json={"error": {"code": "not_found", "message": p}})
     return httpx.MockTransport(handler)
@@ -98,3 +106,31 @@ async def test_wake_resumes_paused_machine_and_hold_leases(mgr):
     assert (await m.desktop_url(e["id"], True)).startswith("https://view.instabox.sh")
     m.remove(e["id"])
     assert store.machine(e["id"]) is None and not m.is_cloud(e["id"])
+
+
+async def test_power_start_drops_stale_ws_on_agent_up_and_falls_back_resume_to_start(mgr):
+    m, store, state, dropped = mgr
+    e = await m.add("c", "ibk_test", "m_1")
+    mid = e["id"]
+    await m._jobs[mid]
+
+    # 1) Paused VM resumes from RAM -> ensure prints AGENT_UP, yet stale WS MUST be dropped & 900s lease acquired
+    state["vm"] = "suspended"
+    state["ensure_out"] = "AGENT_UP"
+    state["calls"].clear()
+    dropped.clear()
+    await m.power(mid, "start")
+    assert mid in dropped
+    assert state.get("last_lease_ttl") == 900
+    assert any(p.endswith("/resume") for _, p, _ in state["calls"])
+
+    # 2) If /resume fails with 409 because VM actually transitioned to stopped, automatically falls back to /start
+    state["vm"] = "paused"
+    state["fail_resume"] = True
+    state["after_fail_resume"] = "stopped"
+    state["calls"].clear()
+    dropped.clear()
+    await m.power(mid, "start")
+    paths = [p for _, p, _ in state["calls"]]
+    assert any(p.endswith("/resume") for p in paths) and any(p.endswith("/start") for p in paths)
+    assert mid in dropped

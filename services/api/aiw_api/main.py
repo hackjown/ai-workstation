@@ -2167,9 +2167,9 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
                     raise HTTPException(409, "stop the running agent session first")
                 try:
                     await cloud.power(mid, _op)
-                except CloudError as e:
+                except (CloudError, httpx.HTTPError) as e:
                     raise HTTPException(502, str(e))
-                return {"ok": True}
+                return {"ok": True, "cloud": True, "op": _op}
             _need_vm()
             if sessions.busy_session(mid) and _op != "start":
                 raise HTTPException(409, "stop the running agent session first")

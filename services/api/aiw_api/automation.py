@@ -285,10 +285,19 @@ def extract_recipe(store, task_id: str) -> dict:
         "placeholders": sorted(placeholders),
     }
     recipe["plan"] = ST.build_plan(run_cmd, ui)
+    if _is_phone(recipe["machine_id"]):   # v4.0.22: an iPhone task -> phone steps (device_ui_* calls, taps by label)
+        from . import phone_steps as _ps
+        phone_plan = _ps.plan_from_events([e for run in runs for e in _events(store, run)])
+        if phone_plan:
+            recipe["plan"], recipe["kind"] = phone_plan, "phone"
     recipe["direct"] = ST.directly_runnable(
         recipe["plan"], {f["key"] for f in recipe["secret_fields"] if not f["missing"]} | set(recipe["inputs"]))
     recipe["keywords"] = keywords_of(name, script, workdir, goal if len(norm(goal)) >= 6 else "")
     return recipe
+
+
+def _is_phone(mid) -> bool:
+    return str(mid or "").startswith("iphone:") and len(str(mid)) > 7
 
 
 def recipe_text(recipe: dict, aid: str = "", for_routine: bool = False) -> str:
@@ -474,7 +483,7 @@ class Automation:
         warnings = []
         if recipe.get("status") != "succeeded" and not live_secrets:
             warnings.append("这个任务最后一次没有成功，配方取自其中跑通（exit 0）的命令")
-        if not recipe.get("run") and not recipe.get("commands"):
+        if not recipe.get("run") and not recipe.get("commands") and recipe.get("kind") != "phone":
             warnings.append("任务里没有跑通的 shell 命令：自动化会按原始目标重新做，不能直接重放")
         old = self.for_task(task_id)
         if not name and old and old.get("name"):   # a re-run of 设为自动化 keeps the name the user gave
@@ -719,6 +728,9 @@ class Automation:
         plan = ST.plan_of(rec)
         if not plan:
             return None
+        if any(st.get("kind") == "phone" for st in plan):   # v4.0.22 手机定时操作: replay on the iPhone (phone_schedule.py)
+            from . import phone_schedule as _psch
+            return await _psch.fire_recipe(self, a, r)
         secret_vals = self.vault_values(a)
         vals = {**{k: str(v) for k, v in (rec.get("inputs") or {}).items()}, **secret_vals}
         if not ST.placeholders_of(plan) <= set(vals) or not ST.directly_runnable(plan, set(vals)):
@@ -965,7 +977,7 @@ class Automation:
             return
         if not looks_repeatable(*texts, rec.get("run") or "", rec.get("script") or "", rec.get("workdir") or ""):
             return
-        if not rec.get("run") and not rec.get("commands"):
+        if not rec.get("run") and not rec.get("commands") and rec.get("kind") != "phone":
             return
         offer = {"task_id": runs[0]["id"] if runs else task.id, "name": rec["name"], "schedule": DEFAULT_SCHEDULE,
                  "direct": rec.get("direct"), "label": "设为自动化"}

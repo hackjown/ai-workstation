@@ -135,6 +135,11 @@ class Scheduler:
                 res = None
             if res is not None:
                 return res
+        if str(r.get("machine_id") or "").startswith("iphone:"):   # v4.0.22: phone ready (online, not locked)?
+            from . import phone_schedule as _psch
+            early = await _psch.before_phone_routine(self, r)
+            if early is not None:
+                return early
         res = await self.sessions.submit(r["prompt"], r.get("machine_id") or None, thread_id=r.get("thread_id"),
                                          source="routine", title=f"⏰ {r['name']}")
         self.store.update("routines", r["id"], last_task_id=res["task"]["id"], thread_id=res["task"]["thread_id"])

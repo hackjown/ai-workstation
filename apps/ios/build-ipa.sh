@@ -61,6 +61,23 @@ build_share() {
 if [ "${AIW_SHARE:-1}" = "1" ]; then
   if build_share; then echo "AiwShare.appex embedded"; else echo "::warning::AiwShare extension failed to build; the IPA ships without it"; rm -rf $APP/PlugIns; fi
 fi
+# v4.0.22 「录制操作」 ReplayKit broadcast upload extension (Broadcast/): PlugIns/AiwBroadcast.appex, bundle id
+# com.hackjown.aiworkstation.broadcast, same App Group. Optional like AiwShare (AIW_BROADCAST=0 skips it); the app's
+# 录制操作 falls back to uploading a screen recording from Photos when it is missing.
+BEXT=$APP/PlugIns/AiwBroadcast.appex
+build_broadcast() {
+  mkdir -p $BEXT || return 1
+  xcrun --sdk iphoneos swiftc -target arm64-apple-ios16.0 -sdk "$SDK" -O -parse-as-library -application-extension \
+    -module-name AiwBroadcast Broadcast/*.swift -o $BEXT/AiwBroadcast -Xlinker -e -Xlinker _NSExtensionMain || return 1
+  cp Broadcast/Info.plist $BEXT/ || return 1
+  for k in CFBundleShortVersionString CFBundleVersion; do
+    /usr/libexec/PlistBuddy -c "Set :$k $(/usr/libexec/PlistBuddy -c "Print :$k" Info.plist)" $BEXT/Info.plist || return 1
+  done
+  "$LDID" -SBroadcast/entitlements.plist $BEXT/AiwBroadcast || return 1
+}
+if [ "${AIW_BROADCAST:-1}" = "1" ]; then
+  if build_broadcast; then echo "AiwBroadcast.appex embedded"; else echo "::warning::AiwBroadcast extension failed to build; the IPA ships without it"; rm -rf $BEXT; fi
+fi
 # v4.0.11 TrollStore root helper (aiwhelper): safe system & app cache scan/clean (no-sandbox helper; main app stays sandboxed)
 if [ -f Helper/aiwhelper.m ]; then
   xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$SDK" -fobjc-arc -O2 \

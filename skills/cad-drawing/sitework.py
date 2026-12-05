@@ -38,13 +38,79 @@ VERSION = "1.0"
 
 _FLOOR = re.compile(r"户型|描图|照着.{0,6}(画|描)|照图|平面图.{0,6}(照片|图片)|原始结构图|房屋平面|室内平面|售楼")
 _SITE = re.compile(r"广场|场地|景观|园林|铺装|铺贴户外|户外瓷砖|透水砖|草坪|草皮|绿化|种植|树池|台阶|升旗台|旗杆|篮球场|球场|"
-                   r"游泳池|泳池|水泥路|道路|路面|路缘石|侧石|排水沟|截水沟|雨水|挡土墙|围墙|斜坡|护坡|回填|土方|硬化|停车场|"
-                   r"室外|市政|管网|井盖|椰子树|乔木|灌木|红土|总平面|竖向")
-_INTERIOR = re.compile(r"装修|吊顶|天花|立面|墙面|地面|木作|柜体|衣柜|橱柜|背景墙|水电|强电|弱电|开关|插座|灯具|卫生间|厨房|"
-                       r"卧室|客厅|展厅|门店|店面|办公室|乳胶漆|墙纸|石膏板|踢脚")
+                   r"网球场|足球场|羽毛球场|排球场|乒乓球场|运动场|体育场|跑道|操场|塑胶跑道|硅PU|人造草|球门|围网|高杆灯|球场灯|看台|"
+                   r"游泳池|泳池|水泥路|道路|路面|路缘石|侧石|排水沟|截水沟|雨水|污水|挡土墙|围墙|斜坡|护坡|回填|土方|硬化|停车场|"
+                   r"室外|户外|市政|管网|井盖|路灯|室外照明|给排水|椰子树|乔木|灌木|红土|总平面|总图|竖向|园区|厂区|公园|游乐场")
+_INTERIOR = re.compile(r"室内|家装|工装|公装|精装|硬装|装修|吊顶|天花|立面|墙面|地面|木作|柜体|衣柜|橱柜|酒柜|鞋柜|书柜|"
+                       r"电视墙|背景墙|隔墙|水电|强电|弱电|开关|插座|点位|灯具|灯带|筒灯|卫生间|厨房|卧室|客厅|"
+                       r"展厅|门店|店面|办公室|乳胶漆|墙纸|墙布|石膏板|踢脚|地砖|木地板")
+_INTERIOR_CTX = re.compile(r"主卧|次卧|主卫|公卫|书房|玄关|衣帽间|会议室|包间|客房|酒店|餐饮|咖啡厅|奶茶店|装饰")
 _STRUCT = re.compile(r"钢结构|雨棚|车棚|凉亭|廊架|基础|独立基础|条形基础|梁|柱|混凝土结构|砌体|小品|岗亭|门楼|构筑物")
 _FLOOR_HINT = re.compile(r"户型|平面图|房间|卧室|客厅")
+_OUTDOOR_EXPLICIT = re.compile(r"室外施工图|户外施工图|室外工程|景观施工图|场地施工图|总图施工图|室外总平面|"
+                               r"网球场|足球场|篮球场|羽毛球场|排球场|运动场|体育场|塑胶跑道|硅PU|人造草|球场围网|高杆灯|球场灯")
+_INDOOR_EXPLICIT = re.compile(r"室内施工图|室内装修|室内装饰|室内设计|家装施工图|公装施工图|工装施工图|精装施工图|"
+                              r"装饰施工图|装修施工图|装修图纸|装修设计图|全屋装修|全屋定制")
+_SHARED_SITE_INTERIOR = re.compile(r"立面|地面|墙面|灯具|强电|弱电|水电")
+_SHEET_CODE_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{1,3})-(\d{2})(?!\d)")
+_SHEET_RANGE_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{1,3})-(\d{2})\s*(?:至|到|~|～|—|–|-)\s*(?:([A-Za-z]{1,3})-)?(\d{2})(?!\d)")
+_ATT_UPLOAD_RE = re.compile(r"(?:~/workspace/|/workspace/)?uploads/([^\s'\"，。；;]+)", re.I)
+_DOMAIN_MAP = {
+    "site": ("outdoor", "室外施工图"),
+    "facade": ("outdoor", "室外施工图"),
+    "structure": ("outdoor", "室外施工图"),
+    "interior": ("indoor", "室内施工图"),
+    "floor_plan": ("floor_plan", "房屋平面描图"),
+    "generic": ("generic", "通用图纸"),
+}
 _EXT = None
+
+
+def _route_result(kind: str, label: str, reasons: list) -> dict:
+    dom, dom_label = _DOMAIN_MAP.get(kind, ("generic", "通用图纸"))
+    return {"type": kind, "label": label, "domain": dom, "domain_label": dom_label, "reasons": reasons}
+
+
+def _strip_tags(prompt: str) -> str:
+    return re.sub(r"【[^】]*】", " ", prompt or "").strip()
+
+
+def _user_body(prompt: str) -> str:
+    return _strip_tags(prompt).split("附件（", 1)[0].strip()
+
+
+def _attachment_names(prompt: str, attachments=None) -> list[str]:
+    names = []
+    for a in attachments or []:
+        s = Path(str(a)).stem
+        if s and s not in names:
+            names.append(s)
+    for m in _ATT_UPLOAD_RE.findall(prompt or ""):
+        s = Path(m).stem
+        if s and s not in names:
+            names.append(s)
+    return names
+
+
+def requested_sheets(prompt: str) -> list[str]:
+    """explicit sheet numbers the user asked to draw in the prompt body (excluding attachment filenames)."""
+    body = _user_body(prompt)
+    out = []
+    # expand ranges like JZ-02至JZ-07 or ZS-02~08
+    for pfx, a, pfx2, b in _SHEET_RANGE_RE.findall(body):
+        p1 = pfx.upper()
+        p2 = (pfx2 or pfx).upper()
+        n1, n2 = int(a), int(b)
+        if p1 == p2 and 0 <= n1 <= n2 <= 99 and (n2 - n1) <= 30:
+            for k in range(n1, n2 + 1):
+                code = f"{p1}-{k:02d}"
+                if code not in out:
+                    out.append(code)
+    for pfx, num in _SHEET_CODE_RE.findall(body):
+        code = f"{pfx.upper()}-{int(num):02d}"
+        if code not in out:
+            out.append(code)
+    return out
 
 
 def _ext():
@@ -60,27 +126,72 @@ def _ext():
 
 
 def classify(prompt: str, attachments=None) -> dict:
-    """the job type decides the whole route: floor_plan -> the pixel tracer (drawing_auto); site / interior /
-    structure -> READ brief -> 图纸目录 -> sheet set. Never the tracer on a site job."""
-    p = prompt or ""
+    """the job type decides the whole route:
+      * floor_plan (房屋平面描图) -> pixel tracer (drawing_auto)
+      * outdoor 施工图 (site / facade / structure) -> drawing_brief -> sheet set
+      * indoor  施工图 (interior)                  -> drawing_brief -> sheet set
+    Attachment filenames (e.g. 网球场+5人制足球场全套施工图_JZ-01至JZ-07.jpg) are included in classification so a
+    brief prompt like 「把剩下的 JZ-02~JZ-07 画完整」 still resolves accurately to indoor vs outdoor."""
+    body = _user_body(prompt)
+    atts = _attachment_names(prompt, attachments)
+    p = (body + (" " + " ".join(atts) if atts else "")).strip()
     s = {"site": len(_SITE.findall(p)), "interior": len(_INTERIOR.findall(p)), "structure": len(_STRUCT.findall(p))}
-    floor = bool(_FLOOR.search(p))
+    floor = bool(_FLOOR.search(body))
     s["site"] += _ext().yard_count(p)                                                    # v3.9.98 院子/车道/园路/花池
-    if _ext().facade_vote(p, s, floor):                                                  # v3.9.98 外立面/门头
-        return {"type": "facade", "label": "外立面及门头装修施工图", "reasons": [f"{k}={v}" for k, v in s.items() if v] + ["facade words"]}
+    out_exp = len(_OUTDOOR_EXPLICIT.findall(p))
+    in_exp = len(_INDOOR_EXPLICIT.findall(p))
+    # Sheet-number prefixes in a 施工图 prompt give strong indoor/outdoor clues
+    has_sheet_words = bool(re.search(r"施工图|全套图|施工详图|节点大样图", p))
+    codes = _SHEET_CODE_RE.findall(p)
+    pfx_set = {c[0].upper() for c in codes}
+    multi_sheet = bool(has_sheet_words and (len(codes) >= 1 or re.search(r"全套施工图|剩[下的余].*施工图|其余.*施工图", p)))
+    if has_sheet_words or multi_sheet:
+        s["interior"] += len(_INTERIOR_CTX.findall(p))
+        if pfx_set & {"ZS", "IN", "ID"}:
+            s["interior"] += 2
+        if pfx_set & {"JS", "LD", "LA"}:
+            s["site"] += 2
+        if pfx_set & {"JG"}:
+            s["structure"] += 2
+    if out_exp:
+        s["site"] += 2 * out_exp
+    if in_exp:
+        s["interior"] += 2 * in_exp
+    if _ext().facade_vote(p, s, floor and not multi_sheet):                              # v3.9.98 外立面/门头 (outdoor)
+        return _route_result("facade", "外立面及门头装修施工图", [f"{k}={v}" for k, v in s.items() if v] + ["facade words"])
+    # Shared words (地面/立面/灯具/强电/水电) inside an unmistakable outdoor site brief shouldn't pull it into interior
+    if s["site"] >= 2 and out_exp > 0 and in_exp == 0:
+        shared = len(_SHARED_SITE_INTERIOR.findall(p))
+        s["interior"] = max(0, s["interior"] - shared)
     reasons = [f"{k}={v}" for k, v in s.items() if v]
-    if floor and s["site"] < 2 and not (s["interior"] >= 2 and re.search(r"装修施工图|装修图纸|装修设计图", p)):   # 3.9.97
-        return {"type": "floor_plan", "label": "房屋平面描图", "reasons": reasons + ["floor-plan words"]}
+    if out_exp:
+        reasons.append("outdoor explicit")
+    if in_exp:
+        reasons.append("indoor explicit")
+    if multi_sheet:
+        reasons.append("multi-sheet 施工图")
+    if floor and not multi_sheet and s["site"] < 2 and not (s["interior"] >= 2 and in_exp > 0):   # 3.9.97
+        return _route_result("floor_plan", "房屋平面描图", reasons + ["floor-plan words"])
     best = max(s, key=lambda k: (s[k], k == "site"))
     if s[best] == 0:
-        if _FLOOR_HINT.search(p):
-            return {"type": "floor_plan", "label": "房屋平面描图", "reasons": ["plan words only"]}
-        return {"type": "generic", "label": "通用图纸", "reasons": []}
-    if best == "site" or (s["site"] >= 3 and s["site"] >= s[best] - 1):
-        return {"type": "site", "label": "景观/场地施工图", "reasons": reasons}
+        if multi_sheet:
+            if pfx_set & {"WL", "FA"}:
+                return _route_result("facade", "外立面及门头装修施工图", reasons + ["sheet prefix WL"])
+            if pfx_set & {"ZS", "IN", "ID"}:
+                return _route_result("interior", "室内装修施工图", reasons + ["sheet prefix ZS"])
+            if pfx_set & {"JG"}:
+                return _route_result("structure", "小型构筑物施工图", reasons + ["sheet prefix JG"])
+            return _route_result("site", "室外/场地施工图", reasons + ["sheet set default outdoor"])
+        if _FLOOR_HINT.search(body):
+            return _route_result("floor_plan", "房屋平面描图", ["plan words only"])
+        return _route_result("generic", "通用图纸", [])
+    if best == "interior" and s["interior"] > s["site"] and not (out_exp > in_exp and s["site"] >= 3):
+        return _route_result("interior", "室内装修施工图", reasons)
+    if best == "site" or (s["site"] >= 3 and s["site"] >= s[best] - 1 and in_exp == 0):
+        return _route_result("site", "室外/场地施工图", reasons)
     if best == "interior":
-        return {"type": "interior", "label": "装修施工图", "reasons": reasons}
-    return {"type": "structure", "label": "小型构筑物施工图", "reasons": reasons}
+        return _route_result("interior", "室内装修施工图", reasons)
+    return _route_result("structure", "小型构筑物施工图", reasons)
 
 
 def is_sheet_job(prompt: str) -> bool:
@@ -356,15 +467,16 @@ def _element_of(name: str) -> str | None:
 
 IMAGE_Q = (
     "这是一个施工图任务的输入图片之一（第 {n} 张，文件 {name}）。只描述这一张图，图上没有的不要编。用户的说明是：{brief}\n"
+    "若图片本身是施工图/方案平面图/图纸目录，请尽可能完整抄出所有关键工程尺寸、图号与图名目录、材料构造层次、标高、围网/灯杆/配电/设备参数。\n"
     "只输出 JSON：{{\n"
-    " \"role\": \"设计效果图|方案平面图|现场照片|手绘草图|报价单|其它\",\n"
-    " \"view\": \"拍摄/绘制视角，例如 从水泥路一侧朝广场看、鸟瞰、平面\",\n"
+    " \"role\": \"设计效果图|方案平面图|施工图|现场照片|手绘草图|报价单|其它\",\n"
+    " \"view\": \"拍摄/绘制视角，例如 平面图、从水泥路一侧朝广场看、鸟瞰\",\n"
     " \"elements\": [{{\"name\": \"构件名\", \"position\": \"在画面/场地中的位置（左/右/中/前/后，与其它构件的关系）\", "
-    "\"count\": 数量或null, \"material\": \"材质/颜色\", \"note\": \"\"}}],\n"
-    " \"layout\": \"用一两句话说清平面关系：哪边是什么（例如 前方水泥路、左侧游泳池、右侧篮球场、后方是什么）\",\n"
-    " \"paving_pattern\": \"铺装样式（砖的形状、排法、分格）或null\",\n"
+    "\"count\": 数量或null, \"material\": \"材质/颜色/规格\", \"note\": \"\"}}],\n"
+    " \"layout\": \"用一两句话说清平面关系：哪边是什么（例如 左侧网球场、右侧5人制足球场、中间通道）\",\n"
+    " \"paving_pattern\": \"铺装样式（砖的形状、排法、分格或场地做法）或null\",\n"
     " \"steps\": \"台阶在哪一侧、几步、多宽，或null\",\n"
-    " \"texts\": [\"图上能读到的文字\"], \"dimensions\": [\"图上能读到的尺寸/标高（带位置）\"],\n"
+    " \"texts\": [\"图上能读到的文字（含图纸目录、图号图名、设计说明要点）\"], \"dimensions\": [\"图上能读到的尺寸/标高/参数（带位置）\"],\n"
     " \"unknowns\": [\"画施工图还缺、这张图也看不出来的东西\"]\n}}")
 
 _ROLE_WORDS = (("设计效果图", r"效果|设计|渲染"), ("现场照片", r"现场|实景|照片|原图|现状"), ("方案平面图", r"平面"),
@@ -490,9 +602,11 @@ def _r2(x):
 def build_brief(prompt: str, images=None, quotes=None, task: str = "", plan=None) -> dict:
     """images: [{"index": 1, "path": ..., "read": <vision text or dict>}], quotes: [{"path": ..., "rows": [...]}]
     or [{"path", "items"}]. Returns brief.json (facts with sources, derived quantities, conflicts, unknowns)."""
-    route = classify(prompt)
+    att_paths = [im.get("path") for im in (images or []) if isinstance(im, dict) and im.get("path")]
+    att_paths += [q.get("path") for q in (quotes or []) if isinstance(q, dict) and q.get("path")]
+    route = classify(prompt, attachments=att_paths)
     if plan and route["type"] != "interior":   # 3.9.97: a traced floor plan attached = an interior renovation set
-        route = {"type": "interior", "label": "装修施工图", "reasons": route.get("reasons", []) + ["floor-plan spec attached"]}
+        route = _route_result("interior", "室内装修施工图", route.get("reasons", []) + ["floor-plan spec attached"])
     tx = parse_text(prompt)
     site = tx["site"]
     facts = list(tx["facts"])
@@ -530,11 +644,12 @@ def build_brief(prompt: str, images=None, quotes=None, task: str = "", plan=None
     if _ext().handles(route["type"], site, prompt):                                      # v3.9.98 外立面/门头, 院子/场地铺装
         tx["project"] = _ext().defaults(route["type"], prompt, site, facts, unknowns, derived, conflicts, tx["project"])
     elif route["type"] == "site":
-        _site_defaults(site, unknown, derived, conflicts, imgs)
+        _site_defaults(site, unknown, derived, conflicts, imgs, prompt=prompt)
     elif ib:
         unknowns += ib["unknowns"]; derived += ib["derived"]; conflicts += ib["conflicts"]; facts += ib["facts"]
     elif route["type"] in ("interior", "structure"):
-        if not any(f["key"].startswith("dims:") for f in facts) and not any(i.get("dimensions") for i in imgs):
+        if (not any(f["key"].startswith("dims:") for f in facts) and not any(i.get("dimensions") or i.get("texts") for i in imgs)
+                and not requested_sheets(prompt)):
             unknown("main_dims", "主要尺寸（房间/构件的长、宽、高）是多少？图片和文字里都没有。", "无", blocking=True)
     # quote vs computed
     qty = quantities({"site": site, "type": route["type"], "interior": ib and ib["interior"]})
@@ -547,10 +662,17 @@ def build_brief(prompt: str, images=None, quotes=None, task: str = "", plan=None
                 conflicts.append({"key": f"qty:{row['key']}", "what": f"{row['name']}：报价 {qs[0]['qty']}{row['unit']}，图纸计算 "
                                                                           f"{row['qty']}{row['unit']}（{row.get('calc', '')}）",
                                   "sources": [row["quote_row"], "图纸计算"]})
+    proj = tx["project"] or (ib or {}).get("project")
+    if not proj and att_paths:
+        stem = re.sub(r"[_-]*(?:[A-Za-z]{1,3}-\d{2}(?:至|到|~|-)[A-Za-z]{1,3}-\d{2}|全套施工图|施工图)$", "", Path(str(att_paths[0])).stem)
+        if re.search(r"[\u4e00-\u9fa5]{2,}", stem):
+            proj = stem[:30]
     return {"schema": "aiw-brief/1", "version": VERSION, "task": task, "made": time.strftime("%Y-%m-%d %H:%M"),
-            "type": route["type"], "type_label": route["label"], "project": tx["project"] or (ib or {}).get("project") or "施工图",
+            "type": route["type"], "type_label": route["label"], "domain": route["domain"], "domain_label": route["domain_label"],
+            "project": proj or "施工图",
             "prompt": prompt, "facts": facts, "images": imgs, "quote": q_items, "site": site,
             "derived": derived, "conflicts": conflicts, "unknowns": unknowns, "quantities": qty,
+            "requested_sheets": requested_sheets(prompt),
             "sources": _sources(imgs, quotes) + ("＋户型平面图" if plan else ""), **({"interior": ib["interior"]} if ib else {})}
 
 
@@ -563,10 +685,15 @@ def _sources(imgs, quotes) -> str:
     return "＋".join(parts)
 
 
-def _site_defaults(site: dict, unknown, derived, conflicts, imgs) -> None:
+def _site_defaults(site: dict, unknown, derived, conflicts, imgs, prompt: str = "") -> None:
     """fill every number the drawings need; whatever the user did not give is an assumption listed as 待确认."""
     pl = site.get("plaza")
     if not pl or not pl.get("L"):
+        has_ref = bool(requested_sheets(prompt)) or any((i.get("dimensions") or i.get("role") in ("施工图", "方案平面图")) for i in (imgs or []))
+        if has_ref:
+            unknown("main_dims", "各分图细节构造及设备型号是否全部按参考图执行？",
+                    "主体尺寸与工程参数以参考图纸为准，所有分图统一引用同一套参数，未注构造按常规做法")
+            return
         unknown("plaza.size", "场地（广场）的长和宽是多少米？", "无法出图", blocking=True)
         return
     L, W = pl["L"], pl["W"]
@@ -690,6 +817,17 @@ def quantities(brief: dict) -> list:
 
 # ============================================================================================ sheet list
 
+def _title_for_code(code: str, brief: dict) -> str:
+    """try to match a requested sheet code (e.g. JZ-02) to its title in the reference image texts."""
+    pat = re.compile(rf"{re.escape(code)}[\s:：·\-—]*([^\s,，。；;|/()（）]{{2,24}})")
+    for im in brief.get("images") or []:
+        for tx in im.get("texts") or []:
+            m = pat.search(str(tx))
+            if m and not re.fullmatch(r"[A-Za-z0-9\-]+", m.group(1)):
+                return m.group(1)
+    return f"{code} 施工图"
+
+
 def plan_sheets(brief: dict) -> list:
     if brief.get("interior"):   # 3.9.97: the interior set (elevations split over two sheets when there are many)
         return _interior().plan_sheets(brief)
@@ -698,6 +836,10 @@ def plan_sheets(brief: dict) -> list:
     site = brief.get("site") or {}
     if _ext().kind_of(site):                                                             # v3.9.98 外立面/门头, 院子
         return _ext().plan_sheets(brief)
+    req_nos = brief.get("requested_sheets") or requested_sheets(brief.get("prompt") or "")
+    if len(req_nos) >= 2 and not (t == "site" and (site.get("plaza") or {}).get("L")):
+        return [{"key": f"sheet_{no.lower().replace('-', '_')}", "no": no, "title": _title_for_code(no, brief)}
+                for no in req_nos]
     out = []
     prefix = {"site": "JS", "interior": "ZS", "structure": "JG"}.get(t, "S")
     for key, title in tpl:
@@ -724,6 +866,9 @@ def requirements(brief: dict) -> list:
     site = brief.get("site") or {}
     if _ext().kind_of(site):                                                             # v3.9.98 外立面/门头, 院子
         return _ext().requirements(brief)
+    req_nos = brief.get("requested_sheets") or requested_sheets(brief.get("prompt") or "")
+    if len(req_nos) >= 2 and not (brief.get("type") == "site" and (site.get("plaza") or {}).get("L")):
+        return []
     req = []
     pl = site.get("plaza") or {}
     if pl.get("L"):

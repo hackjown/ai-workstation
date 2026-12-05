@@ -588,7 +588,8 @@ class AgentLoop:
         previous run's DXF, plan.md and PDF there, took itself for a resumed task and never drew a line; and an
         old drawing left open in LibreCAD would have the new sheets drawn on top of it. Old files are moved, not
         deleted."""
-        cmd = ('R="${VM_AGENT_FILES_ROOT:-$HOME/workspace}/' + _cad.CAD_DIR + '"; mkdir -p "$R"; cd "$R" && '
+        cmd = ('cd ~/workspace 2>/dev/null; [ -z "$VM_AGENT_FILES_ROOT" ] || cd "$VM_AGENT_FILES_ROOT"; '
+               f'mkdir -p "{_cad.CAD_DIR}"; cd "{_cad.CAD_DIR}" && '
                'if ls -A | grep -qv "^_old$"; then B="_old/$(date +%Y%m%d-%H%M%S)"; mkdir -p "$B"; '
                'for f in * .[!.]*; do [ -e "$f" ] && [ "$f" != _old ] && mv -- "$f" "$B/"; done; echo "moved to cad/$B"; fi; '
                'pkill -x librecad; rm -f "$HOME/.cache/aiw-cad-progress"; true')

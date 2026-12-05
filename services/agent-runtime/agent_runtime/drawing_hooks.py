@@ -193,13 +193,35 @@ MISSING_NOTE = ("NOT DONE: the user asked for {names} on the drawing and the spe
                 "name when it is a room of its own; never a room that overlaps another), run drawing_build, and only then done.")
 
 
+async def _is_sheet_set_spec(L, spec: str = "cad/spec.json") -> bool:
+    try:
+        r = await L.tools.run("files_read", {"path": spec}, intent="check spec kind")
+        if r.success and isinstance(r.result, dict):
+            d = json.loads(r.result.get("content") or "{}")
+            return isinstance(d, dict) and d.get("kind") == "sheet_set"
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
 async def converge(L, why: str) -> bool:
     """never pause in a loop: run the deterministic pipeline once (if it has not run since the last pause), and if
     the drawing still does not pass, deliver the best draft with what is unconfirmed. True when the task ended."""
+    from types import SimpleNamespace
     dp = getattr(L, "_dphase", None) or _dp.DrawPhase()
     L._dphase = dp
-    if dp.site or getattr(L, "_sheet_job", False):
+    if dp.site or getattr(L, "_sheet_job", False) or await _is_sheet_set_spec(L):
+        dp.site = True
+        L._sheet_job = True
         return await converge_site(L, why)
+    if dp.builds > 0 and dp.last_ok is False and dp.spec_dirty and dp.builds < _dp.VERIFY_ROUNDS and not dp.must_deliver:
+        b = await L._drawing_build({"spec": "cad/spec.json"}, "rebuild the updated drawing spec")
+        post_tool(L, SimpleNamespace(tool="drawing_build", args={"spec": "cad/spec.json"}), not b.startswith("FAILED"), b)
+        if dp.last_ok:
+            return await deliver_best(L, why)
+        if not dp.must_deliver:
+            L._converge_note = ("Your updated spec was rebuilt:\n" + b + "\nFix only the listed errors in cad/spec.json and drawing_build again.")
+            return False
     if dp.auto_runs <= dp.resumes and not dp.must_deliver:
         res = await auto_pipeline(L, why)
         dp.quiet = _dp.QUIET_STEPS
@@ -221,26 +243,26 @@ async def converge(L, why: str) -> bool:
 
 
 async def converge_site(L, why: str) -> bool:
-    """a 施工图 set stuck in a loop: never the tracer. Brief if missing, build if never built, then deliver with the
-    honest verdict (a failed set is reported as FAILED with its errors)."""
+    """a 施工图 set stuck in a loop: never the tracer. Brief if missing, build if never built (or if the spec was
+    edited since the last failed build and rounds remain), then deliver with the honest verdict."""
     from types import SimpleNamespace
     dp = L._dphase
     st = _ds.site_state(L)
     if not dp.brief_done or not st.get("brief"):
         r = await _ds.brief_tool(L, {"regen": not dp.builds})
         post_tool(L, SimpleNamespace(tool="drawing_brief", args={}), not r.startswith("FAILED"), r)
-    if not dp.builds:
+    if not dp.builds or (dp.last_ok is False and dp.spec_dirty and dp.builds < _dp.VERIFY_ROUNDS and not dp.must_deliver):
         b = await L._drawing_build({"spec": "cad/spec.json", "name": _ds._name(st.get("brief") or {})}, "build the drawing set")
         post_tool(L, SimpleNamespace(tool="drawing_build", args={"spec": "cad/spec.json"}), not b.startswith("FAILED"), b)
         if dp.last_ok is False and not dp.must_deliver:
-            L._converge_note = ("You were looping, so the set was built for you:\n" + b + "\nFix only the listed errors in "
+            L._converge_note = ("The set was built for you:\n" + b + "\nFix only the listed errors in "
                                 "cad/spec.json and drawing_build again.")
             return False
     return await _ds.deliver(L, why)
 
 
 async def deliver_best(L, why: str) -> bool:
-    """send the best draft (PNG, DXF, PDF) with a list of what is unconfirmed, and finish the task."""
+    """send the best draft (PNG, DXF, PDF, DWG) with a list of what is unconfirmed, and finish the task."""
     from aiw_protocols import TaskStatus
     if getattr(L, "_sheet_job", False):   # 3.9.93: no floor-plan boilerplate on a site / interior set
         return await _ds.deliver(L, why)
@@ -249,7 +271,7 @@ async def deliver_best(L, why: str) -> bool:
     sent = []
     if dxf:
         stem = dxf[:-4] if dxf.lower().endswith(".dxf") else dxf
-        for p in (stem + ".png", dxf, stem + ".pdf"):
+        for p in (stem + ".png", dxf, stem + ".pdf", stem + ".dwg"):
             r = await L.tools.run("send_file", {"path": p}, intent="deliver the best draft")
             if not (r.success and isinstance(r.result, dict)):
                 continue

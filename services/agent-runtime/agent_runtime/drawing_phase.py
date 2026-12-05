@@ -42,6 +42,8 @@ STOP_NOTE = "停止分析，立即根据已有 facts 写 spec 并生成。"
 _IMG_RE = re.compile(r"Image\.open|PIL|numpy|np\.|\.crop\(|getpixel|cv2|ImageDraw|magick|convert\s|ffmpeg.*-vf", re.I)
 _SPEC_RE = re.compile(r"spec[^\s'\"]*\.json", re.I)
 _PRODUCE_RE = re.compile(r"drawkit\.py\s+(build|auto|check|fit)|mk\w*\.py|json\.dump", re.I)
+_SCRIPT_EDIT_RE = re.compile(r"(?:mk\w*|gen\w*|spec\w*|sheet\w*)\.py|spec[^\s'\"]*\.json", re.I)
+_SHELL_WRITE_RE = re.compile(r"sed\s+-i|perl\s+-i|tee\s|cat\s*<<|>\s*\S|\bwrite_text\b|open\([^)]*['\"][wa]['\"]|json\.dump", re.I)
 
 
 def is_read(tool: str, args: dict) -> bool:
@@ -64,14 +66,19 @@ def writes_spec(tool: str, args: dict) -> bool:
     if tool == "files_write":
         p = str(a.get("path") or "")
         c = str(a.get("content") or "")
-        return bool(_SPEC_RE.search(p)) or (p.endswith(".py") and bool(_SPEC_RE.search(c)))
+        return bool(_SPEC_RE.search(p)) or (p.endswith(".py") and bool(_SPEC_RE.search(c) or _SCRIPT_EDIT_RE.search(p)))
     if tool == "drawing_build" and a.get("content"):
         return True
     if tool == "drawing_auto":
         return True
     if tool == "shell":
         cmd = str(a.get("command") or "")
-        return bool(re.search(r"drawkit\.py\s+auto", cmd)) or (bool(_SPEC_RE.search(cmd)) and bool(re.search(r"mk\w*\.py|json\.dump|>\s*\S*spec", cmd)))
+        if re.search(r"drawkit\.py\s+auto", cmd):
+            return True
+        if _SPEC_RE.search(cmd) and re.search(r"mk\w*\.py|json\.dump|>\s*\S*spec", cmd):
+            return True
+        if _SCRIPT_EDIT_RE.search(cmd) and _SHELL_WRITE_RE.search(cmd):
+            return True
     return False
 
 
@@ -126,6 +133,7 @@ class DrawPhase:
         self.dirty = False           # facts changed since last saved on the computer
         # 3.8.9 (task-3fc): the guard must know a spec exists and what the build said
         self.spec_written = False
+        self.spec_dirty = False      # spec / generator edited since the last drawing_build
         self.last_ok = None          # None: never built; True / False: the last drawing_build passed / failed
         self.last_errors: list = []
         self.round_reads = 0         # reads since the last build (VERIFY / BUILD: targeted at the errors)
@@ -236,6 +244,7 @@ class DrawPhase:
         if ok and writes_spec(tool, args):
             self.progress += 1
             self.spec_written = True
+            self.spec_dirty = True
             if self.phase == READ:
                 self.phase = SPEC
             self.forced = False
@@ -243,10 +252,15 @@ class DrawPhase:
             self.builds += 1
             self.progress += 1
             self.spec_written = True
+            self.spec_dirty = False
             self.round_reads = 0
             self.last_ok = "ALL CHECKS PASS" in (text or "") or "SET VERIFIED" in (text or "")
             m = re.search(r"ERRORS: (.*)", text or "")
             self.last_errors = [e.strip() for e in m.group(1).split(" | ")][:12] if m else []
+            if not self.last_ok and self.builds < VERIFY_ROUNDS:
+                # Fresh fix round: do not carry stale nudges from before this build into the fix edits
+                self.nudges = 0
+                self.intents = []
             if not self.last_ok and self.builds >= VERIFY_ROUNDS:
                 self.must_deliver = True
             if "ALL CHECKS PASS" in (text or "") or "STOP ITERATING" in (text or "") or "SET VERIFIED" in (text or ""):
@@ -286,7 +300,7 @@ class DrawPhase:
         alike) while nothing new was written or built; also a model that keeps sending refused reads."""
         th = (thought or "")[:400]
         ar = tool + " " + json.dumps(args or {}, ensure_ascii=False)[:300]
-        if tool in WRITE_TOOLS or reads_output(tool, args) or (self.site and not self.brief_done):
+        if tool in WRITE_TOOLS or writes_spec(tool, args) or reads_output(tool, args) or (self.site and not self.brief_done):
             self.intents.append((th, ar, self.progress + 1000 + len(self.intents)))   # a writing step is progress
             self.intents = self.intents[-12:]
             return None

@@ -95,7 +95,7 @@ def test_classify_unchanged_for_every_existing_test_prompt(sw, tmp_path):
     s.loader.exec_module(old)
     ps = set()
     for f in (ROOT / "tests").glob("test_*.py"):
-        if f.name == Path(__file__).name:
+        if f.name in (Path(__file__).name, "test_v4010_cad_sheet_routing_quality.py"):
             continue
         ps |= set(re.findall(r'"([^"\n]*[\u4e00-\u9fa5][^"\n]*)"', f.read_text(encoding="utf-8")))
     changed = [p for p in ps if old.classify(p)["type"] != sw.classify(p)["type"]]

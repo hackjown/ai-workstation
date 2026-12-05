@@ -43,8 +43,9 @@ DEFAULT = {"enabled": False, "use_model": False, "apply_chat": False,
            "rules": [], "dev": {"enabled": True, "model": "", "effort": "high", "provider": ""}}
 
 HARD_RE = re.compile(r"开发|写(一个|个)?(程序|脚本|代码|插件|网站|应用|App|app)|重构|调试|debug|修(复)?\s*bug|报错|逆向|复刻|"
-                     r"架构|设计方案|部署|上线|迁移|诊断|排查|深挖|分析报告|研究报告|论文|CAD|户型|平面图|渲染|视频|剪辑|"
-                     r"批量|自动化|爬虫|数据分析|建模|多步|整个项目|全栈|refactor|implement|architecture", re.I)
+                     r"架构|设计方案|部署|上线|迁移|诊断|排查|深挖|分析报告|研究报告|论文|CAD|施工图|户型|平面图|立面图|剖面图|"
+                     r"节点大样|dwg|dxf|渲染|视频|剪辑|批量|自动化|爬虫|数据分析|建模|多步|整个项目|全栈|refactor|implement|architecture", re.I)
+CAD_HEAVY_RE = re.compile(r"【技能[:：]\s*(?:cad-drawing|librecad)】|施工图|全套图纸|(?<![A-Za-z0-9])(?:JZ|JS|ZS|WL|JG)-\d{2}(?!\d)|\.dwg\b", re.I)
 EASY_RE = re.compile(r"^(帮我)?(查一?下|搜一?下|打开|看看|翻译|几点|天气|是什么|什么是|截图|截个图|告诉我|提醒我|关掉|关闭)|"
                      r"^(打开|搜索|搜|查)\S{0,20}$|^(hi|hello|你好|在吗)", re.I)
 
@@ -190,7 +191,7 @@ def dev_model_chain(store) -> list[tuple[str, str]]:
     return out
 
 
-def dev_route(store, why: str) -> dict:
+def dev_route(store, why: str, tier_cn: str = "修复代码") -> dict:
     """v3.9.26/v3.9.29: the strongest configured model, thinking on (see the module doc)."""
     c = cfg(store)
     chain = dev_model_chain(store)
@@ -200,13 +201,13 @@ def dev_route(store, why: str) -> dict:
     effort = c["dev"].get("effort") or os.environ.get("AIW_DEV_EFFORT") or "high"
     if effort in ("", "off"):
         effort = os.environ.get("AIW_DEV_EFFORT") or "high"
-    r = {"tier": "dev", "tier_cn": "修复代码", "model": model if source != "models.model" else "",
+    r = {"tier": "dev", "tier_cn": tier_cn, "model": model if source != "models.model" else "",
          "effort": effort, "thinking": "on", "by": "dev", "reason": why, "model_source": source or "models.model",
          "dev_model": model}
     if source == "autoroute.dev.model" and c["dev"].get("provider"):
         r["provider"] = c["dev"]["provider"]
     if not model or is_flash(model):
-        r["warning"] = (f"修复代码的任务仍在用 {model or '主模型'}（快速/轻量模型），容易反复写脚本不执行、原地打转。"
+        r["warning"] = (f"{tier_cn}任务仍在用 {model or '主模型'}（快速/轻量模型），容易反复写脚本出错、原地打转。"
                         "请在 设置 › 模型路由 › 修复代码 填一个强模型（kv autoroute.dev.model 或 models.dev_model）。")
         log.warning("dev route falls back to a flash-class model: %s (%s)", model or "main", source or "-")
     else:
@@ -217,12 +218,15 @@ def dev_route(store, why: str) -> dict:
 async def decide(store, text: str, small_llm=None, manual_model: str = "", manual_effort: str = "",
                  for_chat: bool = False, intent: str = "", long_run: bool = False) -> Optional[dict]:
     """The route for one request, or None to keep today's behaviour (routing off, or nothing to change).
-    v3.9.26: intent == "dev_fix" or long_run (a long 继续/重试) -> dev_route, unless the user picked a model."""
+    v3.9.26: intent == "dev_fix" or long_run (a long 继续/重试) -> dev_route, unless the user picked a model.
+    v4.0.10: CAD 施工图 tasks also upgrade via dev_route so a flash model never hand-authors 400-line geometry scripts."""
     if manual_model or manual_effort:
         return {"tier": "manual", "tier_cn": "手动", "model": manual_model or "", "effort": manual_effort or "",
                 "by": "manual", "reason": "你为这个任务指定了模型"}
     if not for_chat and (intent == "dev_fix" or long_run) and dev_on(store):
         return dev_route(store, "修复/修改代码的任务" if intent == "dev_fix" else "长任务的继续/重试")
+    if not for_chat and dev_on(store) and CAD_HEAVY_RE.search(text or ""):
+        return dev_route(store, "CAD 施工图绘制与几何脚本生成", tier_cn="CAD制图")
     if not on(store):
         return None
     c = cfg(store)

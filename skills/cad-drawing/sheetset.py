@@ -48,6 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import drawkit as dk   # noqa: E402
 
 PAPER = dk.PAPER
+STD_SCALES = (1, 2, 5, 10, 15, 20, 25, 30, 40, 50, 75, 100, 125, 150, 200, 250, 300, 500, 1000)
 TEXT_MIN, TEXT_MAX = 1.8, 12.0       # paper mm; outside = unit mistake
 MARG_L, MARG = 25.0, 10.0            # binding margin left, others
 TB_W, TB_H = 180.0, 40.0
@@ -969,6 +970,21 @@ class SheetBuild:
         if geom < 12 and not self.s.get("table"):
             E.append(f"[{self.no} {self.title}] the sheet is (nearly) EMPTY: {geom} drawn items" +
                      (f" ({self.s.get('todo')})" if self.s.get("todo") else ""))
+        # Drafting richness checks: warn when section/detail views are bare hollow rectangles or lack annotations
+        if self.s.get("layout") != "cover" and not self.s.get("table"):
+            views = self.s.get("views") or []
+            total_dims = sum(len(v.get("dims") or []) for v in views)
+            if views and total_dims == 0:
+                W.append(f"[{self.no} {self.title}] 整张图纸缺少尺寸标注（dims），请补充主要定位与控制尺寸")
+            for v in views:
+                vt = str(v.get("title") or "")
+                ents = v.get("entities") or []
+                etypes = {e.get("type") for e in ents if isinstance(e, dict)}
+                if any(k in vt for k in ("剖面", "构造", "基础", "做法", "节点", "大样")):
+                    if "hatch" not in etypes:
+                        W.append(f"[{self.no} {self.title}] 视图「{vt}」缺少材料截面填充（hatch），请补充混凝土/碎石/素土/砂浆等构造填充，避免空心矩形简笔画")
+                    if not (v.get("dims") or etypes & {"layers", "level"}):
+                        W.append(f"[{self.no} {self.title}] 视图「{vt}」缺少尺寸标注/标高/做法引出线（dims/level/layers）")
         self.counts = {"items": len(sh.items), "texts": len(T), "geometry": geom}
         return self
 
@@ -1270,6 +1286,47 @@ def _presentation(built, out_dir, name, files, W):
     W += r.get("warnings") or []
 
 
+def _next_std_scale(cur: float) -> float:
+    for sc in STD_SCALES:
+        if sc > cur + 1e-6:
+            return float(sc)
+    return cur * 1.5
+
+
+def _auto_fit_sheet(spec, s: dict, idx: int, total: int, paper: str, b: SheetBuild, info: list) -> SheetBuild:
+    """When views still overflow the largest allowed paper (e.g. A1), step oversized views up along the standard
+    engineering scale ladder (1:10 -> 1:20 -> 1:25 -> 1:50 -> 1:100 ...) until all views fit cleanly."""
+    if s.get("paper_fixed") or s.get("scale_fixed"):
+        return b
+    views = [dict(v) for v in (s.get("views") or [])]
+    if not views:
+        return b
+    orig_scales = [float(v.get("scale") or 100) for v in views]
+    cur_b = b
+    for _ in range(8):
+        if not any("do not fit" in e for e in cur_b.errors):
+            break
+        # Measure each view at its current scale and pick the largest non-fixed view to step down
+        vbs = [View(v, cur_b.no).build() for v in views]
+        ms = [cur_b._measure(vb) for vb in vbs]
+        cands = [k for k, v in enumerate(views) if not v.get("scale_fixed") and float(v.get("scale") or 100) < STD_SCALES[-1]]
+        if not cands:
+            break
+        k = max(cands, key=lambda j: ms[j][1] * ms[j][2])
+        views[k]["scale"] = _next_std_scale(float(views[k].get("scale") or 100))
+        s2 = dict(s, paper=paper, views=views)
+        cur_b = SheetBuild(spec, s2, idx, total)
+        cur_b.compose()
+    if cur_b is not b and len(cur_b.errors) < len(b.errors):
+        for k, v in enumerate(views):
+            ns = float(v.get("scale") or 100)
+            if ns != orig_scales[k]:
+                info.append(f"[{cur_b.no} {cur_b.title}] auto-scaled '{v.get('title') or f'view{k + 1}'}' "
+                            f"1:{orig_scales[k]:g} -> 1:{ns:g} so views fit {paper}")
+        return cur_b
+    return b
+
+
 def _build_set(spec, out_dir, name="drawings", dxf=True, style="plain"):
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1289,6 +1346,8 @@ def _build_set(spec, out_dir, name="drawings", dxf=True, style="plain"):
                 b.compose()
                 if not any("do not fit" in e or "runs into the title block" in e or "overflow" in e for e in b.errors):
                     break
+            if b is not None and any("do not fit" in e for e in b.errors):
+                b = _auto_fit_sheet(spec, s, i, len(sheets), b.paper, b, I)
             if b.paper != p0:
                 I.append(f"[{b.no} {b.title}] paper {p0} -> {b.paper} so the views fit at their scales")
             b.check()

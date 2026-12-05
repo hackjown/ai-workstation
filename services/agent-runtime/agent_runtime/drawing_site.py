@@ -61,9 +61,11 @@ def user_text(prompt: str) -> str:
 
 def route(prompt: str) -> dict:
     try:
-        return kit().classify(user_text(prompt))
+        imgs, quotes, qimgs = uploads(prompt)
+        return kit().classify(user_text(prompt), attachments=imgs + quotes + qimgs)
     except Exception:  # noqa: BLE001  never break a task on routing
-        return {"type": "floor_plan", "label": "房屋平面描图", "reasons": ["router unavailable"]}
+        return {"type": "floor_plan", "label": "房屋平面描图", "domain": "floor_plan", "domain_label": "房屋平面描图",
+                "reasons": ["router unavailable"]}
 
 
 def is_sheet_job(prompt: str) -> bool:
@@ -125,7 +127,7 @@ async def read_inputs(L, images: list, quotes: list, quote_imgs: list) -> tuple:
             return {"index": i, "path": path, "read": {"role": "其它", "raw": f"unreadable: {err}", "elements": []}}
         q = K.IMAGE_Q.format(n=i, name=Path(path).name, brief=brief_txt)
         try:
-            text = await _vision(L, _b64(img), q)
+            text = await _vision(L, _b64(img, 2000), q, max_tokens=2200)
         except Exception as e:  # noqa: BLE001
             notes.append(f"图{i} 视觉读取失败：{str(e)[:80]}")
             text = ""
@@ -220,10 +222,19 @@ async def brief_tool(L, a: dict) -> str:
                  result={"type": brief["type"], "images": [{"index": i["index"], "role": i.get("role")} for i in brief["images"]],
                          "sheets": [f"{s['no']} {s['title']}" for s in sheets], "unknowns": len(brief["unknowns"]),
                          "conflicts": len(brief["conflicts"])})
-    return brief_summary(brief, sheets, notes) + (
-        "\nNEXT: drawing_build spec=cad/spec.json name=" + _name(brief) + " (the set above is already drafted from the brief, "
-        "every sheet parametric; change cad/spec.json only where the brief is wrong - coordinates in MODEL mm, text h and "
-        "offsets in PAPER mm - then build again). Do not call drawing_auto: that is the floor-plan tracer.")
+    has_todo = any(s.get("todo") for s in spec.get("sheets") or [])
+    if has_todo:
+        nxt = ("\nNEXT: cad/spec.json has sheet slots ready for the requested 图纸目录. Before drawing, write ONE unified "
+               "parameter dict (dimensions, heights, material layers, lighting/fence specs, consistent across every sheet) "
+               "from cad/brief.json & the reference image; populate every sheet's views with real CAD entities (hatch, "
+               "layers, level, slope, arc, centerline, dims — NOT bare rectangles) in MODEL mm (text h / dim offsets in "
+               "PAPER mm), then run drawing_build spec=cad/spec.json name=" + _name(brief) +
+               ". Do not call drawing_auto: that is the floor-plan tracer.")
+    else:
+        nxt = ("\nNEXT: drawing_build spec=cad/spec.json name=" + _name(brief) + " (the set above is already drafted from the brief, "
+               "every sheet parametric; change cad/spec.json only where the brief is wrong - coordinates in MODEL mm, text h and "
+               "offsets in PAPER mm - then build again). Do not call drawing_auto: that is the floor-plan tracer.")
+    return brief_summary(brief, sheets, notes) + nxt
 
 
 def _name(brief) -> str:
@@ -231,7 +242,9 @@ def _name(brief) -> str:
 
 
 def brief_summary(brief: dict, sheets: list, notes: list = ()) -> str:
-    L = [f"BRIEF ({brief.get('type_label')}) saved to cad/brief.json."]
+    dom = brief.get("domain_label")
+    tag = f"{dom} / {brief.get('type_label')}" if dom and dom != brief.get("type_label") else brief.get("type_label")
+    L = [f"BRIEF ({tag}) saved to cad/brief.json."]
     for im in brief.get("images") or []:
         els = "、".join(f"{e['name']}" + (f"({e.get('position')})" if e.get("position") else "") for e in (im.get("elements") or [])[:10])
         L.append(f"图{im['index']} {Path(str(im.get('path') or '')).name}: {im.get('role')}" + (f"，用户说是「{im['user_says']}」" if im.get("user_says") else "")

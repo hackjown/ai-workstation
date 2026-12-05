@@ -24,6 +24,8 @@ RISK_NAME = {LOW: "low", MED: "medium", HIGH: "high"}
 RISK_CN = {"low": "低风险", "medium": "中风险", "high": "高风险"}
 
 HOME_ALIASES = ("/data/home", "/home/aiw", "/home/user", "/root", "$HOME", "${HOME}")
+WORKSPACE_ALIASES = ("${VM_AGENT_FILES_ROOT:-$HOME/workspace}", "${VM_AGENT_FILES_ROOT:-~/workspace}",
+                     "$VM_AGENT_FILES_ROOT", "${VM_AGENT_FILES_ROOT}")
 TEMP_PREFIXES = ("/tmp/", "/var/tmp/", "/dev/shm/")
 
 APP_CN = {"soffice": "LibreOffice", "libreoffice": "LibreOffice", "ffmpeg": "FFmpeg", "ffprobe": "FFmpeg",
@@ -59,6 +61,10 @@ def norm_path(p: str, cwd: str = "~") -> str:
     p = (p or "").strip().strip("'\"")
     if not p:
         return cwd
+    for w in WORKSPACE_ALIASES:
+        if p == w or p.startswith(w + "/"):
+            p = "~/workspace" + p[len(w):]
+            break
     for h in HOME_ALIASES:
         if p == h or p.startswith(h + "/"):
             p = "~" + p[len(h):]

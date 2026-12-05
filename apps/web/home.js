@@ -580,8 +580,13 @@ async function hSendNow(text, attachments, mode, undo, quote) {
   let gotReply = false;
   let openTaskAfterHandoff = null;   // 3.9.10: a phone opens the task the message was handed to
   try {
-    const res = await fetch("/api/chat/send", { method: "POST", headers: H(), body: JSON.stringify({ text, attachments, machine_id: chosenMid || (typeof taskMachine === "function" ? taskMachine() : MID), mode, stream: true, quote: quote || null }) });
-    if (!res.ok) throw new Error((await res.text()).slice(0, 200) || res.status);
+    const post = (mid) => fetch("/api/chat/send", { method: "POST", headers: H(), body: JSON.stringify({ text, attachments, machine_id: mid, mode, stream: true, quote: quote || null }) });
+    let res = await post(chosenMid || (typeof taskMachine === "function" ? taskMachine() : MID));
+    if (res.status === 404 && typeof resetStaleMachine === "function") {   // v4.0.21: an old server's "machine not found"
+      await resetStaleMachine();
+      res = await post(typeof taskMachine === "function" ? taskMachine() : MID);
+    }
+    if (!res.ok) { let t = (await res.text()).slice(0, 200); try { t = JSON.parse(t).detail || t; } catch (e) { /* plain */ } throw new Error(t || res.status); }
     const rd = res.body.getReader(), dec = new TextDecoder();
     let buf = "", acc = "";
     for (;;) {
@@ -600,7 +605,10 @@ async function hSendNow(text, attachments, mode, undo, quote) {
         let d; try { d = JSON.parse(data); } catch (err) { continue; }
         if (ev === "user") hUpsert(d, { stick: true });
         else if (ev === "route") { if (d.route === "task") hStreamShow("", d.skill ? "正在把技能交给电脑…" : "正在交给电脑…"); }
-        else if (ev === "status") { if (!acc) hStreamShow("", d.text || "正在想…"); }
+        else if (ev === "status") {
+          if (!acc) hStreamShow("", d.text || "正在想…");
+          if (d.machine_fallback) { toast(d.text); if (typeof adoptMachineFallback === "function") adoptMachineFallback(d.machine_fallback); }   // v4.0.21
+        }
         else if (ev === "delta") { acc += d.text || ""; hStreamShow(acc); }
         else if (ev === "message" || ev === "task") { gotReply = true; HS.stream = null; hUpsert(d, { stick: true });
           if (d.kind === "task" && d.data && d.data.thread_id) openTaskAfterHandoff = d.id; }

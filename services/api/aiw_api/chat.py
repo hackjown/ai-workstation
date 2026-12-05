@@ -836,7 +836,7 @@ class Chat:
     # ------------------------------------------------------------------ the exchange
     async def send(self, text: str, attachments: Optional[list] = None, machine_id: Optional[str] = None,
                    mode: str = "auto", on_event: Optional[Callable[[str, Any], Awaitable[None]]] = None,
-                   quote: Optional[dict] = None) -> dict:
+                   quote: Optional[dict] = None, machine_note: Optional[dict] = None) -> dict:
         async def say(kind: str, data):
             if on_event:
                 try:
@@ -955,7 +955,7 @@ class Chat:
             elif route["route"] == "task":
                 self.last_notice = None
                 card = await self.start_task(text, route.get("title") or "", machine_id, attachments, origin=user["id"],
-                                             fast=route.get("fast"))
+                                             fast=route.get("fast"), machine_note=machine_note)
                 note, self.last_notice = self.last_notice, None
                 if note:   # v3.9.3: "用了备用电脑" shows in the chat, before the card
                     await say("message", note)
@@ -1882,7 +1882,7 @@ class Chat:
 
     async def start_task(self, prompt: str, title: str = "", machine_id: Optional[str] = None,
                          attachments: Optional[list] = None, origin: Optional[str] = None, source: str = "chat",
-                         fast: Optional[str] = None) -> dict:
+                         fast: Optional[str] = None, machine_note: Optional[dict] = None) -> dict:
         prompt = (prompt or "").strip()
         notice = None
         from . import phone_target as _pt
@@ -1914,7 +1914,7 @@ class Chat:
         title = (title or "").strip() or _short_title(prompt)
         try:
             res = await self.sessions.submit(prompt, machine_id or None, None, source=source, title=title,
-                                             context_extra=self.recent_text(6) or None)
+                                             context_extra=self.recent_text(6) or None, machine_note=machine_note)
         except Exception as e:  # noqa: BLE001  never silent
             return self.add("assistant", "text", f"没能把任务交给电脑：{type(e).__name__}: {str(e)[:160]}",
                             {"error": True, "offer_task": prompt[:500]})
@@ -1927,7 +1927,8 @@ class Chat:
             "title": title, "status": st, "status_line": STATUS_CN.get(st, st),
             "step": 0, "max_steps": t.get("max_steps"), "origin": origin, "card": CARD_V, "root_id": t.get("continues") or t["id"],
             "prompt": one_line(SKILL_RE.sub("", prompt), 120), "started_at": time.time() if st != "queued" else None,
-            "actions": [], **({"backup_vm": notice} if notice else {})}, task_id=t["id"])
+            "actions": [], **({"backup_vm": notice} if notice else {}),
+            **({"machine_fallback": res["machine_fallback"]} if res.get("machine_fallback") else {})}, task_id=t["id"])
         return self._catch_up_sync(card)
 
     def _script_automation(self, text: str, attachments: Optional[list]) -> bool:
@@ -2503,13 +2504,21 @@ def mount(app, chat: Chat, auth) -> None:
         if not body.text.strip() and not body.attachments:
             raise HTTPException(400, "empty message")
         from . import phone_target as _pt
+        from . import machine_fallback as _mf
+        fb = None
         if body.machine_id and _pt.is_phone(body.machine_id):   # v4.0.8 「我的 iPhone」
             err = _pt.check(chat.store, body.machine_id)
             if err:
                 raise HTTPException(400, err)
-        elif body.machine_id and not chat.store.machine(body.machine_id):
-            raise HTTPException(404, "machine not found")
+        elif body.machine_id:   # v4.0.21: an unknown / offline computer -> the default one (never 404)
+            try:
+                mid, fb = await _mf.resolve_request(chat.sessions, body.machine_id, chat.settings)
+            except _mf.NoMachineOnline as e:
+                raise HTTPException(503, str(e))
+            body.machine_id = mid
         q: asyncio.Queue = asyncio.Queue()
+        if fb:   # shown at once (status line) and handed to the task it starts (a line on the task)
+            q.put_nowait(("status", {"text": fb["text"], "machine_fallback": fb}))
         state = {"gone": False, "replies": []}   # v3.9.20: the app left before the reply was written
 
         async def on_event(kind, data):
@@ -2523,7 +2532,8 @@ def mount(app, chat: Chat, auth) -> None:
                 if body.quote:   # v3.9.57
                     bots = getattr(app.state, "bots", None)
                     quote = bots.quote(body.quote, chat) if bots else chat.quote(body.quote)
-                return await chat.send(body.text, body.attachments, body.machine_id, body.mode, on_event, quote=quote)
+                return await chat.send(body.text, body.attachments, body.machine_id, body.mode, on_event, quote=quote,
+                                       machine_note=fb)
             except Exception as e:  # noqa: BLE001  never silent
                 log.exception("chat send")
                 m = chat.add("assistant", "text", f"出错了：{type(e).__name__}: {str(e)[:160]}", {"error": True})
@@ -2604,7 +2614,14 @@ def mount(app, chat: Chat, auth) -> None:
     @app.post("/api/chat/messages/{mid}/to_task", dependencies=dep)
     async def chat_to_task(mid: str, body: ToTaskIn):
         try:
-            return await chat.to_task(mid, body.machine_id)
+            mach = body.machine_id
+            if mach and not chat.store.machine(mach):   # v4.0.21: a stale computer id -> the default one
+                from . import machine_fallback as _mf
+                try:
+                    mach, _n = await _mf.resolve_request(chat.sessions, mach, chat.settings)
+                except _mf.NoMachineOnline as e:
+                    raise HTTPException(503, str(e))
+            return await chat.to_task(mid, mach)
         except KeyError:
             raise HTTPException(404, "no task offer on this message")
 

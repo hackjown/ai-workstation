@@ -399,12 +399,24 @@ class SessionManager:
                      source: str = "chat", max_steps: Optional[int] = None, timeout_s: Optional[float] = None, title: Optional[str] = None,
                      isolated: bool = False, context_extra: Optional[str] = None, continues: Optional[str] = None,
                      link_thread: bool = True, model: Optional[str] = None, effort: Optional[str] = None,
-                     fast: Optional[str] = None) -> dict:
+                     fast: Optional[str] = None, machine_note: Optional[dict] = None) -> dict:
         """context_extra: background the task gets on top of its thread and memory (the chat turns before a task
         the persistent chat started); kept in kv so a queued task still has it when it starts.
         continues: the root task this run continues (3.8.5). A message in a task's thread (source chat, the task
         view's composer, iOS ChatView) continues the thread's latest task unless link_thread=False."""
-        machine_id = machine_id or (self.settings.machines[0].id if self.settings.machines else "ai-linux-001")
+        from . import machine_fallback as _mf
+        machine_id = machine_id or _mf.configured_default(self.store, self.settings) or (
+            self.settings.machines[0].id if self.settings.machines else "ai-linux-001")
+        if not _pt.is_phone(machine_id) and source != "dispatch" and (
+                not self.store.machine(machine_id) or source in _mf.OFFLINE_SOURCES):
+            # v4.0.21: a computer that is gone (or, for a scheduled / automatic run, offline) -> the default one
+            try:
+                to, n = await _mf.resolve(self, machine_id, self.settings,
+                                          check_online=source in _mf.OFFLINE_SOURCES, strict=False)
+            except _mf.NoMachineOnline:
+                raise KeyError(machine_id)
+            if n:
+                machine_id, machine_note = to, (machine_note or n)
         is_phone = _pt.is_phone(machine_id)
         if is_phone:   # v4.0.8 「我的 iPhone」: a reserved id, not a computer row
             err = _pt.check(self.store, machine_id)
@@ -437,6 +449,8 @@ class SessionManager:
         if continues and self.store.task(continues):
             row["continues"] = (self.store.task(continues) or {}).get("continues") or continues
         self.store.create_task(row)
+        if machine_note:   # v4.0.21: 「原电脑「X」离线，已改用「Y」」 is the run's first line (see runner)
+            self.store.kv_set(_mf.NOTE_KV.format(task.id), machine_note)
         if row.get("continues"):
             mode = source if source in ("retry", "edit", "resume") else "continue"
             self.store.kv_set(f"task_run:{task.id}", {"mode": mode})
@@ -459,20 +473,20 @@ class SessionManager:
             self.store.kv_set(f"task_fast:{task.id}", {"path": fast})
             await self._start_fast_row(self.store.task(task.id))
             t = self.store.task(task.id)
-            return {"task": t, "session_id": t.get("session_id"), "queued": False, "thread_id": thread_id, "fast": fast}
+            return {"task": t, "session_id": t.get("session_id"), "queued": False, "thread_id": thread_id, "fast": fast, **({"machine_fallback": machine_note} if machine_note else {})}
         older = any(r["id"] != task.id and r["machine_id"] == machine_id and r.get("thread_id") not in self.held_threads
                     for r in self.store.tasks_by_status(("queued",)))
         queued = bool(self.busy_session(machine_id)) or thread_id in self.held_threads or older
         if older and not self.busy_session(machine_id):   # earlier messages go first, then this one (drain keeps the order)
             await self.drain(machine_id)
             t = self.store.task(task.id)
-            return {"task": t, "session_id": t.get("session_id"), "queued": t.get("status") == "queued", "thread_id": thread_id}
+            return {"task": t, "session_id": t.get("session_id"), "queued": t.get("status") == "queued", "thread_id": thread_id, **({"machine_fallback": machine_note} if machine_note else {})}
         if not queued:
             await self._start_task_row(self.store.task(task.id))
         else:
             await self._event_all({"kind": "task", "task": self.store.task(task.id)})
         t = self.store.task(task.id)
-        return {"task": t, "session_id": t.get("session_id"), "queued": queued, "thread_id": thread_id}
+        return {"task": t, "session_id": t.get("session_id"), "queued": queued, "thread_id": thread_id, **({"machine_fallback": machine_note} if machine_note else {})}
 
     async def _start_fast_row(self, row: dict) -> LiveSession:
         """v3.9.28: a phone fast-path task skips the heavy context build (it is done on escalation instead)."""
@@ -1143,6 +1157,11 @@ class SessionManager:
             from llm_router import usage as _usage   # v3.9.24: token usage rows carry this task
             _usage.TASK.set(task.id)
             self.store.update_task(task.id, TaskStatus.RUNNING.value)
+            _fbn = self.store.kv_get(f"task_machine_note:{task.id}")
+            if isinstance(_fbn, dict) and _fbn.get("text"):   # v4.0.21: the computer was swapped before the run
+                with contextlib.suppress(Exception):
+                    await emit(AgentEvent(session_id=sid, type=EventType.MESSAGE,
+                                          data={"text": _fbn["text"], "machine_fallback": _fbn}))
             try:
                 if live.fast:   # v3.9.28 手机快通道: no cloud.wake / cloud.hold, no AgentLoop unless it escalates
                     await self._run_fast(task, sid, live, emit, confirm, ask)

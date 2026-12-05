@@ -11,7 +11,7 @@ struct AskAiwIntent: AppIntent {
     @Parameter(title: "要做什么") var text: String
     func perform() async throws -> some IntentResult & ProvidesDialog {
         guard API.shared.configured else { return .result(dialog: "先在 aiw App 里连接服务器") }
-        let r = try await API.shared.obj("POST", "/api/tasks", ["prompt": text, "machine_id": API.shared.taskMachine])
+        let r = try await API.shared.postTask(["prompt": text, "machine_id": API.shared.taskMachine])
         return .result(dialog: "已交给 aiw：\(r.s("id").isEmpty ? text : r.s("id"))")
     }
 }

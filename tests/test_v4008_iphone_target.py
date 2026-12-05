@@ -324,6 +324,23 @@ def test_auto_keyword_routing_rules(tmp_path):
     assert pt.resolve_target(store, "打开微信，读一下控件树", "auto:ai-linux-001") == ("iphone:ts", True)
     assert pt.resolve_target(store, "在电脑上跑个脚本", "auto:ai-linux-001") == ("ai-linux-001", False)
     assert pt.resolve_target(store, "打开微信", "ai-linux-001") == ("ai-linux-001", False)   # locked to VM
+    # Explicit VM keywords with desktop UI tree (AT-SPI2) must NOT be hijacked to iPhone
+    vm_tree_prompt = (
+        "在办公开发的vm上面，请在桌面上打开文件管理器（不要用 shell），"
+        "通过桌面控件树（desktop_ui_tree）查看当前窗口里的按钮和菜单，新建 atspi_test 文件夹"
+    )
+    assert pt.wants_phone(vm_tree_prompt) is False
+    assert pt.wants_phone("通过桌面控件树查看文件管理器里的按钮") is False
+    assert pt.resolve_target(store, vm_tree_prompt, "auto:ai-linux-001") == ("ai-linux-001", False)
+    # Even if the UI picker was left sticky on iPhone, explicitly naming a VM/desktop escapes back to the VM
+    store.upsert_machine({"id": "cloud-office", "name": "办公开发", "provider": "instabox", "provider_vm_id": "m_off",
+                          "agent_endpoint": "ws://x", "desktop_endpoint": "instabox:"})
+    assert pt.resolve_target(store, vm_tree_prompt, "auto:ai-linux-001") == ("cloud-office", False)
+    assert pt.resolve_target(store, vm_tree_prompt, "iphone:ts", fallback_machine="ai-linux-001") == ("cloud-office", False)
+    assert pt.resolve_target(store, "在电脑上打开文件管理器", "iphone:ts", fallback_machine="ai-linux-001") == ("ai-linux-001", False)
+    # Normal phone prompt while locked on iPhone still stays on iPhone
+    assert pt.resolve_target(store, "帮我看看设置里有什么", "iphone:ts", fallback_machine="ai-linux-001") == ("iphone:ts", True)
+
     store.kv_set("models", {"ui_control": "off"})
     assert pt.resolve_target(store, "打开微信", "auto:ai-linux-001") == ("ai-linux-001", False)
 

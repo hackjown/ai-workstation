@@ -65,18 +65,28 @@ def is_phone_thread(store, thread_id: Optional[str]) -> bool:
 
 # Keyword rules for automatic iPhone vs VM routing (when target is "auto" or "auto:<computer_id>")
 _VM_EXPLICIT_RE = re.compile(
-    r"在电脑上|用电脑|电脑端|电脑里|电脑浏览器|虚拟机|(?<![a-z0-9])vm(?![a-z0-9])|(?<![a-z0-9])linux(?![a-z0-9])|"
+    r"在电脑上|用电脑|电脑上|电脑端|电脑里|电脑桌面|桌面上|电脑浏览器|云电脑|本地电脑|办公电脑|开发电脑|"
+    r"虚拟机|(?<![a-z0-9])vm(?![a-z0-9])|(?<![a-z0-9])(linux|ubuntu|debian|shell)(?![a-z0-9])|"
+    r"桌面控件树|desktop_ui_\w+|at-?spi2?|文件管理器|thunar|libreoffice|xfce|browseros|终端|命令行|"
     r"写代码|改代码|跑脚本|执行脚本|(?<![a-z0-9])git(?![a-z0-9])|(?<![a-z0-9])docker(?![a-z0-9])|"
     r"(?<![a-z0-9])ssh(?![a-z0-9])|(?<![a-z0-9])cad(?![a-z0-9])|photoshop|(?<![a-z0-9])ps(?![a-z0-9])",
     re.I,
 )
+# Words that unambiguously name the iPhone / mobile phone device itself (overrides even VM hints)
+_HARD_PHONE_DEVICE_RE = re.compile(
+    r"在手机上|用手机|手机上|手机里|手机端|手机屏|控制手机|操作手机|手机截屏|手机截图|手机控件树|手机缓存|"
+    r"我的\s*iphone|在\s*iphone|用\s*iphone|iphone\s*上|(?<![a-z0-9])iphone(?![a-z0-9])|"
+    r"device_ui_|主屏幕|灵动岛|com\.tencent\.|com\.apple\.",
+    re.I,
+)
+# Phone-only features (note: generic "控件树/无障碍树" is NOT here anymore since Linux VM AT-SPI2 also has it)
 _PHONE_EXPLICIT_RE = re.compile(
-    r"在手机上|用手机|手机上|手机里|手机端|手机屏|控制手机|操作手机|手机截屏|手机截图|"
+    r"在手机上|用手机|手机上|手机里|手机端|手机屏|控制手机|操作手机|手机截屏|手机截图|手机控件树|"
     r"我的\s*iphone|在\s*iphone|用\s*iphone|iphone\s*上|(?<![a-z0-9])iphone(?![a-z0-9])|"
     r"清理缓存|清缓存|扫描缓存|系统缓存|手机缓存|存储空间|储存空间|"
     r"陌生电话|拦截电话|来电拦截|防骚扰|骚扰电话|黑名单|白名单|通话记录|自动挂断|自动接听|"
     r"挂断电话|接听电话|开免提|免提|转人工|按键音|(?<![a-z0-9])dtmf(?![a-z0-9])|电话控制|"
-    r"控件树|无障碍树|主屏幕|灵动岛|com\.tencent\.|com\.apple\.",
+    r"device_ui_|主屏幕|灵动岛|com\.tencent\.|com\.apple\.",
     re.I,
 )
 _PHONE_APP_RE = re.compile(
@@ -105,15 +115,39 @@ def auto_fallback(machine_id: Optional[str]) -> Optional[str]:
     return None
 
 
+def named_machine(store, text: str) -> Optional[str]:
+    """Return the computer id when `text` explicitly names a configured computer by id or display name."""
+    if store is None:
+        return None
+    low = (text or "").strip().lower()
+    if not low:
+        return None
+    try:
+        ms = store.machines()
+    except Exception:  # noqa: BLE001
+        return None
+    for m in ms or []:
+        for n in (m.get("id"), m.get("name"), m.get("custom_name"), m.get("raw_name")):
+            n = str(n or "").strip().lower()
+            if n and n in low and (len(n) >= 3 or (len(n) >= 2 and re.search(r"[^\x00-\x7f]", n))):
+                return m["id"]
+    return None
+
+
+def explicit_vm(text: str) -> bool:
+    """True when `text` explicitly asks for a desktop/VM/Linux environment and does not name iPhone/手机."""
+    s = (text or "").strip()
+    return bool(s and _VM_EXPLICIT_RE.search(s) and not _HARD_PHONE_DEVICE_RE.search(s))
+
+
 def wants_phone(text: str) -> bool:
     """Return True when the user's text clearly asks to operate the iPhone / a mobile App."""
     s = (text or "").strip()
     if not s:
         return False
-    explicit_phone = bool(_PHONE_EXPLICIT_RE.search(s))
-    if _VM_EXPLICIT_RE.search(s) and not explicit_phone:
+    if explicit_vm(s):
         return False
-    if explicit_phone:
+    if _PHONE_EXPLICIT_RE.search(s):
         return True
     return bool(_PHONE_APP_RE.search(s) and _PHONE_ACTION_RE.search(s))
 
@@ -127,15 +161,40 @@ def pick_phone(store, hub=None) -> Optional[str]:
     return on or ts[0]["id"]
 
 
+def _default_computer(store, fallback_machine: Optional[str] = None) -> Optional[str]:
+    if fallback_machine and not is_phone(fallback_machine) and not is_auto(fallback_machine):
+        return fallback_machine
+    if store is None:
+        return None
+    try:
+        ms = store.machines() or []
+        d = next((m["id"] for m in ms if m.get("is_default")), None)
+        return d or (ms[0]["id"] if ms else None)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def resolve_target(store, text: str, machine_id: Optional[str], hub=None,
                    fallback_machine: Optional[str] = None) -> tuple[Optional[str], bool]:
     """Resolve `machine_id` (explicit phone, explicit computer, or 'auto[:<computer>]') for `text`.
     Returns `(resolved_machine_id, is_phone)`."""
+    s = (text or "").strip()
+    # 1) Explicitly naming a computer (e.g. "在办公开发的vm上面") always wins over auto or sticky iPhone picker
+    if s and not _HARD_PHONE_DEVICE_RE.search(s):
+        named = named_machine(store, s)
+        if named and (is_auto(machine_id) or is_phone(machine_id)):
+            return named, False
+    # 2) Explicit iPhone picker: stay on iPhone UNLESS user explicitly asked for a VM/desktop/Linux tool
     if is_phone(machine_id):
+        if explicit_vm(s):
+            comp = _default_computer(store, fallback_machine)
+            if comp:
+                return comp, False
         return machine_id, True
+    # 3) Auto routing: pick iPhone only when text clearly targets phone/mobile apps; otherwise VM
     if is_auto(machine_id):
-        comp = auto_fallback(machine_id) or fallback_machine
-        if wants_phone(text):
+        comp = auto_fallback(machine_id) or _default_computer(store, fallback_machine)
+        if wants_phone(s):
             pid = pick_phone(store, hub)
             if pid:
                 return pid, True

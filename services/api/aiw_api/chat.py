@@ -898,8 +898,8 @@ class Chat:
                 await say("message", m)
                 return {"route": "engine_offer", "user": user, "messages": [m]}
             from . import phone_target as _pt
-            if _pt.is_auto(machine_id):
-                if mode == "chat" or (mode == "auto" and self.phone_fast(text, attachments)) or SKILL_RE.match(text):
+            if _pt.is_auto(machine_id) or _pt.is_phone(machine_id):
+                if _pt.is_auto(machine_id) and (mode == "chat" or (mode == "auto" and self.phone_fast(text, attachments)) or SKILL_RE.match(text)):
                     machine_id = _pt.auto_fallback(machine_id)
                 else:
                     machine_id, _ = _pt.resolve_target(self.store, text, machine_id)
@@ -1886,7 +1886,7 @@ class Chat:
         prompt = (prompt or "").strip()
         notice = None
         from . import phone_target as _pt
-        if _pt.is_auto(machine_id):
+        if _pt.is_auto(machine_id) or _pt.is_phone(machine_id):
             machine_id, _ = _pt.resolve_target(self.store, prompt, machine_id)
         phone = _pt.is_phone(machine_id)   # v4.0.8 「我的 iPhone」: no fast path, no role routing, no file push
         if fast and not phone:   # v3.9.28 手机快通道: the phone does it, no computer is picked, woken or queued

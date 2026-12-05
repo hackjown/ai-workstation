@@ -199,13 +199,25 @@ def _load(sessions, mid: str) -> int:
 
 
 def pinned(sessions, prompt: str) -> Optional[str]:
-    """A computer the request names by id or name (3+ characters, or 2+ with Chinese)."""
+    """A computer the request names by id, name, or explicit role label (e.g. '办公开发的vm')."""
     low = (prompt or "").lower()
     for m in sessions.store.machines():
-        for n in (m.get("id"), m.get("name")):
+        for n in (m.get("id"), m.get("name"), m.get("custom_name"), m.get("raw_name")):
             n = str(n or "").strip().lower()
             if n and n in low and (len(n) >= 3 or (len(n) >= 2 and re.search(r"[^\x00-\x7f]", n))):
                 return m["id"]
+    # Also match explicit role callouts like "在办公开发的vm上面" / "设计制图电脑" / "视频音频那台"
+    role_map = [
+        ("office", r"办公.{0,3}开发|办公电脑|办公\s*vm|网页.{0,2}开发"),
+        ("design", r"设计.{0,2}制图|制图电脑|设计电脑|设计\s*vm"),
+        ("media", r"视频.{0,2}音频|剪辑电脑|视频电脑|视频\s*vm"),
+    ]
+    rm = roles_of(sessions)
+    for role_id, pat in role_map:
+        if re.search(pat, low, re.I):
+            hit = next((mid for mid, r in rm.items() if r == role_id), None)
+            if hit:
+                return hit
     return None
 
 

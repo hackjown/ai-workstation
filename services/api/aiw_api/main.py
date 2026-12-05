@@ -432,7 +432,7 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
         from . import phone_target as _pt
         req_mid = body.machine_id
         from . import machine_fallback as _mf
-        if _pt.is_auto(req_mid):
+        if _pt.is_auto(req_mid) or _pt.is_phone(req_mid):
             default_mid = (_mf.configured_default(store, settings) or (store.machines()[0]["id"] if store.machines() else (settings.machines[0].id if settings.machines else "ai-linux-001")))
             req_mid, _ = _pt.resolve_target(store, body.prompt, req_mid, fallback_machine=default_mid)
             req_mid = req_mid or default_mid

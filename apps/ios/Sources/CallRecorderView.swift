@@ -27,6 +27,8 @@ struct CallRecorderSettingsView: View {
     @State private var msg = ""
     @State private var dirText = CallRecorder.shared.customDir
     @State private var loading = false
+    @State private var asrTest: JSON = [:]
+    @State private var asrTesting = false
 
     private var drive: JSON { server.o("drive") }
     private var asr: JSON { server.o("asr") }
@@ -63,7 +65,7 @@ struct CallRecorderSettingsView: View {
             }
 
             Section(header: Text("录音目录").textCase(nil),
-                    footer: Text("巨魔录音机 2.14 起把资料放在 /var/mobile/Library/Preferences/wiki.qaq.trapp（更早是 /var/mobile/Media/TrollRecorder）。留空自动探测；探测不到时把巨魔录音机里看到的实际目录填进来。只会删除核对通过的那一个音频文件，不动巨魔录音机的数据库和设置。")) {
+                    footer: Text("巨魔录音机 2.14 起把资料放在 /var/mobile/Library/Preferences/wiki.qaq.trapp（更早是 /var/mobile/Media/TrollRecorder；也有版本放在 /var/mobile/Media/DCIM/TrollRecorder/Recordings/日期/编号/）。留空自动探测；探测不到时把巨魔录音机里看到的实际目录填进来。只会删除核对通过的那一个音频文件，不动巨魔录音机的数据库和设置。")) {
                 HStack { Text("正在监视"); Spacer(); Text(cr.activeDir.isEmpty ? "没找到" : cr.activeDir).font(.caption).foregroundColor(.secondary).lineLimit(2) }
                 ForEach(cr.probes) { p in
                     VStack(alignment: .leading, spacing: 2) {
@@ -99,7 +101,11 @@ struct CallRecorderSettingsView: View {
                 if cr.recent.isEmpty { Text("还没有处理过录音").foregroundColor(.secondary) }
                 ForEach(cr.recent) { e in
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack { Text(e.ok ? "✅" : "⏸"); Text(e.name).font(.caption).lineLimit(1); Spacer(); Text(t(e.at)).font(.caption2).foregroundColor(.secondary) }
+                        HStack {
+                            Text(e.ok ? "✅" : "⏸"); Text(e.name).font(.caption).lineLimit(1)
+                            if (e.count ?? 1) > 1 { Text("×\(e.count ?? 1)").font(.caption2).foregroundColor(.secondary) }
+                            Spacer(); Text(t(e.at)).font(.caption2).foregroundColor(.secondary)
+                        }
                         Text(e.result).font(.caption2).foregroundColor(e.ok ? .secondary : .orange)
                     }
                 }
@@ -109,12 +115,35 @@ struct CallRecorderSettingsView: View {
                     footer: Text("转写：通话模型能转写文件时用它，否则用主模型供应商的 qwen3.8-omni-flash；摘要和待办用主模型。都取自 设置 › 模型，这里不单独设置。\(server.b("ffmpeg") ? "" : "服务器没有 ffmpeg，长录音无法切段，请更新服务器镜像。")")) {
                 HStack { Text("转写"); Spacer(); Text(asr.s("model").isEmpty ? "—" : asr.s("model")).font(.caption).foregroundColor(.secondary) }
                 HStack { Text("摘要/待办"); Spacer(); Text(server.s("summary_model").isEmpty ? "—" : server.s("summary_model")).font(.caption).foregroundColor(.secondary) }
+                // v4.0.26 测试转写: 1 s of built-in silence through the server's transcription request; the gateway's
+                // HTTP status and error are shown as they are, so a 500 can be checked without a real call
+                Button { Task { await testASR() } } label: {
+                    HStack { Label("测试转写", systemImage: "stethoscope"); Spacer(); if asrTesting { ProgressView() } }
+                }.disabled(asrTesting)
+                if !asrTest.isEmpty {
+                    let ok = asrTest.b("ok")
+                    Text(ok ? "✅ 转写接口正常（HTTP 200，\(Int(asrTest.d("ms"))) ms，请求方式 \(asrTest.s("variant"))）"
+                            : "❌ \(asrTest.s("error").isEmpty ? "失败" : asrTest.s("error"))")
+                        .font(.caption).foregroundColor(ok ? .green : .orange).textSelection(.enabled)
+                    Text("模型 \(asrTest.s("model")) · 供应商 \(asrTest.s("provider")) · \(asrTest.s("host"))").font(.caption2).foregroundColor(.secondary)
+                    ForEach(Array(asrTest.a("attempts").enumerated()), id: \.offset) { _, a in
+                        Text("\(a.s("variant"))：HTTP \(Int(a.d("status")))\(a.s("code").isEmpty ? "" : " " + a.s("code"))\(a.s("message").isEmpty ? "" : " " + a.s("message"))")
+                            .font(.caption2.monospaced()).foregroundColor(.secondary).textSelection(.enabled)
+                    }
+                }
             }
             if !msg.isEmpty { Section { Text(msg).font(.caption).foregroundColor(.orange) } }
         }
         .navigationTitle("通话录音转文字").navigationBarTitleDisplayMode(.inline)
         .task { await load(); CallRecorder.shared.probeAsync() }
         .refreshable { await load() }
+    }
+
+    private func testASR() async {
+        asrTesting = true
+        defer { asrTesting = false }
+        do { asrTest = try await api.obj("POST", "/api/callrec/test_asr", JSON(), timeout: 120) }
+        catch { asrTest = ["ok": false, "error": "调用测试接口失败：\(error.localizedDescription)（服务器需要更新到 4.0.26）"] }
     }
 
     private func load() async {

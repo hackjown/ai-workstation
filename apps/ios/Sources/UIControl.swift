@@ -2008,18 +2008,24 @@ final class KeepAlive {
     /// the app could be suspended while the phone rings, before the blacklist check ran. A background task gives the
     /// check (and the hang-up) its few seconds; the loop resumes when the interruption ends (observe()).
     private var holdTask: UIBackgroundTaskIdentifier = .invalid
+    private var holdWork: DispatchWorkItem?
     func holdBackground(_ seconds: TimeInterval = 8) {
         let go = {
             if self.holdTask == .invalid {
                 self.holdTask = UIApplication.shared.beginBackgroundTask(withName: "aiw.phone.screen") { [weak self] in
                     guard let self = self else { return }
+                    self.holdWork?.cancel(); self.holdWork = nil
                     if self.holdTask != .invalid { UIApplication.shared.endBackgroundTask(self.holdTask); self.holdTask = .invalid }
                 }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
-                guard let self = self, self.holdTask != .invalid else { return }
-                UIApplication.shared.endBackgroundTask(self.holdTask); self.holdTask = .invalid
+            self.holdWork?.cancel()
+            let w = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                self.holdWork = nil
+                if self.holdTask != .invalid { UIApplication.shared.endBackgroundTask(self.holdTask); self.holdTask = .invalid }
             }
+            self.holdWork = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: w)
         }
         if Thread.isMainThread { go() } else { DispatchQueue.main.async(execute: go) }
     }
@@ -2034,11 +2040,24 @@ final class KeepAlive {
                   let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             if type == .began {
-                // v4.0.25: pause & deactivate AVAudioSession immediately so WeChat/Phone calls are never blocked
+                // v4.0.25: grab a 30s background task FIRST so Siri / brief interruptions never suspend Aiw before /ws/device receives wake_call
+                self.holdBackground(30)
                 ExternalAudioGuard.shared.noteInterruptionBegan("KeepAlive")
                 self.player?.pause()
                 ExternalAudioGuard.shared.deactivateSession()
-                if UIApplication.shared.applicationState != .active { LocationKeepAlive.shared.begin("音频被打断（微信/电话/其他 App）") }
+                if UIApplication.shared.applicationState != .active {
+                    LocationKeepAlive.shared.begin("音频被打断（微信/电话/Siri/其他 App）")
+                    DeviceBridge.shared.pingOrReconnect()
+                }
+                // iOS often omits interruption .ended after Siri on the lock screen; resume safely if no external call/audio is active
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4.5) { [weak self] in
+                    guard let self = self, !self.inCall, self.player != nil, self.player?.isPlaying != true else { return }
+                    let ses = AVAudioSession.sharedInstance()
+                    if !ExternalAudioGuard.shared.hasActiveSystemCall && !ses.secondaryAudioShouldBeSilencedHint && !ses.isOtherAudioPlaying {
+                        ExternalAudioGuard.shared.noteInterruptionEnded()
+                        self.tryResumeAudio("打断后自动恢复")
+                    }
+                }
                 return
             }
             // Wait briefly for the other app to finish releasing audio before checking whether we may resume

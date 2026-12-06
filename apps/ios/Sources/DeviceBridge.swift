@@ -37,6 +37,8 @@ final class DeviceBridge: NSObject, ObservableObject {
     private var task: URLSessionWebSocketTask?
     private var alive = false
     private var backoff: Double = 2
+    private var pingTimer: Timer?
+    private var lastPongAt: Date = .distantPast
     let events = EKEventStore()
     let contacts = CNContactStore()
     let health = HKHealthStore()
@@ -79,8 +81,75 @@ final class DeviceBridge: NSObject, ObservableObject {
     /// so (re)connect right now instead of waiting out the backoff.
     func connectNow() {
         if !alive { start(); return }
-        if online { return }
-        backoff = 2; task?.cancel(with: .goingAway, reason: nil); task = nil; connect()
+        if online && Date().timeIntervalSince(lastPongAt) < 25 { return }
+        reconnectImmediately()
+    }
+    /// v4.0.25: called when Siri/audio interrupts KeepAlive in background so a stale half-open socket recovers before /api/devices/wake_call hits
+    func pingOrReconnect() {
+        DispatchQueue.main.async {
+            guard self.uiControlOn || self.phoneControlOn else { return }
+            if !self.alive { self.start(); return }
+            guard let t = self.task, self.online else {
+                self.reconnectImmediately()
+                return
+            }
+            t.sendPing { [weak self] err in
+                DispatchQueue.main.async {
+                    guard let self = self, t === self.task else { return }
+                    if err == nil {
+                        self.lastPongAt = Date()
+                    } else {
+                        self.reconnectImmediately()
+                    }
+                }
+            }
+        }
+    }
+    private func reconnectImmediately() {
+        backoff = 1
+        task?.cancel(with: .goingAway, reason: nil)
+        task = nil
+        DispatchQueue.main.async { self.online = false }
+        connect()
+    }
+    private func startPingTimer() {
+        DispatchQueue.main.async {
+            guard self.pingTimer == nil else { return }
+            self.pingTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
+                self?.sendHeartbeat()
+            }
+        }
+    }
+    private func stopPingTimer() {
+        DispatchQueue.main.async {
+            self.pingTimer?.invalidate()
+            self.pingTimer = nil
+        }
+    }
+    private func sendHeartbeat() {
+        guard alive else { stopPingTimer(); return }
+        guard let t = task else {
+            if online { online = false }
+            connect()
+            return
+        }
+        if online && lastPongAt != .distantPast && Date().timeIntervalSince(lastPongAt) > 50 {
+            AiwDiag.log("保活", "设备桥心跳超时，立即重连")
+            reconnectImmediately()
+            return
+        }
+        send(["type": "ping"])
+        t.sendPing { [weak self] err in
+            DispatchQueue.main.async {
+                guard let self = self, t === self.task else { return }
+                if err == nil {
+                    self.lastPongAt = Date()
+                } else {
+                    self.online = false
+                    self.reconnectImmediately()
+                }
+            }
+        }
     }
     /// v4.0.7: 控制 iPhone 界面 is on (and possible here): stay connected in the background (KeepAlive), because the
     /// agent drives other apps while aiw is not in front
@@ -94,13 +163,15 @@ final class DeviceBridge: NSObject, ObservableObject {
         if !((uiControlOn || phoneControlOn) && alive) { stop() }
     }
     func enterForeground() { KeepAlive.shared.stop(); connectNow() }
-    func stop() { alive = false; task?.cancel(with: .goingAway, reason: nil); task = nil; DispatchQueue.main.async { self.online = false } }
+    func stop() { alive = false; stopPingTimer(); task?.cancel(with: .goingAway, reason: nil); task = nil; DispatchQueue.main.async { self.online = false } }
     func restart() { stop(); start() }
 
     private func connect() {
         guard alive, let u = API.shared.wsURL("/ws/device") else { return }
         let t = URLSession.shared.webSocketTask(with: u)
         task = t; t.resume()
+        lastPongAt = Date()
+        startPingTimer()
         sendHello(); receive(t)
     }
     private func sendHello() {
@@ -143,7 +214,8 @@ final class DeviceBridge: NSObject, ObservableObject {
     }
     private func handle(_ m: [String: Any]) {
         switch m["type"] as? String {
-        case "welcome": backoff = 2; DispatchQueue.main.async { self.online = true; self.lastError = "" }
+        case "welcome": backoff = 2; lastPongAt = Date(); DispatchQueue.main.async { self.online = true; self.lastError = "" }
+        case "pong": lastPongAt = Date()
         case "call":
             guard let id = m["id"] as? String, let tool = m["tool"] as? String else { return }
             // v3.9.28: a call the server already gave up on (fast path ~8 s TTL) is dropped, never run late

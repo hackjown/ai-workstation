@@ -923,6 +923,15 @@ class DeviceHub:
         if not did and not device_id and self.online:
             did = next(iter(self.online.keys()))
         if not did:
+            # Brief grace window (up to 1.6s) in case the phone is reconnecting its WS right after Siri woke it
+            for _ in range(8):
+                await asyncio.sleep(0.2)
+                did = self._pick("ui.control", device_id)
+                if not did and not device_id and self.online:
+                    did = next(iter(self.online.keys()))
+                if did:
+                    break
+        if not did:
             return {"ok": False, "dispatched": False,
                     "error": "Aiw 手机端当前未在线，请先打开 Aiw 并确认已开启「控制 iPhone 界面」"}
         args: dict[str, Any] = {"unlock": bool(unlock), "delay": max(0.0, min(6.0, float(delay)))}

@@ -106,7 +106,8 @@ async def check_phone(store, machine_id: str, hub=None, wake: bool = True, unloc
             return {"ok": False, "locked": True, "error": err, "driver": drv, "lock": st, "auto_unlock": au}
         # v4.0.22 自动解锁: one request per run; the phone decides and types, the passcode never comes here
         u = await drv.unlock()
-        log.info("phone auto-unlock: unlocked=%s reason=%s typed=%s", u.get("unlocked"), u.get("reason"), u.get("typed"))
+        log.info("phone auto-unlock: unlocked=%s reason=%s typed=%s diag=%s", u.get("unlocked"), u.get("reason"), u.get("typed"),
+                 u.get("diag") or "")
         if u.get("unlocked"):
             st2 = await drv.lock_state(wake=False)
             if st2.get("locked") is not True:
@@ -114,7 +115,7 @@ async def check_phone(store, machine_id: str, hub=None, wake: bool = True, unloc
             u = {**u, "unlocked": False, "error": "手机报告已解锁，但复查仍是锁屏"}
         err = PS.LOCKED_TEXT + "：自动解锁没有成功（" + (u.get("error") or u.get("reason") or "原因不明") + "）"
         return {"ok": False, "locked": True, "error": err, "driver": drv, "lock": st, "auto_unlock": au,
-                "unlock": {k: u.get(k) for k in ("reason", "typed", "error")}}
+                "unlock": {k: u.get(k) for k in ("reason", "typed", "error", "diag")}}
     return {"ok": True, "locked": st.get("locked"), "driver": drv, "lock": st}
 
 

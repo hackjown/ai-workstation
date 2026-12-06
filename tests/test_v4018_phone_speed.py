@@ -79,7 +79,11 @@ def test_ax_reads_stay_on_main_thread_inside_objc_try():
     assert "safeObjC(onMainThread: true)" in read and "self.readOnce(" in read
     assert "safeObjC(onMainThread: true)" in _func(src, "private func fieldText(")
     # readOnce / walk / objcElements only ever run from inside that block
-    assert src.count("readOnce(maxDepth:") == 2                            # the definition + the one call in readNodes
+    # the definition + the call in readNodes + (v4.0.23 unlock-fix) the front-app fallback in lockReadSync, also inside
+    # safeObjC(onMainThread: true)
+    assert src.count("readOnce(maxDepth:") == 3
+    lock = _func(src, "private func lockReadSync(")
+    assert "safeObjC(onMainThread: true)" in lock and lock.index("safeObjC(onMainThread: true)") < lock.index("self.readOnce(")
     assert re.findall(r"\bwalk\(app,", src) and "safeObjC(onMainThread: true)" in _func(src, "private func axPress(")
 
 

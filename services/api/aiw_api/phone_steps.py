@@ -382,12 +382,15 @@ class PhoneDriver:
         the phone's Keychain (AutoUnlock.swift). -> {unlocked: bool, reason, error, typed}"""
         ok, res, err = await self.call("ui_unlock", {}, ttl=float(os.environ.get("AIW_PHONE_UNLOCK_TTL", "45") or 45))
         res = dict(res) if isinstance(res, dict) else {}
+        # v4.0.23 unlock-fix: `diag` = the phone's keypad-search summary (model, how the keypad was brought up, which
+        # process was read, node count, Control Center?, labels, digit key count) - never the passcode or a coordinate
+        diag = str(res.get("diag") or "")[:1200]
         if not ok:
             return {"unlocked": False, "reason": str(res.get("reason") or ("unsupported" if "不支持" in err else "error")),
                     "error": str(res.get("error") or err or "手机没有完成解锁"), "typed": bool(res.get("typed")),
-                    "offline": bool(res.get("expired"))}
+                    "offline": bool(res.get("expired")), "diag": diag}
         return {"unlocked": bool(res.get("unlocked")), "reason": str(res.get("reason") or ""),
-                "error": str(res.get("error") or ""), "typed": bool(res.get("typed"))}
+                "error": str(res.get("error") or ""), "typed": bool(res.get("typed")), "diag": diag}
 
 
 def _sleep_scale() -> float:

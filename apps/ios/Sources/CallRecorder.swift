@@ -130,10 +130,12 @@ final class CallRecorder: ObservableObject {
         let bg = beginBG()
         Task.detached(priority: .utility) {
             await self.round(force: force)
-            self.lock.lock(); self.running = false; self.lock.unlock()
+            self.finishRun()
             self.endBG(bg)
         }
     }
+    /// synchronous on purpose: NSLock may not be taken directly inside an async context
+    private func finishRun() { lock.lock(); running = false; lock.unlock() }
     private func beginBG() -> UIBackgroundTaskIdentifier {
         var id = UIBackgroundTaskIdentifier.invalid
         DispatchQueue.main.sync { id = UIApplication.shared.beginBackgroundTask(withName: "aiw.callrec") { } }

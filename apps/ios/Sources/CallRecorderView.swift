@@ -106,9 +106,9 @@ struct CallRecorderSettingsView: View {
             }
 
             Section(header: Text("模型（服务器）").textCase(nil),
-                    footer: Text("转写和摘要模型都取自 设置 › 模型，这里不单独设置。\(server.b("ffmpeg") ? "" : "服务器没有 ffmpeg，长录音无法切段，请更新服务器镜像。")")) {
+                    footer: Text("转写：通话模型能转写文件时用它，否则用主模型供应商的 qwen3.8-omni-flash；摘要和待办用主模型。都取自 设置 › 模型，这里不单独设置。\(server.b("ffmpeg") ? "" : "服务器没有 ffmpeg，长录音无法切段，请更新服务器镜像。")")) {
                 HStack { Text("转写"); Spacer(); Text(asr.s("model").isEmpty ? "—" : asr.s("model")).font(.caption).foregroundColor(.secondary) }
-                HStack { Text("摘要"); Spacer(); Text(server.s("summary_model").isEmpty ? "—" : server.s("summary_model")).font(.caption).foregroundColor(.secondary) }
+                HStack { Text("摘要/待办"); Spacer(); Text(server.s("summary_model").isEmpty ? "—" : server.s("summary_model")).font(.caption).foregroundColor(.secondary) }
             }
             if !msg.isEmpty { Section { Text(msg).font(.caption).foregroundColor(.orange) } }
         }

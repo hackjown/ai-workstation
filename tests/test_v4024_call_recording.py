@@ -405,7 +405,7 @@ def test_settings_and_device_report(env):
 
 def test_transcriber_chat_and_whisper(tmp_path, monkeypatch):
     """The real Transcriber against a mocked OpenAI-compatible endpoint: chat/completions input_audio (SSE) for
-    qwen3-asr-flash, /audio/transcriptions for whisper; segments joined."""
+    an *asr* 通话模型 (no prompt), /audio/transcriptions for whisper; segments joined."""
     seen = []
 
     def h(req: httpx.Request):
@@ -423,10 +423,10 @@ def test_transcriber_chat_and_whisper(tmp_path, monkeypatch):
     monkeypatch.setattr(CR, "TRANSPORT", httpx.MockTransport(h))
     monkeypatch.setattr(CR.shutil, "which", lambda n: None)   # no ffmpeg: one piece
     store = Store(str(tmp_path / "t.db"))
-    store.kv_set("models", {"base_url": "https://gw.example/v1"})
+    store.kv_set("models", {"base_url": "https://gw.example/v1", "omni_model": "qwen3-asr-flash"})
     secrets = SecretBox(store, str(tmp_path))
     secrets.put("openai_api_key", "k")
-    p = tmp_path / "a.m4a"
+    p = tmp_path / "a.wav"
     p.write_bytes(AUDIO)
     t = CR.Transcriber(store, secrets)
     assert asyncio.run(t(str(p))) == "你好，再见"

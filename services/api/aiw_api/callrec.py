@@ -4,7 +4,8 @@ the existing 设置 › 连接器「Google 云端硬盘」connector (the native 
 requested scopes drive.readonly + drive.file, see oauth/providers.py), refreshed by Connections.access_token like every
 connector. A grant without drive or drive.file (read-only) is reported as "需要在 设置 › 连接器 重新授权", never fixed
 with a second connection. The transcription model is no longer a setting of this page: it comes from 设置 › 模型
-(asr_choice: the 通话模型 omni_model when it can transcribe over HTTP, else the main model's provider + qwen3-asr-flash).
+(asr_choice: the 通话模型 omni_model when it can transcribe over HTTP, else the main model's provider + qwen3.8-omni-flash,
+ audio sent as an input_audio part; no fallback to another model - a failed call = transcription failed, audio kept).
 
 The recorder is TrollRecorder (巨魔录音机, wiki.qaq.trapp) on the iPhone; aiw does not record anything itself. The iOS app
 (CallRecorder.swift) watches TrollRecorder's folder, and for every finished recording (size stable, no call going on):
@@ -14,7 +15,7 @@ The recorder is TrollRecorder (巨魔录音机, wiki.qaq.trapp) on the iPhone; a
        The server checks the bytes it got against md5/size, keeps them in a temp file, and in the background:
          a. transcribes them (ASR model over the OpenAI-compatible API: chat/completions input_audio, or
             /audio/transcriptions for whisper-style models; ffmpeg cuts long calls into segments)
-         b. summarises the transcript + extracts to-dos (the small chat model, JSON answer)
+         b. summarises the transcript + extracts to-dos (the MAIN model, models.model, JSON answer)
          c. uploads the ORIGINAL bytes to Google Drive「aiw 通话录音/YYYY-MM」(the 连接器「Google 云端硬盘」token) and
             reads back size + md5Checksum
        and ALWAYS removes the temp audio when the run ends (success or not): audio is never kept on the server.
@@ -75,7 +76,17 @@ SETTINGS_KEY = "callrec_settings"
 FOLDERS_KEY = "callrec_drive_folders_v2"
 DEVICE_KEY = "callrec_devices"
 AUDIO_EXT = {"m4a", "caf", "wav", "aac", "mp3", "amr", "flac", "ogg", "opus", "webm"}
-DEFAULT_ASR = "qwen3-asr-flash"
+DEFAULT_ASR = "qwen3.8-omni-flash"   # Qwen-Omni, text output; Qwen3.8-Max takes no audio
+# Bailian Qwen-Omni (help.aliyun.com/en/model-studio/qwen-omni): a Base64 input_audio string must be < 10 MB; audio
+# formats AMR / WAV / 3GP / AAC / MP3 (m4a / caf are not listed -> ffmpeg converts); qwen3.8-omni-flash takes up to 3 h of
+# audio; stream=True (Qwen3.5-Omni / Qwen3-Omni-Flash reject non-streaming; every 3.8 example streams); thinking is on by
+# default (reasoning_effort xhigh) -> reasoning_effort "none" for a plain transcript.
+MAX_B64 = 10 * 1024 * 1024
+OMNI_FORMATS = {"wav": "audio/wav", "mp3": "audio/mpeg", "aac": "audio/aac", "amr": "audio/amr", "3gp": "audio/3gpp"}
+WAV_SEG_MAX = 200   # 16 kHz mono s16 wav = 32 kB/s -> 200 s ≈ 6.4 MB ≈ 8.5 MB Base64 (< 10 MB)
+TRANSCRIBE_PROMPT = ("请把这段通话录音逐字转写成文字：只输出原话，不要总结、不要改写、不要加任何评论或说明；"
+                     "中文就输出中文原话（保留口语、语气词），其他语言照原语言写出；"
+                     "如果能区分不同说话人，每句话前标注「说话人A：」「说话人B：」；没有人说话就什么都不输出。")
 MAX_MB = float(os.environ.get("AIW_CALLREC_MAX_MB", "500"))
 DRIVE_API = "https://www.googleapis.com/drive/v3"
 DRIVE_UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
@@ -160,7 +171,7 @@ def settings(store) -> dict:
         seg = int(s.get("segment_seconds") or os.environ.get("AIW_CALLREC_SEGMENT", "120"))
     except (TypeError, ValueError):
         seg = 120
-    return {"segment_seconds": max(20, min(seg, 600))}
+    return {"segment_seconds": max(20, min(seg, WAV_SEG_MAX))}
 
 
 def _omni_can_transcribe(name: str) -> str:
@@ -182,7 +193,9 @@ def asr_choice(store, secrets) -> dict:
       1. models.omni_model (通话模型) when it can transcribe a file over HTTP (qwen*-omni, *asr*, whisper*, *audio*),
          on its own provider (omni_model_provider; empty = the main provider);
       2. else the MAIN model's provider (models.model_provider, else models.base_url + openai_api_key) with
-         qwen3-asr-flash (AIW_CALLREC_ASR_MODEL overrides the name for operators).
+         qwen3.8-omni-flash (AIW_CALLREC_ASR_MODEL overrides the name for operators).
+    No automatic fallback to another model (qwen3-asr-flash is no longer the default): a failed call is a failed
+    transcription and the recording stays on the phone.
     -> {base, key, model, field, provider}"""
     from . import providers as _pv
     m = store.kv_get("models", {}) or {}
@@ -200,9 +213,17 @@ def asr_choice(store, secrets) -> dict:
 
 
 def summary_choice(store) -> str:
-    """What chat.llm("small") resolves to (shown on the page only)."""
+    """The summary / to-do model: the MAIN model (models.model, e.g. Qwen3.8-Max), not the small model."""
     m = store.kv_get("models", {}) or {}
-    return str(m.get("small_model") or m.get("subagent_model") or m.get("chat_model") or m.get("model") or "").strip()
+    return str(m.get("model") or "").strip()
+
+
+def main_llm(store, secrets):
+    """An LLM on the main model (models.model on models.model_provider; models.fallback behind it)."""
+    from . import providers as _pv
+    m = store.kv_get("models", {}) or {}
+    main = str(m.get("model") or "").strip()
+    return _pv.router(store, secrets, [(main, "model"), (m.get("fallback"), "fallback")], None, "off", role="small", m=m)
 
 
 def _client(timeout: float = 120) -> httpx.AsyncClient:
@@ -222,13 +243,17 @@ class Transcriber:
         return asr_choice(self.store, self.secrets)
 
     async def segments(self, path: str, seconds: int, work: str) -> list[tuple[str, str]]:
-        """[(file, format)]: 16 kHz mono wav segments with ffmpeg; without ffmpeg the original file as one piece."""
+        """[(file, format)]: 16 kHz mono wav segments with ffmpeg (m4a / caf / anything converted, <= WAV_SEG_MAX s each
+        so the Base64 stays < 10 MB); without ffmpeg the original file as one piece, only in a format the API takes."""
         ff = shutil.which("ffmpeg")
         if not ff:
             fmt = ext_of(path) or "wav"
-            if os.path.getsize(path) > 9 * 1024 * 1024:
+            if fmt not in OMNI_FORMATS:
+                raise StepFail(f"服务器没有 ffmpeg，{fmt} 录音需要先转成 mp3/wav 才能转写（请更新服务器镜像）")
+            if os.path.getsize(path) * 4 / 3 >= MAX_B64 - 4096:
                 raise StepFail("服务器没有 ffmpeg，长录音无法切段转写（请更新服务器镜像）")
-            return [(path, "mp3" if fmt == "mp3" else fmt)]
+            return [(path, fmt)]
+        seconds = max(20, min(int(seconds), WAV_SEG_MAX))
         pat = os.path.join(work, "seg%04d.wav")
         p = await asyncio.create_subprocess_exec(ff, "-hide_banner", "-loglevel", "error", "-y", "-i", path, "-vn", "-ac", "1",
                                                  "-ar", "16000", "-f", "segment", "-segment_time", str(seconds),
@@ -247,13 +272,20 @@ class Transcriber:
 
     async def _chat(self, ep: dict, data: bytes, fmt: str) -> str:
         model = ep["model"]
-        content: list = [{"type": "input_audio", "input_audio": {"data": f"data:audio/{fmt};base64," +
-                                                                          base64.b64encode(data).decode(), "format": fmt}}]
-        if "asr" not in model.lower():   # an omni / audio-in chat model needs to be told what to do
-            content.append({"type": "text", "text": "把这段通话录音逐字转写成中文文字，只输出转写结果；没有人说话就什么都不输出。"})
-        body = {"model": model, "messages": [{"role": "user", "content": content}], "stream": True}
-        if "asr" not in model.lower():
+        b64 = base64.b64encode(data).decode()
+        if len(b64) >= MAX_B64:
+            raise StepFail("音频分段超过接口 10 MB 上限（请调小切段时长）")
+        mime = OMNI_FORMATS.get(fmt, f"audio/{fmt}")
+        content: list = [{"type": "input_audio", "input_audio": {"data": f"data:{mime};base64,{b64}", "format": fmt}}]
+        asr = "asr" in model.lower()
+        if not asr:   # an omni / audio-in chat model needs to be told what to do
+            content.append({"type": "text", "text": TRANSCRIBE_PROMPT})
+        body = {"model": model, "messages": [{"role": "user", "content": content}], "stream": True,
+                "stream_options": {"include_usage": True}}
+        if not asr:
             body["modalities"] = ["text"]
+            if re.search(r"qwen3\.8-omni", model, re.I):   # thinking on by default (xhigh): off for a transcript
+                body["reasoning_effort"] = "none"
         text = ""
         async with _client(300) as c:
             async with c.stream("POST", ep["base"] + "/chat/completions", json=body,
@@ -834,7 +866,7 @@ class CallRec:
 def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=None, drive=None, tmp_dir=None) -> CallRec:
     conns = conns if conns is not None else getattr(app.state, "connections", None)
     if llm is None and chat is not None:
-        llm = lambda: chat.llm("small")   # noqa: E731
+        llm = lambda: main_llm(store, secrets)   # noqa: E731 - v4.0.25: summary + to-dos on the MAIN model
     svc = CallRec(store, secrets, conns, llm, transcriber, drive, tmp_dir)
     app.state.callrec = svc
     with contextlib.suppress(Exception):
@@ -853,7 +885,7 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
         drive_st = svc.google_state()
         return {**settings(store),
                 "asr": {"model": asr.get("model") or "", "field": asr.get("field") or "", "provider": asr.get("provider") or ""},
-                "summary_model": summary_choice(store) or "项目 small 模型",
+                "summary_model": summary_choice(store) or "主模型（设置 › 模型 › 主模型）",
                 "drive": drive_st, "google": drive_st,   # "google": the 4.0.24 clients' key
                 "ffmpeg": bool(shutil.which("ffmpeg")), "devices": store.kv_get(DEVICE_KEY, {}) or {},
                 "delete_policy": "转写和摘要都已保存、云盘大小和 MD5 一致后，立即从手机删除"}
@@ -864,7 +896,7 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
         cur.pop("asr_model", None)   # v4.0.25: the model comes from 设置 › 模型
         if "segment_seconds" in body:
             try:
-                cur["segment_seconds"] = max(20, min(int(body["segment_seconds"]), 600))
+                cur["segment_seconds"] = max(20, min(int(body["segment_seconds"]), WAV_SEG_MAX))
             except (TypeError, ValueError):
                 raise HTTPException(400, "segment_seconds 要是数字")
         store.kv_set(SETTINGS_KEY, cur)

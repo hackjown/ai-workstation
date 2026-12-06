@@ -6,7 +6,9 @@
    nothing uploaded, nothing deleted. Not connected -> transcript + summary kept, no delete, the phone is not asked for
    the audio again until the connector can take it.
 2. Transcription model: from 设置 › 模型 (no ASR field there: the 通话模型 when it can transcribe over HTTP, else the
-   main model's provider + qwen3-asr-flash). No model setting on the call-recording page.
+   main model's provider + qwen3.8-omni-flash with the audio as an input_audio part; no fallback model - an omni call
+   that fails is a failed transcription and nothing is deleted). Summary + to-dos on the MAIN model (models.model).
+   No model setting on the call-recording page.
 """
 import asyncio
 import json
@@ -241,21 +243,22 @@ def test_models_settings_have_no_asr_field():
 
 def test_asr_from_main_model_provider(tmp_path, monkeypatch):
     monkeypatch.delenv("AIW_CALLREC_ASR_MODEL", raising=False)
-    # 通话模型 is a Gemini Live model (can not transcribe a file over HTTP) -> main provider + qwen3-asr-flash
+    # 通话模型 is a Gemini Live model (can not transcribe a file over HTTP) -> main provider + qwen3.8-omni-flash
     store, secrets = _models_env(tmp_path, {"model": "glm-5v-turbo", "base_url": "https://gw.example/v1",
                                             "omni_model": "gemini-4-live", "small_model": "qwen-flash"},
                                  keys={"openai_api_key": "main-key"})
     ch = CR.asr_choice(store, secrets)
-    assert ch["model"] == "qwen3-asr-flash" and ch["base"] == "https://gw.example/v1" and ch["key"] == "main-key"
-    assert "主模型" in ch["field"]
-    assert CR.summary_choice(store) == "qwen-flash"
+    assert ch["model"] == "qwen3.8-omni-flash" and ch["base"] == "https://gw.example/v1" and ch["key"] == "main-key"
+    assert "主模型" in ch["field"] and CR.DEFAULT_ASR == "qwen3.8-omni-flash"
+    assert CR.summary_choice(store) == "glm-5v-turbo"   # the MAIN model, not small_model
     # main model on a provider from 设置 › 模型 › 供应商 -> that provider's base URL / key
     store.kv_set("providers", [{"id": "bailian", "name": "百炼", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1"}])
     secrets.put("provider_key_bailian", "bl-key")
     store.kv_set("models", {"model": "qwen3.8-max", "model_provider": "bailian", "base_url": "https://gw.example/v1"})
     ch = CR.asr_choice(store, secrets)
     assert ch["base"] == "https://dashscope.aliyuncs.com/compatible-mode/v1" and ch["key"] == "bl-key"
-    assert ch["model"] == "qwen3-asr-flash"
+    assert ch["model"] == "qwen3.8-omni-flash"
+    assert CR.summary_choice(store) == "qwen3.8-max"
 
 
 def test_asr_from_call_model_when_it_can_transcribe(tmp_path):
@@ -273,29 +276,112 @@ def test_asr_from_call_model_when_it_can_transcribe(tmp_path):
 
 def test_transcriber_calls_main_provider(tmp_path, monkeypatch):
     monkeypatch.delenv("AIW_CALLREC_ASR_MODEL", raising=False)
-    seen = []
+    seen, bodies = [], []
 
     def h(req: httpx.Request):
-        seen.append((str(req.url), req.headers.get("authorization"), json.loads(req.content)["model"]))
-        return httpx.Response(200, json={"choices": [{"message": {"content": "你好"}}]})
+        body = json.loads(req.content)
+        bodies.append(body)
+        seen.append((str(req.url), req.headers.get("authorization"), body["model"]))
+        sse = 'data: {"choices":[{"delta":{"reasoning_content":"","content":"你好"}}]}\n\ndata: [DONE]\n\n'
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
     monkeypatch.setattr(CR, "TRANSPORT", httpx.MockTransport(h))
     monkeypatch.setattr(CR.shutil, "which", lambda n: None)
-    store, secrets = _models_env(tmp_path, {"base_url": "https://gw.example/v1", "omni_model": "gemini-4-live"},
-                                 keys={"openai_api_key": "main-key"})
+    store, secrets = _models_env(tmp_path, {"model": "qwen3.8-max", "base_url": "https://gw.example/v1",
+                                            "omni_model": "gemini-4-live"}, keys={"openai_api_key": "main-key"})
     store.kv_set(CR.SETTINGS_KEY, {"asr_model": "left-over-from-4.0.24"})   # ignored now
-    p = tmp_path / "a.m4a"
+    p = tmp_path / "a.mp3"
     p.write_bytes(AUDIO)
     assert asyncio.run(CR.Transcriber(store, secrets)(str(p))) == "你好"
-    assert seen == [("https://gw.example/v1/chat/completions", "Bearer main-key", "qwen3-asr-flash")]
+    assert seen == [("https://gw.example/v1/chat/completions", "Bearer main-key", "qwen3.8-omni-flash")]
+    b = bodies[0]
+    audio, prompt = b["messages"][0]["content"]
+    assert audio["type"] == "input_audio" and audio["input_audio"]["format"] == "mp3"
+    assert audio["input_audio"]["data"].startswith("data:audio/mpeg;base64,")
+    assert prompt["type"] == "text" and "逐字" in prompt["text"] and "不要总结" in prompt["text"] and "说话人" in prompt["text"]
+    assert b["stream"] is True and b["modalities"] == ["text"] and b["reasoning_effort"] == "none"
+    # m4a / caf are not formats the API takes: without ffmpeg -> a clear failure, no request
+    p2 = tmp_path / "b.m4a"
+    p2.write_bytes(AUDIO)
+    with pytest.raises(CR.StepFail):
+        asyncio.run(CR.Transcriber(store, secrets)(str(p2)))
+    assert len(seen) == 1
+
+
+def test_m4a_converted_with_ffmpeg_and_segment_cap(tmp_path, monkeypatch):
+    """With ffmpeg an m4a becomes 16 kHz mono wav segments (<= WAV_SEG_MAX s so the Base64 stays < 10 MB)."""
+    import shutil as _sh
+    import subprocess
+    if not _sh.which("ffmpeg"):
+        pytest.skip("no ffmpeg")
+    fmts = []
+
+    def h(req: httpx.Request):
+        part = json.loads(req.content)["messages"][0]["content"][0]["input_audio"]
+        fmts.append(part["format"])
+        assert part["data"].startswith("data:audio/wav;base64,") and len(part["data"]) < CR.MAX_B64
+        return httpx.Response(200, json={"choices": [{"message": {"content": "段"}}]})
+    monkeypatch.setattr(CR, "TRANSPORT", httpx.MockTransport(h))
+    monkeypatch.delenv("AIW_CALLREC_ASR_MODEL", raising=False)
+    src = tmp_path / "a.m4a"
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                    "-c:a", "aac", str(src)], check=True, timeout=60)
+    store, secrets = _models_env(tmp_path, {"model": "qwen3.8-max", "base_url": "https://gw.example/v1"},
+                                 keys={"openai_api_key": "k"})
+    assert asyncio.run(CR.Transcriber(store, secrets)(str(src))) == "段" and fmts == ["wav"]
+    store.kv_set(CR.SETTINGS_KEY, {"segment_seconds": 600})
+    assert CR.settings(store)["segment_seconds"] == CR.WAV_SEG_MAX <= 230
+
+
+def test_omni_failure_is_transcription_failure_no_fallback_no_delete(tmp_path, monkeypatch):
+    """qwen3.8-omni-flash answers 404 (model not found) -> no other model is tried, transcription failed, the
+    recording is not deleted from the phone, the server's temp audio is gone."""
+    env = _mk(tmp_path, monkeypatch)
+    drive_handler = env["drive"].handler
+    asr_models = []
+
+    def h(req: httpx.Request):
+        if req.url.host == "gw.example":
+            asr_models.append(json.loads(req.content)["model"])
+            return httpx.Response(404, json={"error": {"message": "model not found"}})
+        return drive_handler(req)
+    monkeypatch.setattr(CR, "TRANSPORT", httpx.MockTransport(h))
+    monkeypatch.setattr(CR.shutil, "which", lambda n: None)
+    monkeypatch.delenv("AIW_CALLREC_ASR_MODEL", raising=False)
+    env["store"].kv_set("models", {"model": "qwen3.8-max", "base_url": "https://gw.example/v1"})
+    env["secrets"].put("openai_api_key", "k")
+    env["svc"].transcribe = CR.Transcriber(env["store"], env["secrets"])
+    with TestClient(env["app"]) as c:
+        env["c"] = c
+        rid = upload(c, AUDIO, name="13800138000_20261206_101500.mp3").json()["id"]
+        wait(env)
+        st = c.get(f"/api/callrec/items/{rid}/status").json()
+        assert not st["transcript_ok"] and not st["summary_ok"] and not st["delete_ok"]
+        assert "转写失败" in c.get(f"/api/callrec/items/{rid}").json()["error"]
+        assert set(asr_models) == {"qwen3.8-omni-flash"}   # no qwen3-asr-flash fallback
+        assert c.post(f"/api/callrec/items/{rid}/deleted", json={"md5": md5(AUDIO)}).status_code == 409
+    assert env["svc"].tmp_files() == []
+    assert env["llm"].calls == 0
+
+
+def test_summary_uses_main_model(tmp_path, monkeypatch):
+    """mount() without an llm: summaries go to models.model (the main model), not small_model."""
+    store, secrets = _models_env(tmp_path, {"model": "qwen3.8-max", "small_model": "qwen-flash",
+                                            "base_url": "https://gw.example/v1"}, keys={"openai_api_key": "k"})
+    r = CR.main_llm(store, secrets)
+    names = [getattr(p, "model", None) for p in getattr(r, "providers", [])]
+    assert names and names[0] == "qwen3.8-max" and "qwen-flash" not in names
+    src = (ROOT / "services/api/aiw_api/callrec.py").read_text()
+    assert 'chat.llm("small")' not in src and "main_llm(store, secrets)" in src
 
 
 def test_settings_page_shows_model_source_and_no_model_setting(tmp_path, monkeypatch):
     env = _mk(tmp_path, monkeypatch)
-    env["store"].kv_set("models", {"base_url": "https://gw.example/v1", "small_model": "qwen-flash"})
+    env["store"].kv_set("models", {"model": "qwen3.8-max", "base_url": "https://gw.example/v1", "small_model": "qwen-flash"})
     env["svc"].transcribe = CR.Transcriber(env["store"], env["secrets"])
     with TestClient(env["app"]) as c:
         s = c.get("/api/callrec/settings").json()
-        assert s["asr"]["model"] and "设置 › 模型" in s["asr"]["field"] and s["summary_model"] == "qwen-flash"
+        assert s["asr"]["model"] == "qwen3.8-omni-flash" and "主模型" in s["asr"]["field"]
+        assert s["summary_model"] == "qwen3.8-max"
         assert "asr_model" not in s and "default_asr_model" not in s
         s = c.put("/api/callrec/settings", json={"asr_model": "x"}).json()
         assert "asr_model" not in s and "asr_model" not in (env["store"].kv_get(CR.SETTINGS_KEY, {}) or {})

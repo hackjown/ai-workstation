@@ -38,7 +38,7 @@
       : '<span class="chip">Google 云端硬盘：未连接（去 设置 › 连接器 连接）</span>';
     const asr = s.asr || {};
     g.innerHTML = `${st}
-      <div>转写模型：<code>${esc(asr.model || "")}</code>（取自 设置 › 模型${asr.field && asr.field.indexOf("omni_model") >= 0 ? " › 通话模型" : " › 主模型的供应商"}）· 摘要模型：<code>${esc(s.summary_model || "")}</code></div>
+      <div>转写模型：<code>${esc(asr.model || "")}</code>（${asr.field && asr.field.indexOf("omni_model") >= 0 ? "设置 › 模型 › 通话模型" : "主模型的供应商"}）· 摘要/待办模型：<code>${esc(s.summary_model || "")}</code>（设置 › 模型 › 主模型）</div>
       ${s.ffmpeg ? "" : ' <span class="chip">服务器没有 ffmpeg：长录音无法切段转写</span>'}`;
     const devs = Object.entries(s.devices || {});
     dv.innerHTML = devs.map(([id, d]) => {

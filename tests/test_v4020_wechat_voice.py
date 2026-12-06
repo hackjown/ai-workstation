@@ -122,3 +122,44 @@ def test_voice_to_text_already_converted_on_phone():
         assert await w.poll_once() == [] and len(said) == 1
         await w.stop("user", quiet=True)
     run(go())
+
+
+def test_play_voice_taps_bubble_directly():
+    async def go():
+        hub = FakeHub(chat_tree("黄艳", ["黄艳,早"]))
+        said = []
+        w = _session(hub, said)
+        await w.start("黄艳")
+        hub.tree = chat_tree("黄艳", ["黄艳,早", "黄艳,语音 12秒"])
+        await w.poll_once()
+        assert "play_voice" in said[-1] and "voice_to_text" in said[-1]
+        out = await w.play_voice()
+        taps = [a for t, a in hub.calls if t == "ui_tap"]
+        assert taps == [{"index": 4}], taps          # short tap on the voice bubble (no long_ms)
+        assert "已点击播放黄艳的 12 秒语音" in out and "正在播放" in out
+        await w.stop("user", quiet=True)
+    run(go())
+
+
+def test_play_voice_fallback_and_missing():
+    async def go():
+        hub = FakeHub(chat_tree("黄艳", ["黄艳,早", "黄艳,语音 7秒"]))
+        w = _session(hub, [])
+        await w.start("黄艳")
+        w.last_voice = None                          # no new voice yet -> falls back to newest voice on screen
+        out = await w.play_voice()
+        assert "已点击播放黄艳的 7 秒语音" in out
+        assert any(t == "ui_tap" and a == {"index": 4} for t, a in hub.calls)
+        hub.tree = chat_tree("黄艳", ["黄艳,只有文字"])
+        w.last_voice = None
+        out2 = await w.play_voice()
+        assert "屏幕上没有黄艳发来的语音" in out2
+        await w.stop("user", quiet=True)
+    run(go())
+
+
+def test_omni_wechat_spec_includes_play_voice():
+    from aiw_api import omni_call as OC
+    enum = OC.WECHAT_CHAT_SPEC["function"]["parameters"]["properties"]["action"]["enum"]
+    assert "play_voice" in enum and "voice_to_text" in enum
+    assert "play_voice" in OC.WECHAT_CHAT_NOTE

@@ -158,6 +158,8 @@ final class ExternalAudioGuard: NSObject, CXCallObserverDelegate {
     private let callObserver = CXCallObserver()
     private(set) var externalInterrupted = false
     private(set) var lastBeganAt: Date = .distantPast
+    /// Monotonic counter bumped on every interruption .began so delayed .ended resumes cancel if another .began arrives.
+    private(set) var interruptionSeq: Int = 0
 
     private override init() {
         super.init()
@@ -169,32 +171,37 @@ final class ExternalAudioGuard: NSObject, CXCallObserverDelegate {
         callObserver.calls.contains { !$0.hasEnded }
     }
 
-    /// True when an external app (WeChat voice/video, FaceTime, phone call, etc.) owns audio and Aiw must NOT touch AVAudioSession.
+    /// True when an external app (WeChat voice/video, FaceTime, phone call, voice message, etc.) owns voice/audio
+    /// and Aiw MUST stay completely off AVAudioSession until the system explicitly notifies that the interruption ended.
     func shouldYield(forMic: Bool) -> Bool {
         if hasActiveSystemCall { return true }
+        if externalInterrupted { return true }
         let ses = AVAudioSession.sharedInstance()
         if ses.secondaryAudioShouldBeSilencedHint { return true }
-        if externalInterrupted {
-            // While interrupted in background, never fight another app that is still playing/calling.
-            if ses.isOtherAudioPlaying { return true }
-            // Even if isOtherAudioPlaying briefly drops during a WeChat voice/video switch, wait at least 6s before probing.
-            if Date().timeIntervalSince(lastBeganAt) < 6.0 { return true }
-            if forMic { return true }
-        }
         if forMic && UIApplication.shared.applicationState != .active && ses.isOtherAudioPlaying {
             return true
         }
         return false
     }
 
-    /// Called by KeepAlive / VoiceWake on AVAudioSession.interruptionNotification (.began).
-    func noteInterruptionBegan(_ source: String) {
-        externalInterrupted = true
-        lastBeganAt = Date()
-        AiwDiag.log("保活", "检测到外部音频/通话打断（\(source)），立即释放音频会话让路")
+    /// Safe to resume audio only when no active call/other audio is present and no new interruption began during the settle delay.
+    func canResumeAfterSettle(expectedSeq: Int) -> Bool {
+        guard interruptionSeq == expectedSeq else { return false }
+        if hasActiveSystemCall { return false }
+        let ses = AVAudioSession.sharedInstance()
+        if ses.secondaryAudioShouldBeSilencedHint || ses.isOtherAudioPlaying { return false }
+        return true
     }
 
-    /// Called on interruption (.ended) or when Aiw returns to foreground.
+    /// Called by KeepAlive / VoiceWake / CallEngine on AVAudioSession.interruptionNotification (.began) or silenceHint (.begin).
+    func noteInterruptionBegan(_ source: String) {
+        interruptionSeq += 1
+        externalInterrupted = true
+        lastBeganAt = Date()
+        AiwDiag.log("保活", "检测到外部语音/通话（\(source)），立即退出音频/麦克风让路")
+    }
+
+    /// Called ONLY on verified interruption (.ended), CallKit call end, silenceHint (.end), or safe foreground return.
     func noteInterruptionEnded() {
         externalInterrupted = false
     }
@@ -211,14 +218,15 @@ final class ExternalAudioGuard: NSObject, CXCallObserverDelegate {
             VoiceWake.shared.yieldForExternalCall()
             CallEngine.current?.yieldForSystemCall()
         } else if !hasActiveSystemCall {
-            // All CallKit calls ended: clear flag and gently resume after a short settle delay
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                guard let self = self, !self.hasActiveSystemCall else { return }
+            let seq = interruptionSeq
+            // All CallKit calls ended: clear flag and gently resume after a settle delay if no new interruption began
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                guard let self = self, self.canResumeAfterSettle(expectedSeq: seq) else { return }
                 self.noteInterruptionEnded()
                 if let cur = CallEngine.current, !cur.ended {
                     cur.resumeAfterSystemCall()
                 } else if UIApplication.shared.applicationState != .active {
-                    KeepAlive.shared.tryResumeAudio("系统通话结束")
+                    KeepAlive.shared.resumeAfterExternalAudio("系统通话结束")
                 } else {
                     VoiceWake.shared.ensureListening()
                 }

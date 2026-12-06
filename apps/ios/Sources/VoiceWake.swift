@@ -838,20 +838,45 @@ final class VoiceWake: NSObject, ObservableObject {
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             if type == .began {
                 self.interrupted = true
+                KeepAlive.shared.holdBackground(30)
                 ExternalAudioGuard.shared.noteInterruptionBegan("VoiceWake")
-                self.stopEngine(reason: "系统音频被打断", deactivate: true)
+                self.stopEngine(reason: "用户使用语音/通话，退出麦克风", deactivate: true)
                 if UIApplication.shared.applicationState != .active {
-                    LocationKeepAlive.shared.begin("语音唤醒音频被打断")
+                    LocationKeepAlive.shared.begin("用户使用语音/通话，语音唤醒已退出")
                 }
                 self.refreshState()
             } else {
-                // Wait 2.0 s before resuming and verify no WeChat/Phone call is still active
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                    guard let self = self else { return }
-                    let ses = AVAudioSession.sharedInstance()
-                    if ExternalAudioGuard.shared.hasActiveSystemCall || ses.secondaryAudioShouldBeSilencedHint || ses.isOtherAudioPlaying {
-                        return
+                // Wait 2.5 s and verify no new interruption began and no external call/audio is active
+                let seq = ExternalAudioGuard.shared.interruptionSeq
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                    guard let self = self, ExternalAudioGuard.shared.canResumeAfterSettle(expectedSeq: seq) else { return }
+                    ExternalAudioGuard.shared.noteInterruptionEnded()
+                    self.interrupted = false
+                    if self.shouldOwnAudio {
+                        self.startEngine()
+                    } else {
+                        self.refreshState()
                     }
+                }
+            }
+        }
+        nc.addObserver(forName: AVAudioSession.silenceSecondaryAudioHintNotification, object: nil, queue: .main) { [weak self] n in
+            guard let self = self, self.enabled, !self.enrolling,
+                  let raw = n.userInfo?[AVAudioSessionSilenceSecondaryAudioHintTypeKey] as? UInt,
+                  let type = AVAudioSession.SilenceSecondaryAudioHintType(rawValue: raw) else { return }
+            if type == .begin {
+                self.interrupted = true
+                KeepAlive.shared.holdBackground(30)
+                ExternalAudioGuard.shared.noteInterruptionBegan("VoiceWake(silenceHint)")
+                self.stopEngine(reason: "外部语音占用，退出麦克风", deactivate: true)
+                if UIApplication.shared.applicationState != .active {
+                    LocationKeepAlive.shared.begin("外部语音占用，语音唤醒已退出")
+                }
+                self.refreshState()
+            } else {
+                let seq = ExternalAudioGuard.shared.interruptionSeq
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                    guard let self = self, ExternalAudioGuard.shared.canResumeAfterSettle(expectedSeq: seq) else { return }
                     ExternalAudioGuard.shared.noteInterruptionEnded()
                     self.interrupted = false
                     if self.shouldOwnAudio {
@@ -1015,17 +1040,10 @@ final class VoiceWake: NSObject, ObservableObject {
                 self.watchdog?.invalidate(); self.watchdog = nil
                 return
             }
-            if ExternalAudioGuard.shared.shouldYield(forMic: true) {
+            if self.interrupted || ExternalAudioGuard.shared.shouldYield(forMic: true) {
+                // Never steal microphone back while interrupted by WeChat / Phone / external voice;
+                // wait strictly for interruption .ended / CallKit end / silenceHint .end.
                 return
-            }
-            if self.interrupted {
-                let ses = AVAudioSession.sharedInstance()
-                if !ses.secondaryAudioShouldBeSilencedHint && !ses.isOtherAudioPlaying && !ExternalAudioGuard.shared.hasActiveSystemCall {
-                    ExternalAudioGuard.shared.noteInterruptionEnded()
-                    self.interrupted = false
-                } else {
-                    return
-                }
             }
             if self.shouldOwnAudio && self.engine?.isRunning != true {
                 AiwDiag.log("唤醒", "Watchdog 检测到监听中断，正在恢复")

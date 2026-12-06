@@ -887,10 +887,11 @@ WECHAT_CHAT_SPEC = {"type": "function", "function": {
                    "action=start 进入（contact 填用户说的名字，同音错字没关系，会按拼音在微信里匹配；用户说「置顶的」「置顶消息」「第一条」"
                    "时 contact 填「置顶」；说「就聊当前这个」时填「当前」）。用户只说「陪聊模式」没说跟谁时，先问「跟谁聊？」，不要调用。"
                    "陪聊中对方的新消息会自动播报给你；用户口述回复时 action=send（先复述「回复黄艳：……，发吗？」，用户确认后带 confirmed=true）；"
+                   "用户说「播放」「放一下」「听一下」时 action=play_voice 直接点击微信语音条播放原声；"
                    "用户说「转文字」时 action=voice_to_text；用户说「结束陪聊」「退出陪聊」时 action=stop。",
     "parameters": {"type": "object", "properties": {
-        "action": {"type": "string", "enum": ["start", "send", "stop", "voice_to_text"],
-                   "description": "start 进入陪聊；send 发送回复；stop 结束陪聊；voice_to_text 把对方最近一条语音转成文字"},
+        "action": {"type": "string", "enum": ["start", "send", "stop", "voice_to_text", "play_voice"],
+                   "description": "start 进入陪聊；send 发送回复；stop 结束陪聊；play_voice 直接点击对方最近一条语音播放原声；voice_to_text 把对方最近一条语音转成文字"},
         "contact": {"type": "string", "description": "action=start 时：用户说的联系人名字（备注名/昵称），或「置顶」「当前」"},
         "text": {"type": "string", "description": "action=send 时要发出的回复原文"},
         "confirmed": {"type": "boolean", "description": "action=send 时，用户已口头确认发送这句为 true"}},
@@ -903,7 +904,9 @@ WECHAT_CHAT_NOTE = (
     "工具返回有几个候选或「是不是某某」时，口头问用户，再用用户确认的名字重新 start。进入后告诉用户实际进入的是谁（「已进入和黄艳的聊天」）。"
     "陪聊中会收到【微信陪聊】系统播报，按「黄艳说：……」一字不改地原样念出来（不要概括），再问一句「怎么回？」；"
     "用户说出回复后，先简短复述「回复黄艳：……，发吗？」，用户说发/好/对后调用 wechat_chat(action=\"send\", text=原话, confirmed=true)，"
-    "成功后只说「已发送」；用户说「不回」「先不回」就安静等下一条；用户说「转文字」调用 action=\"voice_to_text\"，"
+    "成功后只说「已发送」；用户说「不回」「先不回」就安静等下一条；"
+    "用户说「播放」「放一下」「听一下」「听原声」「直接放」调用 action=\"play_voice\" 直接点击对方语音条播放（播完前保持安静，不要多说打断播放）；"
+    "用户说「转文字」调用 action=\"voice_to_text\"，"
     "它返回的「黄艳说：……」要原样念给用户，转不成也要把原因说出来，不要沉默；"
     "用户说「结束陪聊」「退出陪聊」调用 action=\"stop\"。陪聊期间不要用 create_aiw_task 去发这些微信消息。")
 
@@ -1034,6 +1037,11 @@ class ToolBridge:
                 return (f"还没发。请先向用户复述「回复{w.contact}：{text[:80]}，发吗？」，"
                         "用户说发/好/对后再调用 wechat_chat(action=\"send\", text=原话, confirmed=true)")
             return await w.send(text)
+        if act == "play_voice":
+            if w is None or w.state not in ("active", "paused"):
+                return ("现在没在陪聊，这个动作用不了。请改为调用 create_aiw_task(target=\"iphone\", goal=\"在微信里打开<联系人>的聊天，"
+                        "点击他最新一条语音消息直接播放\")，并告诉用户「我让手机点开播放」；不知道是谁的语音就先问用户。")
+            return await w.play_voice()
         if act == "voice_to_text":
             if w is None or w.state not in ("active", "paused"):   # v4.0.23: not a dead end - say what happens instead
                 return ("现在没在陪聊，这个动作用不了。请改为调用 create_aiw_task(target=\"iphone\", goal=\"在微信里打开<联系人>的聊天，"

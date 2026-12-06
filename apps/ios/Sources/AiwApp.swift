@@ -1,6 +1,7 @@
 import SwiftUI
 import Combine
 import UserNotifications
+import AVFoundation
 
 @main
 struct AiwApp: App {
@@ -36,7 +37,15 @@ struct AiwApp: App {
             // 3.8: aiw://task|takeover|monitor|chat… are push deep links (DeepLink.swift), the rest imports
             .onOpenURL { u in if !DeepLinks.shared.handle(u) { ImportCenter.shared.handle(u) } }
             .onChange(of: phase) { p in
-                if p == .active { ExternalAudioGuard.shared.noteInterruptionEnded(); ImportCenter.shared.collectShared(); if api.configured { DeviceBridge.shared.enterForeground() }; VoiceWake.shared.syncLifecycle() }   // v3.9.28: at once
+                if p == .active {
+                    let ses = AVAudioSession.sharedInstance()
+                    if !ExternalAudioGuard.shared.hasActiveSystemCall && !ses.secondaryAudioShouldBeSilencedHint && !ses.isOtherAudioPlaying {
+                        ExternalAudioGuard.shared.noteInterruptionEnded()
+                    }
+                    ImportCenter.shared.collectShared()
+                    if api.configured { DeviceBridge.shared.enterForeground() }
+                    VoiceWake.shared.syncLifecycle()
+                }   // v3.9.28: at once
                 // v3.9.27: iOS drops the socket anyway; calls queue on the server. v4.0.7: unless 控制 iPhone 界面 keeps it alive
                 if p == .background { DeviceBridge.shared.enterBackground(); VoiceWake.shared.ensureListening() }
                 HighRefresh.shared.update(enabled: force120, foreground: p == .active)   // invalidated in the background

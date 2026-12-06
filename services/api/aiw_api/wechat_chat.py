@@ -865,7 +865,7 @@ class WeChatChat:
         s = "【微信陪聊】" + (f"（还有 {more} 条更早的没念）" if more > 0 else "") + f"新消息——{said}。"
         s += f"请先原样念给用户：「{said}」，再问一句「怎么回？」。"
         if any(m.kind == "voice" for m in voices):
-            s += "如果用户说「转文字」，调用 wechat_chat(action=\"voice_to_text\")。"
+            s += "如果用户说「播放」「放一下」「听一下」「直接放」，调用 wechat_chat(action=\"play_voice\") 直接点击语音播放；如果用户说「转文字」，调用 wechat_chat(action=\"voice_to_text\")。"
         s += "用户说出回复后，按陪聊规则复述确认再调用 wechat_chat(action=\"send\")；用户说不回或先不回就等下一条。"
         await self._say(s)
 
@@ -915,7 +915,7 @@ class WeChatChat:
         self.heard.add(m.tkey)
         self.last_voice = m
         if v2t_failed(m.transcript):
-            return failure_notice(f"微信没能识别出{v.sender or '对方'}这条语音的文字", tag="", ask="要不要直接在手机上听一下？")
+            return failure_notice(f"微信没能识别出{v.sender or '对方'}这条语音的文字", tag="", ask="要不要我帮你直接点开播放，还是你自己在手机上听？")
         return "转好了。" + readback_notice([(v.sender, m.transcript)], tag="")
 
     def _told_text(self, v: Msg, text: str) -> str:
@@ -987,6 +987,32 @@ class WeChatChat:
                 return self._told_text(v, texts[-1])
             return failure_notice(f"点了转文字，等了 {int(wait)} 秒还没出文字（语音长或网络慢）", tag="",
                                   ask="转好后我会自动念给你，好吗？")
+
+    # ---------------------------------------------------------------- play voice directly (tap voice bubble)
+    async def play_voice(self) -> str:
+        """Short-tap the latest voice bubble from the other side so WeChat plays the audio directly on the phone."""
+        async with self.lock:
+            p = await self._page()
+            if p is None:
+                return failure_notice("读不到手机上的微信界面（手机上的 aiw 可能掉线了）", tag="")
+            if not on_chat(p, self.contact):
+                return failure_notice(f"现在手机不在和{self.contact}的聊天页", tag="", ask=f"回到和{self.contact}的聊天页后再说一次「播放语音」")
+            v = self.last_voice
+            bubble = self._same_voice(p.msgs, v, v.index) if v is not None else None
+            if bubble is None:
+                bubble = next((m for m in reversed(p.msgs) if m.is_voice and not m.mine), None)
+                if bubble is None:
+                    return failure_notice(f"屏幕上没有{self.contact}发来的语音", tag="", ask="是哪一条语音？")
+                v = bubble
+            r = await self._tap(bubble.index)
+            if not r.get("ok"):
+                return failure_notice(f"点击语音播放失败：{str(r.get('error') or '')[:80]}", tag="", ask="要不要改用转文字？")
+            self.last_voice = bubble
+        who = bubble.sender or self.contact or "对方"
+        dur = f" {bubble.secs} 秒" if bubble.secs > 0 else ""
+        return (f"已点击播放{who}的{dur}语音。请只简短说一句「正在播放」（不要多说话打断播放），"
+                f"等用户听完再继续；用户说「重播」「再放一遍」可再调用 wechat_chat(action=\"play_voice\")，"
+                f"说「转文字」可调用 wechat_chat(action=\"voice_to_text\")。")
 
     # ---------------------------------------------------------------- stop / status
     async def stop(self, why: str = "user", quiet: bool = False) -> str:

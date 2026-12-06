@@ -2,19 +2,22 @@ import SwiftUI
 import Speech
 import AVFoundation
 import AudioToolbox
+import Accelerate
 import UIKit
 import UserNotifications
 
 // v4.0.23 本地离线语音唤醒（方案二：不经 Siri，直接喊「球球」拉起语音通话，适配 iOS 16+/17.0 巨魔版）
+// v4.0.24 轻量离线声纹校验（Accelerate vDSP 43维 MFCC + 频带能量特征，本机录制 3 遍「球球」即启用）
 //
 // 省电与稳定性设计：
-// 1. 常驻层只跑极轻量 AVAudioEngine 输入 tap（bufferSize 4096，约 85ms 一帧）+ 1.2 秒环形缓冲 + 自适应噪声底噪 VAD。
+// 1. 常驻层只跑极轻量 AVAudioEngine 输入 tap（bufferSize 4096，约 85ms 一帧）+ 1.25 秒环形缓冲 + 自适应底噪 VAD。
 //    环境安静时不启动 SFSpeechRecognitionTask，几乎不占 CPU/ANE，也不会撞到苹果 60 秒识别任务上限。
 // 2. 检测到人声能量越过门限后，启动本地离线 SFSpeechAudioBufferRecognitionRequest（开启 contextualStrings
-//    强化「球球/嘿球球」解码权重），把 1.2 秒环形缓冲先灌进去防止吃掉首字，再流式送入后续帧；
-//    静音 1.8 秒或单窗口满 12 秒自动收口释放识别任务。
-// 3. 命中唤醒词后：立刻停掉唤醒引擎释放麦克风 → 可选滴一声提示音 → 巨魔能力亮屏/（可选）自动解锁/拉起 Aiw 到前台
-//    → 派发 DeepLinks(.call) 直接进入语音通话页，球球自动接通打招呼；通话结束后自动恢复监听。
+//    强化「球球/嘿球球」解码权重），把 1.25 秒环形缓冲先灌进去防止吃掉首字，再流式送入后续帧；
+//    静音 1.8 秒或单窗口满 11.5 秒自动收口释放识别任务。
+// 3. 命中唤醒词后：若已开启「仅本人声纹唤醒」，先用 Accelerate vDSP 提取本次语音的 43 维声纹特征与本机 3 遍模板比对
+//    余弦相似度，过门槛才放行；放行后立刻释放麦克风 → 可选滴一声提示音 → 巨魔能力亮屏/（可选开关）自动解锁/拉起 Aiw
+//    到前台 → 派发 DeepLinks(.call) 直接进入语音通话页，球球自动接通打招呼；通话结束后自动恢复监听。
 // 4. 通话（CallEngine）、语音输入（SpeechInput）、系统来电/微信语音打断时自动让出麦克风，后台借助 LocationKeepAlive
 //    防挂起，打断结束后由通知 + 8 秒 watchdog 自动恢复监听。
 
@@ -66,6 +69,276 @@ enum WakeMatcher {
     }
 }
 
+// MARK: - On-Device Speaker Voiceprint (Accelerate vDSP, zero external dependencies)
+
+struct VoiceprintProfile: Codable {
+    var samples: [[Float]]
+    var centroid: [Float]
+    var enrolledAt: TimeInterval
+
+    func score(against emb: [Float]) -> Float {
+        guard emb.count == centroid.count, !emb.isEmpty else { return 0 }
+        let cSim = VoiceprintDSP.cosine(emb, centroid)
+        let bestSample = samples.map { VoiceprintDSP.cosine(emb, $0) }.max() ?? cSim
+        return 0.6 * cSim + 0.4 * bestSample
+    }
+}
+
+enum VoiceprintDSP {
+    static let targetRate: Double = 16000
+    private static let fftSize = 512
+    private static let log2n: vDSP_Length = 9
+    private static let frameLen = 400     // 25 ms @ 16 kHz
+    private static let hopLen = 160       // 10 ms @ 16 kHz
+    private static let numMels = 26
+    private static let numCepstra = 13    // c1..c13 (drop c0 loudness for volume invariance)
+
+    private static let hannWindow: [Float] = {
+        var w = [Float](repeating: 0, count: frameLen)
+        vDSP_hann_window(&w, vDSP_Length(frameLen), Int32(vDSP_HANN_NORM))
+        return w
+    }()
+
+    private static let melBank: [[Float]] = {
+        let bins = fftSize / 2 + 1
+        func hzToMel(_ hz: Double) -> Double { 2595.0 * log10(1.0 + hz / 700.0) }
+        func melToHz(_ m: Double) -> Double { 700.0 * (pow(10.0, m / 2595.0) - 1.0) }
+        let lowMel = hzToMel(80.0), highMel = hzToMel(7600.0)
+        var pts = [Int](repeating: 0, count: numMels + 2)
+        for i in 0..<(numMels + 2) {
+            let mel = lowMel + (highMel - lowMel) * Double(i) / Double(numMels + 1)
+            let hz = melToHz(mel)
+            pts[i] = min(bins - 1, max(0, Int(floor((Double(fftSize + 1) * hz) / targetRate))))
+        }
+        var bank = [[Float]](repeating: [Float](repeating: 0, count: bins), count: numMels)
+        for m in 0..<numMels {
+            let left = pts[m], center = max(pts[m] + 1, pts[m + 1]), right = max(center + 1, pts[m + 2])
+            for k in left..<min(center, bins) {
+                bank[m][k] = Float(k - left) / Float(max(1, center - left))
+            }
+            for k in center..<min(right, bins) {
+                bank[m][k] = Float(right - k) / Float(max(1, right - center))
+            }
+        }
+        return bank
+    }()
+
+    private static let dctMatrix: [[Float]] = {
+        var mat = [[Float]](repeating: [Float](repeating: 0, count: numMels), count: numCepstra)
+        let scale = sqrt(2.0 / Double(numMels))
+        for k in 1...numCepstra {
+            for n in 0..<numMels {
+                mat[k - 1][n] = Float(scale * cos(Double.pi * Double(k) * (Double(n) + 0.5) / Double(numMels)))
+            }
+        }
+        return mat
+    }()
+
+    /// Resample mono Float32 samples to 16 kHz via linear interpolation.
+    static func resampleTo16k(_ samples: [Float], fromRate: Double) -> [Float] {
+        guard !samples.isEmpty, fromRate > 0 else { return [] }
+        if abs(fromRate - targetRate) < 1.0 { return samples }
+        let ratio = fromRate / targetRate
+        let outLen = max(1, Int(Double(samples.count) / ratio))
+        var out = [Float](repeating: 0, count: outLen)
+        let last = samples.count - 1
+        for i in 0..<outLen {
+            let pos = Double(i) * ratio
+            let idx = min(last, Int(pos))
+            let nxt = min(last, idx + 1)
+            let frac = Float(pos - Double(idx))
+            out[i] = samples[idx] * (1 - frac) + samples[nxt] * frac
+        }
+        return out
+    }
+
+    /// Extract mono 16 kHz Float32 samples from an AVAudioPCMBuffer.
+    static func extract16k(_ buf: AVAudioPCMBuffer) -> [Float] {
+        let n = Int(buf.frameLength)
+        guard n > 0 else { return [] }
+        var mono = [Float](repeating: 0, count: n)
+        if let ch = buf.floatChannelData {
+            memcpy(&mono, ch[0], n * MemoryLayout<Float>.size)
+        } else if let ch = buf.int16ChannelData {
+            var scale: Float = 1.0 / 32768.0
+            vDSP_vflt16(ch[0], 1, &mono, 1, vDSP_Length(n))
+            vDSP_vsmul(mono, 1, &scale, &mono, 1, vDSP_Length(n))
+        } else {
+            return []
+        }
+        return resampleTo16k(mono, fromRate: buf.format.sampleRate)
+    }
+
+    /// Extract a 43-dim L2-normalized speaker embedding from 16 kHz mono audio, or nil if too short/quiet.
+    static func extractEmbedding(samples16k raw: [Float]) -> [Float]? {
+        guard raw.count >= frameLen * 4 else { return nil }
+
+        // 1. Pre-emphasis y[n] = x[n] - 0.97 * x[n-1]
+        var x = [Float](repeating: 0, count: raw.count)
+        x[0] = raw[0]
+        for i in 1..<raw.count { x[i] = raw[i] - 0.97 * raw[i - 1] }
+
+        // 2. Compute frame energies to trim silence and keep voiced speech frames
+        let numFrames = (x.count - frameLen) / hopLen + 1
+        guard numFrames >= 12 else { return nil }
+        var energies = [Float](repeating: 0, count: numFrames)
+        for f in 0..<numFrames {
+            let off = f * hopLen
+            var e: Float = 0
+            x.withUnsafeBufferPointer { ptr in
+                vDSP_svesq(ptr.baseAddress! + off, 1, &e, vDSP_Length(frameLen))
+            }
+            energies[f] = e / Float(frameLen)
+        }
+        let sortedE = energies.sorted()
+        let p90 = sortedE[Int(Double(sortedE.count - 1) * 0.9)]
+        guard p90 > 1e-6 else { return nil }
+        let eThr = max(1e-6, p90 * 0.10)
+        var voicedIndices: [Int] = []
+        voicedIndices.reserveCapacity(numFrames)
+        for f in 0..<numFrames where energies[f] >= eThr { voicedIndices.append(f) }
+        guard voicedIndices.count >= 12 else { return nil }
+
+        // 3. FFT + Mel filterbank + MFCC + 4 pitch/formant band energy ratios per voiced frame
+        guard let fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2)) else { return nil }
+        defer { vDSP_destroy_fftsetup(fftSetup) }
+
+        let halfN = fftSize / 2
+        let bins = halfN + 1
+        var realp = [Float](repeating: 0, count: halfN)
+        var imagp = [Float](repeating: 0, count: halfN)
+        var frameBuf = [Float](repeating: 0, count: fftSize)
+        var power = [Float](repeating: 0, count: bins)
+        var logMel = [Float](repeating: 0, count: numMels)
+
+        var mfccs: [[Float]] = []
+        mfccs.reserveCapacity(voicedIndices.count)
+        var bandAccum = [Float](repeating: 0, count: 4)
+
+        // Bin ranges for 4 pitch/timbre bands @ 16 kHz / 512 FFT (31.25 Hz/bin)
+        let b1 = (3, 8)      // 94–250 Hz   (fundamental / male chest voice)
+        let b2 = (8, 19)     // 250–594 Hz  (female fundamental / first formant)
+        let b3 = (19, 64)    // 594–2000 Hz (vowel formants F1/F2)
+        let b4 = (64, 243)   // 2000–7600 Hz (fricative / harmonic brilliance)
+
+        for f in voicedIndices {
+            let off = f * hopLen
+            for i in 0..<frameLen { frameBuf[i] = x[off + i] * hannWindow[i] }
+            for i in frameLen..<fftSize { frameBuf[i] = 0 }
+
+            realp.withUnsafeMutableBufferPointer { rPtr in
+                imagp.withUnsafeMutableBufferPointer { iPtr in
+                    var split = DSPSplitComplex(realp: rPtr.baseAddress!, imagp: iPtr.baseAddress!)
+                    frameBuf.withUnsafeBufferPointer { fPtr in
+                        fPtr.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: halfN) { cPtr in
+                            vDSP_ctoz(cPtr, 2, &split, 1, vDSP_Length(halfN))
+                        }
+                    }
+                    vDSP_fft_zrip(fftSetup, &split, 1, log2n, FFTDirection(kFFTDirection_Forward))
+                    power[0] = split.realp[0] * split.realp[0]
+                    power[halfN] = split.imagp[0] * split.imagp[0]
+                    for k in 1..<halfN {
+                        let re = split.realp[k], im = split.imagp[k]
+                        power[k] = re * re + im * im
+                    }
+                }
+            }
+
+            // 4-band normalized log energy ratios
+            func bandSum(_ r: (Int, Int)) -> Float {
+                var s: Float = 0
+                for k in r.0..<min(r.1, bins) { s += power[k] }
+                return s
+            }
+            let e1 = bandSum(b1), e2 = bandSum(b2), e3 = bandSum(b3), e4 = bandSum(b4)
+            let tot = max(1e-9, e1 + e2 + e3 + e4)
+            bandAccum[0] += logf(max(1e-6, e1 / tot))
+            bandAccum[1] += logf(max(1e-6, e2 / tot))
+            bandAccum[2] += logf(max(1e-6, e3 / tot))
+            bandAccum[3] += logf(max(1e-6, e4 / tot))
+
+            // Mel energies -> log -> DCT-II (c1..c13)
+            for m in 0..<numMels {
+                var dot: Float = 0
+                vDSP_dotpr(power, 1, melBank[m], 1, &dot, vDSP_Length(bins))
+                logMel[m] = logf(max(1e-9, dot))
+            }
+            var c = [Float](repeating: 0, count: numCepstra)
+            for k in 0..<numCepstra {
+                var dot: Float = 0
+                vDSP_dotpr(logMel, 1, dctMatrix[k], 1, &dot, vDSP_Length(numMels))
+                c[k] = dot
+            }
+            mfccs.append(c)
+        }
+
+        // 4. Aggregate statistics across voiced frames -> 43-dim embedding
+        let count = Float(mfccs.count)
+        var mean = [Float](repeating: 0, count: numCepstra)
+        for c in mfccs { for k in 0..<numCepstra { mean[k] += c[k] } }
+        for k in 0..<numCepstra { mean[k] /= count }
+
+        var std = [Float](repeating: 0, count: numCepstra)
+        for c in mfccs {
+            for k in 0..<numCepstra {
+                let d = c[k] - mean[k]
+                std[k] += d * d
+            }
+        }
+        for k in 0..<numCepstra { std[k] = sqrt(std[k] / count) }
+
+        var delta = [Float](repeating: 0, count: numCepstra)
+        if mfccs.count > 1 {
+            for i in 1..<mfccs.count {
+                for k in 0..<numCepstra { delta[k] += abs(mfccs[i][k] - mfccs[i - 1][k]) }
+            }
+            for k in 0..<numCepstra { delta[k] /= Float(mfccs.count - 1) }
+        }
+
+        var bands = [Float](repeating: 0, count: 4)
+        for j in 0..<4 { bands[j] = bandAccum[j] / count }
+
+        // Combine with balanced weighting (timbre mean carries primary speaker identity)
+        var emb: [Float] = []
+        emb.reserveCapacity(numCepstra * 3 + 4)
+        for k in 0..<numCepstra { emb.append(mean[k] * 1.2) }
+        for k in 0..<numCepstra { emb.append(std[k] * 0.7) }
+        for k in 0..<numCepstra { emb.append(delta[k] * 0.5) }
+        for j in 0..<4 { emb.append(bands[j] * 0.9) }
+        return l2Normalize(emb)
+    }
+
+    static func l2Normalize(_ v: [Float]) -> [Float]? {
+        var sq: Float = 0
+        vDSP_svesq(v, 1, &sq, vDSP_Length(v.count))
+        let norm = sqrt(sq)
+        guard norm > 1e-6 else { return nil }
+        var inv = 1.0 / norm
+        var out = [Float](repeating: 0, count: v.count)
+        vDSP_vsmul(v, 1, &inv, &out, 1, vDSP_Length(v.count))
+        return out
+    }
+
+    static func buildProfile(from samples: [[Float]]) -> VoiceprintProfile? {
+        guard let first = samples.first, !first.isEmpty else { return nil }
+        var avg = [Float](repeating: 0, count: first.count)
+        for s in samples where s.count == first.count {
+            for i in 0..<first.count { avg[i] += s[i] }
+        }
+        guard let centroid = l2Normalize(avg) else { return nil }
+        return VoiceprintProfile(samples: samples, centroid: centroid, enrolledAt: Date().timeIntervalSince1970)
+    }
+
+    static func cosine(_ a: [Float], _ b: [Float]) -> Float {
+        guard a.count == b.count, !a.isEmpty else { return 0 }
+        var dot: Float = 0
+        vDSP_dotpr(a, 1, b, 1, &dot, vDSP_Length(a.count))
+        return max(-1, min(1, dot))
+    }
+}
+
+// MARK: - VoiceWake Engine
+
 final class VoiceWake: NSObject, ObservableObject {
     static let shared = VoiceWake()
 
@@ -77,6 +350,9 @@ final class VoiceWake: NSObject, ObservableObject {
         static let chime = "aiw.wake.chime"
         static let openVideo = "aiw.wake.video"
         static let autoUnlock = "aiw.wake.auto_unlock"
+        static let voiceprintOnly = "aiw.wake.voiceprint_only"
+        static let voiceprintStrictness = "aiw.wake.voiceprint_strict"
+        static let voiceprintData = "aiw.wake.voiceprint_v1"
     }
 
     @Published var enabled: Bool {
@@ -112,6 +388,20 @@ final class VoiceWake: NSObject, ObservableObject {
     @Published var autoUnlock: Bool {
         didSet { UserDefaults.standard.set(autoUnlock, forKey: Keys.autoUnlock) }
     }
+    @Published var voiceprintOnly: Bool {
+        didSet { UserDefaults.standard.set(voiceprintOnly, forKey: Keys.voiceprintOnly) }
+    }
+    /// "loose" (0.78) | "medium" (0.84) | "strict" (0.89)
+    @Published var voiceprintStrictness: String {
+        didSet { UserDefaults.standard.set(voiceprintStrictness, forKey: Keys.voiceprintStrictness) }
+    }
+
+    @Published private(set) var hasVoiceprint = false
+    @Published private(set) var enrolling = false
+    @Published private(set) var enrollStep = 0          // 1..3 while enrolling
+    @Published private(set) var enrollHint = ""
+    @Published private(set) var enrollError = ""
+    @Published private(set) var lastScoreText = ""
 
     @Published private(set) var listening = false
     @Published private(set) var recognizing = false
@@ -121,6 +411,7 @@ final class VoiceWake: NSObject, ObservableObject {
     @Published private(set) var lastTriggerAt: Date?
     @Published private(set) var error = ""
 
+    private var profile: VoiceprintProfile?
     private var pausedForCall = false
     private var pausedForSpeech = false
     private var interrupted = false
@@ -133,10 +424,21 @@ final class VoiceWake: NSObject, ObservableObject {
     private var task: SFSpeechRecognitionTask?
     private var watchdog: Timer?
 
-    // VAD + ring buffer state (accessed on audioQueue)
+    // Enrollment capture state
+    private var enrollEngine: AVAudioEngine?
+    private var enrollSamples: [[Float]] = []
+    private var enrollPCM: [Float] = []
+    private var enrollCapturing = false
+    private var enrollHeardVoice = false
+    private var enrollVoiceAt: Date = .distantPast
+    private var enrollTimeoutWork: DispatchWorkItem?
+
+    // VAD + ring buffer + speaker verification PCM buffer (accessed on audioQueue)
     private var ring: [AVAudioPCMBuffer] = []
     private var ringSeconds: Double = 0
     private let maxRingSeconds: Double = 1.25
+    private var windowPCM: [Float] = []
+    private let maxWindowPCMSamples = 48000   // 3.0 s @ 16 kHz
     private var noiseFloor: Float = 0.008
     private var loudFrames = 0
     private var lastVoiceAt: Date = .distantPast
@@ -144,9 +446,19 @@ final class VoiceWake: NSObject, ObservableObject {
     private var windowActive = false
     private var windowGen: Int = 0
     private var lastTriggerDate: Date = .distantPast
+    private var lastRejectDate: Date = .distantPast
     private var lastLevelPush: Date = .distantPast
 
     var phrases: [String] { WakeMatcher.parsePhrases(phrasesText) }
+    var voiceprintActive: Bool { voiceprintOnly && hasVoiceprint }
+
+    var voiceprintThreshold: Float {
+        switch voiceprintStrictness {
+        case "loose":  return 0.78
+        case "strict": return 0.89
+        default:       return 0.84
+        }
+    }
 
     var isCharging: Bool {
         let st = UIDevice.current.batteryState
@@ -157,7 +469,7 @@ final class VoiceWake: NSObject, ObservableObject {
 
     /// True when VoiceWake should own AVAudioSession (.playAndRecord) instead of KeepAlive's silent .playback loop.
     var shouldOwnAudio: Bool {
-        enabled && !pausedForCall && !pausedForSpeech && !waitingForCharger && !interrupted && hasPermissions
+        enabled && !enrolling && !pausedForCall && !pausedForSpeech && !waitingForCharger && !interrupted && hasPermissions
     }
 
     private var hasPermissions: Bool {
@@ -173,18 +485,228 @@ final class VoiceWake: NSObject, ObservableObject {
         sensitivity = d.string(forKey: Keys.sensitivity) ?? "medium"
         chime = d.object(forKey: Keys.chime) as? Bool ?? true
         openVideo = d.bool(forKey: Keys.openVideo)
-        autoUnlock = d.object(forKey: Keys.autoUnlock) as? Bool ?? true
+        autoUnlock = d.bool(forKey: Keys.autoUnlock)
+        voiceprintOnly = d.bool(forKey: Keys.voiceprintOnly)
+        voiceprintStrictness = d.string(forKey: Keys.voiceprintStrictness) ?? "medium"
         super.init()
+        loadVoiceprint()
         UIDevice.current.isBatteryMonitoringEnabled = true
         setupObservers()
         refreshState()
+    }
+
+    private func loadVoiceprint() {
+        guard let data = UserDefaults.standard.data(forKey: Keys.voiceprintData),
+              let p = try? JSONDecoder().decode(VoiceprintProfile.self, from: data),
+              !p.centroid.isEmpty else {
+            profile = nil
+            hasVoiceprint = false
+            return
+        }
+        profile = p
+        hasVoiceprint = true
+    }
+
+    func clearVoiceprint() {
+        cancelEnrollment()
+        profile = nil
+        hasVoiceprint = false
+        voiceprintOnly = false
+        lastScoreText = ""
+        UserDefaults.standard.removeObject(forKey: Keys.voiceprintData)
+        AiwDiag.log("唤醒", "已清除本人声纹模板")
+    }
+
+    // MARK: - Guided 3-Sample Voiceprint Enrollment
+
+    func startEnrollment() {
+        guard !enrolling else { return }
+        enrollError = ""
+        AVAudioSession.sharedInstance().requestRecordPermission { ok in
+            DispatchQueue.main.async {
+                guard ok else {
+                    self.enrollError = "请先在 iPhone 设置 › Aiw 打开「麦克风」权限"
+                    return
+                }
+                self.beginEnrollmentSession()
+            }
+        }
+    }
+
+    private func beginEnrollmentSession() {
+        stopEngine(reason: "录制本人声纹")
+        KeepAlive.shared.yieldToWake()
+        enrolling = true
+        enrollSamples = []
+        enrollStep = 1
+        enrollError = ""
+        let word = phrases.first ?? "球球"
+        enrollHint = "请用平时说话的音量，清晰说出第 1/3 遍「\(word)」"
+        refreshState()
+
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth])
+            try session.setActive(true, options: [])
+        } catch {
+            enrollError = "麦克风启动失败：\(error.localizedDescription)"
+            cancelEnrollment()
+            return
+        }
+
+        let eng = AVAudioEngine()
+        let input = eng.inputNode
+        let fmt = input.outputFormat(forBus: 0)
+        guard fmt.sampleRate > 0, fmt.channelCount > 0 else {
+            enrollError = "未检测到可用麦克风"
+            cancelEnrollment()
+            return
+        }
+
+        audioQueue.sync {
+            self.enrollPCM.removeAll()
+            self.enrollHeardVoice = false
+            self.enrollCapturing = true
+        }
+
+        input.removeTap(onBus: 0)
+        input.installTap(onBus: 0, bufferSize: 2048, format: fmt) { [weak self] buf, _ in
+            self?.handleEnrollBuffer(buf)
+        }
+        eng.prepare()
+        do {
+            try eng.start()
+        } catch {
+            input.removeTap(onBus: 0)
+            enrollError = "录音引擎启动失败：\(error.localizedDescription)"
+            cancelEnrollment()
+            return
+        }
+        enrollEngine = eng
+        scheduleEnrollTimeout()
+        AiwDiag.log("唤醒", "开始录制本人声纹（共 3 遍）")
+    }
+
+    private func scheduleEnrollTimeout() {
+        enrollTimeoutWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self = self, self.enrolling else { return }
+            self.enrollError = "等待超时，未检测到清晰人声，请重试"
+            self.cancelEnrollment()
+        }
+        enrollTimeoutWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12.0, execute: w)
+    }
+
+    private func handleEnrollBuffer(_ buf: AVAudioPCMBuffer) {
+        let rms = Self.rms(buf)
+        let samples16 = VoiceprintDSP.extract16k(buf)
+        let now = Date()
+        let lv = CGFloat(min(1.0, max(0.0, (20 * log10(max(rms, 1e-6)) + 55) / 45)))
+        DispatchQueue.main.async { self.level = lv }
+
+        audioQueue.async { [weak self] in
+            guard let self = self, self.enrollCapturing else { return }
+            let isVoice = rms >= 0.022
+            if !self.enrollHeardVoice {
+                // Keep ~0.3 s pre-roll before voice onset
+                self.enrollPCM.append(contentsOf: samples16)
+                if self.enrollPCM.count > 4800 {
+                    self.enrollPCM.removeFirst(self.enrollPCM.count - 4800)
+                }
+                if isVoice {
+                    self.enrollHeardVoice = true
+                    self.enrollVoiceAt = now
+                }
+            } else {
+                self.enrollPCM.append(contentsOf: samples16)
+                if isVoice { self.enrollVoiceAt = now }
+                let silence = now.timeIntervalSince(self.enrollVoiceAt)
+                if silence >= 0.55 || self.enrollPCM.count >= 35200 {   // <= 2.2s
+                    self.enrollCapturing = false
+                    let clip = self.enrollPCM
+                    self.enrollPCM.removeAll()
+                    self.enrollHeardVoice = false
+                    self.processEnrollClip(clip)
+                }
+            }
+        }
+    }
+
+    private func processEnrollClip(_ clip: [Float]) {
+        let emb = VoiceprintDSP.extractEmbedding(samples16k: clip)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.enrolling else { return }
+            let word = self.phrases.first ?? "球球"
+            guard let emb = emb else {
+                self.enrollHint = "刚才声音太小或太短，请再清晰说一遍第 \(self.enrollStep)/3 遍「\(word)」"
+                self.scheduleEnrollTimeout()
+                self.audioQueue.async { self.enrollCapturing = true }
+                return
+            }
+            self.enrollSamples.append(emb)
+            if self.chime { AudioServicesPlaySystemSound(1113) }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+
+            if self.enrollSamples.count < 3 {
+                self.enrollStep = self.enrollSamples.count + 1
+                self.enrollHint = "已记录，请继续说出第 \(self.enrollStep)/3 遍「\(word)」"
+                self.scheduleEnrollTimeout()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                    guard self.enrolling else { return }
+                    self.audioQueue.async { self.enrollCapturing = true }
+                }
+            } else {
+                guard let prof = VoiceprintDSP.buildProfile(from: self.enrollSamples),
+                      let data = try? JSONEncoder().encode(prof) else {
+                    self.enrollError = "声纹生成失败，请重新录制"
+                    self.cancelEnrollment()
+                    return
+                }
+                UserDefaults.standard.set(data, forKey: Keys.voiceprintData)
+                self.profile = prof
+                self.hasVoiceprint = true
+                self.voiceprintOnly = true
+                self.lastScoreText = "已录入 3 遍声纹模板"
+                AiwDiag.log("唤醒", "本人声纹录入完成（3 遍），已开启仅本人唤醒")
+                self.finishEnrollment()
+            }
+        }
+    }
+
+    private func finishEnrollment() {
+        enrollTimeoutWork?.cancel(); enrollTimeoutWork = nil
+        audioQueue.sync {
+            self.enrollCapturing = false
+            self.enrollPCM.removeAll()
+            self.enrollHeardVoice = false
+        }
+        if let eng = enrollEngine {
+            eng.inputNode.removeTap(onBus: 0)
+            if eng.isRunning { eng.stop() }
+            enrollEngine = nil
+        }
+        enrolling = false
+        enrollStep = 0
+        enrollHint = ""
+        level = 0
+        if shouldOwnAudio {
+            startEngine()
+        } else {
+            refreshState()
+        }
+    }
+
+    func cancelEnrollment() {
+        guard enrolling || enrollEngine != nil else { return }
+        finishEnrollment()
     }
 
     // MARK: - Lifecycle integration
 
     func syncLifecycle() {
         DispatchQueue.main.async {
-            if self.enabled {
+            if self.enabled && !self.enrolling {
                 self.requestPermissionsAndStart()
             } else {
                 self.refreshState()
@@ -292,7 +814,7 @@ final class VoiceWake: NSObject, ObservableObject {
         observing = true
         let nc = NotificationCenter.default
         nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
-            guard let self = self, self.enabled, !self.pausedForCall, !self.pausedForSpeech,
+            guard let self = self, self.enabled, !self.enrolling, !self.pausedForCall, !self.pausedForSpeech,
                   let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             if type == .began {
@@ -353,7 +875,6 @@ final class VoiceWake: NSObject, ObservableObject {
             refreshState()
             return
         }
-        // Release KeepAlive's silent .playback loop so .playAndRecord owns the audio session cleanly
         KeepAlive.shared.yieldToWake()
 
         let rec = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")) ?? SFSpeechRecognizer()
@@ -398,6 +919,7 @@ final class VoiceWake: NSObject, ObservableObject {
         audioQueue.sync {
             self.ring.removeAll()
             self.ringSeconds = 0
+            self.windowPCM.removeAll()
             self.loudFrames = 0
             self.windowActive = false
         }
@@ -425,7 +947,7 @@ final class VoiceWake: NSObject, ObservableObject {
         LocationKeepAlive.shared.end("语音唤醒监听中")
         startWatchdog()
         refreshState()
-        AiwDiag.log("唤醒", "已启动离线监听（词：\(phrases.joined(separator: "/"))，离线：\(rec.supportsOnDeviceRecognition ? "是" : "否")）")
+        AiwDiag.log("唤醒", "已启动离线监听（词：\(phrases.joined(separator: "/"))，声纹：\(voiceprintActive ? "开" : "关")）")
     }
 
     private func stopEngine(reason: String?, keepWatchdog: Bool = false) {
@@ -437,6 +959,7 @@ final class VoiceWake: NSObject, ObservableObject {
             self.endRecognitionWindowLocked()
             self.ring.removeAll()
             self.ringSeconds = 0
+            self.windowPCM.removeAll()
             self.loudFrames = 0
         }
         if let eng = engine {
@@ -482,7 +1005,6 @@ final class VoiceWake: NSObject, ObservableObject {
 
         audioQueue.async { [weak self] in
             guard let self = self else { return }
-            // Update live UI level at ~8 Hz while active
             let now = Date()
             if now.timeIntervalSince(self.lastLevelPush) >= 0.12 {
                 self.lastLevelPush = now
@@ -490,7 +1012,6 @@ final class VoiceWake: NSObject, ObservableObject {
                 DispatchQueue.main.async { self.level = lv }
             }
 
-            // Maintain 1.25 s pre-roll ring buffer
             self.ring.append(copy)
             self.ringSeconds += dur
             while self.ringSeconds > self.maxRingSeconds && self.ring.count > 1 {
@@ -502,7 +1023,6 @@ final class VoiceWake: NSObject, ObservableObject {
             let isVoice = rms >= thr
 
             if !self.windowActive {
-                // Smoothly track ambient noise floor when quiet
                 if !isVoice {
                     self.noiseFloor = self.noiseFloor * 0.94 + rms * 0.06
                     self.loudFrames = 0
@@ -514,6 +1034,7 @@ final class VoiceWake: NSObject, ObservableObject {
                 }
             } else {
                 self.request?.append(copy)
+                self.appendWindowPCMLocked(copy)
                 if isVoice {
                     self.lastVoiceAt = now
                 }
@@ -523,6 +1044,15 @@ final class VoiceWake: NSObject, ObservableObject {
                     self.endRecognitionWindowLocked()
                 }
             }
+        }
+    }
+
+    private func appendWindowPCMLocked(_ buf: AVAudioPCMBuffer) {
+        let s16 = VoiceprintDSP.extract16k(buf)
+        guard !s16.isEmpty else { return }
+        windowPCM.append(contentsOf: s16)
+        if windowPCM.count > maxWindowPCMSamples {
+            windowPCM.removeFirst(windowPCM.count - maxWindowPCMSamples)
         }
     }
 
@@ -536,7 +1066,11 @@ final class VoiceWake: NSObject, ObservableObject {
         if rec.supportsOnDeviceRecognition {
             req.requiresOnDeviceRecognition = true
         }
-        for b in ring { req.append(b) }
+        windowPCM.removeAll()
+        for b in ring {
+            req.append(b)
+            appendWindowPCMLocked(b)
+        }
 
         windowGen += 1
         let gen = windowGen
@@ -550,6 +1084,10 @@ final class VoiceWake: NSObject, ObservableObject {
         }
 
         let currentPhrases = self.phrases
+        let needVP = self.voiceprintActive
+        let vpProfile = self.profile
+        let vpThr = self.voiceprintThreshold
+
         task = rec.recognitionTask(with: req) { [weak self] result, err in
             guard let self = self else { return }
             if let r = result {
@@ -561,6 +1099,35 @@ final class VoiceWake: NSObject, ObservableObject {
                             guard self.windowGen == gen else { return }
                             let now2 = Date()
                             guard now2.timeIntervalSince(self.lastTriggerDate) > 4.0 else { return }
+
+                            // Speaker voiceprint verification when enabled
+                            if needVP, let prof = vpProfile {
+                                let tailCount = min(self.windowPCM.count, 35200)   // last 2.2s containing wake word
+                                let clip = Array(self.windowPCM.suffix(tailCount))
+                                let score: Float
+                                if let emb = VoiceprintDSP.extractEmbedding(samples16k: clip) {
+                                    score = prof.score(against: emb)
+                                } else {
+                                    score = 0
+                                }
+                                let pct = String(format: "%.2f", score)
+                                let thrStr = String(format: "%.2f", vpThr)
+                                if score < vpThr {
+                                    if now2.timeIntervalSince(self.lastRejectDate) > 1.5 {
+                                        self.lastRejectDate = now2
+                                        AiwDiag.log("唤醒", "声纹未通过（\(pct) < \(thrStr)），已忽略「\(hit)」")
+                                        DispatchQueue.main.async {
+                                            self.lastScoreText = "已拒绝（非本人 \(pct) < \(thrStr)）"
+                                        }
+                                    }
+                                    self.endRecognitionWindowLocked()
+                                    return
+                                }
+                                DispatchQueue.main.async {
+                                    self.lastScoreText = "本人通过（相似度 \(pct)）"
+                                }
+                            }
+
                             self.lastTriggerDate = now2
                             self.endRecognitionWindowLocked()
                             DispatchQueue.main.async { self.triggerWake(matched: hit, heard: text) }
@@ -589,6 +1156,7 @@ final class VoiceWake: NSObject, ObservableObject {
         request = nil
         task?.cancel()
         task = nil
+        windowPCM.removeAll()
         DispatchQueue.main.async {
             if self.recognizing {
                 self.recognizing = false
@@ -600,18 +1168,16 @@ final class VoiceWake: NSObject, ObservableObject {
     // MARK: - Trigger Voice Call
 
     private func triggerWake(matched: String, heard: String) {
-        // Ignore if a call is already live
         if let cur = CallEngine.current, !cur.ended { return }
         lastTriggerAt = Date()
         stateText = "已唤醒「\(matched)」"
         AiwDiag.log("唤醒", "命中唤醒词「\(matched)」（识别：\(heard.prefix(30))），正在拉起\(openVideo ? "视频" : "语音")通话")
 
-        // Immediately release mic before CallEngine grabs .playAndRecord/.voiceChat
         pausedForCall = true
         stopEngine(reason: nil)
 
         if chime {
-            AudioServicesPlaySystemSound(1113)   // subtle Siri-like begin-recording chime
+            AudioServicesPlaySystemSound(1113)
         }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
 
@@ -621,7 +1187,7 @@ final class VoiceWake: NSObject, ObservableObject {
         KeepAlive.shared.touchScreenAwake(seconds: 120)
 
         Task {
-            // 1. If screen is off/locked and TrollStore is available, wake screen (and optionally auto-unlock)
+            // 1. If screen is off/locked and TrollStore is available, wake screen (and unlock only when switch is ON)
             if UIControl.shared.available && PhoneLock.locked == true {
                 if PhoneLock.screenOn == false {
                     await UIControl.shared.wakeKey()
@@ -646,7 +1212,6 @@ final class VoiceWake: NSObject, ObservableObject {
                 if UIApplication.shared.applicationState == .active {
                     NotificationCenter.default.post(name: .aiwOpenCall, object: nil, userInfo: ["video": wantVideo])
                 } else {
-                    // Fallback notification when the app couldn't be brought to foreground (e.g. locked without AutoUnlock)
                     let c = UNMutableNotificationContent()
                     c.title = "球球已唤醒"
                     c.body = "点此立即进入\(wantVideo ? "视频" : "语音")通话"
@@ -658,7 +1223,7 @@ final class VoiceWake: NSObject, ObservableObject {
                 }
             }
 
-            // Safety net: if CallView somehow didn't launch within 6s (e.g. stayed locked without unlock), resume wake listening
+            // Safety net: if CallView didn't launch within 6s (e.g. stayed locked), resume wake listening
             try? await Task.sleep(nanoseconds: 6_000_000_000)
             await MainActor.run {
                 if CallEngine.current == nil || CallEngine.current?.ended == true {
@@ -674,6 +1239,7 @@ final class VoiceWake: NSObject, ObservableObject {
     }
 
     private func refreshState() {
+        if enrolling { stateText = "正在录制声纹 (\(enrollStep)/3)"; return }
         if !enabled { stateText = "已关闭"; return }
         if !hasPermissions { stateText = "权限未开启"; return }
         if pausedForCall { stateText = "通话中暂停"; return }
@@ -681,7 +1247,7 @@ final class VoiceWake: NSObject, ObservableObject {
         if waitingForCharger { stateText = "待充电（省电暂停）"; return }
         if interrupted { stateText = "被打断，等待恢复"; return }
         if recognizing { stateText = "识别中…"; return }
-        stateText = listening ? "监听中" : "准备中"
+        stateText = listening ? (voiceprintActive ? "监听中（本人声纹）" : "监听中") : "准备中"
     }
 
     // MARK: - Audio Helpers
@@ -721,6 +1287,7 @@ final class VoiceWake: NSObject, ObservableObject {
 
 struct VoiceWakeSettingsView: View {
     @ObservedObject private var wake = VoiceWake.shared
+    @ObservedObject private var unlock = AutoUnlock.shared
     @State private var logs: [String] = []
 
     var body: some View {
@@ -736,22 +1303,62 @@ struct VoiceWakeSettingsView: View {
                 if !wake.error.isEmpty {
                     Text(wake.error).font(.caption).foregroundColor(.red)
                 }
-                if wake.listening {
+                if wake.listening || wake.enrolling {
                     HStack(spacing: 10) {
-                        Image(systemName: wake.recognizing ? "waveform.badge.mic" : "mic.fill")
-                            .foregroundColor(wake.recognizing ? amber : .green)
+                        Image(systemName: wake.enrolling ? "person.wave.2.fill" : (wake.recognizing ? "waveform.badge.mic" : "mic.fill"))
+                            .foregroundColor(wake.enrolling ? .red : (wake.recognizing ? amber : .green))
                         GeometryReader { geo in
                             ZStack(alignment: .leading) {
                                 Capsule().fill(Color.secondary.opacity(0.18))
-                                Capsule().fill(wake.recognizing ? amber : Color.green)
+                                Capsule().fill(wake.enrolling ? Color.red : (wake.recognizing ? amber : Color.green))
                                     .frame(width: max(4, geo.size.width * wake.level))
                                     .animation(.linear(duration: 0.12), value: wake.level)
                             }
                         }.frame(height: 8)
                     }
-                    if !wake.lastHeard.isEmpty {
+                    if !wake.lastHeard.isEmpty && !wake.enrolling {
                         LabeledContent("刚听到", value: wake.lastHeard).font(.caption)
                     }
+                }
+            }
+
+            Section(header: Text("本人声纹校验（防他人误唤醒）"),
+                    footer: Text("录制 3 遍唤醒词提取本机离线声纹特征（不上传服务器）。命中唤醒词后相似度达标才放行；如本人偶尔被拒可调为「宽松」，如他人易触发可调为「严格」。")) {
+                Toggle("仅本人声纹唤醒", isOn: $wake.voiceprintOnly)
+                    .tint(amber)
+                    .disabled(!wake.hasVoiceprint)
+                if wake.enrolling {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            ProgressView().controlSize(.small)
+                            Text("正在录制声纹（第 \(wake.enrollStep)/3 遍）").font(.subheadline.bold())
+                        }
+                        Text(wake.enrollHint).font(.caption).foregroundColor(.secondary)
+                        Button("取消录制", role: .destructive) { wake.cancelEnrollment() }
+                            .font(.caption)
+                    }
+                    .padding(.vertical, 4)
+                } else {
+                    Button {
+                        wake.startEnrollment()
+                    } label: {
+                        Label(wake.hasVoiceprint ? "重新录制我的声音（3 遍）" : "录制我的声音（3 遍）",
+                              systemImage: "person.wave.2")
+                    }
+                }
+                if !wake.enrollError.isEmpty {
+                    Text(wake.enrollError).font(.caption).foregroundColor(.red)
+                }
+                if wake.hasVoiceprint {
+                    Picker("声纹严格度", selection: $wake.voiceprintStrictness) {
+                        Text("宽松（0.78）").tag("loose")
+                        Text("标准（0.84，推荐）").tag("medium")
+                        Text("严格（0.89）").tag("strict")
+                    }
+                    if !wake.lastScoreText.isEmpty {
+                        LabeledContent("最近比对", value: wake.lastScoreText).font(.caption)
+                    }
+                    Button("清除本人声纹", role: .destructive) { wake.clearVoiceprint() }
                 }
             }
 
@@ -762,7 +1369,7 @@ struct VoiceWakeSettingsView: View {
                     Text("语音通话").tag(false)
                     Text("视频通话").tag(true)
                 }
-                Picker("灵敏度", selection: $wake.sensitivity) {
+                Picker("麦克风灵敏度", selection: $wake.sensitivity) {
                     Text("低（防误触）").tag("low")
                     Text("中（推荐）").tag("medium")
                     Text("高（远场）").tag("high")
@@ -770,9 +1377,20 @@ struct VoiceWakeSettingsView: View {
                 Toggle("唤醒提示音", isOn: $wake.chime).tint(amber)
             }
 
-            Section(header: Text("省电与锁屏"), footer: Text("开启「锁屏自动解锁」后，如果已在「自动解锁」里保存了本机锁屏密码，黑屏喊球球可自动亮屏解锁并拉起通话界面。")) {
+            Section(header: Text("省电与锁屏"),
+                    footer: Text(wake.autoUnlock && !wake.voiceprintActive
+                                 ? "⚠ 当前未开启「仅本人声纹唤醒」，建议先录入声纹再开启锁屏自动解锁，避免他人喊唤醒词解锁手机。"
+                                 : "开启「锁屏时尝试自动解锁进前台」且已在「自动解锁」里保存本机密码时，黑屏喊球球可自动亮屏解锁并直接进入通话界面；关闭则仅亮屏并通过通知进入。")) {
                 Toggle("仅充电时监听（省电）", isOn: $wake.onlyCharging).tint(amber)
-                Toggle("锁屏时尝试自动解锁进前台", isOn: $wake.autoUnlock).tint(amber)
+                Toggle(isOn: $wake.autoUnlock) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("锁屏时尝试自动解锁进前台")
+                        Text(unlock.enabled && unlock.status.code == "on"
+                             ? "自动解锁已就绪"
+                             : "需先在「手机自动化 › 自动解锁」保存密码").font(.caption).foregroundColor(.secondary)
+                    }
+                }
+                .tint(amber)
             }
 
             Section {
@@ -795,5 +1413,7 @@ struct VoiceWakeSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { logs = AiwDiag.lines("唤醒", last: 20) }
         .onChange(of: wake.stateText) { _ in logs = AiwDiag.lines("唤醒", last: 20) }
+        .onChange(of: wake.lastScoreText) { _ in logs = AiwDiag.lines("唤醒", last: 20) }
+        .onDisappear { wake.cancelEnrollment() }
     }
 }

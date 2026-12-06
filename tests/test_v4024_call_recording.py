@@ -1,0 +1,489 @@
+"""v4.0.24 通话录音转文字: TrollRecorder recordings -> transcript + summary + to-dos on the server, the audio archived to
+Google Drive「aiw 通话录音/YYYY-MM」, and the phone deletes its copy ONLY when transcript AND summary are saved AND the
+Drive copy's size + md5 match. Server temp audio never outlives a processing run.
+
+Covers: new-file detection and the stability rule (callrec_scan, mirrored by CallRecorder.swift), transcript / summary
+storage, summary failure -> no delete (then retried from the saved transcript without audio), Drive mismatch -> no
+delete, all good -> delete allowed, temp audio cleanup on success and failure, list / search API, Google drive.file-only
+authorize, and the iOS / web / build wiring (static)."""
+import asyncio
+import hashlib
+import json
+import os
+import re
+import time
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from aiw_api import callrec as CR
+from aiw_api import callrec_scan as SC
+from aiw_api.crypto import SecretBox
+from aiw_api.oauth import manager
+from aiw_api.store import Store
+
+ROOT = Path(__file__).resolve().parent.parent
+IOS = ROOT / "apps/ios/Sources"
+AUDIO = b"RIFF" + os.urandom(4000)
+
+
+def md5(b: bytes) -> str:
+    return hashlib.md5(b).hexdigest()
+
+
+# ------------------------------------------------------------------------------------------- fakes
+class FakeDrive:
+    """Google Drive v3 (files.list / files.create / resumable upload / files.get) in memory, via httpx.MockTransport."""
+
+    def __init__(self):
+        self.files: dict[str, dict] = {}
+        self.n = 0
+        self.corrupt = False      # md5Checksum reported wrong
+        self.fail_upload = False  # 500 on the upload PUT
+        self.uploads = 0
+        self.pending: dict[str, dict] = {}
+        self.auth_seen: set[str] = set()
+
+    def _id(self):
+        self.n += 1
+        return f"f{self.n}"
+
+    def handler(self, req: httpx.Request) -> httpx.Response:
+        self.auth_seen.add(req.headers.get("authorization", ""))
+        u = urlparse(str(req.url))
+        q = parse_qs(u.query)
+        if u.path == "/drive/v3/files" and req.method == "GET":
+            qq = q.get("q", [""])[0]
+            hits = []
+            for f in self.files.values():
+                if f.get("trashed"):
+                    continue
+                m = re.search(r"value='([0-9a-f]{32})'", qq)
+                if "appProperties" in qq and m:
+                    if (f.get("appProperties") or {}).get("aiw_md5") == m.group(1):
+                        hits.append(f)
+                    continue
+                n = re.search(r"name = '([^']+)'", qq)
+                p = re.search(r"'([^']+)' in parents", qq)
+                if n and f["name"] == n.group(1) and f.get("mimeType", "").endswith("folder") and \
+                        (not p or p.group(1) in (f.get("parents") or [])):
+                    hits.append(f)
+            return httpx.Response(200, json={"files": hits})
+        if u.path == "/drive/v3/files" and req.method == "POST":
+            body = json.loads(req.content)
+            fid = self._id()
+            self.files[fid] = {"id": fid, **body}
+            return httpx.Response(200, json={"id": fid})
+        if u.path == "/upload/drive/v3/files" and req.method == "POST":
+            body = json.loads(req.content)
+            up = f"up{self._id()}"
+            self.pending[up] = body
+            return httpx.Response(200, headers={"location": f"https://www.googleapis.com/upload/drive/v3/files?upload_id={up}"})
+        if u.path == "/upload/drive/v3/files" and req.method == "PUT":
+            if self.fail_upload:
+                return httpx.Response(500, json={"error": "boom"})
+            up = q["upload_id"][0]
+            meta = self.pending.pop(up)
+            data = req.content
+            fid = self._id()
+            self.uploads += 1
+            f = {"id": fid, **meta, "size": str(len(data)), "md5Checksum": "0" * 32 if self.corrupt else md5(data),
+                 "webViewLink": f"https://drive.google.com/file/d/{fid}/view", "_data": data}
+            self.files[fid] = f
+            return httpx.Response(200, json={k: v for k, v in f.items() if not k.startswith("_")})
+        m = re.fullmatch(r"/drive/v3/files/([\w]+)", u.path)
+        if m and req.method == "GET":
+            f = self.files.get(m.group(1))
+            if not f:
+                return httpx.Response(404, json={})
+            return httpx.Response(200, json={k: v for k, v in f.items() if not k.startswith("_")})
+        return httpx.Response(404, json={"error": "unknown " + u.path})
+
+
+class FakeLLM:
+    def __init__(self, fail=False, text=None):
+        self.fail, self.calls = fail, 0
+        self.text = text or json.dumps({"summary": "张总确认周五前交付第二版方案，价格维持不变。", "todos": ["周四前把第二版方案发给张总"],
+                                        "counterpart": "张总", "topic": "方案交付时间"}, ensure_ascii=False)
+
+    async def complete(self, system, user, max_tokens=800):
+        self.calls += 1
+        if self.fail:
+            raise RuntimeError("model down")
+        return self.text
+
+
+class FakeASR:
+    def __init__(self, text="张总：方案周五前能给吗？我：可以，周四发您。", fail=False):
+        self.text, self.fail, self.calls, self.paths = text, fail, 0, []
+
+    async def __call__(self, path):
+        self.calls += 1
+        self.paths.append(path)
+        assert os.path.exists(path)   # the temp audio exists while it is transcribed
+        if self.fail:
+            raise CR.StepFail("ASR down")
+        return self.text
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    drive = FakeDrive()
+    monkeypatch.setattr(CR, "TRANSPORT", httpx.MockTransport(drive.handler))
+    store = Store(str(tmp_path / "c.db"))
+    secrets = SecretBox(store, str(tmp_path))
+    conns = manager(store, secrets)
+    conns.set_provider_client("google", "cid.apps.googleusercontent.com", "sek")
+    conns.save({"id": CR.CID, "connector": "callrec_drive", "name": "Google 云盘（通话录音）", "method": "native",
+                "provider": "google", "services": ["callrec"], "status": "ok"})
+    secrets.put_json(f"oauth_tok_{CR.CID}", {"access_token": "tok-1", "refresh_token": "r", "expires_at": time.time() + 3600})
+    app = FastAPI()
+    llm, asr = FakeLLM(), FakeASR()
+    tmp = tmp_path / "tmp"
+    svc = CR.mount(app, store, secrets, None, lambda: None, conns=conns, llm=llm, transcriber=asr, tmp_dir=str(tmp))
+    with TestClient(app) as c:   # one event loop for the whole test: background processing keeps running
+        yield {"app": app, "svc": svc, "store": store, "drive": drive, "llm": llm, "asr": asr, "tmp": tmp, "conns": conns,
+               "secrets": secrets, "c": c}
+
+
+def upload(c: TestClient, data: bytes = AUDIO, name="13800138000_20261206_101500.m4a", **kw):
+    params = {"md5": md5(data), "size": len(data), "name": name, "device_id": "iphone-x",
+              "recorded_at": kw.pop("recorded_at", 1796536500.0), "duration": 63, **kw}
+    return c.post("/api/callrec/upload", params=params, content=data)
+
+
+def wait(env):
+    # TestClient runs the app in its own loop thread: poll the background tasks from here
+    time.sleep(0.02)
+    for _ in range(400):
+        if all(t.done() for t in env["svc"].running.values()):
+            return
+        time.sleep(0.02)
+    raise AssertionError("processing did not finish")
+
+
+# ------------------------------------------------------------------------------------------- phone-side rules
+def test_new_file_detection(tmp_path):
+    root = tmp_path / "wiki.qaq.trapp" / "Recordings"
+    (root / "2026-12").mkdir(parents=True)
+    (root / ".Trash").mkdir()
+    (root / "回收站").mkdir()
+    (root / "tmp").mkdir()
+    for p in ("2026-12/13800138000_1015.m4a", "2026-12/wechat_黄艳.caf", "a.wav", "2026-12/x_mic.m4a",
+              "2026-12/x-speaker.caf", ".Trash/old.m4a", "回收站/old2.m4a", "tmp/rec.m4a", "notes.plist", ".hidden.m4a",
+              "2026-12/cover.jpg"):
+        (root / p).write_bytes(b"x")
+    found = [os.path.relpath(p, root) for p in SC.scan(str(root))]
+    assert found == ["2026-12/13800138000_1015.m4a", "2026-12/wechat_黄艳.caf", "a.wav"]
+    assert SC.CANDIDATES[0] == "/var/mobile/Library/Preferences/wiki.qaq.trapp/Recordings"
+    assert "/var/mobile/Media/TrollRecorder" in SC.CANDIDATES
+
+
+def test_stability_rule():
+    st = SC.Stability()
+    t0 = 1_000_000.0
+    # first look at a fresh file: not finished
+    assert not st.observe("/r/a.m4a", 100, t0 - 5, t0)
+    # unchanged, but not long enough
+    assert not st.observe("/r/a.m4a", 100, t0 - 5, t0 + 10)
+    # still growing -> clock restarts
+    assert not st.observe("/r/a.m4a", 200, t0 + 15, t0 + 20)
+    assert not st.observe("/r/a.m4a", 200, t0 + 15, t0 + 45)          # 25 s stable only
+    assert st.observe("/r/a.m4a", 200, t0 + 15, t0 + 51)              # 31 s stable, modified 36 s ago
+    # a call going on: never finished, even if stable
+    assert not st.observe("/r/a.m4a", 200, t0 + 15, t0 + 90, in_call=True)
+    # a file first seen long after its last change (an old recording, or 立即处理一次): finished at once
+    assert SC.Stability().observe("/r/old.m4a", 50, t0 - 3600, t0)
+    assert not SC.Stability().observe("/r/old.m4a", 50, t0 - 3600, t0, in_call=True)
+    assert not SC.Stability().observe("/r/new.m4a", 50, t0 - 49, t0)
+    # empty file never
+    st2 = SC.Stability()
+    st2.observe("/r/e.m4a", 0, t0 - 500, t0)
+    assert not st2.observe("/r/e.m4a", 0, t0 - 500, t0 + 100)
+    # recently modified (younger than MIN_AGE) even if seen stable for long enough
+    st3 = SC.Stability(stable_seconds=5, min_age=60)
+    st3.observe("/r/b.m4a", 10, t0, t0)
+    assert not st3.observe("/r/b.m4a", 10, t0, t0 + 30)
+    assert st3.observe("/r/b.m4a", 10, t0, t0 + 61)
+
+
+def test_may_delete_gate():
+    m = md5(AUDIO)
+    good = {"transcript_ok": True, "summary_ok": True, "drive_ok": True, "delete_ok": True, "md5": m, "size": len(AUDIO),
+            "drive": {"md5": m, "size": len(AUDIO), "id": "f1"}}
+    assert SC.may_delete(len(AUDIO), m, good, len(AUDIO), m)
+    assert not SC.may_delete(len(AUDIO), m, {**good, "summary_ok": False})          # transcript ok, summary failed
+    assert not SC.may_delete(len(AUDIO), m, {**good, "transcript_ok": False})
+    assert not SC.may_delete(len(AUDIO), m, {**good, "drive_ok": False})
+    assert not SC.may_delete(len(AUDIO), m, {**good, "drive": {"md5": "0" * 32, "size": len(AUDIO)}})
+    assert not SC.may_delete(len(AUDIO), m, {**good, "drive": {"md5": m, "size": len(AUDIO) - 1}})
+    assert not SC.may_delete(len(AUDIO), m, good, len(AUDIO) + 5, m)               # file changed since
+    assert not SC.may_delete(len(AUDIO), m, good, len(AUDIO), "1" * 32)
+    assert not SC.may_delete(len(AUDIO), m, None)
+
+
+# ------------------------------------------------------------------------------------------- server pipeline
+def test_full_pipeline_stores_and_allows_delete(env):
+    c = env["c"]
+    assert c.post("/api/callrec/check", json={"md5": md5(AUDIO), "size": len(AUDIO)}).json() == \
+        {"known": False, "need_audio": True, "delete_ok": False}
+    r = upload(c)
+    assert r.status_code == 200, r.text
+    rid = r.json()["id"]
+    wait(env)
+    st = c.get(f"/api/callrec/items/{rid}/status").json()
+    assert st["transcript_ok"] and st["summary_ok"] and st["drive_ok"] and st["delete_ok"] and not st["need_audio"]
+    assert st["drive"]["md5"] == md5(AUDIO) and st["drive"]["size"] == len(AUDIO)
+    assert SC.may_delete(len(AUDIO), md5(AUDIO), st, len(AUDIO), md5(AUDIO))
+    full = c.get(f"/api/callrec/items/{rid}").json()
+    assert "周四发您" in full["transcript"] and full["summary"].startswith("张总确认") and full["todos"] == ["周四前把第二版方案发给张总"]
+    assert full["counterpart"] == "13800138000" and full["duration"] == 63 and full["topic"] == "方案交付时间"
+    # Drive layout: aiw 通话录音 / YYYY-MM, original bytes, drive.file app properties
+    d = env["drive"]
+    folders = {f["name"]: f for f in d.files.values() if f.get("mimeType", "").endswith("folder")}
+    month = time.strftime("%Y-%m", time.localtime(1796536500.0))
+    assert set(folders) == {"aiw 通话录音", month} and folders[month]["parents"] == [folders["aiw 通话录音"]["id"]]
+    audio = [f for f in d.files.values() if "_data" in f]
+    assert len(audio) == 1 and audio[0]["_data"] == AUDIO and audio[0]["parents"] == [folders[month]["id"]]
+    assert audio[0]["appProperties"]["aiw_md5"] == md5(AUDIO) and full["drive_folder"] == f"aiw 通话录音/{month}"
+    # the temp audio is gone
+    assert env["svc"].tmp_files() == []
+    # the phone reports the deletion
+    assert c.post(f"/api/callrec/items/{rid}/deleted", json={"md5": md5(AUDIO)}).json()["local_deleted"]
+    # a second check of the same file: nothing to upload again
+    again = c.post("/api/callrec/check", json={"md5": md5(AUDIO), "size": len(AUDIO)}).json()
+    assert again["known"] and not again["need_audio"] and again["delete_ok"]
+
+
+def test_summary_fails_no_delete_then_retry_without_audio(env):
+    env["llm"].fail = True
+    c = env["c"]
+    rid = upload(c).json()["id"]
+    wait(env)
+    st = c.get(f"/api/callrec/items/{rid}/status").json()
+    assert st["transcript_ok"] and not st["summary_ok"] and st["drive_ok"]
+    assert not st["delete_ok"] and not SC.may_delete(len(AUDIO), md5(AUDIO), st, len(AUDIO), md5(AUDIO))
+    assert "摘要失败" in c.get(f"/api/callrec/items/{rid}").json()["error"]
+    assert c.post(f"/api/callrec/items/{rid}/deleted", json={}).status_code == 409   # the server refuses it too
+    assert env["svc"].tmp_files() == []                                                # audio not kept for the retry
+    # model back: the next check re-runs the summary from the saved transcript, no audio needed
+    env["llm"].fail = False
+    chk = c.post("/api/callrec/check", json={"md5": md5(AUDIO), "size": len(AUDIO)}).json()
+    assert chk["need_audio"] is False
+    wait(env)
+    st = c.get(f"/api/callrec/items/{rid}/status").json()
+    assert st["summary_ok"] and st["delete_ok"] and env["asr"].calls == 1 and env["drive"].uploads == 1
+
+
+def test_transcription_fails_no_delete_and_needs_audio(env):
+    env["asr"].fail = True
+    c = env["c"]
+    rid = upload(c).json()["id"]
+    wait(env)
+    st = c.get(f"/api/callrec/items/{rid}/status").json()
+    assert not st["transcript_ok"] and not st["summary_ok"] and st["drive_ok"] and not st["delete_ok"] and st["need_audio"]
+    assert env["svc"].tmp_files() == [] and env["llm"].calls == 0
+    env["asr"].fail = False
+    upload(c)
+    wait(env)
+    st = c.get(f"/api/callrec/items/{rid}/status").json()
+    assert st["delete_ok"] and env["drive"].uploads == 1     # Drive copy reused, not uploaded twice
+
+
+def test_empty_transcript_is_not_success(env):
+    env["asr"].text = "   "
+    c = env["c"]
+    rid = upload(c).json()["id"]
+    wait(env)
+    st = c.get(f"/api/callrec/items/{rid}/status").json()
+    assert not st["transcript_ok"] and not st["delete_ok"]
+
+
+def test_drive_md5_mismatch_no_delete(env):
+    env["drive"].corrupt = True
+    c = env["c"]
+    rid = upload(c).json()["id"]
+    wait(env)
+    st = c.get(f"/api/callrec/items/{rid}/status").json()
+    assert st["transcript_ok"] and st["summary_ok"] and not st["drive_ok"] and not st["delete_ok"]
+    assert "核对不一致" in c.get(f"/api/callrec/items/{rid}").json()["error"]
+    assert env["svc"].tmp_files() == []
+
+
+def test_drive_upload_error_no_delete_and_temp_removed(env):
+    env["drive"].fail_upload = True
+    c = env["c"]
+    rid = upload(c).json()["id"]
+    wait(env)
+    st = c.get(f"/api/callrec/items/{rid}/status").json()
+    assert not st["drive_ok"] and not st["delete_ok"] and st["need_audio"]
+    assert env["svc"].tmp_files() == []
+
+
+def test_drive_not_authorized_no_delete(env):
+    env["secrets"].delete(f"oauth_tok_{CR.CID}")
+    c = env["c"]
+    rid = upload(c).json()["id"]
+    wait(env)
+    st = c.get(f"/api/callrec/items/{rid}/status").json()
+    assert not st["drive_ok"] and not st["delete_ok"]
+    assert "授权" in c.get(f"/api/callrec/items/{rid}").json()["error"]
+
+
+def test_upload_integrity_and_tmp_cleanup(env):
+    c = env["c"]
+    bad = c.post("/api/callrec/upload", params={"md5": md5(b"other"), "size": len(AUDIO), "name": "a.m4a"}, content=AUDIO)
+    assert bad.status_code == 422
+    assert c.post("/api/callrec/upload", params={"md5": md5(AUDIO), "size": len(AUDIO), "name": "a.txt"},
+                  content=AUDIO).status_code == 400
+    assert env["svc"].tmp_files() == []
+    # leftovers from a crash are swept at start-up
+    (env["tmp"] / "cr-old-abc.m4a").write_bytes(b"x")
+    CR.CallRec(env["store"], env["secrets"], env["conns"], env["llm"], env["asr"], tmp_dir=str(env["tmp"]))
+    assert env["svc"].tmp_files() == []
+
+
+def test_list_and_search(env):
+    c = env["c"]
+    upload(c, AUDIO, "13800138000_a.m4a", recorded_at=1796536500.0)
+    wait(env)
+    env["asr"].text = "李姐：明天下午三点来取快递，记得带身份证。"
+    env["llm"].text = json.dumps({"summary": "李姐提醒明天下午三点取快递要带身份证。", "todos": ["明天 15:00 带身份证取快递"],
+                                  "counterpart": "李姐", "topic": "取快递"}, ensure_ascii=False)
+    other = b"RIFF" + os.urandom(3000)
+    upload(c, other, "wechat_李姐.m4a", recorded_at=1796540000.0, meta=json.dumps({"app": "com.tencent.xin"}))
+    wait(env)
+    lst = c.get("/api/callrec/items").json()
+    assert lst["total"] == 2 and [i["counterpart"] for i in lst["items"]] == ["李姐", "13800138000"]   # newest first
+    assert lst["items"][0]["app"] == "微信" and lst["items"][0]["summary"].startswith("李姐") and "transcript" not in lst["items"][0]
+    hit = c.get("/api/callrec/items", params={"q": "身份证"}).json()
+    assert hit["total"] == 1 and "身份证" in hit["items"][0]["snippet"]
+    assert c.get("/api/callrec/items", params={"q": "张总"}).json()["total"] == 1
+    assert c.get("/api/callrec/items", params={"q": "13800138000"}).json()["total"] == 1
+    assert c.get("/api/callrec/items", params={"q": "不存在的词"}).json()["total"] == 0
+    rid = hit["items"][0]["id"]
+    assert c.delete(f"/api/callrec/items/{rid}").json()["ok"]
+    assert c.get("/api/callrec/items").json()["total"] == 1
+
+
+def test_google_authorize_is_drive_file_only(env):
+    c = env["c"]
+    env["secrets"].delete(f"oauth_tok_{CR.CID}")
+    env["conns"].set_status(CR.CID, "pending", "")
+    r = c.post("/api/callrec/google/connect").json()
+    assert r["status"] == "authorize"
+    q = parse_qs(urlparse(r["authorize_url"]).query)
+    assert q["scope"] == ["https://www.googleapis.com/auth/drive.file"] and q["access_type"] == ["offline"]
+    assert q["redirect_uri"][0].endswith("/api/oauth/callback") and q["code_challenge_method"] == ["S256"]
+    s = c.get("/api/callrec/settings").json()
+    assert s["google"]["has_client"] and not s["google"]["connected"] and s["google"]["scope"].endswith("drive.file")
+    # no OAuth client yet -> needs_client with the redirect URI to register
+    env["conns"].set_provider_client("google", "")
+    r = c.post("/api/callrec/google/connect").json()
+    assert r["status"] == "needs_client" and r["redirect_uri"].endswith("/api/oauth/callback")
+    # the token never shows up in settings
+    assert "tok-1" not in json.dumps(c.get("/api/callrec/settings").json())
+
+
+def test_settings_and_device_report(env):
+    c = env["c"]
+    s = c.put("/api/callrec/settings", json={"asr_model": "qwen3-asr-flash", "segment_seconds": 90}).json()
+    assert s["asr_model"] == "qwen3-asr-flash" and s["segment_seconds"] == 90
+    assert c.put("/api/callrec/settings", json={"asr_model": "bad model!"}).status_code == 400
+    rep = {"device_id": "iphone-x", "enabled": True, "dir": {"path": SC.CANDIDATES[0], "readable": True, "files": 3},
+           "watchdog": {"running": False, "processes": [], "last_launch": {"at": 1, "ok": False, "method": "FBSSystemService"}},
+           "secret": "nope"}
+    c.post("/api/callrec/device", json=rep)
+    dev = c.get("/api/callrec/settings").json()["devices"]["iphone-x"]
+    assert dev["watchdog"]["last_launch"]["method"] == "FBSSystemService" and "secret" not in dev
+
+
+def test_transcriber_chat_and_whisper(tmp_path, monkeypatch):
+    """The real Transcriber against a mocked OpenAI-compatible endpoint: chat/completions input_audio (SSE) for
+    qwen3-asr-flash, /audio/transcriptions for whisper; segments joined."""
+    seen = []
+
+    def h(req: httpx.Request):
+        seen.append(str(req.url))
+        if req.url.path.endswith("/chat/completions"):
+            body = json.loads(req.content)
+            part = body["messages"][0]["content"][0]
+            assert part["type"] == "input_audio" and part["input_audio"]["data"].startswith("data:audio/")
+            assert len(body["messages"][0]["content"]) == 1   # an *asr* model gets no text prompt
+            sse = 'data: {"choices":[{"delta":{"content":"你好"}}]}\n\ndata: {"choices":[{"delta":{"content":"，再见"}}]}\n\ndata: [DONE]\n\n'
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+        if req.url.path.endswith("/audio/transcriptions"):
+            return httpx.Response(200, json={"text": "whisper 文本"})
+        return httpx.Response(404)
+    monkeypatch.setattr(CR, "TRANSPORT", httpx.MockTransport(h))
+    monkeypatch.setattr(CR.shutil, "which", lambda n: None)   # no ffmpeg: one piece
+    store = Store(str(tmp_path / "t.db"))
+    store.kv_set("models", {"base_url": "https://gw.example/v1"})
+    secrets = SecretBox(store, str(tmp_path))
+    secrets.put("openai_api_key", "k")
+    p = tmp_path / "a.m4a"
+    p.write_bytes(AUDIO)
+    t = CR.Transcriber(store, secrets)
+    assert asyncio.run(t(str(p))) == "你好，再见"
+    store.kv_set(CR.SETTINGS_KEY, {"asr_model": "whisper-1"})
+    assert asyncio.run(t(str(p))) == "whisper 文本"
+    assert any(u.endswith("/audio/transcriptions") for u in seen)
+
+
+def test_guess_meta():
+    assert CR.guess_meta("+86 138-0013-8000 2026.m4a")["counterpart"] == "+8613800138000"
+    g = CR.guess_meta("rec.m4a", {"name": "王经理", "app": "com.tencent.xin", "direction": "incoming"})
+    assert g == {"counterpart": "王经理", "app": "微信", "direction": "呼入"}
+
+
+# ------------------------------------------------------------------------------------------- wiring (static)
+def test_server_wiring():
+    main = (ROOT / "services/api/aiw_api/main.py").read_text()
+    assert "_callrec.mount(app, store, secrets, chat, auth)" in main
+    assert "apt-get install -y --no-install-recommends ffmpeg" in (ROOT / "Dockerfile").read_text()
+    src = (ROOT / "services/api/aiw_api/callrec.py").read_text()
+    # privacy: log lines carry ids, booleans and error types only - never transcript / summary / numbers / names
+    logs = [ln for ln in src.splitlines() if re.search(r"\blog\.(info|warning|error|debug|exception)\(", ln)]
+    assert logs
+    for ln in logs:
+        for bad in ('get("transcript")', 'get("summary")', "counterpart", "text", "file_name", "str(e)"):
+            assert bad not in ln, ln
+
+
+def test_ios_wiring():
+    cr = (IOS / "CallRecorder.swift").read_text()
+    # same rules as callrec_scan
+    assert "/var/mobile/Library/Preferences/wiki.qaq.trapp/Recordings" in cr and "/var/mobile/Media/TrollRecorder" in cr
+    assert f"stableSeconds: Double = {SC.STABLE_SECONDS:g}" in cr and f"minAge: Double = {SC.MIN_AGE_SECONDS:g}" in cr
+    for e in SC.AUDIO_EXTS:
+        assert f'"{e}"' in cr
+    # the delete gate: transcript + summary + drive verified + local md5/size re-checked, else keep
+    for k in ('s.b("transcript_ok")', 's.b("summary_ok")', 's.b("drive_ok")', 's.b("delete_ok")', "func mayDelete",
+              "Insecure.MD5", "/api/callrec/check", "/api/callrec/upload", "/deleted"):
+        assert k in cr, k
+    assert cr.index("mayDelete(") < cr.index("removeItem(")
+    # watchdog: process list, background launch first, foreground only when not in a call / not in use
+    for k in ("proc_listallpids", "proc_pidpath", "TRCallMonitor", "wiki.qaq.trapp", "__ActivateSuspended",
+              "SBSLaunchApplicationWithIdentifier", "PhoneLock.screenOn", "CXCallObserver", "300"):
+        assert k in cr, k
+    # default off
+    assert 'UserDefaults.standard.bool(forKey: "callrec.enabled")' in cr
+    view = (IOS / "CallRecorderView.swift").read_text()
+    for k in ("通话录音转文字", "Google 云盘", "立即处理一次", "录音目录", "最近处理", "巨魔录音机进程", "/api/callrec/google/connect"):
+        assert k in view, k
+    assert "CallRecorderEntrySection" in (IOS / "PhoneEntries.swift").read_text()
+    assert "CallRecorder.shared.boot()" in (IOS / "AiwApp.swift").read_text()
+    helper = (ROOT / "apps/ios/Helper/aiwhelper.m").read_text()
+    assert "callrec-rm" in helper and "callrec-procs" in helper and "wiki.qaq.trapp" in helper
+
+
+def test_web_wiring():
+    html = (ROOT / "apps/web/index.html").read_text()
+    assert '<script src="callrec.js"></script>' in html
+    js = (ROOT / "apps/web/callrec.js").read_text()
+    for k in ("/api/callrec/items", "通话记录", "搜索", "/api/callrec/google/connect"):
+        assert k in js, k

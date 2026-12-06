@@ -1,6 +1,8 @@
 #import <Foundation/Foundation.h>
 #import <sys/stat.h>
 #import <sqlite3.h>
+#import <unistd.h>
+#import <limits.h>
 
 // TrollStore root helper for safe iPhone system & app cache scanning and cleaning.
 // Only ever touches allowlisted cache/tmp directories (App Library/Caches, App tmp,
@@ -374,6 +376,121 @@ static int cmdCallHistory(int limit, NSString *filter) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// v4.0.24 通话录音转文字 (CallRecorder.swift): read-only listing / copying of 巨魔录音机 TrollRecorder recordings, deleting ONE
+// verified recording, and listing TrollRecorder's processes - for when TrollRecorder's files or its root-spawned service
+// are not visible to aiw (mobile). Paths are checked against TrollRecorder's own folders after resolving symlinks; only
+// audio files are ever copied or removed; nothing else (TrollRecorder's database / settings) can be touched.
+extern int proc_listallpids(void *buffer, int buffersize);
+extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
+extern int proc_name(int pid, void *buffer, uint32_t buffersize);
+
+static NSArray<NSString *> *trRoots(void) {
+    NSMutableArray *roots = [NSMutableArray arrayWithArray:@[@"/var/mobile/Library/Preferences/wiki.qaq.trapp",
+                                                             @"/var/mobile/Media/TrollRecorder"]];
+    NSString *base = @"/var/mobile/Containers/Data/Application";
+    for (NSString *uuid in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:base error:nil] ?: @[]) {
+        NSString *meta = [NSString stringWithFormat:@"%@/%@/.com.apple.mobile_container_manager.metadata.plist", base, uuid];
+        NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:meta];
+        if ([d[@"MCMMetadataIdentifier"] isEqual:@"wiki.qaq.trapp"]) {
+            [roots addObject:[NSString stringWithFormat:@"%@/%@", base, uuid]];
+        }
+    }
+    return roots;
+}
+
+static NSString *realPath(NSString *p) {
+    char buf[PATH_MAX];
+    if (!realpath(p.fileSystemRepresentation, buf)) return nil;
+    return [NSString stringWithUTF8String:buf];
+}
+
+static BOOL underTR(NSString *p) {
+    NSString *rp = realPath(p);
+    if (!rp) return NO;
+    for (NSString *r in trRoots()) {
+        NSString *rr = realPath(r);
+        if (!rr) continue;
+        if ([rp isEqualToString:rr] || [rp hasPrefix:[rr stringByAppendingString:@"/"]]) return YES;
+    }
+    return NO;
+}
+
+static BOOL isAudio(NSString *p) {
+    NSString *e = p.pathExtension.lowercaseString;
+    return [@[@"m4a", @"caf", @"wav", @"aac", @"mp3"] containsObject:e];
+}
+
+static int cmdCallrecLs(NSString *dir) {
+    if (!underTR(dir)) { printJSON(@{@"ok": @NO, @"error": @"not a TrollRecorder folder"}); return 1; }
+    NSMutableArray *files = [NSMutableArray array];
+    NSDirectoryEnumerator *en = [[NSFileManager defaultManager] enumeratorAtPath:dir];
+    NSString *rel;
+    while ((rel = [en nextObject])) {
+        if (en.level > 4) { [en skipDescendants]; continue; }
+        NSString *p = [dir stringByAppendingPathComponent:rel];
+        NSDictionary *a = en.fileAttributes;
+        if (![a.fileType isEqual:NSFileTypeRegular] || !isAudio(p)) continue;
+        [files addObject:@{@"path": p, @"size": @(a.fileSize),
+                           @"mtime": @([a.fileModificationDate timeIntervalSince1970])}];
+        if (files.count >= 2000) break;
+    }
+    printJSON(@{@"ok": @YES, @"files": files});
+    return 0;
+}
+
+static int cmdCallrecCp(NSString *src, NSString *dst) {
+    if (!underTR(src) || !isAudio(src)) { printJSON(@{@"ok": @NO, @"error": @"not a TrollRecorder recording"}); return 1; }
+    NSString *parent = realPath(dst.stringByDeletingLastPathComponent);
+    BOOL inApps = parent && ([parent hasPrefix:@"/private/var/mobile/Containers/Data/Application/"] ||
+                             [parent hasPrefix:@"/var/mobile/Containers/Data/Application/"]);
+    if (!inApps || ![dst hasSuffix:@".callrec"]) {
+        printJSON(@{@"ok": @NO, @"error": @"bad destination"}); return 1;
+    }
+    [[NSFileManager defaultManager] removeItemAtPath:dst error:nil];
+    NSError *err = nil;
+    if (![[NSFileManager defaultManager] copyItemAtPath:src toPath:dst error:&err]) {
+        printJSON(@{@"ok": @NO, @"error": err.localizedDescription ?: @"copy failed"}); return 1;
+    }
+    chown(dst.fileSystemRepresentation, 501, 501);
+    chmod(dst.fileSystemRepresentation, 0600);
+    printJSON(@{@"ok": @YES});
+    return 0;
+}
+
+static int cmdCallrecRm(NSString *path) {
+    struct stat st;
+    if (lstat(path.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode) || !underTR(path) || !isAudio(path)) {
+        printJSON(@{@"ok": @NO, @"error": @"not a TrollRecorder recording"}); return 1;
+    }
+    if (unlink(path.fileSystemRepresentation) != 0) { printJSON(@{@"ok": @NO, @"error": @"unlink failed"}); return 1; }
+    printJSON(@{@"ok": @YES});
+    return 0;
+}
+
+static int cmdCallrecProcs(void) {
+    int n = proc_listallpids(NULL, 0);
+    if (n <= 0) { printJSON(@{@"ok": @NO, @"error": @"proc_listallpids failed"}); return 1; }
+    int cap = n + 64;
+    int *pids = calloc(cap, sizeof(int));
+    int got = proc_listallpids(pids, cap * (int)sizeof(int));
+    NSMutableArray *out = [NSMutableArray array];
+    for (int i = 0; i < got; i++) {
+        if (pids[i] <= 0) continue;
+        char path[4096] = {0}, name[256] = {0};
+        proc_pidpath(pids[i], path, sizeof(path));
+        proc_name(pids[i], name, sizeof(name));
+        NSString *p = [NSString stringWithUTF8String:path] ?: @"";
+        NSString *nm = [NSString stringWithUTF8String:name] ?: @"";
+        if ([p containsString:@"/TRApp.app/"] || [nm isEqualToString:@"TRCallMonitor"] || [p containsString:@"wiki.qaq.trapp"]) {
+            [out addObject:@{@"pid": @(pids[i]), @"name": nm.length ? nm : p.lastPathComponent, @"path": p}];
+        }
+    }
+    free(pids);
+    printJSON(@{@"ok": @YES, @"procs": out});
+    return 0;
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc < 2) {
@@ -399,6 +516,18 @@ int main(int argc, const char *argv[]) {
             int limit = (argc >= 3) ? atoi(argv[2]) : 20;
             NSString *filter = (argc >= 4) ? [NSString stringWithUTF8String:argv[3]] : @"all";
             return cmdCallHistory(limit, filter);
+        }
+        if ([cmd isEqualToString:@"callrec-ls"] && argc >= 3) {
+            return cmdCallrecLs([NSString stringWithUTF8String:argv[2]]);
+        }
+        if ([cmd isEqualToString:@"callrec-cp"] && argc >= 4) {
+            return cmdCallrecCp([NSString stringWithUTF8String:argv[2]], [NSString stringWithUTF8String:argv[3]]);
+        }
+        if ([cmd isEqualToString:@"callrec-rm"] && argc >= 3) {
+            return cmdCallrecRm([NSString stringWithUTF8String:argv[2]]);
+        }
+        if ([cmd isEqualToString:@"callrec-procs"]) {
+            return cmdCallrecProcs();
         }
         printJSON(@{@"ok": @NO, @"error": [NSString stringWithFormat:@"unknown command: %@", cmd]});
         return 1;

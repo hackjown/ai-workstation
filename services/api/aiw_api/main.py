@@ -23,6 +23,7 @@ WebSocket
   /ws/session/{session_id}             live agent events
   /ws/desktop/{machine_id}             VNC websocket proxy (noVNC connects here)
   /api/connections, /api/oauth/*       v3.9.27 direct connectors (oauth/routes.py); /ws/device phone bridge
+  /api/callrec/*                       v4.0.24 通话录音转文字 (callrec.py): TrollRecorder files -> transcript, summary, Drive
   POST /api/chat/device_result         v3.9.28 手机快通道: a result the phone app produced on its own -> chat history
                                        (phone-only requests run as fast tasks: phone_fast.py, no cloud wake, no queue)
 v3.9.29 devflow fixes from task-68b: dev/fix route prefers a strong model (autoroute.dev.model / models.dev_model, then
@@ -414,6 +415,8 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
     app.state.phone_recordings = _psch.install(
         app, store, sessions, scheduler, automation, chat, auth,
         vision=None if llm_factory else (lambda: sessions._vision_llm() or chat.llm("small")))
+    from . import callrec as _callrec   # v4.0.24 通话录音转文字: /api/callrec/* (TrollRecorder -> transcript, summary, Drive)
+    _callrec.mount(app, store, secrets, chat, auth)
     from . import omni_call as _omni   # v3.9.31: 视频通话 (/ws/omni-call, /api/omni/status, /api/omni/probe)
     _omni.setup_logging()   # v3.9.35: the call's lifecycle (aiw.omni, INFO) shows in docker logs
     _omni.mount(app, store, secrets, chat, auth, lambda ws: _ok(ws_token(ws)))

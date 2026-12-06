@@ -22,6 +22,7 @@ struct AiwApp: App {
                 UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
                 UNUserNotificationCenter.current().delegate = NotifyDelegate.shared
                 if api.configured { hub.start(); DeviceBridge.shared.start() }
+                CallRecorder.shared.boot()   // v4.0.24 通话录音转文字 (off unless turned on in 设置 › 📱 手机自动化 / 例程)
                 HighRefresh.shared.update(enabled: force120, foreground: phase != .background)
             }
             .onChange(of: force120) { v in HighRefresh.shared.update(enabled: v, foreground: phase != .background) }

@@ -1,0 +1,669 @@
+import Foundation
+import UIKit
+import CallKit
+import CryptoKit
+import AVFoundation
+
+/// v4.0.24 通话录音转文字 + 巨魔录音机守护.
+///
+/// aiw records nothing itself: 巨魔录音机 TrollRecorder (wiki.qaq.trapp, TrollStore) records phone / FaceTime / 微信 calls.
+/// This class (default OFF, 设置 › 📱 手机自动化 / 例程 › 通话录音转文字):
+///  1. finds TrollRecorder's folder (a path typed in the page wins, else the candidates below, probed in order; TrollRecorder
+///     ≥ 2.14 keeps its data in /var/mobile/Library/Preferences/wiki.qaq.trapp, older versions in /var/mobile/Media/TrollRecorder);
+///  2. every minute while aiw runs (and right after a call ends) looks for finished recordings: same size and mtime for
+///     stableSeconds, last change ≥ minAge ago, no call going on (rules shared with services/api/aiw_api/callrec_scan.py);
+///  3. sends each one to the aiw server (POST /api/callrec/check, then /api/callrec/upload with md5 + size): the server
+///     transcribes it, writes the summary + to-dos, copies the original to the user's Google Drive「aiw 通话录音/YYYY-MM」and
+///     deletes its own temp audio;
+///  4. deletes the recording from the phone ONLY when mayDelete(): transcript AND summary saved AND Drive copy verified
+///     by the server, AND the Drive size / md5 equal this file's, AND the file still has that size / md5 right now.
+///     Anything else (summary failed, Drive failed, mismatch, no answer) keeps the file for the next round.
+///     Only the audio file itself is removed (FileManager, else the root helper `aiwhelper callrec-rm`, which accepts only
+///     audio files under TrollRecorder's folders); TrollRecorder's own database / metadata files are never touched.
+///  5. 巨魔录音机守护 (watchdog), every 5 minutes: is TrollRecorder's background service running (process list with
+///     proc_listallpids + proc_pidpath / proc_name, root helper `aiwhelper callrec-procs` when root processes are not
+///     visible)? If not, launch TrollRecorder in the background (FBSSystemService __ActivateSuspended, then
+///     SBSLaunchApplicationWithIdentifier suspended); only when that does not bring the service back AND no call is
+///     going on AND the phone is not in use (screen off or locked), open it normally. Results are kept and shown.
+/// Privacy: no audio, transcript or phone number goes to the console log; the page shows file names on the phone only.
+final class CallRecorder: ObservableObject {
+    static let shared = CallRecorder()
+
+    // ---------------------------------------------------------------- constants (keep in step with callrec_scan.py)
+    static let trBundle = "wiki.qaq.trapp"
+    static let trRoot = "/var/mobile/Library/Preferences/wiki.qaq.trapp"
+    static let candidates = [
+        "/var/mobile/Library/Preferences/wiki.qaq.trapp/Recordings",
+        "/var/mobile/Library/Preferences/wiki.qaq.trapp",
+        "/var/mobile/Media/TrollRecorder/Recordings",
+        "/var/mobile/Media/TrollRecorder",
+    ]
+    static let audioExts: Set<String> = ["m4a", "caf", "wav", "aac", "mp3"]
+    static let skipDirs = try! NSRegularExpression(pattern: "^(\\.?trash|\\.trashes|recycle|回收站|已删除|deleted|tmp|temp|\\.tmp|caches?|\\.cache|backup)$", options: [.caseInsensitive])
+    static let channelFile = try! NSRegularExpression(pattern: "(^|[._\\-\\s])(mic|microphone|speaker|uplink|downlink|channel ?[12]|ch[12]|麦克风|扬声器)([._\\-\\s]|$)", options: [.caseInsensitive])
+    static let stableSeconds: Double = 30
+    static let minAge: Double = 20
+    static let scanEvery: Double = 60
+    static let watchdogEvery: Double = 300
+    static let maxDepth = 4
+    /// TrollRecorder's background service binaries seen so far (TRCallMonitor: the call monitor daemon in TRApp.app, named
+    /// in TrollRecorder's own crash reports). Any other non-main executable of TRApp.app counts too.
+    static let knownDaemons = ["TRCallMonitor"]
+
+    // ---------------------------------------------------------------- settings (UserDefaults; the feature is OFF by default)
+    @Published var enabled: Bool = UserDefaults.standard.bool(forKey: "callrec.enabled")
+    @Published var customDir: String = UserDefaults.standard.string(forKey: "callrec.dir") ?? ""
+    @Published var watchdogOn: Bool = UserDefaults.standard.object(forKey: "callrec.watchdog") as? Bool ?? true
+    @Published var allowForeground: Bool = UserDefaults.standard.object(forKey: "callrec.foreground") as? Bool ?? true
+
+    // ---------------------------------------------------------------- state shown in the page
+    struct DirProbe: Identifiable { let id = UUID(); let path: String; let exists: Bool; let readable: Bool; let writable: Bool
+        let files: Int; let via: String }
+    struct Event: Codable, Identifiable { var id = UUID(); var at: Date; var name: String; var result: String; var ok: Bool }
+    struct Proc { let pid: Int32; let name: String; let path: String }
+    struct Watch { var checkedAt: Date?; var running: Bool?; var processes: [String] = []; var via = ""
+        var lastLaunchAt: Date?; var lastLaunchOK: Bool?; var lastLaunchText = ""; var deferred = ""; var installed: Bool?; var fails = 0 }
+    @Published var probes: [DirProbe] = []
+    @Published var activeDir = ""
+    @Published var recent: [Event] = []
+    @Published var watch = Watch()
+    @Published var busy = false
+    @Published var lastRun: Date?
+    @Published var lastSummary = ""
+    @Published var pendingCount = 0
+
+    private struct FileState: Codable { var size: Int64; var mtime: Double; var since: Double; var md5 = ""; var serverId = ""
+        var attempts = 0; var nextTry: Double = 0; var lastError = "" }
+    private var files: [String: FileState] = [:]
+    private var timer: DispatchSourceTimer?
+    private let q = DispatchQueue(label: "aiw.callrec", qos: .utility)
+    private let lock = NSLock()
+    private var running = false
+    private var lastWatchdog: Date = .distantPast
+    private let calls = CXCallObserver()
+    private var callDelegate: CallEnd?
+
+    private init() {
+        loadState()
+        callDelegate = CallEnd { [weak self] in
+            // a call ended: TrollRecorder finishes the file, then it has to stay still for stableSeconds
+            self?.q.asyncAfter(deadline: .now() + CallRecorder.stableSeconds + CallRecorder.minAge + 5) { self?.kick(force: false) }
+        }
+        calls.setDelegate(callDelegate, queue: q)
+    }
+
+    // ---------------------------------------------------------------- lifecycle
+    func boot() { if enabled { start() } }
+
+    func setEnabled(_ v: Bool) {
+        enabled = v
+        UserDefaults.standard.set(v, forKey: "callrec.enabled")
+        v ? start() : stop()
+    }
+    func setCustomDir(_ s: String) {
+        customDir = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        UserDefaults.standard.set(customDir, forKey: "callrec.dir")
+        q.async { self.probe() }
+    }
+    func setWatchdog(_ v: Bool) { watchdogOn = v; UserDefaults.standard.set(v, forKey: "callrec.watchdog") }
+    func setForeground(_ v: Bool) { allowForeground = v; UserDefaults.standard.set(v, forKey: "callrec.foreground") }
+
+    func start() {
+        guard timer == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: q)
+        t.schedule(deadline: .now() + 5, repeating: CallRecorder.scanEvery, leeway: .seconds(10))
+        t.setEventHandler { [weak self] in self?.kick(force: false) }
+        t.resume()
+        timer = t
+    }
+    func stop() { timer?.cancel(); timer = nil }
+
+    /// 立即处理一次 (force: the watchdog runs now and waiting retries are retried now)
+    func runNow() { q.async { self.kick(force: true) } }
+
+    private func kick(force: Bool) {
+        guard enabled || force else { return }
+        lock.lock()
+        if running { lock.unlock(); return }
+        running = true
+        lock.unlock()
+        let bg = beginBG()
+        Task.detached(priority: .utility) {
+            await self.round(force: force)
+            self.lock.lock(); self.running = false; self.lock.unlock()
+            self.endBG(bg)
+        }
+    }
+    private func beginBG() -> UIBackgroundTaskIdentifier {
+        var id = UIBackgroundTaskIdentifier.invalid
+        DispatchQueue.main.sync { id = UIApplication.shared.beginBackgroundTask(withName: "aiw.callrec") { } }
+        return id
+    }
+    private func endBG(_ id: UIBackgroundTaskIdentifier) {
+        guard id != .invalid else { return }
+        DispatchQueue.main.async { UIApplication.shared.endBackgroundTask(id) }
+    }
+    private func ui(_ f: @escaping () -> Void) { DispatchQueue.main.async(execute: f) }
+
+    // ---------------------------------------------------------------- one round
+    private func round(force: Bool) async {
+        ui { self.busy = true }
+        if watchdogOn && (force || Date().timeIntervalSince(lastWatchdog) >= CallRecorder.watchdogEvery - 5) {
+            lastWatchdog = Date()
+            await watchdog(force: force)
+        }
+        probe()
+        let dir = activeDirSync
+        var done = 0, kept = 0
+        if API.shared.configured, !dir.isEmpty {
+            let inCall = callActive()
+            let now = Date().timeIntervalSince1970
+            for f in listAudio(dir) {
+                guard finished(f.path, size: f.size, mtime: f.mtime, now: now, inCall: inCall) else { continue }
+                if !force, let st = files[f.path], st.nextTry > now { continue }
+                let r = await handle(f.path, size: f.size, mtime: f.mtime)
+                if r { done += 1 } else { kept += 1 }
+            }
+        }
+        // forget files that are gone
+        let alive = Set(listAudio(dir).map { $0.path })
+        files = files.filter { alive.contains($0.key) }
+        saveState()
+        let pending = files.count
+        ui {
+            self.busy = false; self.lastRun = Date(); self.pendingCount = pending
+            self.lastSummary = done + kept == 0 ? "没有新的已完成录音" : "本轮：处理完并删除 \(done) 个，保留待重试 \(kept) 个"
+        }
+        await report()
+    }
+
+    /// the stability rule (callrec_scan.Stability.observe)
+    private func finished(_ path: String, size: Int64, mtime: Double, now: Double, inCall: Bool) -> Bool {
+        guard var st = files[path], st.size == size, st.mtime == mtime else {
+            let first = files[path] == nil
+            var n = files[path] ?? FileState(size: size, mtime: mtime, since: now)
+            n.size = size; n.mtime = mtime; n.since = now; n.md5 = ""
+            files[path] = n
+            return first && !inCall && size > 0 && (now - mtime) >= CallRecorder.stableSeconds + CallRecorder.minAge
+        }
+        if inCall || size <= 0 { return false }
+        st.size = size
+        return (now - st.since) >= CallRecorder.stableSeconds && (now - mtime) >= CallRecorder.minAge
+    }
+
+    func callActive() -> Bool {
+        if calls.calls.contains(where: { !$0.hasEnded }) { return true }
+        return KeepAlive.shared.inCall
+    }
+    /// the user is on the phone right now: screen on and unlocked
+    func phoneInUse() -> Bool { PhoneLock.screenOn == true && PhoneLock.locked == false }
+
+    // ---------------------------------------------------------------- one file
+    /// true = processed and deleted from the phone
+    private func handle(_ path: String, size: Int64, mtime: Double) async -> Bool {
+        let name = (path as NSString).lastPathComponent
+        var st = files[path] ?? FileState(size: size, mtime: mtime, since: Date().timeIntervalSince1970)
+        st.attempts += 1
+        func keep(_ why: String) -> Bool {
+            st.lastError = why
+            st.nextTry = Date().timeIntervalSince1970 + min(3600, 120 * pow(2, Double(min(st.attempts, 5)) - 1))
+            files[path] = st
+            log(name, why, ok: false)
+            return false
+        }
+        // readable in-process, else a root-helper copy into aiw's tmp
+        var readPath = path
+        var tmpCopy: String?
+        if !FileManager.default.isReadableFile(atPath: path) {
+            guard let c = helperCopy(path) else { return keep("读不到这个录音文件（无权限）") }
+            readPath = c; tmpCopy = c
+        }
+        defer { if let t = tmpCopy { try? FileManager.default.removeItem(atPath: t) } }
+        guard let md5 = CallRecorder.md5(readPath) else { return keep("计算 MD5 失败") }
+        st.md5 = md5
+        do {
+            var s = try await API.shared.obj("POST", "/api/callrec/check", ["md5": md5, "size": size, "name": name])
+            if s.b("need_audio") {
+                let meta = metaFor(path, mtime: mtime, readPath: readPath)
+                var comps = URLComponents()
+                comps.queryItems = [URLQueryItem(name: "md5", value: md5), URLQueryItem(name: "size", value: String(size)),
+                                    URLQueryItem(name: "name", value: name),
+                                    URLQueryItem(name: "device_id", value: DeviceBridge.shared.deviceId),
+                                    URLQueryItem(name: "recorded_at", value: String(format: "%.0f", meta.start)),
+                                    URLQueryItem(name: "duration", value: String(format: "%.1f", meta.duration)),
+                                    URLQueryItem(name: "meta", value: meta.json)]
+                // URLQueryItem leaves "+" alone, which a server reads as a space (+86 numbers in meta)
+                let qs = (comps.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B")
+                let ct = "audio/" + ((name as NSString).pathExtension.lowercased())
+                s = try await API.shared.postFile("/api/callrec/upload?" + qs, file: URL(fileURLWithPath: readPath),
+                                                  contentType: ct, timeout: 1800) { _ in }
+            }
+            let rid = s.s("id")
+            st.serverId = rid
+            // wait for the server (transcribe + summary + Drive), at most ~3 minutes in this round
+            var tries = 0
+            while !rid.isEmpty && (s.b("processing") || s.s("status") == "new") && tries < 36 {
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+                s = try await API.shared.obj("GET", "/api/callrec/items/\(rid)/status")
+                tries += 1
+            }
+            if s.b("processing") { return keep("服务器还在处理，下一轮再看") }
+            // the delete gate: re-read the file right now
+            let nowSize = CallRecorder.fileSize(path)
+            let nowMd5 = tmpCopy == nil ? CallRecorder.md5(path) : (helperCopy(path).flatMap { c -> String? in
+                defer { try? FileManager.default.removeItem(atPath: c) }
+                return CallRecorder.md5(c)
+            })
+            guard CallRecorder.mayDelete(localSize: size, localMd5: md5, s, nowSize: nowSize, nowMd5: nowMd5) else {
+                var why = s.s("error")
+                if why.isEmpty {
+                    why = !s.b("transcript_ok") ? "转写未完成" : !s.b("summary_ok") ? "摘要未完成" : !s.b("drive_ok") ? "云盘未核对通过" : "核对不一致"
+                }
+                return keep("已保留：" + why)
+            }
+            guard deleteFile(path) else { return keep("核对通过，但删除失败（权限），下次再试") }
+            _ = try? await API.shared.obj("POST", "/api/callrec/items/\(rid)/deleted", ["md5": md5, "size": size])
+            files[path] = nil
+            log(name, "已转写、摘要、存入云盘并核对一致，已从手机删除", ok: true)
+            return true
+        } catch {
+            return keep("上传/处理失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// The phone's last check before deleting (callrec_scan.may_delete). Every condition must hold.
+    static func mayDelete(localSize: Int64, localMd5: String, _ s: JSON, nowSize: Int64?, nowMd5: String?) -> Bool {
+        let md5 = localMd5.lowercased()
+        let drive = s.o("drive")
+        guard s.b("transcript_ok"), s.b("summary_ok"), s.b("drive_ok"), s.b("delete_ok") else { return false }
+        guard !md5.isEmpty, drive.s("md5").lowercased() == md5, s.s("md5").lowercased() == md5 else { return false }
+        guard Int64(drive.d("size")) == localSize, Int64(s.d("size")) == localSize else { return false }
+        guard let ns = nowSize, ns == localSize, let nm = nowMd5, nm.lowercased() == md5 else { return false }
+        return true
+    }
+
+    private func deleteFile(_ path: String) -> Bool {
+        do { try FileManager.default.removeItem(atPath: path) } catch {
+            if let r = helper(["callrec-rm", path], timeout: 15), r.b("ok") {} else { return false }
+        }
+        return !FileManager.default.fileExists(atPath: path)
+    }
+
+    // ---------------------------------------------------------------- metadata (counterpart / app / time)
+    private struct Meta { let start: Double; let duration: Double; let json: String }
+    private func metaFor(_ path: String, mtime: Double, readPath: String) -> Meta {
+        var dur = 0.0
+        let asset = AVURLAsset(url: URL(fileURLWithPath: readPath))
+        let d = CMTimeGetSeconds(asset.duration)
+        if d.isFinite && d > 0 { dur = d }
+        let start = dur > 0 ? mtime - dur : mtime
+        var m: [String: String] = [:]
+        // a TrollRecorder sidecar with the same name (.plist / .json), read only
+        let stem = (path as NSString).deletingPathExtension
+        for ext in ["plist", "json"] {
+            let p = stem + "." + ext
+            guard let data = FileManager.default.contents(atPath: p) else { continue }
+            var obj: Any?
+            if ext == "plist" { obj = try? PropertyListSerialization.propertyList(from: data, format: nil) }
+            else { obj = try? JSONSerialization.jsonObject(with: data) }
+            if let o = obj as? [String: Any] {
+                for (k, v) in o {
+                    let lk = k.lowercased()
+                    guard let sv = v as? String, !sv.isEmpty, sv.count < 120 else { continue }
+                    if lk.contains("name") || lk.contains("remark") || lk.contains("number") || lk.contains("address")
+                        || lk.contains("handle") { m["name"] = m["name"] ?? sv }
+                    if lk.contains("bundle") || lk == "app" || lk.contains("provider") { m["app"] = sv }
+                    if lk.contains("direction") { m["direction"] = sv }
+                }
+            }
+        }
+        // the system call history: a call that started within 90 s of the recording (phone / FaceTime / CallKit apps)
+        if m["name"] == nil {
+            let h = PhoneControl.shared.callHistory(limit: 30, filter: "all")
+            for it in (h["items"] as? [JSON]) ?? [] {
+                let ts = it.d("timestamp")
+                guard ts > 0, abs(ts - start) < 90 else { continue }
+                let nm = it.s("name"), num = it.s("number")
+                if !nm.isEmpty { m["name"] = nm } else if !num.isEmpty { m["number"] = num }
+                m["direction"] = it.b("originated") ? "outgoing" : "incoming"
+                m["app"] = m["app"] ?? "phone"
+                break
+            }
+        }
+        let json = (try? JSONSerialization.data(withJSONObject: m)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        return Meta(start: start, duration: dur, json: json)
+    }
+
+    // ---------------------------------------------------------------- folder discovery
+    struct AudioFile { let path: String; let size: Int64; let mtime: Double }
+    func probeAsync() { q.async { self.probe() } }
+    /// probes every candidate; picks the folder to watch (the typed path wins)
+    func probe() {
+        var list = (customDir.isEmpty ? [] : [customDir]) + CallRecorder.candidates
+        list += trContainerDirs()
+        var seen = Set<String>(), out: [DirProbe] = []
+        for p in list where !p.isEmpty && !seen.contains(p) {
+            seen.insert(p)
+            var isDir: ObjCBool = false
+            let exists = FileManager.default.fileExists(atPath: p, isDirectory: &isDir) && isDir.boolValue
+            let readable = exists && (try? FileManager.default.contentsOfDirectory(atPath: p)) != nil
+            let writable = exists && access(p, W_OK) == 0
+            var n = 0, via = ""
+            if readable { n = walk(p).count; via = "aiw" }
+            else if exists, let r = helper(["callrec-ls", p], timeout: 20), r.b("ok") { n = r.a("files").count; via = "root helper" }
+            out.append(DirProbe(path: p, exists: exists, readable: readable || via == "root helper", writable: writable, files: n, via: via))
+        }
+        var pick = ""
+        if !customDir.isEmpty, let c = out.first(where: { $0.path == customDir && $0.readable }) { pick = c.path }
+        if pick.isEmpty { pick = out.first(where: { $0.readable && $0.files > 0 })?.path ?? "" }
+        if pick.isEmpty { pick = out.first(where: { $0.readable && CallRecorder.candidates.contains($0.path) })?.path ?? "" }
+        let chosen = pick, found = out
+        ui { self.probes = found; self.activeDir = chosen }
+        activeDirSync = chosen
+    }
+    private var activeDirSync = ""
+    /// TrollRecorder's own data container (Documents / Library), in case a build keeps recordings there
+    private func trContainerDirs() -> [String] {
+        let root = "/var/mobile/Containers/Data/Application"
+        guard let ids = try? FileManager.default.contentsOfDirectory(atPath: root) else { return [] }
+        for id in ids {
+            let meta = "\(root)/\(id)/.com.apple.mobile_container_manager.metadata.plist"
+            guard let d = FileManager.default.contents(atPath: meta),
+                  let o = try? PropertyListSerialization.propertyList(from: d, format: nil) as? [String: Any],
+                  (o["MCMMetadataIdentifier"] as? String) == CallRecorder.trBundle else { continue }
+            return ["\(root)/\(id)/Documents", "\(root)/\(id)/Library"]
+        }
+        return []
+    }
+    private func listAudio(_ dir: String) -> [AudioFile] {
+        guard !dir.isEmpty else { return [] }
+        if FileManager.default.isReadableFile(atPath: dir), (try? FileManager.default.contentsOfDirectory(atPath: dir)) != nil {
+            return walk(dir)
+        }
+        guard let r = helper(["callrec-ls", dir], timeout: 20), r.b("ok") else { return [] }
+        return r.a("files").compactMap { f in
+            let p = f.s("path"); guard CallRecorder.isRecording(p) else { return nil }
+            return AudioFile(path: p, size: Int64(f.d("size")), mtime: f.d("mtime"))
+        }
+    }
+    private func walk(_ dir: String) -> [AudioFile] {
+        var out: [AudioFile] = []
+        func go(_ d: String, _ depth: Int) {
+            guard depth < CallRecorder.maxDepth, let names = try? FileManager.default.contentsOfDirectory(atPath: d) else { return }
+            for n in names where !n.hasPrefix(".") {
+                let p = (d as NSString).appendingPathComponent(n)
+                guard let a = try? FileManager.default.attributesOfItem(atPath: p) else { continue }
+                if (a[.type] as? FileAttributeType) == .typeDirectory {
+                    if CallRecorder.match(CallRecorder.skipDirs, n) { continue }
+                    go(p, depth + 1)
+                } else if (a[.type] as? FileAttributeType) == .typeRegular, CallRecorder.isRecording(p) {
+                    let size = (a[.size] as? NSNumber)?.int64Value ?? 0
+                    let mt = (a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                    out.append(AudioFile(path: p, size: size, mtime: mt))
+                }
+            }
+        }
+        go(dir, 0)
+        return out.sorted { $0.path < $1.path }
+    }
+    static func isRecording(_ path: String) -> Bool {
+        let name = (path as NSString).lastPathComponent
+        if name.hasPrefix(".") { return false }
+        let ext = (name as NSString).pathExtension.lowercased()
+        guard audioExts.contains(ext) else { return false }
+        return !match(channelFile, (name as NSString).deletingPathExtension)
+    }
+    static func match(_ re: NSRegularExpression, _ s: String) -> Bool {
+        re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
+    }
+
+    // ---------------------------------------------------------------- 巨魔录音机守护 (watchdog)
+    private var trBundlePath: String?
+    func findTRBundle() -> String? {
+        if let p = trBundlePath, FileManager.default.fileExists(atPath: p) { return p }
+        let root = "/var/containers/Bundle/Application"
+        guard let ids = try? FileManager.default.contentsOfDirectory(atPath: root) else { return nil }
+        for id in ids {
+            guard let items = try? FileManager.default.contentsOfDirectory(atPath: "\(root)/\(id)") else { continue }
+            for it in items where it.hasSuffix(".app") {
+                let info = "\(root)/\(id)/\(it)/Info.plist"
+                guard let d = FileManager.default.contents(atPath: info),
+                      let o = try? PropertyListSerialization.propertyList(from: d, format: nil) as? [String: Any],
+                      (o["CFBundleIdentifier"] as? String) == CallRecorder.trBundle else { continue }
+                trBundlePath = "\(root)/\(id)/\(it)"
+                trMainExe = (o["CFBundleExecutable"] as? String) ?? "TRApp"
+                return trBundlePath
+            }
+        }
+        return nil
+    }
+    private var trMainExe = "TRApp"
+
+    /// TrollRecorder's processes: in-process first (proc_listallpids + proc_pidpath / proc_name), root helper when the
+    /// service runs as root and is not visible to aiw.
+    func trProcesses() -> (procs: [Proc], via: String) {
+        let bundle = findTRBundle()
+        var out: [Proc] = []
+        typealias ListAll = @convention(c) (UnsafeMutableRawPointer?, Int32) -> Int32
+        typealias PPath = @convention(c) (Int32, UnsafeMutableRawPointer?, UInt32) -> Int32
+        if let list: ListAll = UIControl.sym("proc_listallpids") {
+            let pp: PPath? = UIControl.sym("proc_pidpath")
+            let n = list(nil, 0)
+            if n > 0 {
+                var pids = [Int32](repeating: 0, count: Int(n) + 64)
+                let got = pids.withUnsafeMutableBytes { list($0.baseAddress, Int32($0.count)) }
+                for pid in pids.prefix(Int(max(0, got))) where pid > 0 {
+                    var path = ""
+                    if let pp = pp {
+                        var buf = [UInt8](repeating: 0, count: 4096)
+                        let len = buf.withUnsafeMutableBytes { pp(pid, $0.baseAddress, UInt32($0.count)) }
+                        if len > 0 { path = String(decoding: buf.prefix(Int(len)), as: UTF8.self) }
+                    }
+                    let name = UIControl.processName(pid) ?? (path as NSString).lastPathComponent
+                    let mine = (bundle.map { !path.isEmpty && path.hasPrefix($0 + "/") } ?? false) || path.contains("/TRApp.app/")
+                        || CallRecorder.knownDaemons.contains(name)
+                    if mine { out.append(Proc(pid: pid, name: name, path: path)) }
+                }
+            }
+        }
+        if out.contains(where: { $0.name != trMainExe }) { return (out, "aiw") }
+        // root processes may be invisible to aiw (mobile): ask the root helper
+        if let r = helper(["callrec-procs"], timeout: 10), r.b("ok") {
+            let ps = r.a("procs").map { Proc(pid: Int32($0.d("pid")), name: $0.s("name"), path: $0.s("path")) }
+            return (ps, "root helper")
+        }
+        return (out, "aiw")
+    }
+
+    func serviceRunning(_ ps: [Proc]) -> Bool {
+        ps.contains { CallRecorder.knownDaemons.contains($0.name) || ($0.name != trMainExe && !$0.name.isEmpty) }
+    }
+
+    private func watchdog(force: Bool) async {
+        var w = await MainActor.run { self.watch }
+        w.checkedAt = Date()
+        w.installed = findTRBundle() != nil
+        let (ps, via) = trProcesses()
+        w.processes = ps.map { "\($0.name)(\($0.pid))" }
+        w.via = via
+        w.running = serviceRunning(ps)
+        w.deferred = ""
+        if w.installed == false {
+            w.deferred = "没有找到巨魔录音机（wiki.qaq.trapp）"
+        } else if w.running == false {
+            // back off after repeated failures: every 30 minutes instead of every 5
+            if !force, w.fails >= 3, let last = w.lastLaunchAt, Date().timeIntervalSince(last) < 1800 {
+                w.deferred = "连续拉起失败 \(w.fails) 次，30 分钟后再试"
+            } else {
+                let (ok, text, deferred) = await relaunch()
+                if deferred {
+                    w.deferred = text
+                } else {
+                    w.lastLaunchAt = Date(); w.lastLaunchOK = ok; w.lastLaunchText = text
+                    w.fails = ok ? 0 : w.fails + 1
+                    let (ps2, via2) = trProcesses()
+                    w.processes = ps2.map { "\($0.name)(\($0.pid))" }; w.via = via2; w.running = serviceRunning(ps2)
+                    NSLog("aiw callrec watchdog: relaunch %@", ok ? "ok" : "failed")
+                }
+            }
+        } else {
+            w.fails = 0
+        }
+        let final = w
+        await MainActor.run { self.watch = final }
+    }
+
+    /// -> (service came back, what happened, deferred)
+    private func relaunch() async -> (Bool, String, Bool) {
+        var tried: [String] = []
+        let background: [(String, () -> String?)] = [("FBSSystemService 后台启动", { self.fbsSuspended() }),
+                                                     ("SBSLaunchApplication 后台启动", { self.sbsSuspended() })]
+        for (name, f) in background {
+            if let err = f() { tried.append("\(name)：\(err)"); continue }
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            if serviceRunning(trProcesses().procs) { return (true, "\(name)成功（未打扰前台）", false) }
+            tried.append("\(name)：已调用，服务仍未运行")
+        }
+        guard allowForeground else { return (false, tried.joined(separator: "；") + "；未允许前台打开", false) }
+        if callActive() { return (false, "后台拉起没成功；正在通话，延后到挂断后再前台打开", true) }
+        if phoneInUse() { return (false, "后台拉起没成功；你正在使用手机，延后到锁屏后再前台打开", true) }
+        if let err = lsOpen() { tried.append("LSApplicationWorkspace 前台打开：\(err)") }
+        else {
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            if serviceRunning(trProcesses().procs) { return (true, "前台打开巨魔录音机后服务已运行", false) }
+            tried.append("LSApplicationWorkspace 前台打开：已打开，服务仍未运行")
+        }
+        return (false, tried.joined(separator: "；"), false)
+    }
+
+    private func objcTry<T>(_ body: () -> T) -> (T?, String?) {
+        var result: T?
+        var nsErr: NSString?
+        _ = AIWObjCTry({ result = body() }, &nsErr)
+        return (result, nsErr as String?)
+    }
+    /// FrontBoard: launch suspended (no foreground). nil = the call went through.
+    private func fbsSuspended() -> String? {
+        let (res, ex) = objcTry { () -> String? in
+            _ = dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_NOW)
+            guard let cls = NSClassFromString("FBSSystemService") as AnyObject? else { return "FBSSystemService 不可用" }
+            let shared = NSSelectorFromString("sharedService")
+            guard cls.responds(to: shared), let svc = cls.perform(shared)?.takeUnretainedValue() as? NSObject else { return "sharedService 不可用" }
+            let sel = NSSelectorFromString("openApplication:options:withResult:")
+            guard svc.responds(to: sel) else { return "openApplication:options:withResult: 不可用" }
+            typealias Open = @convention(c) (AnyObject, Selector, NSString, NSDictionary, AnyObject?) -> Void
+            let opts: NSDictionary = ["__ActivateSuspended": true, "__UnlockDevice": false]
+            unsafeBitCast(svc.method(for: sel), to: Open.self)(svc, sel, CallRecorder.trBundle as NSString, opts, nil)
+            return nil
+        }
+        if let ex = ex { return "异常: \(ex)" }
+        return res ?? nil
+    }
+    /// SpringBoardServices: SBSLaunchApplicationWithIdentifier(id, suspended = true)
+    private func sbsSuspended() -> String? {
+        typealias Launch = @convention(c) (CFString, UInt8) -> Int32
+        let lib = ["/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices"]
+        guard let f: Launch = UIControl.sym("SBSLaunchApplicationWithIdentifier", lib) else { return "符号不存在" }
+        let rc = f(CallRecorder.trBundle as CFString, 1)
+        return rc == 0 ? nil : "错误 \(rc)"
+    }
+    /// LaunchServices: a normal (foreground) open, only when no call is going on and the phone is not in use
+    private func lsOpen() -> String? {
+        let (res, ex) = objcTry { () -> String? in
+            guard let cls = NSClassFromString("LSApplicationWorkspace") as AnyObject? else { return "LSApplicationWorkspace 不可用" }
+            let dSel = NSSelectorFromString("defaultWorkspace")
+            guard cls.responds(to: dSel), let ws = cls.perform(dSel)?.takeUnretainedValue() as? NSObject else { return "defaultWorkspace 不可用" }
+            let open = NSSelectorFromString("openApplicationWithBundleID:")
+            guard ws.responds(to: open) else { return "openApplicationWithBundleID: 不可用" }
+            typealias BoolObj = @convention(c) (AnyObject, Selector, NSString) -> Bool
+            return unsafeBitCast(ws.method(for: open), to: BoolObj.self)(ws, open, CallRecorder.trBundle as NSString) ? nil : "返回 NO"
+        }
+        if let ex = ex { return "异常: \(ex)" }
+        return res ?? nil
+    }
+
+    // ---------------------------------------------------------------- root helper
+    private func helper(_ args: [String], timeout: Int32) -> JSON? {
+        let path = Bundle.main.bundleURL.appendingPathComponent("aiwhelper").path
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        var out: NSString?, err: NSString?
+        let rc = AIWSpawnHelper(path, args, timeout, &out, &err)
+        guard rc == 0, let s = out as String?, let d = s.data(using: .utf8),
+              let j = try? JSONSerialization.jsonObject(with: d) as? JSON else { return nil }
+        return j
+    }
+    /// a root-helper copy of an unreadable recording into aiw's tmp (removed after use)
+    private func helperCopy(_ path: String) -> String? {
+        let dst = NSTemporaryDirectory() + "callrec-\(UUID().uuidString).callrec"
+        guard let r = helper(["callrec-cp", path, dst], timeout: 60), r.b("ok"), FileManager.default.isReadableFile(atPath: dst) else { return nil }
+        return dst
+    }
+
+    // ---------------------------------------------------------------- hashing
+    static func md5(_ path: String) -> String? {
+        guard let h = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? h.close() }
+        var ctx = Insecure.MD5()
+        while true {
+            let d = h.readData(ofLength: 1 << 20)
+            if d.isEmpty { break }
+            ctx.update(data: d)
+        }
+        return ctx.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+    static func fileSize(_ path: String) -> Int64? {
+        if let a = try? FileManager.default.attributesOfItem(atPath: path) { return (a[.size] as? NSNumber)?.int64Value }
+        return nil
+    }
+
+    // ---------------------------------------------------------------- persistence / log / report
+    private var stateURL: URL {
+        let d = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d.appendingPathComponent("callrec-state.json")
+    }
+    private struct Saved: Codable { var files: [String: FileState]; var recent: [Event] }
+    private func loadState() {
+        guard let d = try? Data(contentsOf: stateURL), let s = try? JSONDecoder().decode(Saved.self, from: d) else { return }
+        files = s.files; recent = s.recent
+    }
+    private func saveState() {
+        let rec = DispatchQueue.main.sync { self.recent }
+        if let d = try? JSONEncoder().encode(Saved(files: files, recent: rec)) { try? d.write(to: stateURL, options: .atomic) }
+    }
+    private func log(_ name: String, _ result: String, ok: Bool) {
+        let e = Event(at: Date(), name: name, result: result, ok: ok)
+        ui { self.recent.insert(e, at: 0); if self.recent.count > 30 { self.recent.removeLast(self.recent.count - 30) } }
+    }
+
+    static func j(_ b: Bool?) -> Any { b.map { $0 as Any } ?? NSNull() }
+
+    /// the page's state to the server (web 通话记录 shows it): no file names, no numbers
+    private func report() async {
+        guard API.shared.configured else { return }
+        let (w, rec, probes, dir) = await MainActor.run { (self.watch, self.recent, self.probes, self.activeDir) }
+        let f = ISO8601DateFormatter()
+        let body: JSON = [
+            "device_id": DeviceBridge.shared.deviceId, "enabled": enabled, "keepalive": KeepAlive.shared.running,
+            "app_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "",
+            "dir": ["path": dir, "readable": probes.first { $0.path == dir }?.readable ?? false, "files": probes.first { $0.path == dir }?.files ?? 0],
+            "dirs": probes.map { ["path": $0.path, "exists": $0.exists, "readable": $0.readable, "writable": $0.writable, "files": $0.files, "via": $0.via] as JSON },
+            "pending": files.count,
+            // optionals become NSNull: JSONSerialization raises (crashes) on a Swift nil inside Any
+            "watchdog": ["on": watchdogOn, "running": CallRecorder.j(w.running), "installed": CallRecorder.j(w.installed),
+                         "processes": w.processes, "via": w.via, "checked_at": w.checkedAt.map { f.string(from: $0) } ?? "",
+                         "deferred": w.deferred,
+                         "last_launch": ["at": w.lastLaunchAt.map { f.string(from: $0) } ?? "", "ok": CallRecorder.j(w.lastLaunchOK),
+                                         "text": w.lastLaunchText] as JSON] as JSON,
+            "recent": rec.prefix(10).map { ["at": f.string(from: $0.at), "ok": $0.ok, "result": $0.result] as JSON },
+        ]
+        _ = try? await API.shared.obj("POST", "/api/callrec/device", body)
+    }
+}
+
+/// CXCallObserver delegate: fires when a call has ended
+private final class CallEnd: NSObject, CXCallObserverDelegate {
+    let ended: () -> Void
+    init(_ f: @escaping () -> Void) { ended = f }
+    func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) { if call.hasEnded { ended() } }
+}

@@ -4,8 +4,9 @@ Drive copy's size + md5 match. Server temp audio never outlives a processing run
 
 Covers: new-file detection and the stability rule (callrec_scan, mirrored by CallRecorder.swift), transcript / summary
 storage, summary failure -> no delete (then retried from the saved transcript without audio), Drive mismatch -> no
-delete, all good -> delete allowed, temp audio cleanup on success and failure, list / search API, Google drive.file-only
-authorize, and the iOS / web / build wiring (static)."""
+delete, all good -> delete allowed, temp audio cleanup on success and failure, list / search API, and the iOS / web /
+build wiring (static). v4.0.25: Drive goes through the 连接器「Google 云端硬盘」connection (id "google", services gmail +
+gdrive), see also test_v4025_callrec_reuse.py."""
 import asyncio
 import hashlib
 import json
@@ -29,6 +30,9 @@ from aiw_api.store import Store
 ROOT = Path(__file__).resolve().parent.parent
 IOS = ROOT / "apps/ios/Sources"
 AUDIO = b"RIFF" + os.urandom(4000)
+GID = "google"   # the 连接器 native Google connection (Gmail / 日历 / 云端硬盘 share it)
+GSCOPE = ("openid email https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/drive.readonly "
+          "https://www.googleapis.com/auth/drive.file")
 
 
 def md5(b: bytes) -> str:
@@ -54,6 +58,8 @@ class FakeDrive:
 
     def handler(self, req: httpx.Request) -> httpx.Response:
         self.auth_seen.add(req.headers.get("authorization", ""))
+        if req.headers.get("authorization", "") in getattr(self, "reject", set()):
+            return httpx.Response(401, json={"error": {"code": 401}})
         u = urlparse(str(req.url))
         q = parse_qs(u.query)
         if u.path == "/drive/v3/files" and req.method == "GET":
@@ -69,6 +75,9 @@ class FakeDrive:
                     continue
                 n = re.search(r"name = '([^']+)'", qq)
                 p = re.search(r"'([^']+)' in parents", qq)
+                mk = re.search(r"key='aiw' and value='(\w+)'", qq)   # v4.0.25: only folders aiw marked as its own
+                if mk and (f.get("appProperties") or {}).get("aiw") != mk.group(1):
+                    continue
                 if n and f["name"] == n.group(1) and f.get("mimeType", "").endswith("folder") and \
                         (not p or p.group(1) in (f.get("parents") or [])):
                     hits.append(f)
@@ -138,9 +147,10 @@ def env(tmp_path, monkeypatch):
     secrets = SecretBox(store, str(tmp_path))
     conns = manager(store, secrets)
     conns.set_provider_client("google", "cid.apps.googleusercontent.com", "sek")
-    conns.save({"id": CR.CID, "connector": "callrec_drive", "name": "Google 云盘（通话录音）", "method": "native",
-                "provider": "google", "services": ["callrec"], "status": "ok"})
-    secrets.put_json(f"oauth_tok_{CR.CID}", {"access_token": "tok-1", "refresh_token": "r", "expires_at": time.time() + 3600})
+    conns.save({"id": GID, "connector": "gmail", "name": "Google", "method": "native",
+                "provider": "google", "services": ["gmail", "gdrive"], "status": "ok"})
+    secrets.put_json(f"oauth_tok_{GID}", {"access_token": "tok-1", "refresh_token": "r", "expires_at": time.time() + 3600,
+                                          "scope": GSCOPE})
     app = FastAPI()
     llm, asr = FakeLLM(), FakeASR()
     tmp = tmp_path / "tmp"
@@ -325,13 +335,13 @@ def test_drive_upload_error_no_delete_and_temp_removed(env):
 
 
 def test_drive_not_authorized_no_delete(env):
-    env["secrets"].delete(f"oauth_tok_{CR.CID}")
+    env["secrets"].delete(f"oauth_tok_{GID}")
     c = env["c"]
     rid = upload(c).json()["id"]
     wait(env)
     st = c.get(f"/api/callrec/items/{rid}/status").json()
     assert not st["drive_ok"] and not st["delete_ok"]
-    assert "授权" in c.get(f"/api/callrec/items/{rid}").json()["error"]
+    assert "未连接" in c.get(f"/api/callrec/items/{rid}").json()["error"]
 
 
 def test_upload_integrity_and_tmp_cleanup(env):
@@ -370,30 +380,21 @@ def test_list_and_search(env):
     assert c.get("/api/callrec/items").json()["total"] == 1
 
 
-def test_google_authorize_is_drive_file_only(env):
+def test_no_own_google_authorize_routes(env):
+    """v4.0.25: the page has no Google authorisation of its own any more."""
     c = env["c"]
-    env["secrets"].delete(f"oauth_tok_{CR.CID}")
-    env["conns"].set_status(CR.CID, "pending", "")
-    r = c.post("/api/callrec/google/connect").json()
-    assert r["status"] == "authorize"
-    q = parse_qs(urlparse(r["authorize_url"]).query)
-    assert q["scope"] == ["https://www.googleapis.com/auth/drive.file"] and q["access_type"] == ["offline"]
-    assert q["redirect_uri"][0].endswith("/api/oauth/callback") and q["code_challenge_method"] == ["S256"]
+    assert c.post("/api/callrec/google/connect").status_code in (404, 405)
+    assert c.delete("/api/callrec/google").status_code in (404, 405)
     s = c.get("/api/callrec/settings").json()
-    assert s["google"]["has_client"] and not s["google"]["connected"] and s["google"]["scope"].endswith("drive.file")
-    # no OAuth client yet -> needs_client with the redirect URI to register
-    env["conns"].set_provider_client("google", "")
-    r = c.post("/api/callrec/google/connect").json()
-    assert r["status"] == "needs_client" and r["redirect_uri"].endswith("/api/oauth/callback")
-    # the token never shows up in settings
-    assert "tok-1" not in json.dumps(c.get("/api/callrec/settings").json())
+    assert s["drive"]["connected"] and s["drive"]["can_upload"] and s["drive"]["connection"] == GID
+    assert "redirect_uri" not in s["drive"] and "has_client" not in s["drive"]
+    assert "tok-1" not in json.dumps(s)   # the token never shows up in settings
 
 
 def test_settings_and_device_report(env):
     c = env["c"]
-    s = c.put("/api/callrec/settings", json={"asr_model": "qwen3-asr-flash", "segment_seconds": 90}).json()
-    assert s["asr_model"] == "qwen3-asr-flash" and s["segment_seconds"] == 90
-    assert c.put("/api/callrec/settings", json={"asr_model": "bad model!"}).status_code == 400
+    s = c.put("/api/callrec/settings", json={"asr_model": "ignored", "segment_seconds": 90}).json()
+    assert "asr_model" not in s and s["segment_seconds"] == 90
     rep = {"device_id": "iphone-x", "enabled": True, "dir": {"path": SC.CANDIDATES[0], "readable": True, "files": 3},
            "watchdog": {"running": False, "processes": [], "last_launch": {"at": 1, "ok": False, "method": "FBSSystemService"}},
            "secret": "nope"}
@@ -404,7 +405,7 @@ def test_settings_and_device_report(env):
 
 def test_transcriber_chat_and_whisper(tmp_path, monkeypatch):
     """The real Transcriber against a mocked OpenAI-compatible endpoint: chat/completions input_audio (SSE) for
-    qwen3-asr-flash, /audio/transcriptions for whisper; segments joined."""
+    an *asr* 通话模型 (no prompt), /audio/transcriptions for whisper; segments joined."""
     seen = []
 
     def h(req: httpx.Request):
@@ -422,14 +423,14 @@ def test_transcriber_chat_and_whisper(tmp_path, monkeypatch):
     monkeypatch.setattr(CR, "TRANSPORT", httpx.MockTransport(h))
     monkeypatch.setattr(CR.shutil, "which", lambda n: None)   # no ffmpeg: one piece
     store = Store(str(tmp_path / "t.db"))
-    store.kv_set("models", {"base_url": "https://gw.example/v1"})
+    store.kv_set("models", {"base_url": "https://gw.example/v1", "omni_model": "qwen3-asr-flash"})
     secrets = SecretBox(store, str(tmp_path))
     secrets.put("openai_api_key", "k")
-    p = tmp_path / "a.m4a"
+    p = tmp_path / "a.wav"
     p.write_bytes(AUDIO)
     t = CR.Transcriber(store, secrets)
     assert asyncio.run(t(str(p))) == "你好，再见"
-    store.kv_set(CR.SETTINGS_KEY, {"asr_model": "whisper-1"})
+    store.kv_set("models", {"base_url": "https://gw.example/v1", "omni_model": "whisper-1"})
     assert asyncio.run(t(str(p))) == "whisper 文本"
     assert any(u.endswith("/audio/transcriptions") for u in seen)
 
@@ -473,8 +474,9 @@ def test_ios_wiring():
     # default off
     assert 'UserDefaults.standard.bool(forKey: "callrec.enabled")' in cr
     view = (IOS / "CallRecorderView.swift").read_text()
-    for k in ("通话录音转文字", "Google 云盘", "立即处理一次", "录音目录", "最近处理", "巨魔录音机进程", "/api/callrec/google/connect"):
+    for k in ("通话录音转文字", "Google 云端硬盘", "立即处理一次", "录音目录", "最近处理", "巨魔录音机进程", "设置 › 连接器"):
         assert k in view, k
+    assert "/api/callrec/google" not in view and "OAuth 客户端" not in view and "转写模型名" not in view
     assert "CallRecorderEntrySection" in (IOS / "PhoneEntries.swift").read_text()
     assert "CallRecorder.shared.boot()" in (IOS / "AiwApp.swift").read_text()
     helper = (ROOT / "apps/ios/Helper/aiwhelper.m").read_text()
@@ -485,5 +487,6 @@ def test_web_wiring():
     html = (ROOT / "apps/web/index.html").read_text()
     assert '<script src="callrec.js"></script>' in html
     js = (ROOT / "apps/web/callrec.js").read_text()
-    for k in ("/api/callrec/items", "通话记录", "搜索", "/api/callrec/google/connect"):
+    for k in ("/api/callrec/items", "通话记录", "搜索", "设置 › 连接器"):
         assert k in js, k
+    assert "/api/callrec/google" not in js and "重定向" not in js

@@ -1,6 +1,7 @@
 /* v4.0.24 通话记录 (例程 page): calls recorded by 巨魔录音机 on the iPhone, transcribed + summarised by aiw
    (services/api/aiw_api/callrec.py). List with time, who, length, summary; search; click for the full transcript and
-   to-dos. Also shows the Google 云盘 authorisation (drive.file only) and what the phone reported (folder, 巨魔录音机进程).
+   to-dos. Also shows whether the 连接器「Google 云端硬盘」is connected (v4.0.25: reused, no own authorisation), the transcription
+   model taken from 设置 › 模型, and what the phone reported (folder, 巨魔录音机进程).
    The switch itself is on the iPhone: aiw App › 设置 › 📱 手机自动化 / 例程 › 通话录音转文字. */
 (function () {
   let q = "";
@@ -30,16 +31,15 @@
   async function status() {
     const g = document.getElementById("crGoogle"); const dv = document.getElementById("crDevices"); if (!g) return;
     let s; try { s = await api("GET", "/api/callrec/settings"); } catch (e) { g.textContent = "服务器版本太旧，没有通话记录接口"; return; }
-    const go = s.google || {};
-    const st = go.connected ? '<span class="chip ok">Google 云盘已授权（仅 drive.file）</span>'
-      : go.has_client ? '<span class="chip">Google 云盘未授权</span>' : '<span class="chip">缺少 Google OAuth 客户端（设置 › 连接器 › 高级）</span>';
-    g.innerHTML = `${st} <button class="btn sm" id="crAuth" ${go.has_client ? "" : "disabled"}>${go.connected ? "重新授权" : "授权 Google 云盘"}</button>
-      <span>重定向地址 <code>${esc(go.redirect_uri || "")}</code></span>
+    // v4.0.25: the Drive copy uses the 设置 › 连接器「Google 云端硬盘」connector; no authorisation on this page
+    const go = s.drive || s.google || {};
+    const st = go.can_upload ? '<span class="chip ok">Google 云端硬盘：已连接</span>'
+      : go.message ? `<span class="chip">${esc(go.message)}</span>`
+      : '<span class="chip">Google 云端硬盘：未连接（去 设置 › 连接器 连接）</span>';
+    const asr = s.asr || {};
+    g.innerHTML = `${st}
+      <div>转写模型：<code>${esc(asr.model || "")}</code>（${asr.field && asr.field.indexOf("omni_model") >= 0 ? "设置 › 模型 › 通话模型" : "主模型的供应商"}）· 摘要/待办模型：<code>${esc(s.summary_model || "")}</code>（设置 › 模型 › 主模型）</div>
       ${s.ffmpeg ? "" : ' <span class="chip">服务器没有 ffmpeg：长录音无法切段转写</span>'}`;
-    g.querySelector("#crAuth").onclick = async () => {
-      try { const r = await api("POST", "/api/callrec/google/connect");
-        if (r.authorize_url) window.open(r.authorize_url, "_blank"); else toast(r.message || "先填 Google OAuth 客户端"); }
-      catch (e) { toast(e.message); } };
     const devs = Object.entries(s.devices || {});
     dv.innerHTML = devs.map(([id, d]) => {
       const w = d.watchdog || {}; const ll = w.last_launch || {};

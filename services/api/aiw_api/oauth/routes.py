@@ -122,8 +122,6 @@ def mount(app, store, secrets, notifier, auth) -> None:
         rec = conns.get(cid)
         if not rec:
             raise HTTPException(404, "没有这个连接")
-        if rec.get("connector") == "callrec_drive" and getattr(app.state, "callrec", None) is not None:
-            return await app.state.callrec.google_connect()   # v4.0.24 通话录音: drive.file only, own connection
         if rec.get("method") == "mcp_oauth" and (rec.get("connector") in (None, "", "mcp") or rec["connector"] not in CATALOG):
             return await _start(mcp_url=rec.get("mcp_url") or "", name=rec.get("name") or cid)
         if rec.get("method") == "native":

@@ -25,13 +25,11 @@ struct CallRecorderSettingsView: View {
     @ObservedObject var cr = CallRecorder.shared
     @State private var server: JSON = [:]
     @State private var msg = ""
-    @State private var clientId = ""
-    @State private var clientSecret = ""
     @State private var dirText = CallRecorder.shared.customDir
-    @State private var asrModel = ""
     @State private var loading = false
 
-    private var google: JSON { server.o("google") }
+    private var drive: JSON { server.o("drive") }
+    private var asr: JSON { server.o("asr") }
     private func t(_ d: Date?) -> String {
         guard let d = d else { return "—" }
         let f = DateFormatter(); f.dateFormat = "M/d HH:mm:ss"; return f.string(from: d)
@@ -49,30 +47,18 @@ struct CallRecorderSettingsView: View {
                 }
             }
 
-            Section(header: Text("Google 云盘").textCase(nil),
-                    footer: Text("aiw 用自己的 Google 授权，只申请 drive.file 权限（只能看到 aiw 自己建的文件夹和文件），令牌加密保存在你的 aiw 服务器上。需要先在 Google Cloud 控制台创建「Web 应用」类型的 OAuth 客户端，把下面的重定向地址填进去，并启用 Google Drive API。")) {
+            // v4.0.25: the Drive copy uses the 设置 › 连接器「Google 云端硬盘」connector (no authorisation here)
+            Section(header: Text("Google 云端硬盘").textCase(nil),
+                    footer: Text("录音原文件用 设置 › 连接器 里已连接的「Google 云端硬盘」上传到「aiw 通话录音/年-月」，这里不需要单独授权。")) {
                 HStack {
-                    Text("授权状态")
+                    Text("Google 云端硬盘")
                     Spacer()
-                    Text(google.b("connected") ? "已授权" : google.s("status") == "needs_reauth" ? "需要重新授权"
-                         : google.b("has_client") ? "未授权" : "缺少 OAuth 客户端")
-                        .foregroundColor(google.b("connected") ? .green : .orange)
+                    Text(drive.b("can_upload") ? "已连接" : drive.b("connected") ? "已连接（只读，不能上传）" : "未连接")
+                        .foregroundColor(drive.b("can_upload") ? .green : .orange)
                 }
-                if !google.s("redirect_uri").isEmpty {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("重定向地址").font(.caption).foregroundColor(.secondary)
-                        Text(google.s("redirect_uri")).font(.caption.monospaced()).textSelection(.enabled)
-                    }
-                }
-                if !google.b("has_client") {
-                    TextField("OAuth 客户端 ID", text: $clientId).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    SecureField("客户端密钥", text: $clientSecret)
-                    Button("保存客户端") { Task { await saveClient() } }.disabled(clientId.isEmpty)
-                }
-                Button(google.b("connected") ? "重新授权 Google 云盘" : "授权 Google 云盘") { Task { await connect() } }
-                    .disabled(!google.b("has_client"))
-                if google.b("connected") || google.s("status") == "needs_reauth" {
-                    Button("取消授权", role: .destructive) { Task { await disconnect() } }
+                if !drive.b("can_upload") {
+                    Text(drive.s("message").isEmpty ? "去 设置 › 连接器 连接" : drive.s("message"))
+                        .font(.caption).foregroundColor(.orange)
                 }
             }
 
@@ -119,10 +105,10 @@ struct CallRecorderSettingsView: View {
                 }
             }
 
-            Section(header: Text("转写模型（服务器）").textCase(nil),
-                    footer: Text("留空用 \(server.s("default_asr_model").isEmpty ? "qwen3-asr-flash" : server.s("default_asr_model"))，走「通话」模型的供应商（没设就用主模型的）。whisper 类模型走 /audio/transcriptions。\(server.b("ffmpeg") ? "" : "服务器没有 ffmpeg，长录音无法切段，请更新服务器镜像。")")) {
-                TextField("转写模型名", text: $asrModel).textInputAutocapitalization(.never).autocorrectionDisabled()
-                Button("保存") { Task { await saveASR() } }
+            Section(header: Text("模型（服务器）").textCase(nil),
+                    footer: Text("转写：通话模型能转写文件时用它，否则用主模型供应商的 qwen3.8-omni-flash；摘要和待办用主模型。都取自 设置 › 模型，这里不单独设置。\(server.b("ffmpeg") ? "" : "服务器没有 ffmpeg，长录音无法切段，请更新服务器镜像。")")) {
+                HStack { Text("转写"); Spacer(); Text(asr.s("model").isEmpty ? "—" : asr.s("model")).font(.caption).foregroundColor(.secondary) }
+                HStack { Text("摘要/待办"); Spacer(); Text(server.s("summary_model").isEmpty ? "—" : server.s("summary_model")).font(.caption).foregroundColor(.secondary) }
             }
             if !msg.isEmpty { Section { Text(msg).font(.caption).foregroundColor(.orange) } }
         }
@@ -134,28 +120,8 @@ struct CallRecorderSettingsView: View {
     private func load() async {
         do {
             let s = try await api.obj("GET", "/api/callrec/settings")
-            server = s; asrModel = s.s("asr_model"); msg = ""
+            server = s; msg = ""
         } catch { msg = "读取服务器设置失败：\(error.localizedDescription)（服务器需要更新到 4.0.24）" }
-    }
-    private func saveClient() async {
-        do {
-            _ = try await api.obj("PUT", "/api/oauth/settings", ["providers": ["google": ["client_id": clientId, "client_secret": clientSecret]]])
-            clientSecret = ""; await load()
-        } catch { msg = error.localizedDescription }
-    }
-    private func connect() async {
-        do {
-            let r = try await api.obj("POST", "/api/callrec/google/connect")
-            if let u = URL(string: r.s("authorize_url")), r.s("status") == "authorize" { DispatchQueue.main.async { UIApplication.shared.open(u) } }
-            else { msg = r.s("message") }
-        } catch { msg = error.localizedDescription }
-    }
-    private func disconnect() async {
-        _ = try? await api.obj("DELETE", "/api/callrec/google"); await load()
-    }
-    private func saveASR() async {
-        do { server = try await api.obj("PUT", "/api/callrec/settings", ["asr_model": asrModel]); msg = "已保存" }
-        catch { msg = error.localizedDescription }
     }
 }
 

@@ -49,6 +49,9 @@ device_ui_swipe / device_ui_key / device_ui_screenshot 操作：
 - 已经拿到用户要的信息（比如设置首页有哪些项）就立刻用 done 把看到的内容写清楚，不要多做。
 - 发消息：device_ui_type(text, index=输入框序号, enter=true) 会自动点「发送」按钮（找不到才按回车），返回 sent=true
   表示输入框已清空、消息已发出；sent=true 就不要再截图/读树核对，直接 done。sent=false 时看返回的 tree 找「发送」点一下。
+- 微信语音转文字 / 读语音（v4.0.23）：长按那条语音点「转文字」，转好的文字在同一个语音气泡的 label 里（如「黄艳,语音 5秒,你好在吗」）
+  或紧挨着的文字里，还没出来就等一两秒再 device_ui_tree。读到后立刻 done，summary 一行一条、一字不改地写「黄艳说：<转出来的原文>」
+  （不要概括，不要只写「已转文字」）；转不出来就 done(summary="转文字失败：<原因>")。用户在通话里等着听原文。
 - 速度（v4.0.18，优先于上面关于 note_finding / update_plan / PLAN 清单的通用要求）：iPhone 任务不需要记账——
   不要调用 note_finding，也不必调用 update_plan 勾清单；目标达成（动作返回的 tree 里已能看到结果）就直接调用 done，
   done 会自动把清单全部勾上。每一步都直接做下一个界面操作。

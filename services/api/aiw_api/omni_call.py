@@ -901,10 +901,31 @@ WECHAT_CHAT_NOTE = (
     "普通的「帮我回个微信」仍用 create_aiw_task。用户只说「陪聊模式」没说跟谁，先问「跟谁聊？」；"
     "说「置顶的」「置顶消息」「第一条」就 contact 填「置顶」。名字有同音错字也直接传，工具会在微信聊天列表里按拼音匹配；"
     "工具返回有几个候选或「是不是某某」时，口头问用户，再用用户确认的名字重新 start。进入后告诉用户实际进入的是谁（「已进入和黄艳的聊天」）。"
-    "陪聊中会收到【微信陪聊】系统播报，按「黄艳说：……」原样念出来，再问一句「怎么回？」；"
+    "陪聊中会收到【微信陪聊】系统播报，按「黄艳说：……」一字不改地原样念出来（不要概括），再问一句「怎么回？」；"
     "用户说出回复后，先简短复述「回复黄艳：……，发吗？」，用户说发/好/对后调用 wechat_chat(action=\"send\", text=原话, confirmed=true)，"
-    "成功后只说「已发送」；用户说「不回」「先不回」就安静等下一条；用户说「转文字」调用 action=\"voice_to_text\"；"
+    "成功后只说「已发送」；用户说「不回」「先不回」就安静等下一条；用户说「转文字」调用 action=\"voice_to_text\"，"
+    "它返回的「黄艳说：……」要原样念给用户，转不成也要把原因说出来，不要沉默；"
     "用户说「结束陪聊」「退出陪聊」调用 action=\"stop\"。陪聊期间不要用 create_aiw_task 去发这些微信消息。")
+
+
+# v4.0.23 voice readback: a notice that carries words to say verbatim (a WeChat transcript) must not be "summarised
+# briefly" by the model, and a client that reads a notice out itself (no send_notice) reads only those words.
+_VERBATIM_RE = re.compile(r"原样念给用户[:：]「(?P<say>.+?)」，再问一句「(?P<ask>[^」]{0,40})」", re.S)
+
+
+def notice_prefix(text: str, gemini: bool = False) -> str:
+    if "原样念给用户" in str(text or ""):
+        return "［系统播报：把下面引号里的话一字不改地原样念给用户，不要概括，念完按要求问一句］"
+    return "［系统播报，请直接用简短口语转告用户，不要重复创建已完成任务］" if gemini else "［系统播报，请直接用简短口语转告用户］"
+
+
+def spoken_of(text: str) -> str:
+    """What the user should hear of a notice when the client reads it out itself: the quoted words (+ the question)."""
+    parts = []
+    for m in _VERBATIM_RE.finditer(str(text or "")):
+        say, ask = m.group("say").strip(), m.group("ask").strip()
+        parts.append(say + ("" if say.endswith(("。", "！", "？", "!", "?")) else "。") + ask)
+    return " ".join(parts) if parts else str(text or "")
 
 
 class ToolBridge:
@@ -922,6 +943,8 @@ class ToolBridge:
         self.wechat = None        # v4.0.19 微信陪聊: wechat_chat.WeChatChat while one runs
         self.announce: Optional[Callable[[str], Awaitable[None]]] = None   # set by OmniCall (held while parked)
         self.on_status: Optional[Callable[[dict], Awaitable[None]]] = None  # 「陪聊中：张三」 to the app
+        self.voice_tasks: dict = {}   # v4.0.23: task id -> goal of a 语音转文字 task (its end reads the transcript out)
+        self.voice_told: set = set()  # v4.0.23: those whose end was already read out (once per task)
 
     async def prepare(self) -> str:
         """Prepare Home Assistant and iPhone UI control capabilities for this call (never fatal)."""
@@ -938,7 +961,10 @@ class ToolBridge:
                         "- 单步即时遥控（回桌面、返回、上下滑、打开某个 App、扫描手机缓存）直接用 iphone_quick_action；\n"
                         "- 多步操作（打开飞猪查机票、在微信查消息、在淘宝/京东搜商品、清理手机缓存等）调用 create_aiw_task 且 target 设 \"iphone\"，"
                         "做完或需要确认时系统会自动播报给你；\n"
-                        "- 收到系统播报「任务需要确认」时，立刻用一句话口头问用户是否同意，用户口头同意后调用 confirm_aiw_task(approve=true) 放行，不要让用户切回 App 点按钮。"
+                        "- 收到系统播报「任务需要确认」时，立刻用一句话口头问用户是否同意，用户口头同意后调用 confirm_aiw_task(approve=true) 放行，不要让用户切回 App 点按钮。\n"
+                        "- 用户让把微信里某人的语音转成文字/听听某人语音说了什么（不在陪聊中）：调用 create_aiw_task(target=\"iphone\")，"
+                        "goal 写「在微信里打开某某的聊天，把他最近的语音转成文字，结果里一字不改地写出原文」；转好后系统会播报"
+                        "【语音转文字】某某说：……，你要一字不改地原样念给用户，再问一句「怎么回？」；转不成也会播报原因，要说给用户听。"
                     )
                     if self.wechat_on():
                         notes.append(WECHAT_CHAT_NOTE)
@@ -1009,8 +1035,10 @@ class ToolBridge:
                         "用户说发/好/对后再调用 wechat_chat(action=\"send\", text=原话, confirmed=true)")
             return await w.send(text)
         if act == "voice_to_text":
-            if w is None or w.state not in ("active", "paused"):
-                return "现在没在陪聊"
+            if w is None or w.state not in ("active", "paused"):   # v4.0.23: not a dead end - say what happens instead
+                return ("现在没在陪聊，这个动作用不了。请改为调用 create_aiw_task(target=\"iphone\", goal=\"在微信里打开<联系人>的聊天，"
+                        "把他最近的语音转成文字，结果里一字不改地写出原文\")，并告诉用户「我让手机去转，转好了念给你」；"
+                        "不知道是谁的语音就先问用户。")
             return await w.voice_to_text()
         if act != "start":
             return f"不支持的动作：{act}"
@@ -1092,6 +1120,14 @@ class ToolBridge:
         if not d.get("task_id"):
             return "没能交给 aiw：" + str((card or {}).get("text") or "")[:120]
         self.tasks.append(d["task_id"])
+        voice = False
+        try:   # v4.0.23: a 语音转文字 task's end reads the transcript out (voice_readback)
+            from agent_runtime import phone_voice as _pv
+            voice = _pv.is_voice_goal(goal)
+        except Exception:  # noqa: BLE001
+            voice = False
+        if voice:
+            self.voice_tasks[d["task_id"]] = goal[:200]
         try:   # v4.0.17: its iPhone steps may run without a card (设置「iPhone 操作直接放行」)
             from . import device_bridge as _db
             _db.mark_call_task(d["task_id"])
@@ -1099,6 +1135,9 @@ class ToolBridge:
             pass
         on_phone = _pt.is_phone(d.get("machine_id"))
         where = "你的 iPhone" if on_phone else "电脑"
+        if voice:
+            return (f"已交给 aiw（在{where}执行，任务「{d.get('title') or goal[:20]}」，id {d['task_id']}）。请简短告诉用户"
+                    "「我让手机去转文字，转好了念给你」。转好后系统会播报【语音转文字】某某说：……，到时一字不改地念给用户")
         return f"已交给 aiw，完成后推送（在{where}执行，任务「{d.get('title') or goal[:20]}」，id {d['task_id']}，有进展或需要确认时会自动播报）"
 
     async def _confirm(self, approve: bool, task_id: str = "") -> str:
@@ -1300,9 +1339,59 @@ class ToolBridge:
                     qtxt = str(qi.get("question") or "").strip()
                     extra = f"（正在等你回答：{qtxt[:80]}）"
             if not extra and t.get("result"):
-                extra = f"：{str(t.get('result') or '')[:100]}"
+                extra = f"：{str(t.get('result') or '')[:400 if tid in self.voice_tasks else 100]}"
             parts.append(f"「{t.get('title')}」[{where}] {st}{extra}")
         return "；".join(parts)
+
+    # ---------------------------------------------------------------- v4.0.23 语音转文字 readback
+    def is_voice_task(self, task_id: str) -> bool:
+        return bool(task_id) and (task_id in self.voice_tasks or task_id in self.voice_told)
+
+    async def _screen_transcripts(self, machine_id: Optional[str]) -> list:
+        """The newest converted voice of the other side on the phone's WeChat chat page, read straight from the
+        screen ([(sender, transcript)] or []): the task may have converted it without writing the words down."""
+        try:
+            from . import device_bridge as _db, phone_target as _pt, wechat_chat as _wc
+            store = getattr(self.chat, "store", None)
+            if store is None or not _pt.is_phone(machine_id):
+                return []
+            hub = _db.existing_hub(store)
+            if hub is None:
+                return []
+
+            async def _quiet(_t: str):
+                return None
+            w = _wc.WeChatChat(hub, _pt.device_of(machine_id) or "", _quiet, None, store)
+            r = await asyncio.wait_for(w._tree(), 12)
+            if r is None:
+                return []
+            p = _wc.read_page(r, "")
+            if p.foreground and p.foreground != _wc.WECHAT:
+                return []
+            got = [m for m in p.msgs if not m.mine and m.kind == "voice_text"]
+            return [(got[-1].sender, got[-1].transcript)] if got else []
+        except Exception as e:  # noqa: BLE001  best effort: the notice still says what happened
+            log.info("omni voice readback screen read: %s", e)
+            return []
+
+    async def voice_readback(self, task: Any, status: str, result: str) -> str:
+        """The call notice for a finished 语音转文字 task: the transcript word for word (「黄艳说：……」 + 「怎么回？」),
+        else why it failed - never just 「任务已完成」."""
+        from . import wechat_chat as _wc
+        from agent_runtime import phone_voice as _pv
+        tid = getattr(task, "id", "") or ""
+        self.voice_tasks.pop(tid, None)
+        res = str(result or "").strip()
+        pairs = _pv.parse_summary(res)
+        if not pairs:
+            pairs = await self._screen_transcripts(getattr(task, "machine_id", None))
+        if pairs:
+            return _wc.readback_notice(pairs)
+        if status == "succeeded" and not _pv.failed_summary(res):
+            why = "手机上的任务结束了，但没带回转出来的文字" + (f"（它说：{res[:80]}）" if res else "")
+            return _wc.failure_notice(why, ask="要我再试一次吗？也可以在手机上直接看")
+        why = re.sub(r"^\s*(?:转文字失败|失败)\s*[:：]\s*", "", res)[:160].strip()
+        return _wc.failure_notice(why or f"手机上的任务没完成（{status or '失败'}）")
 
 
 def instructions_for(chat, video: bool) -> str:
@@ -1404,7 +1493,7 @@ class RealtimeBackend:
             return False
         await self._send({"type": "conversation.item.create",
                           "item": {"type": "message", "role": "user",
-                                   "content": [{"type": "input_text", "text": f"［系统播报，请直接用简短口语转告用户］{text}"}]}})
+                                   "content": [{"type": "input_text", "text": notice_prefix(text) + text}]}})
         await self._send({"type": "response.create"})
         return True
 
@@ -1946,7 +2035,7 @@ class GeminiBackend:
         if self.ws is None or self.closed or not text:
             return False
         await self._send({"clientContent": {"turns": [{"role": "user",
-                                                       "parts": [{"text": f"［系统播报，请直接用简短口语转告用户，不要重复创建已完成任务］{text}"}]}],
+                                                       "parts": [{"text": notice_prefix(text, gemini=True) + text}]}],
                                             "turnComplete": True}})
         return True
 
@@ -2610,6 +2699,7 @@ class OmniCall:
         self.ticker: Optional[asyncio.Task] = None
         self._task_listener = None
         self._notice_tasks: set = set()
+        self._bg: set = set()     # v4.0.23: voice readbacks running off the task listener
         self._last_progress_at: dict[str, float] = {}
         self._hangup_task: Optional[asyncio.Task] = None
         self.instructions = instructions_for(chat, video)
@@ -2882,6 +2972,27 @@ class OmniCall:
                 if thought and now - self._last_progress_at.get(tid, 0.0) >= 12.0 and not getattr(self.backend, "responding", False):
                     self._last_progress_at[tid] = now
                     await self.announce(f"任务实时进展：{thought[:100]}。请用简短自然的一句话随口告诉用户当前正在做什么，不要冷场。")
+            elif et in ("task.end", "task.succeeded", "task.finished", "task.failed") and self.bridge.is_voice_task(tid):
+                # v4.0.23: a 语音转文字 task: read the transcript out (or say why not), never just 「任务已完成」. Once per
+                # task, and off the listener (reading the phone's screen must not hold up the other task listeners).
+                st = str(ev.get("status") or d.get("status") or "").strip()
+                if not st:
+                    st = "failed" if et == "task.failed" else "succeeded"
+                if st not in ("succeeded", "failed", "stopped", "interrupted", "cancelled") or tid in self.bridge.voice_told:
+                    return
+                self.bridge.voice_told.add(tid)
+                res = str(ev.get("result") or d.get("result") or ev.get("error") or d.get("error")
+                          or getattr(task, "result", "") or "").strip()
+
+                async def _readback(task=task, st=st, res=res):
+                    try:
+                        await self.announce(await self.bridge.voice_readback(task, st, res))
+                    except Exception as e:  # noqa: BLE001  never silent: at least the plain result
+                        self.diag.ev(f"voice readback error: {type(e).__name__}: {e}", warn=True)
+                        await self.announce(f"任务「{str(getattr(task, 'prompt', '') or '')[:30]}」结束（{st}）：{(res or '没有结果')[:300]}")
+                j = asyncio.create_task(_readback())
+                self._bg.add(j)
+                j.add_done_callback(self._bg.discard)
             elif et == "task.end":
                 st = str(ev.get("status") or d.get("status") or "").strip()
                 res = str(ev.get("result") or d.get("result") or getattr(task, "result", "") or "").strip()
@@ -2915,7 +3026,7 @@ class OmniCall:
                 if await b.send_notice(text):
                     self.diag.ev(f"announced to call: {text[:80]}")
                     return
-            await self._emit({"type": "transcript", "role": "assistant", "text": text, "final": True, "speak": True})
+            await self._emit({"type": "transcript", "role": "assistant", "text": spoken_of(text), "final": True, "speak": True})
         except Exception as e:  # noqa: BLE001
             self.diag.ev(f"announce error: {type(e).__name__}: {e}", warn=True)
 

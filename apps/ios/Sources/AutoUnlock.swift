@@ -337,6 +337,8 @@ final class AutoUnlock: ObservableObject {
         for _ in 0..<12 {   // ≤ 3.6 s
             try? await Task.sleep(nanoseconds: 300_000_000)
             if PhoneLock.locked == false {
+                // Verified unlocked: clear failure cooldown so subsequent Siri wakes work smoothly
+                UserDefaults.standard.removeObject(forKey: lastKey)
                 AiwDiag.log("解锁", "已解锁")
                 return ["ok": true, "unlocked": true, "typed": true]
             }

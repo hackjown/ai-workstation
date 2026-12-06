@@ -350,6 +350,7 @@ final class VoiceWake: NSObject, ObservableObject {
         static let chime = "aiw.wake.chime"
         static let openVideo = "aiw.wake.video"
         static let autoUnlock = "aiw.wake.auto_unlock"
+        static let siriAutoUnlock = "aiw.wake.siri_auto_unlock"
         static let voiceprintOnly = "aiw.wake.voiceprint_only"
         static let voiceprintStrictness = "aiw.wake.voiceprint_strict"
         static let voiceprintData = "aiw.wake.voiceprint_v1"
@@ -387,6 +388,10 @@ final class VoiceWake: NSObject, ObservableObject {
     }
     @Published var autoUnlock: Bool {
         didSet { UserDefaults.standard.set(autoUnlock, forKey: Keys.autoUnlock) }
+    }
+    /// v4.0.25: allow Siri Shortcut (/api/devices/wake_call) to unlock the phone & open 球球 call while locked
+    @Published var siriAutoUnlock: Bool {
+        didSet { UserDefaults.standard.set(siriAutoUnlock, forKey: Keys.siriAutoUnlock) }
     }
     @Published var voiceprintOnly: Bool {
         didSet { UserDefaults.standard.set(voiceprintOnly, forKey: Keys.voiceprintOnly) }
@@ -487,6 +492,7 @@ final class VoiceWake: NSObject, ObservableObject {
         chime = d.object(forKey: Keys.chime) as? Bool ?? true
         openVideo = d.bool(forKey: Keys.openVideo)
         autoUnlock = d.bool(forKey: Keys.autoUnlock)
+        siriAutoUnlock = d.object(forKey: Keys.siriAutoUnlock) as? Bool ?? true
         voiceprintOnly = d.bool(forKey: Keys.voiceprintOnly)
         voiceprintStrictness = d.string(forKey: Keys.voiceprintStrictness) ?? "medium"
         super.init()
@@ -1272,6 +1278,94 @@ final class VoiceWake: NSObject, ObservableObject {
         }
     }
 
+    /// v4.0.25: ready-to-paste URL for iOS Shortcuts 「获取 URL 内容」(runs on locked iPhone via "嘿 Siri，叫球球" without unlock prompt).
+    func siriShortcutURL(video: Bool = false) -> String {
+        let base = API.shared.server.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !base.isEmpty, var comp = URLComponents(string: base + "/api/devices/wake_call") else { return "" }
+        var q: [URLQueryItem] = []
+        if !API.shared.token.isEmpty { q.append(URLQueryItem(name: "token", value: API.shared.token)) }
+        let did = DeviceBridge.shared.deviceId
+        if !did.isEmpty { q.append(URLQueryItem(name: "device_id", value: did)) }
+        if video { q.append(URLQueryItem(name: "video", value: "1")) }
+        comp.queryItems = q
+        return comp.url?.absoluteString ?? ""
+    }
+
+    /// v4.0.25: invoked by DeviceBridge ("ui_wake_call") when the user says "嘿 Siri，叫球球" via Shortcuts.
+    /// Waits briefly for Siri's overlay & audio session to dismiss, optionally runs AutoUnlock on a locked phone,
+    /// brings Aiw to the foreground via TrollStore, and jumps straight into 球球 voice/video call.
+    func handleRemoteWakeCall(_ args: [String: Any]) async -> [String: Any] {
+        let wantVideo = (args["video"] as? Bool) ?? openVideo
+        let reqUnlock = (args["unlock"] as? Bool) ?? true
+        let rawDelay = (args["delay"] as? Double) ?? 1.8
+        let delay = max(0.0, min(6.0, rawDelay))
+
+        KeepAlive.shared.holdBackground(35)
+        KeepAlive.shared.touchScreenAwake(seconds: 120)
+        AiwDiag.log("唤醒", "收到 Siri 远程唤醒请求（视频：\(wantVideo ? "是" : "否")，锁屏自动解锁：\(siriAutoUnlock && reqUnlock ? "开" : "关")）")
+
+        let wasLocked = (PhoneLock.locked == true)
+        // Wait for Siri's banner / audio session to clear before reading SpringBoard or opening mic
+        let waitSec = wasLocked ? delay : min(delay, 0.8)
+        if waitSec > 0.05 {
+            try? await Task.sleep(nanoseconds: UInt64(waitSec * 1_000_000_000))
+        }
+
+        // 1. If locked and Siri auto-unlock is enabled + AutoUnlock ready, wake & unlock safely via local Keychain
+        var unlockNote = "already_unlocked"
+        if UIControl.shared.available && PhoneLock.locked == true {
+            if PhoneLock.screenOn == false {
+                await UIControl.shared.wakeKey()
+                try? await Task.sleep(nanoseconds: 450_000_000)
+            }
+            if reqUnlock && siriAutoUnlock && AutoUnlock.shared.enabled && AutoUnlock.shared.status.code == "on" {
+                let res = await AutoUnlock.shared.attempt()
+                let ok = (res["unlocked"] as? Bool) == true
+                unlockNote = ok ? "unlocked" : ((res["reason"] as? String) ?? "failed")
+                AiwDiag.log("唤醒", "Siri 唤醒自动解锁结果：\(ok ? "成功" : (res["error"] as? String ?? unlockNote))")
+                if ok {
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                }
+            } else {
+                unlockNote = siriAutoUnlock ? "autounlock_not_ready" : "disabled"
+                AiwDiag.log("唤醒", "手机处于锁屏，跳过自动解锁（\(unlockNote)）")
+            }
+        }
+
+        // 2. Bring Aiw to foreground from Lock/Home/any other app via TrollStore launcher
+        let inBg = await MainActor.run { UIApplication.shared.applicationState != .active }
+        if inBg && UIControl.shared.available && PhoneLock.locked != true {
+            let bid = Bundle.main.bundleIdentifier ?? "com.hackjown.aiworkstation"
+            _ = try? await UIControl.shared.run("ui_open_app", ["bundle_id": bid, "verify": false])
+            try? await Task.sleep(nanoseconds: 350_000_000)
+        }
+
+        // 3. Present CallView (or bring existing call back on screen)
+        let activeCall = await MainActor.run { CallEngine.current != nil && CallEngine.current?.ended == false }
+        await MainActor.run {
+            ExternalAudioGuard.shared.noteInterruptionEnded()
+            if self.chime && PhoneLock.locked != true {
+                AudioServicesPlaySystemSound(1113)
+            }
+            if !activeCall {
+                DeepLinks.shared.pending = .call(video: wantVideo)
+                if UIApplication.shared.applicationState == .active {
+                    NotificationCenter.default.post(name: .aiwOpenCall, object: nil, userInfo: ["video": wantVideo])
+                } else {
+                    let c = UNMutableNotificationContent()
+                    c.title = "球球已唤醒"
+                    c.body = "点此立即进入\(wantVideo ? "视频" : "语音")通话"
+                    c.sound = .default
+                    c.userInfo = ["deep": wantVideo ? "video" : "call"]
+                    UNUserNotificationCenter.current().add(
+                        UNNotificationRequest(identifier: "aiw.siri.wake.\(Int(Date().timeIntervalSince1970))", content: c, trigger: nil)
+                    )
+                }
+            }
+        }
+        return ["ok": true, "unlocked": PhoneLock.locked == false, "unlock": unlockNote, "video": wantVideo]
+    }
+
     func testTrigger() {
         triggerWake(matched: phrases.first ?? "球球", heard: "手动测试唤醒")
     }
@@ -1327,10 +1421,39 @@ struct VoiceWakeSettingsView: View {
     @ObservedObject private var wake = VoiceWake.shared
     @ObservedObject private var unlock = AutoUnlock.shared
     @State private var logs: [String] = []
+    @State private var copiedHint = ""
 
     var body: some View {
         Form {
-            Section(footer: Text("开启后不经过 Siri，直接喊「球球」即可自动亮屏切回 Aiw 并进入语音通话（离线识别，音频不上传）。\n提示：iOS 后台监听时状态栏会显示橙色麦克风点；全天常开约多耗 5–12% 电量，可开启下方「仅充电时监听」省电。")) {
+            Section(header: Text("Siri 锁屏唤醒（推荐 · 省电高安全）"),
+                    footer: Text("利用苹果原生「嘿 Siri」硬件声纹校验，无需常驻麦克风监听（零额外耗电、不显示橙点、不与微信冲突）。\n配置步骤：\n1. 下方「离线语音唤醒」可保持关闭；确认已开启「控制 iPhone 界面」与「自动解锁」并保存本机密码。\n2. 点上方复制地址，打开系统「快捷指令」新建名为「叫球球」的快捷指令，只添加 1 个操作「获取 URL 内容」并粘贴该地址。\n3. 锁屏时直接喊「嘿 Siri，叫球球」，iOS 不会提示先解锁，Aiw 收到后自动亮屏解锁并进入语音通话。")) {
+                Toggle(isOn: $wake.siriAutoUnlock) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Siri 唤醒时自动解锁手机")
+                        Text(unlock.enabled && unlock.status.code == "on"
+                             ? "自动解锁已就绪 · 可锁屏直接进通话"
+                             : "需先在「手机自动化 › 自动解锁」保存密码").font(.caption).foregroundColor(.secondary)
+                    }
+                }
+                .tint(amber)
+                Button {
+                    let u = wake.siriShortcutURL(video: wake.openVideo)
+                    if !u.isEmpty {
+                        UIPasteboard.general.string = u
+                        copiedHint = "已复制（含本机 Token，请仅粘贴到本机快捷指令）"
+                    } else {
+                        copiedHint = "请先连接 Aiw 服务器"
+                    }
+                } label: {
+                    Label("复制 Siri 快捷指令地址（\(wake.openVideo ? "视频" : "语音")）", systemImage: "doc.on.doc")
+                }
+                if !copiedHint.isEmpty {
+                    Text(copiedHint).font(.caption).foregroundColor(.secondary)
+                }
+            }
+
+            Section(header: Text("内置离线语音唤醒（免 Siri）"),
+                    footer: Text("开启后不经过 Siri，直接喊「球球」即可自动亮屏切回 Aiw 并进入语音通话（离线识别，音频不上传）。\n提示：iOS 后台监听时状态栏会显示橙色麦克风点；全天常开约多耗 5–12% 电量，可开启下方「仅充电时监听」省电。")) {
                 Toggle(isOn: $wake.enabled) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("离线语音唤醒")

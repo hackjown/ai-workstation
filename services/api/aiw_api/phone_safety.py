@@ -118,7 +118,7 @@ PAYMENT_RE = re.compile(
 
 UI_PREFIX = "ui_"
 ESCAPE_KEYS = ("home",)          # pressing home leaves a denied app: always allowed
-NOT_CHECKED = ("ui_lock_state", "ui_unlock", "ui_selftest", "ui_cache_scan", "ui_cache_clean")
+NOT_CHECKED = ("ui_lock_state", "ui_unlock", "ui_wake_call", "ui_selftest", "ui_cache_scan", "ui_cache_clean")
 SPRINGBOARD = "com.apple.springboard"
 
 # device -> last known foreground bundle / payment-screen flag (from what the phone returned)

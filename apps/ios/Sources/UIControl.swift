@@ -1981,12 +1981,13 @@ final class KeepAlive {
 
     func enterCall() {
         VoiceWake.shared.pauseForCall()
-        DispatchQueue.main.async {
+        let go = {
             self.inCall = true
             // Stop the silent .playback loop so AVAudioEngine (.playAndRecord + voiceChat AEC) owns the audio session cleanly
             self.player?.stop()
             self.player = nil
         }
+        if Thread.isMainThread { go() } else { DispatchQueue.main.async(execute: go) }
     }
 
     func leaveCall() {
@@ -2060,7 +2061,12 @@ final class KeepAlive {
     /// v4.0.22: (re)start the silent loop after an interruption; once it plays, the location fallback stops
     func tryResumeAudio(_ why: String) {
         DispatchQueue.main.async {
-            if self.inCall { LocationKeepAlive.shared.end("通话音频接管保活"); return }
+            if self.inCall {
+                if CallEngine.current?.isAudioRunning == true {
+                    LocationKeepAlive.shared.end("通话音频接管保活")
+                }
+                return
+            }
             // v4.0.25: NEVER call AVAudioSession.setActive(true) while a phone / WeChat voice/video call is active!
             if ExternalAudioGuard.shared.shouldYield(forMic: false) { return }
             if VoiceWake.shared.shouldOwnAudio {

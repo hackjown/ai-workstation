@@ -97,7 +97,7 @@ struct SettingsView: View {
                     NavigationLink { UsageView() } label: { Label("用量统计", systemImage: "chart.bar") }
                     NavigationLink { CheckinView() } label: { Label("自动签到", systemImage: "checkmark.seal") }
                 }
-                Section(footer: Text("不经 Siri，直接喊「球球」离线唤醒并拉起语音通话（iOS 16+/17.0 适用，支持仅充电时监听省电）")) {
+                Section(footer: Text("支持「嘿 Siri，叫球球」锁屏自动解锁直进语音通话（省电高安全），也支持免 Siri 离线直接喊「球球」唤醒")) {
                     NavigationLink { VoiceWakeSettingsView() } label: {
                         HStack {
                             Label("语音唤醒", systemImage: "waveform.circle")

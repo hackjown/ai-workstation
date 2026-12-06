@@ -209,12 +209,15 @@ final class ExternalAudioGuard: NSObject, CXCallObserverDelegate {
             noteInterruptionBegan("系统/VoIP 通话开始")
             KeepAlive.shared.yieldForExternalCall()
             VoiceWake.shared.yieldForExternalCall()
+            CallEngine.current?.yieldForSystemCall()
         } else if !hasActiveSystemCall {
             // All CallKit calls ended: clear flag and gently resume after a short settle delay
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
                 guard let self = self, !self.hasActiveSystemCall else { return }
                 self.noteInterruptionEnded()
-                if UIApplication.shared.applicationState != .active {
+                if let cur = CallEngine.current, !cur.ended {
+                    cur.resumeAfterSystemCall()
+                } else if UIApplication.shared.applicationState != .active {
                     KeepAlive.shared.tryResumeAudio("系统通话结束")
                 } else {
                     VoiceWake.shared.ensureListening()

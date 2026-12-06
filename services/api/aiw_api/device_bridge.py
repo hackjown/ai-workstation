@@ -913,6 +913,42 @@ class DeviceHub:
             res = {"ok": False, "error": "手机 App 未连接/不在前台", "expired": True, "offline": True}
         return res
 
+    # ------------------------------------------------------------- v4.0.25 Siri 锁屏快捷指令唤醒（自动解锁 + 进语音通话）
+    async def wake_call(self, device_id: str = "", video: Optional[bool] = None,
+                        unlock: bool = True, delay: float = 1.8) -> dict:
+        """Fire-and-forget remote wake for Siri Shortcuts ('获取 URL 内容' works on a locked iPhone without
+        prompting to unlock). Returns immediately so Siri dismisses its overlay, while the phone unlocks itself
+        using its local Keychain passcode (if enabled) and launches Aiw straight into CallView."""
+        did = self._pick("ui.control", device_id)
+        if not did and not device_id and self.online:
+            did = next(iter(self.online.keys()))
+        if not did:
+            return {"ok": False, "dispatched": False,
+                    "error": "Aiw 手机端当前未在线，请先打开 Aiw 并确认已开启「控制 iPhone 界面」"}
+        args: dict[str, Any] = {"unlock": bool(unlock), "delay": max(0.0, min(6.0, float(delay)))}
+        if video is not None:
+            args["video"] = bool(video)
+        cap = "ui.control" if "ui.control" in ((self.online.get(did) or {}).get("caps") or []) else ""
+        if cap:
+            async def _dispatch():
+                try:
+                    await self._call("ui_wake_call", args, ttl=45.0, device_id=did, fast=True, cap="ui.control")
+                except Exception as e:  # noqa: BLE001
+                    log.info("wake_call dispatch error: %s", e)
+            asyncio.create_task(_dispatch())
+            await asyncio.sleep(0)   # yield once so the WS call frame flushes before HTTP 200 returns
+        else:
+            # Non-TrollStore / non-ui.control device: push a direct call message on the active WS
+            cid = uuid.uuid4().hex[:12]
+            con = self.online.get(did)
+            if con:
+                try:
+                    await con["send"]({"type": "call", "id": cid, "tool": "ui_wake_call",
+                                       "args": args, "expires_at": time.time() + 45.0})
+                except Exception as e:  # noqa: BLE001
+                    return {"ok": False, "dispatched": False, "error": f"下发失败：{e}"}
+        return {"ok": True, "dispatched": True, "device_id": did, "message": "好，正在唤醒球球"}
+
     # ------------------------------------------------------------- v4.0.9 界面控制自检
     async def selftest(self, device_id: str = "", ttl: float = 90.0) -> dict:
         """Run the phone's 界面控制自检 remotely (the phone brings aiw to the front, shows its test window, injects a
@@ -1099,6 +1135,27 @@ def mount(app, hub: DeviceHub, auth, ws_ok) -> None:
         announced ui.control; an offline phone is listed with online=false)."""
         from . import phone_target
         return {"targets": phone_target.targets(hub.store, hub)}
+
+    @app.get("/api/devices/wake_call", dependencies=[Depends(auth)])
+    async def wake_call_get(device_id: str = "", video: Optional[str] = None,
+                            unlock: Optional[str] = None, delay: float = 1.8):
+        """v4.0.25: Siri Shortcut ('获取 URL 内容' GET) lock-screen wake -> auto-unlock -> enter 球球 voice call."""
+        def _opt_bool(v: Optional[str], default: Optional[bool]) -> Optional[bool]:
+            if v is None or v == "":
+                return default
+            return str(v).strip().lower() in ("1", "true", "yes", "on")
+        return await hub.wake_call(device_id=device_id, video=_opt_bool(video, None),
+                                   unlock=bool(_opt_bool(unlock, True)), delay=delay)
+
+    @app.post("/api/devices/wake_call", dependencies=[Depends(auth)])
+    async def wake_call_post(body: Optional[dict] = None):
+        """v4.0.25: Siri Shortcut POST variant for lock-screen wake -> auto-unlock -> enter 球球 voice call."""
+        b = body or {}
+        vid = b.get("video")
+        return await hub.wake_call(device_id=str(b.get("device_id") or ""),
+                                   video=(bool(vid) if vid is not None else None),
+                                   unlock=bool(b.get("unlock", True)),
+                                   delay=float(b.get("delay", 1.8)))
 
     @app.delete("/api/devices/{did}", dependencies=[Depends(auth)])
     async def forget_device(did: str):

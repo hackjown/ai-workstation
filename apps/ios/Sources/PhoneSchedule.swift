@@ -41,12 +41,23 @@ enum PhoneLock {
             KeepAlive.shared.touchScreenAwake(seconds: 120)
             try? await Task.sleep(nanoseconds: 700_000_000)
             if locked == true && UIControl.shared.available {
-                let s = await MainActor.run { UIScreen.main.bounds.size }
-                let w = Double(s.width), h = Double(s.height)
-                _ = try? await UIControl.shared.run("ui_swipe", ["x1": w / 2, "y1": h - 4, "x2": w / 2, "y2": h * 0.3,
-                                                                 "duration_ms": 250, "verify": false])
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
-                out["tried_swipe_unlock"] = true
+                if AutoUnlock.shared.status.code == "on" {
+                    // v4.0.23 unlock-fix: a passcode is set; ui_unlock brings the keypad up itself (Home button or swipe
+                    // by model). A swipe here opened Control Center on Home-button iPhones and left it over the keypad.
+                    out["reveal"] = "left_to_ui_unlock"
+                } else if (await UnlockDevice.kind()).home {
+                    // Home-button (Touch ID) iPhone: a bottom swipe opens Control Center; Home opens (no passcode)
+                    _ = await UIControl.shared.homeKey()
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    out["tried_home_unlock"] = true
+                } else {
+                    let s = await MainActor.run { UIScreen.main.bounds.size }
+                    let w = Double(s.width), h = Double(s.height)
+                    _ = try? await UIControl.shared.run("ui_swipe", ["x1": w / 2, "y1": h - 4, "x2": w / 2, "y2": h * 0.3,
+                                                                     "duration_ms": 250, "verify": false])
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    out["tried_swipe_unlock"] = true
+                }
             }
         }
         if let l = locked { out["locked"] = l }

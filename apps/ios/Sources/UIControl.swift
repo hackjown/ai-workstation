@@ -143,17 +143,96 @@ final class UIControl {
     static func int(_ v: Any?) -> Int? { DeviceBridge.number(v).map { Int($0) } }
 
     // ------------------------------------------------------------------ v4.0.22 自动解锁 (AutoUnlock.swift)
-    /// the screen's nodes now (lock screen = SpringBoard), as (label, frame); never stored as lastNodes, never logged
-    func lockScreenNodes() async throws -> [(label: String, frame: CGRect)] {
-        guard available else { throw Fail(msg: "没有巨魔权限") }
-        return try await withCheckedThrowingContinuation { (c: CheckedContinuation<[(label: String, frame: CGRect)], Error>) in
-            q.async {
-                do {
-                    let r = try self.readNodes(maxDepth: 25, maxNodes: 200, budget: Self.readBudget, retries: Self.emptyRetries)
-                    c.resume(returning: r.0.map { (label: $0.label, frame: $0.frame) })
-                } catch { c.resume(throwing: error) }
-            }
+    /// v4.0.23 unlock-fix: what one lock-screen read saw. `nodes` stay in the caller (never stored as lastNodes, never
+    /// logged); the rest (process, pid, source, counts) is diagnostics without any secret or coordinate.
+    struct LockRead {
+        var nodes: [(label: String, frame: CGRect)] = []
+        var process = ""      // the process whose AX tree was read: "SpringBoard (com.apple.springboard)" on the lock screen
+        var pid: Int32 = 0
+        var source = ""       // springboard:explorerElements | axelement:systemApplication | front:… (fallback)
+        var front = ""        // SBSCopyFrontmostApplicationDisplayIdentifier at the time (the app under the lock screen)
+        var error = ""
+        var partial = false
+    }
+    /// v4.0.23 unlock-fix: the lock screen and the passcode keypad belong to SpringBoard, not to the frontmost app.
+    /// 4.0.22 read "the app at the screen centre" / AXElement.primaryApp, which on a locked phone can answer the app
+    /// under the lock screen (or aiw itself) - then the keypad is never seen. Order now:
+    ///   1. SpringBoard by pid (proc_listallpids + proc_name, AXUIElementCreateApplication(pid))
+    ///   2. AXRuntime's ObjC AXElement.systemApplication (= SpringBoard)
+    ///   3. the 4.0.22 path (app at position / primaryApp), marked "front:" in `source`
+    /// Bigger limits than a normal read (the lock screen has widgets / notifications before the keypad's keys).
+    static let lockMaxNodes = 500, lockMaxDepth = 30
+    static let lockBudget: Double = 3.0
+    func lockScreenRead() async -> LockRead {
+        guard available else { var r = LockRead(); r.error = "没有巨魔权限"; return r }
+        return await withCheckedContinuation { (c: CheckedContinuation<LockRead, Never>) in
+            q.async { c.resume(returning: self.lockReadSync()) }
         }
+    }
+    /// compat (4.0.22 callers): nodes only
+    func lockScreenNodes() async throws -> [(label: String, frame: CGRect)] {
+        let r = await lockScreenRead()
+        if r.nodes.isEmpty && !r.error.isEmpty { throw Fail(msg: r.error) }
+        return r.nodes
+    }
+    private func lockReadSync() -> LockRead {
+        if !automationOn { prepareNow() }
+        var out = LockRead()
+        out.front = frontBundle() ?? ""
+        let sbPid = springBoardPid()
+        let (res, ex) = safeObjC(onMainThread: true) { () -> ([Node], String, Int32, Bool) in
+            self.readDeadline = Date().addingTimeInterval(Self.lockBudget)
+            var nodes: [Node] = [], source = "", pid: Int32 = 0
+            if let sb = sbPid, let create = self.ax.createApp, let app = create(sb) {
+                _ = self.ax.timeout?(app, Self.axListTimeout)
+                (nodes, source) = self.readApp(app, maxDepth: Self.lockMaxDepth, maxNodes: Self.lockMaxNodes)
+                Unmanaged<AnyObject>.fromOpaque(app).release()
+                source = "springboard:" + source; pid = sb
+            }
+            if nodes.isEmpty && !self.pastDeadline(), let o = self.objcElements(Self.lockMaxNodes, app: "systemApplication") {
+                nodes = o.0; source = "axelement:systemApplication"; pid = o.1
+            }
+            if nodes.isEmpty && !self.pastDeadline() {
+                let r = self.readOnce(maxDepth: Self.lockMaxDepth, maxNodes: Self.lockMaxNodes)
+                nodes = r.0; source = "front:" + r.1; pid = r.2
+            }
+            let partial = self.pastDeadline()
+            nodes = nodes.filter { !($0.label.isEmpty && $0.value.isEmpty && $0.frame == .zero) }
+            return (nodes, source, pid, partial)
+        }
+        readDeadline = nil
+        if let ex = ex { out.error = "读取锁屏控件树异常（已安全兜底）：\(ex)"; return out }
+        guard let r = res else { out.error = "读取锁屏控件树没有结果"; return out }
+        out.nodes = r.0.map { (label: $0.label, frame: $0.frame) }
+        out.source = r.1; out.pid = r.2; out.partial = r.3
+        let name = r.2 > 0 ? (Self.processName(r.2) ?? "pid \(r.2)") : "未知"
+        out.process = name == "SpringBoard" ? "SpringBoard (com.apple.springboard)" : name
+        if sbPid == nil { out.error = "找不到 SpringBoard 进程" }
+        else if ax.createApp == nil { out.error = "AXUIElementCreateApplication 不可用" }
+        return out
+    }
+    /// SpringBoard's pid (re-checked by name every time: a respring gives it a new pid). Needs no-sandbox (TrollStore).
+    private var sbPidCache: Int32 = 0
+    private func springBoardPid() -> Int32? {
+        if sbPidCache > 0, Self.processName(sbPidCache) == "SpringBoard" { return sbPidCache }
+        typealias ListAll = @convention(c) (UnsafeMutableRawPointer?, Int32) -> Int32
+        guard let list: ListAll = Self.sym("proc_listallpids") else { return nil }
+        let n = list(nil, 0)
+        guard n > 0 else { return nil }
+        var pids = [Int32](repeating: 0, count: Int(n) + 64)
+        let got = pids.withUnsafeMutableBytes { list($0.baseAddress, Int32($0.count)) }
+        for pid in pids.prefix(Int(max(0, got))) where pid > 0 {
+            if Self.processName(pid) == "SpringBoard" { sbPidCache = pid; return pid }
+        }
+        return nil
+    }
+    static func processName(_ pid: Int32) -> String? {
+        typealias PName = @convention(c) (Int32, UnsafeMutableRawPointer?, UInt32) -> Int32
+        guard let f: PName = sym("proc_name") else { return nil }
+        var buf = [UInt8](repeating: 0, count: 256)
+        let len = buf.withUnsafeMutableBytes { f(pid, $0.baseAddress, UInt32($0.count)) }
+        guard len > 0 else { return nil }
+        return String(decoding: buf.prefix(Int(len)).prefix(while: { $0 != 0 }), as: UTF8.self)
     }
     /// raw synthetic taps at screen points (the passcode keypad's keys): no AX press, no verification read, no result
     /// carrying the points back - the caller holds the only copy. Stops at the first missing HID symbol.
@@ -176,6 +255,20 @@ final class UIControl {
         guard available else { return }
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
             q.async { if (try? self.needHID()) != nil { self.keyPress(0x0C, 0x40) }; c.resume() }
+        }
+    }
+    /// v4.0.23 unlock-fix: one Home button press (consumer page 0x0C, Menu 0x40 - the usage ui_key home uses and 4.0.8
+    /// proved on a real phone). On a Touch ID (Home button) lock screen this brings up the passcode keypad; it also
+    /// closes Control Center / Wallet opened over the lock screen. Callers keep ≥ 1.2 s between two presses so two
+    /// presses are never read as a double-click (Wallet / Apple Pay on the lock screen).
+    func homeKey() async -> Bool {
+        guard available else { return false }
+        return await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+            q.async {
+                guard (try? self.needHID()) != nil else { c.resume(returning: false); return }
+                self.keyPress(0x0C, 0x40, hold: 0.08)
+                c.resume(returning: true)
+            }
         }
     }
 
@@ -437,6 +530,9 @@ final class UIControl {
         typealias ValTypeID = @convention(c) () -> UInt
         var sysWide: SysWide?, copy: CopyAttr?, set: SetAttr?, performAction: PerformAction?, appAt: AppAt?, pid: GetPid?, timeout: Timeout?
         var valType: ValType?, valGet: ValGet?, valTypeID: ValTypeID?
+        /// v4.0.23 unlock-fix: AXUIElementCreateApplication(pid) - read SpringBoard (lock screen / passcode) by pid
+        typealias CreateApp = @convention(c) (Int32) -> UnsafeMutableRawPointer?
+        var createApp: CreateApp?
     }
     private lazy var ax: AX = {
         let libs = ["/System/Library/PrivateFrameworks/AXRuntime.framework/AXRuntime", "/usr/lib/libAccessibility.dylib",
@@ -450,6 +546,7 @@ final class UIControl {
         r.pid = Self.sym("AXUIElementGetPid")
         r.timeout = Self.sym("AXUIElementSetMessagingTimeout")
         r.valType = Self.sym("AXValueGetType"); r.valGet = Self.sym("AXValueGetValue"); r.valTypeID = Self.sym("AXValueGetTypeID")
+        r.createApp = Self.sym("AXUIElementCreateApplication")
         return r
     }()
     private var automationOn = false
@@ -612,6 +709,30 @@ final class UIControl {
         nodes = nodes.filter { !($0.label.isEmpty && $0.value.isEmpty && $0.frame == .zero) }
         return (nodes, source, pid, partial)
     }
+    /// v4.0.23 unlock-fix: one given application element's nodes (SpringBoard by pid), same order as readOnce:
+    /// explorerElements → visibleElements → children walk (main thread, inside safeObjC)
+    private func readApp(_ app: AXRef, maxDepth: Int, maxNodes: Int) -> ([Node], String) {
+        var nodes: [Node] = []
+        var source = ""
+        for (attr, name) in [(3022, "explorerElements"), (3015, "visibleElements")] {
+            let els = elements(copy(app, attr))
+            if !els.isEmpty {
+                _ = ax.timeout?(app, Self.axMsgTimeout)
+                for e in els.prefix(maxNodes) {
+                    if pastDeadline() { break }
+                    nodes.append(node(e, depth: 0))
+                }
+                source = name
+                break
+            }
+        }
+        if nodes.isEmpty && source.isEmpty && !pastDeadline() {   // walk the children (5001) depth-first
+            source = "children"
+            _ = ax.timeout?(app, Self.axMsgTimeout)
+            walk(app, depth: 0, maxDepth: maxDepth, maxNodes: maxNodes, into: &nodes)
+        }
+        return (nodes, source)
+    }
     private func render(_ nodes: [Node]) -> ([String], [[String: Any]]) {
         var lines: [String] = []
         var json: [[String: Any]] = []
@@ -670,9 +791,9 @@ final class UIControl {
         }
     }
     /// fallback: AXRuntime's ObjC wrapper (AXElement.primaryApp.explorerElements), read with KVC after responds(to:)
-    private func objcElements(_ maxNodes: Int) -> ([Node], Int32)? {
+    private func objcElements(_ maxNodes: Int, app appSel: String = "primaryApp") -> ([Node], Int32)? {
         guard let cls = NSClassFromString("AXElement") as AnyObject? else { return nil }
-        let ps = NSSelectorFromString("primaryApp")
+        let ps = NSSelectorFromString(appSel)
         guard cls.responds(to: ps), let app = cls.perform(ps)?.takeUnretainedValue() as? NSObject else { return nil }
         let pid = (kv(app, "pid") as? NSNumber)?.int32Value ?? 0
         var list: [NSObject] = []

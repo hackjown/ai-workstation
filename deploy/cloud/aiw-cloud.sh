@@ -88,6 +88,13 @@ toolbox_bg() {  # everyday conversion tools (deploy/vm/toolbox-setup.sh), instal
       >/dev/null 2>&1 </dev/null & )
 }
 
+asr_bg() {  # local call transcription (deploy/vm/asr-setup.sh): only once someone asked for it (asr-wanted), in the
+  # background; a new script version (marker asr-ready-v<n>) updates it. The API keeps its own copy in $S.
+  [ -f "$S/asr-wanted" ] || return 0
+  A=$S/asr-setup.sh; [ -f "$A" ] || A=$R/deploy/vm/asr-setup.sh; [ -f "$A" ] || return 0
+  ( setsid nohup bash "$A" auto >/dev/null 2>&1 </dev/null & )
+}
+
 do_ensure() {
   : "${VM_AGENT_TOKEN:?VM_AGENT_TOKEN missing}"
   [ "$(cat "$ST" 2>/dev/null)" = INSTALLED ] || { echo "NOT_INSTALLED $(cat "$ST" 2>/dev/null)"; return 2; }
@@ -112,6 +119,7 @@ ENV
   umask 022
   screen_size
   toolbox_bg
+  asr_bg
   [ -x /usr/bin/browserclaw ] && DISPLAY=$DISP bash "$R/deploy/vm/browseros-setup.sh" start >/dev/null 2>&1 &
   [ -f "$(xdg-user-dir DESKTOP 2>/dev/null || echo $HOME/Desktop)/librecad.desktop" ] || DISPLAY=$DISP desktop_icons >/dev/null 2>&1 || true
   # restart when the token or the code changed (a new API host, a git pull) or the agent died

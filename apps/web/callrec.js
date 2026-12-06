@@ -38,17 +38,24 @@
       : '<span class="chip">Google 云端硬盘：未连接（去 设置 › 连接器 连接）</span>';
     const asr = s.asr || {};
     g.innerHTML = `${st}
-      <div>转写模型：<code>${esc(asr.model || "")}</code>（${asr.field && asr.field.indexOf("omni_model") >= 0 ? "设置 › 模型 › 通话模型" : "主模型的供应商"}）· 摘要/待办模型：<code>${esc(s.summary_model || "")}</code>（设置 › 模型 › 主模型）</div>
+      <div>转写模型：<code>${esc(asr.model || "")}</code>（${asr.mode === "local" ? "云电脑本地 " + esc(asr.provider || "") : asr.field && asr.field.indexOf("omni_model") >= 0 ? "设置 › 模型 › 通话模型" : "主模型的供应商"}）· 摘要/待办模型：<code>${esc(s.summary_model || "")}</code>（设置 › 模型 › 主模型）</div>
       ${s.ffmpeg ? "" : ' <span class="chip">服务器没有 ffmpeg：长录音无法切段转写</span>'}
+      <div id="crLocal" style="margin-top:4px"></div>
       <div style="margin-top:4px"><button class="btn sm" id="crTestAsr" type="button">测试转写</button> <span id="crTestOut" class="muted small"></span></div>`;
+    localBox(s);
     // v4.0.26 测试转写: 1 s of built-in silence -> the gateway's HTTP status + error as is
     const tb = document.getElementById("crTestAsr");
     if (tb) tb.onclick = async () => {
       const out = document.getElementById("crTestOut"); out.textContent = "测试中…"; tb.disabled = true;
       try {
         const r = await api("POST", "/api/callrec/test_asr", {});
-        const att = (r.attempts || []).map((a) => `${a.variant}: HTTP ${a.status}${a.code ? " " + a.code : ""}${a.message ? " " + a.message : ""}`).join("；");
-        out.textContent = (r.ok ? `✅ 正常（HTTP 200，${r.ms} ms，${r.variant}）` : `❌ ${r.error || "失败"}`) + (att ? ` ［${att}］` : "");
+        if (r.mode === "local") {   // v4.0.27: 1 s of built-in silence through the cloud machine's FunASR
+          out.textContent = r.ok ? `✅ 本地转写正常（总耗时 ${r.ms} ms，其中模型推理 ${(r.asr_s || 0).toFixed(1)} s，云电脑 ${r.provider || r.host}）`
+            : `❌ ${r.error || "失败"}（${r.ms} ms）`;
+        } else {
+          const att = (r.attempts || []).map((a) => `${a.variant}: HTTP ${a.status}${a.code ? " " + a.code : ""}${a.message ? " " + a.message : ""}`).join("；");
+          out.textContent = (r.ok ? `✅ 正常（HTTP 200，${r.ms} ms，${r.variant}）` : `❌ ${r.error || "失败"}`) + (att ? ` ［${att}］` : "");
+        }
       } catch (e) { out.textContent = "测试接口调用失败：" + e.message; }
       tb.disabled = false;
     };
@@ -60,6 +67,59 @@
         · <span class="chip ${w.running ? "ok" : ""}">${esc(svc)}</span>${ll.at ? ` · 上次拉起 ${esc(ll.at.replace("T", " ").slice(0, 19))} ${ll.ok ? "成功" : "失败"}` : ""}
         ${w.deferred ? ` · ${esc(w.deferred)}` : ""} · 待处理 ${d.pending || 0}</div>`;
     }).join("") || "还没有 iPhone 上报状态";
+  }
+
+  // v4.0.27 转写方式: 云电脑本地（FunASR）/ 主模型供应商 omni; machine; local install state + 安装/更新本地转写
+  const LSTATE = { ready: "就绪", installing: "安装中", failed: "安装失败", none: "未安装", no_machine: "没有云电脑" };
+  let lTimer = null;
+  function localBox(s) {
+    const box = document.getElementById("crLocal"); if (!box || !s.asr_modes) return;
+    const loc = s.local || {}; const isLocal = s.asr_mode_effective === "local";
+    const modes = (s.asr_modes || []).map((m) => `<option value="${esc(m.id)}" ${m.id === s.asr_mode_effective ? "selected" : ""}>${esc(m.label)}</option>`).join("");
+    const ms = (loc.machines || []).map((m) => `<option value="${esc(m.id)}" ${m.id === loc.machine_pref ? "selected" : ""}>${esc(m.name)}${m.ready ? "" : "（未就绪）"}</option>`).join("");
+    box.innerHTML = `转写方式：<select id="crMode">${modes}</select>
+      ${isLocal ? ` · 云电脑：<select id="crMachine"><option value="">自动（第一台可用）</option>${ms}</select>
+        · <label><input type="checkbox" id="crFallback" ${loc.fallback_omni ? "checked" : ""}/> 本地失败时改用 omni</label>
+        <div id="crLocalSt" class="small" style="margin-top:4px"></div>
+        <div style="margin-top:4px"><button class="btn sm" id="crInstall" type="button">安装/更新本地转写</button>
+          <button class="btn sm" id="crLocalRefresh" type="button">刷新状态</button></div>
+        <div class="muted small">录音传到云电脑用 FunASR（paraformer-zh + 标点 + cam++ 说话人分离）转成「说话人A/说话人B」逐字稿，转完立即删除云电脑上的临时文件；
+          第一次要安装（下载约 2.3 GB，10-30 分钟）。失败时录音留在手机上按退避重试，不会自动改用 omni（除非勾选上面的回退）。</div>` : ""}`;
+    const put = async (b) => { try { await api("PUT", "/api/callrec/settings", b); status(); } catch (e) { toast(e.message); } };
+    box.querySelector("#crMode").onchange = (e) => put({ asr_mode: e.target.value });
+    if (!isLocal) return;
+    box.querySelector("#crMachine").onchange = (e) => put({ local_machine: e.target.value });
+    box.querySelector("#crFallback").onchange = (e) => put({ local_fallback_omni: e.target.checked });
+    showLocal(loc.status || {});
+    const mq = () => (loc.machine_pref ? `&machine=${encodeURIComponent(loc.machine_pref)}` : "");
+    box.querySelector("#crLocalRefresh").onclick = async (ev) => {
+      ev.target.disabled = true;
+      try { showLocal(await api("GET", `/api/callrec/local?refresh=1${mq()}`)); } catch (e) { toast(e.message); }
+      ev.target.disabled = false;
+    };
+    box.querySelector("#crInstall").onclick = async (ev) => {
+      ev.target.disabled = true;
+      const cur = (document.getElementById("crLocalSt") || {}).dataset || {};
+      try { showLocal(await api("POST", "/api/callrec/local/install", { machine: loc.machine_pref || "", update: cur.state === "ready" })); }
+      catch (e) { toast(e.message); }
+      ev.target.disabled = false;
+    };
+    clearInterval(lTimer);
+    lTimer = setInterval(async () => {   // the server keeps reading the machine while it installs
+      const el = document.getElementById("crLocalSt"); if (!el) { clearInterval(lTimer); return; }
+      if (el.dataset.state !== "installing") return;
+      try { showLocal(await api("GET", `/api/callrec/local?${mq().slice(1)}`)); } catch (e) { /* ignore */ }
+    }, 15000);
+  }
+  function showLocal(st) {
+    const el = document.getElementById("crLocalSt"); if (!el) return;
+    el.dataset.state = st.state || "";
+    const i = st.info || {};
+    el.innerHTML = `本地转写：<span class="chip ${st.state === "ready" ? "ok" : ""}">${esc(LSTATE[st.state] || "未知（点刷新状态）")}</span>
+      ${st.detail && st.state !== "ready" ? ` ${esc(st.detail)}` : ""}${st.error ? ` <span class="muted">${esc(st.error)}</span>` : ""}
+      ${st.asleep ? ' <span class="muted">（云电脑休眠中，显示上次状态）</span>' : ""}
+      ${i.free_gb != null ? ` <span class="muted">· 剩余磁盘 ${i.free_gb} GB · 内存 ${i.mem_gb} GB · 模型 ${i.models_mb || 0} MB</span>` : ""}`;
+    const b = document.getElementById("crInstall"); if (b) b.disabled = st.state === "installing";
   }
 
   async function load() {

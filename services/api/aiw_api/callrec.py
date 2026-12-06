@@ -43,12 +43,23 @@ Endpoints (all behind the API token)
   DELETE /api/callrec/items/{id}          remove the record from aiw (the Drive file stays)
   POST   /api/callrec/device              the phone's self-check (directory probe, watchdog, recent runs)
   POST   /api/callrec/test_asr            v4.0.26 测试转写: 1 s of built-in silence -> upstream status + error
+                                           (v4.0.27: through the transcription in use, or {mode: local|omni})
+  GET    /api/callrec/local?machine=&refresh=&wake=   v4.0.27 本地转写安装状态 on the cloud machine
+  POST   /api/callrec/local/install       {machine?, update?}  v4.0.27「安装/更新本地转写」(background, lease held)
 
 v4.0.26 (callrec-500): an HTTP error from the transcription API keeps the gateway's error code / message (scrubbed of
 keys and Base64, <= 200 chars) in the failure reason and one log line; 400 / 422 / 500 are retried with a leaner body
 (no reasoning_effort / stream_options, then stream=false) and the variant that works is remembered (kv
 callrec_asr_variant). A failed transcription backs off per file (md5): 10 min, 30 min, 2 h, then every 6 h -
 /api/callrec/check answers need_audio=false until then unless the phone sends force=true (「立即处理一次」).
+
+v4.0.27 (callrec-local-asr): 转写方式 (settings asr_mode) = local「云电脑本地（FunASR）」or omni (the path above).
+Not set = local when an InstaBox cloud machine is set up, else omni. Local: the chosen (local_machine) or first ready
+InstaBox machine is woken and held (activity lease) while FunASR paraformer-zh + fsmn-vad + ct-punc + cam++ transcribes
+the file there (deploy/vm/asr-setup.sh + asr-server.py, a resident 127.0.0.1 process; installed on demand in the
+background, version marker asr-ready-v<n>). The transcript comes back with 说话人A / 说话人B labels; the job's audio and
+JSON are removed from the machine whatever happened. A failure backs off and keeps the phone file like any other; it
+goes to the omni model only when local_fallback_omni is on.
 """
 from __future__ import annotations
 
@@ -64,6 +75,7 @@ import shutil
 import tempfile
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import quote
 
@@ -573,6 +585,399 @@ class Transcriber:
             shutil.rmtree(work, ignore_errors=True)
 
 
+# ------------------------------------------------------------------------------------------------ v4.0.27 local ASR
+# 「云电脑本地（FunASR）」: the recording is transcribed on the user's InstaBox cloud machine (4 vCPU / 8 GiB, no GPU) by
+# FunASR paraformer-zh + fsmn-vad + ct-punc + cam++ (deploy/vm/asr-setup.sh + asr-server.py, one resident process on
+# 127.0.0.1 there). The API wakes the machine, holds an activity lease, uploads the file into ~/workspace/.aiw-callrec/
+# (vm-agent files.upload, 300 s per piece), submits it, polls, reads the JSON back (vm-agent files.read) and removes
+# every file of the job on the machine whatever happened. Commands go through the InstaBox exec API. Failure = the
+# usual per-md5 back-off and the phone keeps the recording; no fallback to the omni model unless 设置 says so.
+LOCAL_ENGINE = "FunASR paraformer-zh + fsmn-vad + ct-punc + cam++"
+LOCAL_LABEL = "云电脑本地（FunASR）"
+VM_SCRIPTS = Path(__file__).resolve().parents[3] / "deploy" / "vm"
+REMOTE_CFG = "$HOME/.config/aiw"
+REMOTE_SETUP = f"{REMOTE_CFG}/asr-setup.sh"
+JOBS_REL = ".aiw-callrec"                      # under the vm-agent files root (~/workspace)
+LOCAL_STATE_KEY = "callrec_local_state"        # {machine id: {state, detail, info, at}} - the last status seen
+MODES = ("local", "omni")
+LOCAL_POLL = float(os.environ.get("AIW_CALLREC_LOCAL_POLL", "3"))
+LOCAL_TIMEOUT = float(os.environ.get("AIW_CALLREC_LOCAL_TIMEOUT", "3600"))      # one recording, end to end
+LOCAL_LOAD_MAX = float(os.environ.get("AIW_CALLREC_LOCAL_LOAD_MAX", "600"))     # models loading (first use / after idle)
+INSTALL_WATCH = float(os.environ.get("AIW_CALLREC_INSTALL_WATCH", "4500"))      # how long the API keeps the lease for an install
+
+
+def speaker_label(i: int) -> str:
+    return "说话人" + (chr(ord("A") + i) if 0 <= i < 26 else str(i + 1))
+
+
+def format_speakers(sentences: Any, text: str = "") -> str:
+    """FunASR sentence_info [{spk, text, start, end}] -> 「说话人A：…」lines. Speakers are lettered in the order they
+    first speak (spk 1 talking first = 说话人A); consecutive sentences of one speaker are joined into one line. No
+    sentences (cam++ off / failed) -> the plain text."""
+    rows = [s for s in (sentences or []) if isinstance(s, dict) and str(s.get("text") or "").strip()]
+    if not rows:
+        return str(text or "").strip()
+    letters: dict = {}
+    lines: list[list] = []
+    for s in sorted(rows, key=lambda r: float(r.get("start") or 0)):
+        spk = s.get("spk")
+        spk = -1 if spk is None else spk
+        if spk not in letters:
+            letters[spk] = speaker_label(len(letters))
+        t = str(s["text"]).strip()
+        if lines and lines[-1][0] == letters[spk]:
+            lines[-1][1] += t
+        else:
+            lines.append([letters[spk], t])
+    return "\n".join(f"{who}：{t}" for who, t in lines)
+
+
+def parse_local_result(raw: Any) -> dict:
+    """The asr-server job JSON -> {text (with speaker labels), duration_s, elapsed_s, speakers}. Raises StepFail."""
+    try:
+        j = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    except ValueError:
+        raise StepFail("云电脑返回的转写结果不是 JSON")
+    if not isinstance(j, dict):
+        raise StepFail("云电脑返回的转写结果格式不对")
+    if j.get("ok") is False or j.get("error"):
+        raise StepFail(f"云电脑本地转写失败：{scrub(str(j.get('error') or '未知错误'))}")
+    sents = j.get("sentences") or []
+    return {"text": format_speakers(sents, j.get("text") or ""), "duration_s": float(j.get("duration_s") or 0),
+            "elapsed_s": float(j.get("elapsed_s") or 0),
+            "speakers": len({s.get("spk") for s in sents if isinstance(s, dict)})}
+
+
+def _last_json(out: str) -> dict:
+    for ln in reversed((out or "").strip().splitlines()):
+        ln = ln.strip()
+        if ln.startswith("{"):
+            with contextlib.suppress(ValueError):
+                v = json.loads(ln)
+                if isinstance(v, dict):
+                    return v
+    return {}
+
+
+def status_line(line: str) -> dict:
+    """asr-setup.sh status -> {state: ready|installing|failed|none, detail}."""
+    line = (line or "").strip().splitlines()[0] if (line or "").strip() else "NONE"
+    head, _, rest = line.partition(" ")
+    state = {"READY": "ready", "INSTALLING": "installing", "FAILED": "failed", "NONE": "none",
+             "NEEDS_SUDO": "failed"}.get(head.upper(), "none")
+    return {"state": state, "detail": rest.strip()[:300]}
+
+
+def local_settings(store) -> dict:
+    s = store.kv_get(SETTINGS_KEY, {}) or {}
+    mode = s.get("asr_mode") if s.get("asr_mode") in MODES else ""
+    return {"asr_mode": mode, "local_machine": str(s.get("local_machine") or ""),
+            "local_fallback_omni": bool(s.get("local_fallback_omni"))}
+
+
+class CloudChannel:
+    """The ways AIW reaches a cloud machine, behind one small surface (tests swap in a fake):
+    machines / wake / hold (cloud.py CloudManager), exec (InstaBox exec API), push / read (vm-agent files.*)."""
+
+    def __init__(self, cloud, sessions):
+        self.cloud, self.sessions = cloud, sessions
+
+    def machines(self) -> list[dict]:
+        out = []
+        for e in self.cloud.list():
+            if (e.get("provider") or "instabox") != "instabox":
+                continue
+            out.append({"id": e["id"], "name": e.get("name") or e["id"], "status": e.get("status") or "",
+                        "ready": e.get("status") == "ready"})
+        return out
+
+    async def running(self, mid: str) -> bool:
+        with contextlib.suppress(Exception):
+            return str((await self.cloud.state(mid)).get("state") or "").lower() == "running"
+        return False
+
+    async def wake(self, mid: str):
+        await self.cloud.wake(mid)
+
+    def hold(self, mid: str, why: str = "callrec"):
+        return self.cloud.hold(mid, why)
+
+    async def exec(self, mid: str, cmd: str, timeout: int = 60, stdin: Optional[str] = None) -> dict:
+        e = self.cloud.entry(mid) or {}
+        return await self.cloud.client(mid).exec(e.get("remote_id"), cmd, timeout, stdin=stdin)
+
+    async def push(self, mid: str, local: str, rel: str) -> int:
+        from .uploads import push_to_vm
+        return await push_to_vm(self.sessions.computer(mid), local, rel, timeout=300)
+
+    async def read(self, mid: str, rel: str) -> str:
+        r = await self.sessions.computer(mid).execute("files.read", {"path": rel}, observe=False, timeout=120)
+        if not r.success:
+            raise StepFail(f"从云电脑取回转写结果失败：{scrub(str(r.error or ''))}")
+        return str((r.result or {}).get("content") or "")
+
+
+class LocalTranscriber:
+    """Speech -> text on the cloud machine (see the block comment above). __call__(path) like Transcriber."""
+
+    def __init__(self, store, chan: Optional[CloudChannel]):
+        self.store, self.chan = store, chan
+        self._synced: set = set()
+        self._watch: dict[str, asyncio.Task] = {}
+
+    # -------------------------------------------------------------- machines + status
+    def machines(self) -> list[dict]:
+        if self.chan is None:
+            return []
+        with contextlib.suppress(Exception):
+            return self.chan.machines()
+        return []
+
+    def available(self) -> bool:
+        return any(m["ready"] for m in self.machines())
+
+    def machine(self, want: str = "") -> Optional[str]:
+        """The machine to use: the one picked in 设置 when it is set up, else the first ready InstaBox machine."""
+        ms = [m for m in self.machines() if m["ready"]]
+        want = want or local_settings(self.store)["local_machine"]
+        for m in ms:
+            if m["id"] == want:
+                return m["id"]
+        return ms[0]["id"] if ms else None
+
+    def machine_name(self, mid: Optional[str]) -> str:
+        for m in self.machines():
+            if m["id"] == mid:
+                return m["name"]
+        return mid or ""
+
+    def cached(self, mid: Optional[str]) -> dict:
+        allv = self.store.kv_get(LOCAL_STATE_KEY, {}) or {}
+        return dict(allv.get(mid or "", {}) or {"state": "unknown", "detail": ""})
+
+    def _cache(self, mid: str, **st) -> dict:
+        allv = self.store.kv_get(LOCAL_STATE_KEY, {}) or {}
+        cur = {**(allv.get(mid) or {}), **st, "at": _now()}
+        allv[mid] = cur
+        self.store.kv_set(LOCAL_STATE_KEY, allv)
+        return cur
+
+    async def _run(self, mid: str, args: str, timeout: int = 60) -> str:
+        r = await self.chan.exec(mid, f"bash {REMOTE_SETUP} {args}", timeout)
+        return str((r or {}).get("stdout") or "")
+
+    async def sync(self, mid: str, force: bool = False):
+        """Copy asr-setup.sh + asr-server.py of THIS API version to ~/.config/aiw on the machine (once per process)."""
+        if mid in self._synced and not force:
+            return
+        for name in ("asr-setup.sh", "asr-server.py"):
+            body = (VM_SCRIPTS / name).read_text()
+            await self.chan.exec(mid, f"mkdir -p {REMOTE_CFG} && cat > {REMOTE_CFG}/{name}.new && "
+                                      f"mv -f {REMOTE_CFG}/{name}.new {REMOTE_CFG}/{name} && chmod +x {REMOTE_CFG}/{name}",
+                                 60, stdin=body)
+        self._synced.add(mid)
+
+    async def remote_status(self, mid: str) -> dict:
+        out = await self._run(mid, "info", 60)
+        info = _last_json(out)
+        st = status_line(str(info.get("status") or "") if info else out)
+        keep = {k: info.get(k) for k in ("free_gb", "mem_gb", "models_mb", "venv_mb", "selftest", "ver") if k in info}
+        srv = info.get("server") if isinstance(info.get("server"), dict) else None
+        if srv:
+            keep["server"] = {k: srv.get(k) for k in ("state", "busy", "rss_mb", "peak_rss_mb", "load_s")}
+        return self._cache(mid, **st, info=keep)
+
+    async def status(self, mid: Optional[str] = None, refresh: bool = False, wake: bool = False) -> dict:
+        mid = mid or self.machine()
+        base = {"machine": mid or "", "machine_name": self.machine_name(mid), "engine": LOCAL_ENGINE}
+        if not mid or self.chan is None:
+            return {**base, "state": "no_machine", "detail": "没有可用的 InstaBox 云电脑（设置 › 电脑 › 添加云电脑）"}
+        watching = mid in self._watch and not self._watch[mid].done()
+        if refresh and not watching:
+            try:
+                if wake:
+                    await self.chan.wake(mid)
+                if wake or await self.chan.running(mid):
+                    await self.sync(mid)
+                    await self.remote_status(mid)
+                else:
+                    return {**base, **self.cached(mid), "asleep": True}
+            except Exception as e:  # noqa: BLE001
+                return {**base, **self.cached(mid), "error": f"读取云电脑状态失败：{scrub(str(e))}"}
+        return {**base, **self.cached(mid), "watching": watching}
+
+    # -------------------------------------------------------------- install
+    def start_install(self, mid: Optional[str] = None, update: bool = False) -> dict:
+        mid = mid or self.machine()
+        if not mid or self.chan is None:
+            return {"state": "no_machine", "detail": "没有可用的 InstaBox 云电脑"}
+        t = self._watch.get(mid)
+        if t is None or t.done():
+            self._cache(mid, state="installing", detail="唤醒云电脑…", error="")
+            self._watch[mid] = asyncio.get_running_loop().create_task(self._install(mid, update))
+        return {"machine": mid, **self.cached(mid)}
+
+    async def _install(self, mid: str, update: bool):
+        """Wake, copy the scripts, start asr-setup.sh install in the background, and keep the machine awake (lease)
+        while it runs, reading its status every 20 s until READY / FAILED (or INSTALL_WATCH seconds)."""
+        try:
+            await self.chan.wake(mid)
+            async with self.chan.hold(mid, "asr-install"):
+                await self.sync(mid, force=True)
+                out = await self._run(mid, "install --update" if update else "install", 60)
+                self._cache(mid, **status_line(out))
+                end = time.monotonic() + INSTALL_WATCH
+                while time.monotonic() < end:
+                    st = await self.remote_status(mid)
+                    if st["state"] in ("ready", "failed"):
+                        log.info("callrec local asr install on %s: %s", mid, st["state"])
+                        return
+                    await asyncio.sleep(float(os.environ.get("AIW_CALLREC_INSTALL_POLL", "20")))
+                self._cache(mid, error="安装超过 75 分钟还没完成（云电脑上仍在继续，稍后点刷新状态）")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.warning("callrec local asr install on %s: %s", mid, type(e).__name__)
+            self._cache(mid, state="failed", detail=f"安装没能开始：{scrub(str(e))}")
+
+    # -------------------------------------------------------------- transcription
+    async def run_file(self, path: str, mid: Optional[str] = None, auto_install: bool = True) -> dict:
+        if self.chan is None:
+            raise StepFail("本地转写不可用：服务器没有配置云电脑")
+        mid = mid or self.machine()
+        if not mid:
+            raise StepFail("本地转写不可用：没有可用的 InstaBox 云电脑（设置 › 电脑 › 添加云电脑）")
+        try:
+            await self.chan.wake(mid)
+        except Exception as e:  # noqa: BLE001
+            raise StepFail(f"唤醒云电脑失败：{scrub(str(e))}")
+        t0 = time.monotonic()
+        async with self.chan.hold(mid, "callrec"):
+            try:
+                await self.sync(mid)
+                st = await self.remote_status(mid)
+            except StepFail:
+                raise
+            except Exception as e:  # noqa: BLE001
+                raise StepFail(f"连不上云电脑：{scrub(str(e))}")
+            if st["state"] != "ready":
+                if st["state"] == "installing":
+                    raise StepFail(f"云电脑本地转写正在安装（{st.get('detail') or '进行中'}），装好后自动重试")
+                if st["state"] == "failed":
+                    raise StepFail(f"云电脑本地转写安装失败：{st.get('detail') or '原因未知'}"
+                                   "（设置 › 通话录音转文字 ›「安装/更新本地转写」重试）")
+                if auto_install:
+                    self.start_install(mid)
+                    raise StepFail("云电脑上还没有安装本地转写，已开始自动安装（下载约 2.3 GB，10-30 分钟），装好后自动重试")
+                raise StepFail("云电脑上还没有安装本地转写（设置 › 通话录音转文字 ›「安装/更新本地转写」）")
+            job = "cr" + uuid.uuid4().hex[:12]
+            rel = f"{JOBS_REL}/{job}.{ext_of(path) or 'wav'}"
+            try:
+                try:
+                    await self.chan.push(mid, path, rel)
+                except StepFail:
+                    raise
+                except Exception as e:  # noqa: BLE001 - PushError, a dropped WebSocket
+                    raise StepFail(f"把录音传到云电脑失败：{scrub(str(e))}")
+                sub = _last_json(await self._run(mid, f"submit \"$HOME/workspace/{rel}\" {job}", 60))
+                if not sub.get("ok"):
+                    raise StepFail(f"云电脑本地转写服务没有接收：{scrub(str(sub.get('error') or '没有响应'))}")
+                loading_since: Optional[float] = None
+                while True:
+                    r = _last_json(await self._run(mid, f"result {job}", 30))
+                    state = r.get("state") or "unknown"
+                    if state == "done":
+                        break
+                    if state in ("error", "unknown"):
+                        raise StepFail(f"云电脑本地转写失败：{scrub(str(r.get('error') or '任务丢失（服务重启了？）'))}")
+                    now = time.monotonic()
+                    if state == "loading":
+                        loading_since = loading_since or now
+                        if now - loading_since > LOCAL_LOAD_MAX:
+                            raise StepFail(f"云电脑加载转写模型超过 {int(LOCAL_LOAD_MAX // 60)} 分钟（内存不足？）")
+                    if now - t0 > LOCAL_TIMEOUT:
+                        raise StepFail(f"云电脑本地转写超过 {int(LOCAL_TIMEOUT // 60)} 分钟没有完成")
+                    await asyncio.sleep(LOCAL_POLL)
+                res = parse_local_result(await self.chan.read(mid, f"{JOBS_REL}/{job}.json"))
+            finally:   # the recording and the transcript JSON leave the machine whatever happened
+                try:
+                    await self._run(mid, f"clean {job}", 30)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("callrec local asr: cleanup of job %s on %s failed: %s", job, mid, type(e).__name__)
+        # ids, lengths and timings only - never the transcript or the audio
+        log.info("callrec local asr: machine=%s job=%s audio=%.0fs asr=%.1fs total=%.1fs speakers=%d", mid, job,
+                 res["duration_s"], res["elapsed_s"], time.monotonic() - t0, res["speakers"])
+        return {**res, "machine": mid, "job": job, "total_s": round(time.monotonic() - t0, 2)}
+
+    async def __call__(self, path: str) -> str:
+        return (await self.run_file(path))["text"]
+
+    async def probe(self, seconds: float = 1.0) -> dict:
+        """测试转写 for the local mode: 1 s of built-in silence, end to end (wake, upload, models, read back)."""
+        mid = self.machine()
+        out = {"ok": False, "mode": "local", "model": LOCAL_ENGINE, "provider": self.machine_name(mid), "host": mid or "",
+               "status": 0, "code": "", "error": "", "variant": "local", "attempts": [], "ms": 0, "chars": 0}
+        t0 = time.monotonic()
+        fd, p = tempfile.mkstemp(prefix="aiw-asr-probe-", suffix=".wav")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(silence_wav(seconds))
+            r = await self.run_file(p, mid, auto_install=False)
+            out.update(ok=True, status=200, chars=len(r["text"]), asr_s=r["elapsed_s"], machine=r["machine"])
+        except StepFail as e:
+            out["error"] = str(e)
+        except Exception as e:  # noqa: BLE001
+            out["error"] = f"本地转写测试失败：{type(e).__name__}"
+        finally:
+            with contextlib.suppress(OSError):
+                os.remove(p)
+        out["ms"] = int((time.monotonic() - t0) * 1000)
+        return out
+
+
+class AsrRouter:
+    """Which transcription a recording gets: 设置 › 通话录音转文字 › 转写方式 (asr_mode local | omni). Not set = local when
+    an InstaBox cloud machine is set up, else omni. local_fallback_omni (off by default) lets a failed local run go
+    to the omni model; otherwise a failure is a failure (back-off, the phone keeps the file)."""
+
+    def __init__(self, store, omni, local: LocalTranscriber, secrets=None):
+        self.store, self.omni, self.local, self.secrets = store, omni, local, secrets
+
+    def mode(self) -> str:
+        m = local_settings(self.store)["asr_mode"]
+        if m:
+            return m
+        return "local" if self.local.available() else "omni"
+
+    def endpoint(self) -> dict:
+        if self.mode() == "local":
+            mid = self.local.machine()
+            return {"model": LOCAL_ENGINE, "field": LOCAL_LABEL, "provider": self.local.machine_name(mid), "mode": "local"}
+        ep = self.omni.endpoint() if hasattr(self.omni, "endpoint") else {}
+        return {**ep, "mode": "omni"}
+
+    async def __call__(self, path: str) -> str:
+        if self.mode() != "local":
+            return await self.omni(path)
+        try:
+            return await self.local(path)
+        except StepFail as e:
+            if not local_settings(self.store)["local_fallback_omni"]:
+                raise
+            log.info("callrec: local transcription failed, falling back to omni (设置 allows it)")
+            try:
+                return await self.omni(path)
+            except (StepFail, AsrHTTPError) as e2:
+                raise StepFail(f"{e}；回退到 omni 也失败：{e2}")
+
+    async def probe(self, mode: str = "") -> dict:
+        m = mode if mode in MODES else self.mode()
+        if m == "local":
+            return await self.local.probe()
+        r = await (self.omni.probe() if hasattr(self.omni, "probe") else Transcriber(self.store, self.secrets).probe())
+        return {**r, "mode": "omni"}
+
+
 # ------------------------------------------------------------------------------------------------ summary
 async def summarize(llm, transcript: str, meta: dict) -> dict:
     if llm is None:
@@ -806,6 +1211,7 @@ class CallRec:
         self.store, self.secrets, self.conns = store, secrets, conns
         self.llm = llm
         self.transcribe = transcriber or Transcriber(store, secrets)
+        self.local: LocalTranscriber = getattr(self.transcribe, "local", None) or LocalTranscriber(store, None)
         self.drive = drive or Drive(store, conns, secrets)
         self.tmp_dir = tmp_dir or os.environ.get("AIW_CALLREC_TMP") or os.path.join(tempfile.gettempdir(), "aiw-callrec")
         os.makedirs(self.tmp_dir, exist_ok=True)
@@ -1107,10 +1513,17 @@ class CallRec:
 
 
 # ------------------------------------------------------------------------------------------------ routes
-def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=None, drive=None, tmp_dir=None) -> CallRec:
+def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=None, drive=None, tmp_dir=None,
+          local=None) -> CallRec:
     conns = conns if conns is not None else getattr(app.state, "connections", None)
     if llm is None and chat is not None:
         llm = lambda: main_llm(store, secrets)   # noqa: E731 - v4.0.25: summary + to-dos on the MAIN model
+    # v4.0.27: 转写方式 = 云电脑本地（FunASR）or the omni model; tests hand in their own omni (transcriber) / local
+    if local is None and transcriber is None:
+        cloud, sessions = getattr(app.state, "cloud", None), getattr(app.state, "sessions", None)
+        local = LocalTranscriber(store, CloudChannel(cloud, sessions) if cloud is not None and sessions is not None else None)
+    if local is not None:
+        transcriber = AsrRouter(store, transcriber or Transcriber(store, secrets), local, secrets)
     svc = CallRec(store, secrets, conns, llm, transcriber, drive, tmp_dir)
     app.state.callrec = svc
     with contextlib.suppress(Exception):
@@ -1123,12 +1536,33 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
             raise HTTPException(404, "没有这条通话记录")
         return r
 
+    def _omni_ep() -> dict:
+        tr = svc.transcribe
+        tr = getattr(tr, "omni", tr)
+        return tr.endpoint() if hasattr(tr, "endpoint") else asr_choice(store, secrets)
+
+    def _local_view() -> dict:
+        ls = local_settings(store)
+        loc = svc.local
+        mid = loc.machine()
+        return {"engine": LOCAL_ENGINE, "label": LOCAL_LABEL, "machine": mid or "", "machine_name": loc.machine_name(mid),
+                "machine_pref": ls["local_machine"], "machines": loc.machines(), "fallback_omni": ls["local_fallback_omni"],
+                "status": {**loc.cached(mid), "machine": mid or ""} if mid else {"state": "no_machine", "detail": ""}}
+
     @app.get("/api/callrec/settings", dependencies=[Depends(auth)])
     async def cr_settings():
         asr = asr_choice(store, secrets) if not hasattr(svc.transcribe, "endpoint") else svc.transcribe.endpoint()
+        mode = svc.transcribe.mode() if hasattr(svc.transcribe, "mode") else "omni"
+        omni = _omni_ep()
         drive_st = svc.google_state()
         return {**settings(store),
-                "asr": {"model": asr.get("model") or "", "field": asr.get("field") or "", "provider": asr.get("provider") or ""},
+                "asr_mode": local_settings(store)["asr_mode"], "asr_mode_effective": mode,
+                "asr_modes": [{"id": "local", "label": LOCAL_LABEL},
+                              {"id": "omni", "label": f"主模型供应商（{omni.get('model') or DEFAULT_ASR}）"}],
+                "local": _local_view(),
+                "omni": {"model": omni.get("model") or "", "field": omni.get("field") or "", "provider": omni.get("provider") or ""},
+                "asr": {"model": asr.get("model") or "", "field": asr.get("field") or "", "provider": asr.get("provider") or "",
+                        "mode": mode},
                 "summary_model": summary_choice(store) or "主模型（设置 › 模型 › 主模型）",
                 "drive": drive_st, "google": drive_st,   # "google": the 4.0.24 clients' key
                 "ffmpeg": bool(shutil.which("ffmpeg")), "devices": store.kv_get(DEVICE_KEY, {}) or {},
@@ -1138,6 +1572,21 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
     async def cr_put(body: dict = Body(...)):
         cur = store.kv_get(SETTINGS_KEY, {}) or {}
         cur.pop("asr_model", None)   # v4.0.25: the model comes from 设置 › 模型
+        if "asr_mode" in body:       # v4.0.27: local | omni | "" (auto: local when a cloud machine is set up)
+            m = str(body.get("asr_mode") or "")
+            if m not in MODES + ("", "auto"):
+                raise HTTPException(400, "asr_mode 只能是 local / omni")
+            if m in MODES:
+                cur["asr_mode"] = m
+            else:
+                cur.pop("asr_mode", None)
+        if "local_machine" in body:
+            mid = str(body.get("local_machine") or "")
+            if mid and mid not in {m["id"] for m in svc.local.machines()}:
+                raise HTTPException(400, "没有这台云电脑")
+            cur["local_machine"] = mid
+        if "local_fallback_omni" in body:
+            cur["local_fallback_omni"] = bool(body.get("local_fallback_omni"))
         if "segment_seconds" in body:
             try:
                 cur["segment_seconds"] = max(20, min(int(body["segment_seconds"]), WAV_SEG_MAX))
@@ -1244,12 +1693,33 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
         return {"ok": True}
 
     @app.post("/api/callrec/test_asr", dependencies=[Depends(auth)])
-    async def cr_test_asr():
-        """设置 ›「测试转写」: ~1 s of built-in silence to the transcription model; the upstream status + error as is."""
+    async def cr_test_asr(body: dict = Body(default={})):
+        """设置 ›「测试转写」: ~1 s of built-in silence through the transcription in use (or body.mode: local | omni);
+        omni: the upstream status + error as is; local: wake + upload + FunASR on the cloud machine, with the time."""
         tr = svc.transcribe
+        if isinstance(tr, AsrRouter):
+            return await tr.probe(str((body or {}).get("mode") or ""))
         if not hasattr(tr, "probe"):
             tr = Transcriber(store, secrets)
         return await tr.probe()
+
+    @app.get("/api/callrec/local", dependencies=[Depends(auth)])
+    async def cr_local(machine: str = "", refresh: int = 0, wake: int = 0):
+        """本地转写安装状态 on the chosen (or first) cloud machine: none | installing | ready | failed (+ reason).
+        refresh=1 asks the machine when it is running (wake=1 wakes it first); otherwise the last status seen."""
+        return await svc.local.status(machine or None, refresh=bool(refresh), wake=bool(wake))
+
+    @app.post("/api/callrec/local/install", dependencies=[Depends(auth)])
+    async def cr_local_install(body: dict = Body(default={})):
+        """「安装/更新本地转写」: wake the machine, copy asr-setup.sh + asr-server.py, install in the background; the API
+        keeps the machine awake and reads the status until READY / FAILED."""
+        mid = str((body or {}).get("machine") or "") or None
+        if mid and mid not in {m["id"] for m in svc.local.machines()}:
+            raise HTTPException(400, "没有这台云电脑")
+        st = svc.local.start_install(mid, update=bool((body or {}).get("update")))
+        if st.get("state") == "no_machine":
+            raise HTTPException(409, st.get("detail") or "没有可用的云电脑")
+        return st
 
     @app.post("/api/callrec/device", dependencies=[Depends(auth)])
     async def cr_device(body: dict = Body(...)):

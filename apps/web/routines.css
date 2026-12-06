@@ -1,0 +1,27 @@
+/* v4.0.23 例程 page (routine list + 📱 手机自动化 card) on a narrow phone: the buttons used to share the row with the
+   title, squeezing title / chips / steps into a one-character column. Now title + chips + steps take the full width
+   and the buttons wrap onto their own row below. */
+#v-routines .item .grow { min-width: 0; }
+#v-routines .item .grow b { overflow-wrap: anywhere; }
+#v-routines .item .chip { white-space: nowrap; }
+#v-routines .item .muted { overflow-wrap: anywhere; }
+#v-routines .item .acts { flex: 0 1 auto; max-width: 48%; }
+.ps-steps { list-style: none; margin: 4px 0 0; padding-left: 0; font-size: 13px; color: var(--muted, #777); line-height: 1.45; }
+.ps-steps li { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.ps-steps li.more { color: var(--dim, #999); }
+.ps-status { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; }
+.ps-dev { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ps-safety { margin-top: 12px; }
+.ps-safety summary { cursor: pointer; font-weight: 600; font-size: 13px; }
+.ps-safety-body { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.ps-extra { display: flex; flex-wrap: wrap; gap: 6px; }
+.ps-extra a { text-decoration: none; margin-left: 4px; }
+.ps-addrow { display: flex; gap: 6px; }
+.ps-addrow input { flex: 1; min-width: 0; }
+#psForm .btn { white-space: normal; text-align: center; justify-content: center; }
+@media (max-width: 760px) {
+  #v-routines .item { flex-wrap: wrap; }
+  #v-routines .item .grow { flex: 1 1 calc(100% - 50px); }
+  #v-routines .item .acts { flex: 1 1 100%; max-width: none; justify-content: flex-start; }
+  #v-routines .item .acts .btn { flex: 0 0 auto; }
+}

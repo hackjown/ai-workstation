@@ -885,6 +885,11 @@ class DeviceHub:
     async def _call(self, tool: str, args: dict, ttl: Optional[float], device_id: str, fast: bool,
                     cap: Optional[str] = None) -> dict:
         cap = cap or TOOLS[tool][0]
+        from . import phone_safety as _psf   # v4.0.23 安全限制: no bank / payment / securities app, in every mode
+        refused = _psf.precheck(self, tool, args, device_id)
+        if refused:
+            return refused
+        args = _psf.with_extras(self.store, tool, args)
         if not any(cap in (d.get("caps") or []) for d in self.known()):
             return {"ok": False, "error": f"还没有设备授权「{cap}」：在手机 aiw App › 设置 › 设备能力 里打开"}
         ttl = (self.fast_ttl if fast else self.ttl) if ttl is None else ttl
@@ -951,6 +956,11 @@ class DeviceHub:
         p = self.pending.get(cid)
         if not p or _done(p):
             return False
+        from . import phone_safety as _psf   # v4.0.23: a denied app's tree / screenshot never goes further
+        msg = _psf.scrub(self.store, str(p.get("tool") or ""), msg, device_id)
+        if msg.get("refused"):
+            self._finish(cid, {"ok": False, "error": msg["error"], "refused": True, "safety": True, "device": device_id})
+            return True
         if msg.get("ok"):
             self._finish(cid, {"ok": True, "result": msg.get("result"), "device": device_id})
         else:

@@ -58,7 +58,7 @@ log = logging.getLogger("aiw.phone_schedule")
 
 LOCK_HELP = ("需要手机在凌晨等无人时可用：① 设置 › 面容 ID 与密码 关闭锁屏密码（或用不需要密码的设备），"
              "或 ② 设置 › 显示与亮度 › 自动锁定 设为「永不」并插着充电，"
-             "或 ③ 在 aiw App › 例程 › 📱 手机自动化 › 自动解锁与后台保活 开启自动解锁（只支持 4/6 位数字密码，密码只存在这台手机的钥匙串里；"
+             "或 ③ 在 aiw App › 设置 › 📱 手机自动化 / 例程 › 自动解锁与后台保活（或对话页右上角「＋」› 例程 › 📱 手机自动化）开启自动解锁（只支持 4/6 位数字密码，密码只存在这台手机的钥匙串里；"
              "手机重启后要先手动解锁一次）；aiw App 要在后台运行（设备能力 › 控制 iPhone 界面 打开，保活开启）。")
 MAX_FRAMES = 40
 MAX_SNAPS = 400
@@ -184,6 +184,13 @@ async def before_phone_routine(scheduler, r: dict) -> Optional[dict]:
     """Called by Scheduler.fire_routine for a phone routine that runs as an agent task. None = go ahead; a dict = the
     run already ended here (phone locked / offline / not usable), with its result recorded and pushed."""
     store = scheduler.store
+    from . import phone_safety as _psf   # v4.0.23: a routine aimed at a bank / payment app never runs (nor unlocks)
+    refused = _psf.routine_refusal(store, r)
+    if refused:
+        chat = getattr(getattr(scheduler, "automation", None), "chat", None)
+        res = await record_result(store, scheduler.sessions, scheduler.notifier, chat, r,
+                                  f"手机定时操作没执行：{r.get('name')}", False, f"⛔ {refused}")
+        return {**res, "phone_error": refused, "refused": True}
     chk = await check_phone(store, r.get("machine_id") or "")
     if chk.get("ok"):
         store.kv_set("phone_routine_ok:" + (r.get("id") or ""), time.time())
@@ -210,8 +217,14 @@ async def fire_recipe(auto, a: dict, r: dict) -> Optional[dict]:
             return await record_result(store, sessions, auto.notifier, auto.chat, r, f"手机定时操作没执行：{a.get('name')}",
                                        False, "❌ 没有可用的 iPhone：在 iPhone 上打开 aiw App 并在 设置 › 设备能力 打开「控制 iPhone 界面」")
         mid = pid
-    chk = await check_phone(store, mid)
     name = a.get("name") or rec.get("name") or "手机自动化"
+    from . import phone_safety as _psf   # v4.0.23 安全限制: checked before the phone (no 自动解锁 for a denied app)
+    refused = _psf.plan_refusal(store, plan, name) or _psf.routine_refusal(store, {"prompt": r.get("prompt") or "",
+                                                                                   "name": name})
+    if refused:
+        return {**await record_result(store, sessions, auto.notifier, auto.chat, r, f"手机自动化没执行：{name}", False,
+                                      f"⛔ {refused}"), "phone_error": refused, "refused": True}
+    chk = await check_phone(store, mid)
     if not chk.get("ok"):
         msg = chk["error"] + ("。" + LOCK_HELP if chk.get("locked") or chk.get("offline") else "")
         return {**await record_result(store, sessions, auto.notifier, auto.chat, r, f"手机定时操作没执行：{name}", False,
@@ -229,6 +242,10 @@ async def fire_recipe(auto, a: dict, r: dict) -> Optional[dict]:
     store.update("automations", a["id"], uses=int(a.get("uses") or 0) + 1, last_used=time.time())
     task_id = f"task-{uuid.uuid4().hex[:12]}"
     shot = await save_shot(drv, sessions, task_id)
+    if not out.get("ok") and _psf.is_refusal(out.get("error")):   # refused mid-run: no repair, no agent fallback
+        return {**await record_result(store, sessions, auto.notifier, auto.chat, r, f"手机自动化已停止：{name}", False,
+                                      f"⛔ {name}：第 {out.get('failed_step') or 1} 步 {str(out.get('error'))[:300]}",
+                                      [], task_id), "refused": True}
     if not out.get("ok"):
         n = int(out.get("failed_step") or 1)
         cur = ST.plan_of({"plan": out.get("plan")}) or plan
@@ -409,6 +426,10 @@ class Recordings:
                 continue
             item = {"t": float(s.get("t") or 0), "bundle_id": str(s.get("bundle_id") or "")[:155],
                     "tree": str(s.get("tree") or "")[:6000]}
+            from . import phone_safety as _psf   # v4.0.23: a bank / payment app or a payment screen is never kept
+            if _psf.app_denied(item["bundle_id"], "", self.store) or _psf.payment_ui(item["tree"]):
+                _psf.record(self.store, "recording", "录制里的银行/支付类画面已丢弃", item["bundle_id"])
+                continue
             b64 = s.get("jpeg_b64")
             if isinstance(b64, str) and b64 and len(rec["frames"]) < MAX_FRAMES:
                 with contextlib.suppress(Exception):
@@ -601,6 +622,8 @@ def install(app, store, sessions, scheduler, automation, chat, auth, vision=None
     sessions.listeners.append(_listener)
     recs = Recordings(store, sessions)
     mount(app, store, sessions, automation, recs, auth, vision=vision)
+    from . import phone_safety as _psf   # v4.0.23 安全限制: GET /api/phone/safety, user additions
+    _psf.mount(app, store, auth)
     return recs
 
 
@@ -609,7 +632,10 @@ def mount(app, store, sessions, auto, recs: Recordings, auth, vision=None) -> No
 
     @app.get("/api/phone/apps", dependencies=[Depends(auth)])
     async def phone_apps():
-        return {"apps": [{"name": k, "bundle_id": v} for k, v in PS.APPS.items() if re.search(r"[\u4e00-\u9fff]", k)],
+        from . import phone_safety as _psf
+        return {"apps": [{"name": k, "bundle_id": v} for k, v in PS.APPS.items() if re.search(r"[\u4e00-\u9fff]", k)
+                         and not _psf.app_denied(v, k, store)],
+                "safety": _psf.REFUSED_TEXT,
                 "ops": list(PS.OPS), "help": LOCK_HELP}
 
     @app.post("/api/phone/parse", dependencies=[Depends(auth)])

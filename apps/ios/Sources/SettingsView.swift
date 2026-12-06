@@ -8,6 +8,7 @@ struct SettingsView: View {
     @AppStorage("appearance") private var appearance = "system"
     @AppStorage("mate") private var mate = true
     @AppStorage(HighRefresh.key) private var force120 = false   // v4.0.20 (HighRefresh.swift)
+    @ObservedObject private var wake = VoiceWake.shared         // v4.0.23 本地离线语音唤醒
     // 3.8.9: 主模型思考 = the server's models.thinking ("on" | "off"), the same setting as the web 深度思考 select
     @State private var thinking = false
     @State private var chatEngine = ""
@@ -95,6 +96,15 @@ struct SettingsView: View {
                 Section(footer: Text("每天、每个模型用了多少 token（v3.9.24）")) {
                     NavigationLink { UsageView() } label: { Label("用量统计", systemImage: "chart.bar") }
                     NavigationLink { CheckinView() } label: { Label("自动签到", systemImage: "checkmark.seal") }
+                }
+                Section(footer: Text("不经 Siri，直接喊「球球」离线唤醒并拉起语音通话（iOS 16+/17.0 适用，支持仅充电时监听省电）")) {
+                    NavigationLink { VoiceWakeSettingsView() } label: {
+                        HStack {
+                            Label("语音唤醒", systemImage: "waveform.circle")
+                            Spacer()
+                            Text(wake.stateText).font(.caption).foregroundColor(wake.listening ? .green : .secondary)
+                        }
+                    }
                 }
                 Section(footer: Text("让 Agent 用这台手机的日历、提醒事项、通讯录、健康、定位、闹钟和快捷指令；写操作先确认（v3.9.27）")) {
                     NavigationLink { DeviceCapsView() } label: { Label("设备能力", systemImage: "iphone.gen3.radiowaves.left.and.right") }

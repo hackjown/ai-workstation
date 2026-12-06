@@ -89,9 +89,9 @@ final class DeviceBridge: NSObject, ObservableObject {
     func enterBackground() {
         // v4.0.17: 全面控制电话 keeps aiw alive even when the device socket is not up (the blacklist runs on the phone);
         // the socket itself stays only while one of the two is on, as before
-        let keep = uiControlOn || phoneControlOn
+        let keep = uiControlOn || phoneControlOn || VoiceWake.shared.enabled
         if keep { KeepAlive.shared.start() }
-        if !(keep && alive) { stop() }
+        if !((uiControlOn || phoneControlOn) && alive) { stop() }
     }
     func enterForeground() { KeepAlive.shared.stop(); connectNow() }
     func stop() { alive = false; task?.cancel(with: .goingAway, reason: nil); task = nil; DispatchQueue.main.async { self.online = false } }

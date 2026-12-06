@@ -1957,9 +1957,17 @@ final class KeepAlive {
     private var pmAssertion: UInt32 = 0
     /// v4.0.11: true while CallEngine holds AVAudioSession (.playAndRecord); KeepAlive must not overwrite it with .playback
     var inCall = false
-    var running: Bool { player?.isPlaying == true || inCall }
+    var running: Bool { player?.isPlaying == true || inCall || VoiceWake.shared.listening }
+
+    func yieldToWake() {
+        DispatchQueue.main.async {
+            self.player?.stop()
+            self.player = nil
+        }
+    }
 
     func enterCall() {
+        VoiceWake.shared.pauseForCall()
         DispatchQueue.main.async {
             self.inCall = true
             // Stop the silent .playback loop so AVAudioEngine (.playAndRecord + voiceChat AEC) owns the audio session cleanly
@@ -1969,17 +1977,18 @@ final class KeepAlive {
     }
 
     func leaveCall() {
+        VoiceWake.shared.resumeAfterCall()
         DispatchQueue.main.async {
             self.inCall = false
             // v4.0.17: 全面控制电话 needs the keep-alive as much as 控制 iPhone 界面 (it used to stay off after a call)
-            if self.wanted, UIApplication.shared.applicationState == .background {
+            if self.wanted && !VoiceWake.shared.shouldOwnAudio, UIApplication.shared.applicationState == .background {
                 self.start()
             }
         }
     }
 
-    /// v4.0.17: someone needs aiw alive in the background (控制 iPhone 界面 or 全面控制电话 with screening on)
-    var wanted: Bool { DeviceBridge.shared.uiControlOn || DeviceBridge.shared.phoneControlOn }
+    /// v4.0.17: someone needs aiw alive in the background (控制 iPhone 界面, 全面控制电话, or 离线语音唤醒)
+    var wanted: Bool { DeviceBridge.shared.uiControlOn || DeviceBridge.shared.phoneControlOn || VoiceWake.shared.enabled }
 
     /// v4.0.17: an incoming call interrupts even a mixable session, and the silent loop stops with it - without this
     /// the app could be suspended while the phone rings, before the blacklist check ran. A background task gives the
@@ -2028,6 +2037,11 @@ final class KeepAlive {
     func tryResumeAudio(_ why: String) {
         DispatchQueue.main.async {
             if self.inCall { LocationKeepAlive.shared.end("通话音频接管保活"); return }
+            if VoiceWake.shared.shouldOwnAudio {
+                self.player?.stop(); self.player = nil
+                VoiceWake.shared.ensureListening()
+                return
+            }
             guard self.player != nil else { LocationKeepAlive.shared.end("保活已停止"); return }
             try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
             try? AVAudioSession.sharedInstance().setActive(true)
@@ -2104,6 +2118,11 @@ final class KeepAlive {
             }
             self.observe()
             guard !self.inCall else { return }
+            if VoiceWake.shared.shouldOwnAudio {
+                self.player?.stop(); self.player = nil
+                VoiceWake.shared.ensureListening()
+                return
+            }
             guard self.player?.isPlaying != true else { return }
             do {
                 try AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
@@ -2127,7 +2146,7 @@ final class KeepAlive {
         DispatchQueue.main.async {
             guard self.player != nil else { self.endTask(); return }
             self.player?.stop(); self.player = nil
-            if !self.inCall {
+            if !self.inCall && !VoiceWake.shared.listening {
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }
             self.endTask()

@@ -179,7 +179,7 @@ def dev_model_chain(store) -> list[tuple[str, str]]:
              ((c["tiers"].get("hard") or {}).get("model"), "autoroute.tiers.hard.model")]
     main = m.get("model") or os.environ.get("AIW_MODEL") or ""
     fb = m.get("fallback") or ""
-    if fb and fb != main and (is_flash(main) or not main):   # task-68b: deveco-glm-5.3 before the flash main model
+    if fb and fb != main and not is_flash(fb) and (is_flash(main) or not main):   # task-68b: non-flash fallback (e.g. deveco-glm-5.3) before flash main; never swap CN flash -> SG flash
         chain.append((fb, "models.fallback"))
     chain.append((main, "models.model"))
     out, seen = [], set()

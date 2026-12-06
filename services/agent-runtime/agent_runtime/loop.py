@@ -516,7 +516,9 @@ class AgentLoop:
                 __import__("logging").getLogger("aiw.loop").warning("designer task: drawing kit: %s", e)
         if self._cad_mode == "revise":
             await self._cad_revise_start()
-        elif self._cad_task and not self._cad_resuming():
+        elif self._cad_task and not self._cad_resuming() and not getattr(self, "_workdir_set", False):
+            # When _dh.start() already isolated this task in tasks/<id>/cad (and may have auto-run drawing_brief
+            # writing cad/brief.json & cad/spec.json), never run _cad_fresh_start() afterwards or it moves them to _old/.
             await self._cad_fresh_start()
         go_on = True
         if self._intent == _in.DEV_FIX:   # v3.9.26: the task contract + git snapshot before the first step

@@ -168,6 +168,24 @@ async def read_inputs(L, images: list, quotes: list, quote_imgs: list) -> tuple:
     return out_imgs, out_q, notes
 
 
+SHEETSET_CHEATSHEET = (
+    "sheet_set JSON 速查（直接写 Python 生成 cad/spec.json，不要反复翻源码）：\n"
+    '  {"schema":"aiw-drawing/1","kind":"sheet_set","project":"...","source_note":"...","sheets":[\n'
+    '    {"no":"JZ-02","title":"图名","paper":"A2","notes":["说明1"],"legend":[{"sym":"concrete","text":"C20混凝土"}],\n'
+    '     "views":[{"title":"视图名","scale":100,"entities":[...],"dims":[...]}]}]}\n'
+    "  坐标一律用 MODEL mm（如 36.6m = 36600），文字 h（2.5~5）和 dims offset（±8~18）一律用 PAPER mm：\n"
+    "  常用实体 entities：\n"
+    '  - line: {"type":"line","a":[x0,y0],"b":[x1,y1],"layer":"构造","lw":0.25,"ls":"dashed|dashdot|center"}\n'
+    '  - poly/rect: {"type":"poly","points":[[x,y],...],"closed":true,"layer":"构造","lw":0.35,"fill":0.15} / {"type":"rect","box":[x0,y0,x1,y1],"layer":"构造","lw":0.35}\n'
+    '  - circle/arc/centerline/break: {"type":"circle","c":[x,y],"r":1000} / {"type":"arc","c":[x,y],"r":1000,"a1":0,"a2":90} / {"type":"centerline","a":[x0,y0],"b":[x1,y1]} / {"type":"break","a":[x0,y0],"b":[x1,y1]}\n'
+    '  - hatch（剖面/基础必用）: {"type":"hatch","pattern":"concrete|gravel|earth|mortar|grass|stone|tile|ansi","box":[x0,y0,x1,y1],"material":"C20混凝土垫层"}\n'
+    '  - layers（多层做法引出线）: {"type":"layers","at":[x,y],"title":"做法","items":["面层...","找平层...","垫层..."],"side":"right"}\n'
+    '  - level/slope/arrow/north/section_mark: {"type":"level","at":[x,y],"value":"±0.000"} / {"type":"slope","at":[x,y],"dir":0,"text":"i=0.5%"} / {"type":"arrow","a":[x0,y0],"b":[x1,y1],"text":"..."} / {"type":"north","at":[x,y]} / {"type":"section_mark","a":[x0,y0],"b":[x1,y1],"label":"1"}\n'
+    '  - text/label: {"type":"text","at":[x,y],"text":"...","h":3.0} / {"type":"label","at":[x,y],"text":"...","h":2.5,"dir":"up|down|left|right"}\n'
+    '  - dims: {"a":[x0,y0],"b":[x1,y1],"offset":-10} 或 {"chain":[0,3000,6000],"axis":"x","base":0,"offset":-14}'
+)
+
+
 async def brief_tool(L, a: dict) -> str:
     """drawing_brief: READ every input -> cad/brief.json + 图纸目录 + drafted cad/spec.json."""
     from aiw_protocols import EventType
@@ -213,23 +231,23 @@ async def brief_tool(L, a: dict) -> str:
     if write_spec:
         await L.tools.run("files_write", {"path": "cad/spec.json", "content": json.dumps(spec, ensure_ascii=False, indent=1)},
                           intent="save the drafted sheet set")
+    has_todo = any(s.get("todo") for s in spec.get("sheets") or [])
     dp = getattr(L, "_dphase", None)
     if dp is not None:
         dp.brief_done = True
+        dp.has_todo = has_todo
         dp.after("drawing_brief", a, True, "")
     L._acted = True
     await L.emit(EventType.ACTION_RESULT, tool="drawing_brief", success=bool(w.success), error=None,
                  result={"type": brief["type"], "images": [{"index": i["index"], "role": i.get("role")} for i in brief["images"]],
                          "sheets": [f"{s['no']} {s['title']}" for s in sheets], "unknowns": len(brief["unknowns"]),
                          "conflicts": len(brief["conflicts"])})
-    has_todo = any(s.get("todo") for s in spec.get("sheets") or [])
     if has_todo:
         nxt = ("\nNEXT: cad/spec.json has sheet slots ready for the requested 图纸目录. Before drawing, write ONE unified "
-               "parameter dict (dimensions, heights, material layers, lighting/fence specs, consistent across every sheet) "
-               "from cad/brief.json & the reference image; populate every sheet's views with real CAD entities (hatch, "
-               "layers, level, slope, arc, centerline, dims — NOT bare rectangles) in MODEL mm (text h / dim offsets in "
-               "PAPER mm), then run drawing_build spec=cad/spec.json name=" + _name(brief) +
-               ". Do not call drawing_auto: that is the floor-plan tracer.")
+               "parameter dict (PARAMS: dimensions, heights, material layers, lighting/fence specs, consistent across every sheet) "
+               "in cad/mk_spec.py (via files_write) to generate cad/spec.json, then run `python3 cad/mk_spec.py` and "
+               "drawing_build spec=cad/spec.json name=" + _name(brief) +
+               ". Do not call drawing_auto: that is the floor-plan tracer.\n" + SHEETSET_CHEATSHEET)
     else:
         nxt = ("\nNEXT: drawing_build spec=cad/spec.json name=" + _name(brief) + " (the set above is already drafted from the brief, "
                "every sheet parametric; change cad/spec.json only where the brief is wrong - coordinates in MODEL mm, text h and "
@@ -238,7 +256,8 @@ async def brief_tool(L, a: dict) -> str:
 
 
 def _name(brief) -> str:
-    return re.sub(r"[\\/:*?\"<>|\s]+", "", (brief.get("project") or "施工图").replace("改造工程", "")) + "施工图"
+    base = re.sub(r"[\\/:*?\"<>|\s]+", "", (brief.get("project") or "施工图").replace("改造工程", ""))
+    return base if base.endswith("施工图") else base + "施工图"
 
 
 def brief_summary(brief: dict, sheets: list, notes: list = ()) -> str:
@@ -247,9 +266,14 @@ def brief_summary(brief: dict, sheets: list, notes: list = ()) -> str:
     L = [f"BRIEF ({tag}) saved to cad/brief.json."]
     for im in brief.get("images") or []:
         els = "、".join(f"{e['name']}" + (f"({e.get('position')})" if e.get("position") else "") for e in (im.get("elements") or [])[:10])
-        L.append(f"图{im['index']} {Path(str(im.get('path') or '')).name}: {im.get('role')}" + (f"，用户说是「{im['user_says']}」" if im.get("user_says") else "")
-                 + (f"；布局：{im['layout']}" if im.get("layout") else "") + (f"；构件：{els}" if els else "")
-                 + (f"；尺寸：{im['dimensions']}" if im.get("dimensions") else ""))
+        line = (f"图{im['index']} {Path(str(im.get('path') or '')).name}: {im.get('role')}"
+                + (f"，用户说是「{im['user_says']}」" if im.get("user_says") else "")
+                + (f"；布局：{im['layout']}" if im.get("layout") else "")
+                + (f"；构件：{els}" if els else "")
+                + (f"；尺寸：{im['dimensions']}" if im.get("dimensions") else ""))
+        if not els and not im.get("dimensions") and im.get("raw"):
+            line += f"；读图摘要：{str(im['raw']).replace(chr(10), ' ')[:500]}"
+        L.append(line)
     given = [f for f in brief.get("facts") or [] if f.get("kind") == "given"]
     L.append("用户给定：" + "；".join(f"{f['key']}={json.dumps(f['value'], ensure_ascii=False)[:80]}" for f in given[:12]))
     if brief.get("quote"):

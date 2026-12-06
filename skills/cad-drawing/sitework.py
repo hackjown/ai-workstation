@@ -479,8 +479,15 @@ IMAGE_Q = (
     " \"texts\": [\"图上能读到的文字（含图纸目录、图号图名、设计说明要点）\"], \"dimensions\": [\"图上能读到的尺寸/标高/参数（带位置）\"],\n"
     " \"unknowns\": [\"画施工图还缺、这张图也看不出来的东西\"]\n}}")
 
-_ROLE_WORDS = (("设计效果图", r"效果|设计|渲染"), ("现场照片", r"现场|实景|照片|原图|现状"), ("方案平面图", r"平面"),
-               ("手绘草图", r"手绘|草图"), ("报价单", r"报价|清单"))
+_ROLE_WORDS = (("施工图", r"施工图|总平面|图纸目录|图号|JZ-|JS-|ZS-|WL-|JG-"),
+               ("设计效果图", r"效果图|渲染图|三维效果|鸟瞰效果|设计效果"),
+               ("现场照片", r"现场|实景|照片|原图|现状"),
+               ("方案平面图", r"平面"),
+               ("手绘草图", r"手绘|草图"),
+               ("报价单", r"报价|清单"))
+_HINT_ROLE_WORDS = (("设计效果图", r"效果|设计|渲染"), ("现场照片", r"现场|实景|照片|原图|现状"),
+                    ("施工图", r"施工图|总平面|图纸"), ("方案平面图", r"平面"),
+                    ("手绘草图", r"手绘|草图"), ("报价单", r"报价|清单"))
 
 
 def parse_image_read(text: str, hint: str = "") -> dict:
@@ -496,11 +503,11 @@ def parse_image_read(text: str, hint: str = "") -> dict:
     role = str(d.get("role") or "")
     if not role or role == "其它":
         for r, pat in _ROLE_WORDS:
-            if re.search(pat, hint or "") or (not d and re.search(pat, text or "")):
+            if not d and re.search(pat, text or ""):
                 role = r
                 break
     if hint:   # the user's own words about this image win over the model's guess
-        for r, pat in _ROLE_WORDS:
+        for r, pat in _HINT_ROLE_WORDS:
             if re.search(pat, hint):
                 role = r
                 break

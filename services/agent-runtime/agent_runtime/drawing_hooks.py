@@ -95,9 +95,18 @@ async def pre_tool(L, decision):
             return "converge", f"{_dp.VERIFY_ROUNDS} 轮核对已用完"
         st = dp.intent(decision.thought or "", decision.tool, decision.args or {})
         if st == "escalate" and (dp.builds or dp.brief_done):
+            if getattr(dp, "has_todo", False) and not dp.spec_written and dp.nudges < 6:
+                L.history.append(f"{L.step}. {decision.tool} SKIPPED: write cad/mk_spec.py & cad/spec.json now")
+                return "skip", ("停止继续看图和翻源码！你已经读清了参考图和图纸目录，现在立刻用 files_write 写 cad/mk_spec.py"
+                                "（顶部定义统一参数 PARAMS，再按图纸目录生成所有分图写入 cad/spec.json），运行后调用 "
+                                "drawing_build spec=cad/spec.json。\n" + _ds.SHEETSET_CHEATSHEET)
             return "converge", dp.stuck()[1]
         if st:
             L.history.append(f"{L.step}. {decision.tool} SKIPPED: the last steps repeat the same analysis")
+            if getattr(dp, "has_todo", False) and not dp.spec_written:
+                return "skip", ("Your last steps repeat the same analysis. Stop inspecting and use files_write to write "
+                                "cad/mk_spec.py (with ONE unified PARAMS dict) to generate cad/spec.json, run it, then call "
+                                "drawing_build spec=cad/spec.json.\n" + _ds.SHEETSET_CHEATSHEET)
             return "skip", ("Your last steps repeat the same analysis. " + ("Build the set now: drawing_build spec=cad/spec.json."
                             if dp.brief_done else "Run drawing_brief now (it reads every input for you)."))
         return None, None
@@ -251,9 +260,26 @@ async def converge_site(L, why: str) -> bool:
     if not dp.brief_done or not st.get("brief"):
         r = await _ds.brief_tool(L, {"regen": not dp.builds})
         post_tool(L, SimpleNamespace(tool="drawing_brief", args={}), not r.startswith("FAILED"), r)
+    # Custom sheet set whose views haven't been written by the model yet: push it to write the spec first instead of failing immediately
+    if getattr(dp, "has_todo", False) and not dp.spec_written and dp.site_converges < 2 and not dp.must_deliver:
+        dp.site_converges += 1
+        dp.nudges = 0
+        dp.intents = []
+        L._converge_note = ("cad/spec.json 目前只有空图纸目录占位，还没有任何视图。不要再看图或翻源码，"
+                            "立刻用 files_write 写 cad/mk_spec.py 生成完整的 cad/spec.json，运行后调用 drawing_build spec=cad/spec.json。\n"
+                            + _ds.SHEETSET_CHEATSHEET)
+        return False
     if not dp.builds or (dp.last_ok is False and dp.spec_dirty and dp.builds < _dp.VERIFY_ROUNDS and not dp.must_deliver):
         b = await L._drawing_build({"spec": "cad/spec.json", "name": _ds._name(st.get("brief") or {})}, "build the drawing set")
-        post_tool(L, SimpleNamespace(tool="drawing_build", args={"spec": "cad/spec.json"}), not b.startswith("FAILED"), b)
+        ok = not b.startswith("FAILED")
+        post_tool(L, SimpleNamespace(tool="drawing_build", args={"spec": "cad/spec.json"}), ok, b)
+        if not ok and dp.site_converges < 2 and not dp.must_deliver:
+            dp.site_converges += 1
+            dp.nudges = 0
+            dp.intents = []
+            L._converge_note = ("drawing_build 失败：\n" + b + "\n请用 files_write 生成有效的 cad/spec.json（或运行你的生成脚本）后立即调用 drawing_build spec=cad/spec.json。\n"
+                                + _ds.SHEETSET_CHEATSHEET)
+            return False
         if dp.last_ok is False and not dp.must_deliver:
             L._converge_note = ("The set was built for you:\n" + b + "\nFix only the listed errors in "
                                 "cad/spec.json and drawing_build again.")

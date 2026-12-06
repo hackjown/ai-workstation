@@ -199,6 +199,65 @@ def test_autoroute_upgrades_cad_drawing_away_from_flash():
     rt_manual = asyncio.run(AR.decide(st, SPORTS_PROMPT, manual_model="my-custom-model"))
     assert rt_manual["by"] == "manual" and rt_manual["model"] == "my-custom-model"
 
+    # When BOTH main and fallback are flash models, do not swap CN flash to SG flash fallback
+    st_both_flash = MemStore({
+        "autoroute": {"enabled": False, "dev": {"enabled": True, "model": "", "effort": "high"}},
+        "models": {"model": "workbuddy/cn:deepseek-v4.1-flash", "fallback": "workbuddy/global:deepseek-v4.1-flash-sg"},
+    })
+    rt_bf = asyncio.run(AR.decide(st_both_flash, SPORTS_PROMPT))
+    assert rt_bf["model"] == "" and rt_bf["dev_model"] == "workbuddy/cn:deepseek-v4.1-flash"
+    assert rt_bf.get("warning")
+
+
+def test_task9e9_regressions_no_brief_wipe_no_premature_fail_and_role_parse(sw):
+    from agent_runtime.drawing_phase import DrawPhase
+    from agent_runtime import drawing_hooks as dh, drawing_site as ds
+
+    # 1. CAD drawing prose mentioning 设计说明 must be recognized as 施工图, not 设计效果图
+    rec = sw.parse_image_read("这是JZ-01总平面布置图，右下角有设计说明和图纸目录（JZ-01至JZ-07）。")
+    assert rec["role"] == "施工图" and rec["raw"]
+    # And _name does not double-append 施工图
+    assert ds._name({"project": "网球场+5人制足球场全套施工图"}) == "网球场+5人制足球场全套施工图"
+
+    # 2. Custom has_todo sheet set: converge_site must NOT fail/deliver before the model writes its spec
+    dp = DrawPhase(site=True)
+    dp.brief_done = True
+    dp.has_todo = True
+    delivered = []
+    L = SimpleNamespace(
+        _dphase=dp,
+        _site={"brief": {"project": "球场"}, "route": {"type": "site"}},
+        _converge_note="",
+        history=[],
+        step=17,
+        task=SimpleNamespace(prompt=SPORTS_PROMPT),
+        _drawing_build=lambda *a, **kw: asyncio.sleep(0, result="FAILED: FileNotFoundError"),
+    )
+    ended = asyncio.run(dh.converge_site(L, "spec 已写好，但还没生成图纸"))
+    assert ended is False and not delivered
+    assert "mk_spec.py" in L._converge_note and "hatch" in L._converge_note
+
+    # 3. Even after spec_written, a FAILED drawing_build in converge_site returns False to let model fix it
+    dp2 = DrawPhase(site=True)
+    dp2.brief_done = True
+    dp2.has_todo = False
+    dp2.spec_written = True
+    L2 = SimpleNamespace(
+        _dphase=dp2,
+        _site={"brief": {"project": "球场"}, "route": {"type": "site"}},
+        _converge_note="",
+        history=[],
+        step=17,
+        task=SimpleNamespace(prompt=SPORTS_PROMPT),
+        _drawing_build=lambda *a, **kw: asyncio.sleep(0, result="FAILED: FileNotFoundError: cad/spec.json"),
+    )
+    ended2 = asyncio.run(dh.converge_site(L2, "stuck"))
+    assert ended2 is False and "drawing_build 失败" in L2._converge_note
+
+    # 4. loop.py skips _cad_fresh_start when _dh.start() already set _workdir_set
+    loop_src = (ROOT / "services" / "agent-runtime" / "agent_runtime" / "loop.py").read_text(encoding="utf-8")
+    assert 'elif self._cad_task and not self._cad_resuming() and not getattr(self, "_workdir_set", False):' in loop_src
+
 
 # ------------------------------------------------------------------ 4. Sheetset auto-scale & drafting warnings
 

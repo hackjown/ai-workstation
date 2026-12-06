@@ -117,6 +117,8 @@ class DrawPhase:
     def __init__(self, read_budget: int = READ_BUDGET, site: bool = False):
         self.site = site             # 3.9.93: 施工图 set (景观/场地/装修/构筑物): brief -> 图纸目录 -> sheets -> verify
         self.brief_done = False
+        self.has_todo = False        # custom sheet set whose views are not yet authored (empty todo slots from brief)
+        self.site_converges = 0      # how many times converge_site intervened without a successful build
         self.output_reads = 0
         self.phase = READ
         self.reads = 0
@@ -245,6 +247,7 @@ class DrawPhase:
             self.progress += 1
             self.spec_written = True
             self.spec_dirty = True
+            self.has_todo = False
             if self.phase == READ:
                 self.phase = SPEC
             self.forced = False

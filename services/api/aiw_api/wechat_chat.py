@@ -12,6 +12,11 @@ v4.0.20: after 「转文字」 the transcript is attached to the SAME voice bubb
 「黄艳,语音 5秒,你好在吗」; separators , ， and the order are taken loosely). parse_voice() splits it into seconds +
 transcript; a voice bubble's diff key is (sender, 语音+seconds) so a conversion (voice_to_text or the user on the
 phone) never makes it a new message - only its transcript is told, once.
+v4.0.23 voice readback: a transcript is always handed to the call as 「黄艳说：<原文>」 with 「请一字不改地原样念给用户：「…」，再问一句
+「怎么回？」」 (readback_text / readback_notice; > READ_MAX = 300 characters: the first 300 and how many are left); a
+failure (no voice, no 转文字 menu, WeChat could not recognise it, nothing after AIW_WECHAT_V2T_WAIT_S = 8 s) is a sentence
+the model says out loud, never a bare 「请看手机」. voice_to_text without a voice heard in this 陪聊 takes the newest voice
+of theirs on screen. The call-side readback of a plain iPhone task (not 陪聊) is in omni_call (agent_runtime.phone_voice).
 
 All phone calls of one chat (poll reads, the start steps, send) are serialised by one lock: the poller skips a round
 while start / send / voice_to_text hold it, so tree reads never overlap and the phone's tree indexes stay valid.
@@ -40,6 +45,11 @@ def _env_f(name: str, default: float) -> float:
         return float(os.environ.get(name, "") or default)
     except ValueError:
         return default
+
+
+def v2t_wait() -> float:
+    """How long voice_to_text waits for WeChat's transcript after tapping 转文字 (a long voice takes a few seconds)."""
+    return max(1.0, _env_f("AIW_WECHAT_V2T_WAIT_S", 8.0))
 
 
 def poll_interval() -> float:
@@ -135,6 +145,11 @@ _VOICE_TAIL_RE = re.compile(r"^(?P<rest>.*?)(?:" + _VOICE_WORD + r"\s*[:：]?\s*
                             r"|(?P<b>\d{1,3})\s*" + _SECS_UNIT + r"\s*" + _VOICE_WORD + r")\s*$", re.S)
 _SEP_STRIP = " \t\n,，、;；:：|"
 _NOT_TRANSCRIPT = {"转文字", "转换为文字", "转换中", "正在转换", "正在转文字", "转文字中", "未读", "Convert to Text"}
+# what WeChat leaves in the bubble when it could not recognise the voice: told as a failure, never as words said
+_V2T_FAILED = {"无法识别", "未能识别", "未识别到文字", "未识别到内容", "识别失败", "转换失败", "转文字失败", "无法转换",
+               "无法转换为文字", "Unable to recognize", "Conversion failed"}
+_V2T_MENU = ("转文字", "转换为文字", "Convert to Text")
+READ_MAX = 300   # a transcript longer than this is read in part: the first READ_MAX characters + how many are left
 _RECALL_RE = re.compile(r"^(?P<s>.{1,40}?)撤回了一条消息")
 _COUNT_RE = re.compile(r"\s*[（(]\d{1,4}[)）]\s*$")
 NOT_TITLES = {"返回", "更多", "聊天信息", "微信", "通讯录", "发现", "我", "搜索", "取消", "关闭", "Back", "More"}
@@ -467,12 +482,48 @@ def diff_new(baseline: list, current: list) -> Optional[list]:
     return list(current[last + 1:])
 
 
+def v2t_failed(transcript: str) -> bool:
+    t = str(transcript or "").strip().strip("。.！!…")
+    return t in _V2T_FAILED
+
+
+def clip(text: str, limit: int = READ_MAX) -> str:
+    """At most `limit` characters to read out; the rest is counted, not dropped silently."""
+    t = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(t) <= limit:
+        return t
+    return f"{t[:limit]}……（后面还有 {len(t) - limit} 字没念，全文在手机上）"
+
+
+def readback_text(sender: str, transcript: str, limit: int = READ_MAX) -> str:
+    """What the user hears for one converted voice: 「黄艳说：<原文>」."""
+    who = str(sender or "").strip() or "对方"
+    if v2t_failed(transcript):
+        return f"{who}那条语音微信没能识别出文字"
+    return f"{who}说：{clip(transcript, limit)}"
+
+
+def readback_notice(items: list, tag: str = "【语音转文字】") -> str:
+    """The call notice / tool result for converted voices [(sender, transcript)]: read word for word, then 「怎么回？」."""
+    said = "；".join(readback_text(s, t) for s, t in items[-MAX_ANNOUNCE:])
+    return (f"{tag}{said}。请一字不改地原样念给用户：「{said}」，再问一句「怎么回？」。"
+            "不要概括，不要只说「已转好」或「请看手机」。")
+
+
+def failure_notice(reason: str, tag: str = "【语音转文字】", ask: str = "要我再试一次吗？") -> str:
+    """A failed conversion is said out loud too, with its reason."""
+    r = str(reason or "没转成").strip().rstrip("。")
+    return f"{tag}语音没转成文字：{r}。请原样念给用户：「语音没转成文字，{r}。」，再问一句「{ask}」。"
+
+
 def describe(m: Msg) -> str:
     who = m.sender
     if m.kind == "voice":
         return f"{who}发来一条{f' {m.secs} 秒' if m.secs else ''}语音"
     if m.kind == "voice_text":
-        return f"{who}发来一条{f' {m.secs} 秒' if m.secs else ''}语音：{m.transcript[:300]}"
+        if v2t_failed(m.transcript):
+            return f"{who}发来一条{f' {m.secs} 秒' if m.secs else ''}语音（微信没能识别出文字）"
+        return f"{who}发来一条{f' {m.secs} 秒' if m.secs else ''}语音：{clip(m.transcript)}"
     if m.kind == "image":
         return f"{who}发来一张图片"
     if m.kind == "video":
@@ -483,7 +534,7 @@ def describe(m: Msg) -> str:
         return f"{who}发来一个文件：{m.text[4:60]}"
     if m.kind == "recall":
         return f"{who}撤回了一条消息"
-    return f"{who}说：{m.text[:300]}"
+    return f"{who}说：{clip(m.text)}"
 
 
 # ------------------------------------------------------------------------------------------------ the session
@@ -801,10 +852,8 @@ class WeChatChat:
         return converted + theirs
 
     async def _announce_transcripts(self, msgs: list):
-        said = "；".join(f"{m.sender}刚才那条{f' {m.secs} 秒' if m.secs else ''}语音转出来是：{m.transcript[:300]}"
-                        for m in msgs[-MAX_ANNOUNCE:])
-        await self._say(f"【微信陪聊】{said}。请原样念给用户：「{said}」，再问一句「怎么回？」。"
-                        "用户说出回复后，按陪聊规则复述确认再调用 wechat_chat(action=\"send\")；用户说不回就等下一条。")
+        await self._say(readback_notice([(m.sender, m.transcript) for m in msgs], tag="【微信陪聊】语音转好了：")
+                        + "用户说出回复后，按陪聊规则复述确认再调用 wechat_chat(action=\"send\")；用户说不回就等下一条。")
 
     async def _announce_msgs(self, msgs: list):
         more = len(msgs) - MAX_ANNOUNCE
@@ -865,31 +914,44 @@ class WeChatChat:
     def _told(self, v: Msg, m: Msg) -> str:
         self.heard.add(m.tkey)
         self.last_voice = m
-        return f"转好了：{v.sender}说「{m.transcript[:300]}」。请念给用户，再问怎么回"
+        if v2t_failed(m.transcript):
+            return failure_notice(f"微信没能识别出{v.sender or '对方'}这条语音的文字", tag="", ask="要不要直接在手机上听一下？")
+        return "转好了。" + readback_notice([(v.sender, m.transcript)], tag="")
+
+    def _told_text(self, v: Msg, text: str) -> str:
+        """A transcript found beside the bubble (not in its label): told the same way, and never again by the poller."""
+        self.heard.add((v.sender, v.secs, norm(text)))
+        return "转好了。" + readback_notice([(v.sender, text)], tag="")
 
     async def voice_to_text(self) -> str:
-        v = self.last_voice
-        if v is None:
-            return "最近没有对方的语音消息"
+        """Long-press the voice -> 「转文字」 -> wait for the transcript -> a tool result the model reads out word for word
+        (「黄艳说：……」 + 「怎么回？」); every failure is a sentence to say, never silence."""
         async with self.lock:
             p = await self._page()
-            if p is None or not on_chat(p, self.contact):
-                return "现在不在聊天页，转不了文字"
-            bubble = self._same_voice(p.msgs, v, v.index)
-            if bubble is None:
-                return "屏幕上找不到那条语音了"
+            if p is None:
+                return failure_notice("读不到手机上的微信界面（手机上的 aiw 可能掉线了）", tag="")
+            if not on_chat(p, self.contact):
+                return failure_notice(f"现在手机不在和{self.contact}的聊天页", tag="", ask=f"回到和{self.contact}的聊天页后再说一次「转文字」")
+            v = self.last_voice
+            bubble = self._same_voice(p.msgs, v, v.index) if v is not None else None
+            if bubble is None:   # v4.0.23: no voice heard in this 陪聊 (or scrolled away): the newest voice of theirs on screen
+                bubble = next((m for m in reversed(p.msgs) if m.is_voice and not m.mine), None)
+                if bubble is None:
+                    return failure_notice(f"屏幕上没有{self.contact}发来的语音", tag="", ask="是哪一条语音？")
+                v = bubble
             if bubble.kind == "voice_text":   # already converted (on the phone, or earlier)
                 return self._told(v, bubble)
             await self._tap(bubble.index, long_ms=800)
             await asyncio.sleep(0.4)
             r = await self._tree()
             nodes = nodes_from_result(r) if r else []
-            item = next((n for n in nodes if n.label in ("转文字", "转换为文字", "Convert to Text")), None)
+            item = next((n for n in nodes if n.label in _V2T_MENU), None)
             if item is None:
-                return "长按后没找到「转文字」菜单，请用户在手机上长按语音选转文字"
+                return failure_notice("长按语音后没找到「转文字」菜单", tag="", ask="要不要你在手机上长按语音选转文字？转好了我会念给你")
             await self._tap(item.i)
-            # the transcript lands on the SAME bubble's label: poll up to ~4 s for it
-            deadline = time.monotonic() + 4.0
+            # the transcript lands on the SAME bubble's label: poll for it (a long voice takes a few seconds)
+            wait = v2t_wait()
+            deadline = time.monotonic() + wait
             p2: Optional[Page] = None
             while True:
                 await asyncio.sleep(0.5)
@@ -901,13 +963,13 @@ class WeChatChat:
                 if time.monotonic() >= deadline:
                     break
             if p2 is None:
-                return "已点转文字，但读不到结果，请看手机"
+                return failure_notice("点了转文字，但之后读不到手机界面", tag="", ask="转好后我会自动念给你，好吗？")
             # fallbacks: the transcript as a new text node under the voice bubble
             before = {m.key for m in p.msgs}
             got = [m for m in p2.msgs if m.key not in before and not m.mine and not m.is_voice]
             if got:
                 self.baseline = (self.baseline + [m.key for m in got])[-MAX_BASELINE:]
-                return f"转好了：{v.sender}说「{got[-1].text[:300]}」。请念给用户，再问怎么回"
+                return self._told_text(v, got[-1].text)
             r2 = await self._tree()
             nodes2 = nodes_from_result(r2) if r2 else []
             old = {n.label for n in nodes}
@@ -919,11 +981,12 @@ class WeChatChat:
                 body = bm.group("t").strip() if bm else n.label
                 pv = parse_voice(body)
                 body = pv[1] if pv is not None else body   # a 「名字,语音 N秒,…」 label: only its transcript
-                if len(body) >= 2:
+                if len(body) >= 2 and body not in _NOT_TRANSCRIPT and body not in _V2T_MENU:
                     texts.append(body)
             if texts:
-                return f"转好了：{v.sender}说「{texts[-1][:300]}」。请念给用户，再问怎么回"
-            return "已点转文字，但还没读到文字，请用户看一下手机"
+                return self._told_text(v, texts[-1])
+            return failure_notice(f"点了转文字，等了 {int(wait)} 秒还没出文字（语音长或网络慢）", tag="",
+                                  ask="转好后我会自动念给你，好吗？")
 
     # ---------------------------------------------------------------- stop / status
     async def stop(self, why: str = "user", quiet: bool = False) -> str:
@@ -965,5 +1028,5 @@ class WeChatChat:
             log.warning("wechat chat announce: %s", e)
 
 
-__all__ = ["WeChatChat", "parse_tree", "read_page", "on_chat", "diff_new", "describe", "classify", "parse_voice", "enabled",
+__all__ = ["WeChatChat", "readback_text", "readback_notice", "failure_notice", "clip", "v2t_failed", "READ_MAX", "parse_tree", "read_page", "on_chat", "diff_new", "describe", "classify", "parse_voice", "enabled",
            "nodes_from_result", "Msg", "Page", "Node", "TIME_RE", "WECHAT"]

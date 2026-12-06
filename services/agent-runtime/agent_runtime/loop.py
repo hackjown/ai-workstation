@@ -1061,6 +1061,16 @@ class AgentLoop:
                     await self.emit(EventType.VALIDATION, success=False, change=0.0, message="视频交付前检查未通过：" + note[:300])
                     self.history.append(f"{self.step}. send_file REFUSED by video QA")
                     continue
+            if decision.tool == "done" and getattr(self, "_phone", False) and getattr(self, "_voice_rejects", 0) < 1:
+                from . import phone_voice as _pv   # v4.0.23: a 语音转文字 task must hand back the transcript itself
+                if _pv.is_voice_goal(self.task.prompt or "") and not _pv.done_ok(str((decision.args or {}).get("summary") or "")):
+                    self._voice_rejects = getattr(self, "_voice_rejects", 0) + 1
+                    await self.emit(EventType.DECISION, thought=decision.thought, tool=decision.tool, args=decision.args)
+                    await self.emit(EventType.VALIDATION, success=False, change=0.0,
+                                    message="拒绝 done：语音转文字任务的结果里没有转写原文")
+                    self.history.append(f"{self.step}. done REJECTED: no transcript in the summary")
+                    note = _pv.DONE_NOTE
+                    continue
             if decision.tool == "done" and not self._acted and _needs_action(self.task.prompt) and self._done_rejects < 2:
                 self._done_rejects += 1
                 await self.emit(EventType.DECISION, thought=decision.thought, tool=decision.tool, args=decision.args)

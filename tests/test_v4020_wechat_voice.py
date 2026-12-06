@@ -51,7 +51,7 @@ def test_manual_conversion_not_reannounced_transcript_once():
         hub.tree = chat_tree("黄艳", ["黄艳,早", "黄艳,语音 5秒,你好在吗"])
         got = await w.poll_once()
         assert [m.transcript for m in got] == ["你好在吗"]
-        assert len(said) == 2 and "刚才那条 5 秒语音转出来是：你好在吗" in said[1] and "新消息" not in said[1]
+        assert len(said) == 2 and "黄艳说：你好在吗" in said[1] and "新消息" not in said[1]
         assert w.baseline == base
         # again: nothing
         assert await w.poll_once() == [] and len(said) == 2
@@ -100,7 +100,7 @@ def test_voice_to_text_reads_same_bubble_and_marks_told(monkeypatch):
             return None
         hub.on_tool = {"ui_tap": tap, "ui_tree": tree}
         out = await w.voice_to_text()
-        assert "转好了：黄艳说「你好在吗」" in out and "语音" not in out.split("「")[1]
+        assert "原样念给用户：「黄艳说：你好在吗」" in out and "语音" not in out.split("「")[1]   # v4.0.23 readback format
         hub.on_tool = {}
         n = len(said)
         assert await w.poll_once() == [] and len(said) == n   # not told again by the poller

@@ -59,6 +59,7 @@ from .control import AgentControl, StopRequested, stop_text
 from .grounding import convert_desc, coord_instruction, coord_mode, locate, model_name
 from .planner import SYSTEM_PROMPT, make_plan
 from . import phone as _ph
+from . import canvas as _cv
 from .recovery import Recovery
 from .validator import Validator
 
@@ -213,7 +214,9 @@ class AgentLoop:
             self.system += "\n" + _ph.PROMPT
         # v4.0.9 iPhone: consecutive no-change actions end the task; the step cap; whether the main model reads images
         # itself (set by the session manager from the model probes: then a phone screenshot skips the vision call)
-        self._phone_guard = _ph.Guard() if self._phone else None
+        # v4.0.23 画面模式 (canvas mode): detected from the task words now and from every result's tree / foreground
+        self._phone_guard = _ph.Guard(canvas=_cv.CanvasState(task.prompt or "")) if self._phone else None
+        self._slider_used = 0   # v4.0.23: slider-captcha drags in this task (at most 2)
         self._phone_stop: Optional[str] = None
         self.main_sees = False
         self._traced: Optional[tuple] = None   # v3.9.24: (system hash, tool names) last reported to the prompt trace
@@ -883,6 +886,7 @@ class AgentLoop:
                 before, shown = None, self._last_shown
                 if self.step == 1:
                     note = ((note + "\n") if note else "") + _ph.FIRST_NOTE
+                    await self._canvas_events()   # v4.0.23: 画面模式 from the task words, announced up front
             elif blind:  # a shell/file step does not change the screen: skip the screenshot and the vision call
                 before, shown = None, self._last_shown
                 note = ((note + "\n") if note else "") + (
@@ -1556,6 +1560,105 @@ class AgentLoop:
         await self.emit(EventType.OBSERVATION, vision=desc[:1500])
         return desc
 
+    # ------------------------------------------------------------------ v4.0.23 画面模式 (iPhone canvas mode)
+    async def _canvas_events(self) -> None:
+        """Announce a 画面模式 change (event + a note for the model) once per change."""
+        g = getattr(self, "_phone_guard", None)
+        cvs = getattr(g, "canvas", None)
+        if cvs is None:
+            return
+        tr = cvs.transition()
+        if not tr:
+            return
+        await self.emit(EventType.MESSAGE, text=("进入画面模式" if tr["canvas_mode"] else "退出画面模式")
+                        + ("（" + "、".join(tr["reasons"][:4]) + "）" if tr["reasons"] else ""), **tr)
+        if tr["canvas_mode"]:
+            rect = tr.get("rect")
+            self._guard_note = ((self._guard_note + "\n") if self._guard_note else "") + (
+                "【画面模式】这个任务的结果在像素里：用 device_ui_draw 一次规划并画完整幅图（space=\"canvas\", canvas=\"auto\"，"
+                "0-1 画布坐标；shapes / svg / strokes），不要用 device_ui_swipe 一笔一笔画；拖动用 device_ui_drag，缩放用 "
+                "device_ui_pinch，滑块验证用 device_ui_slider(auto=true)。changed=false 不代表没画上，看 region_change。"
+                + (f" 自动识别的画布（屏幕点）：x={rect['x']}, y={rect['y']}, w={rect['w']}, h={rect['h']}。" if rect else ""))
+
+    async def _canvas_verify(self, res: dict) -> str:
+        """After a drawing: a high-res crop of the canvas with a 0-1 grid, attached to the next step, so the model
+        patches what is missing instead of redrawing (local visual feedback)."""
+        shot = self.extra_tools.get("device_ui_screenshot")
+        if not shot or str(os.environ.get("AIW_CANVAS_VERIFY", "1")) in ("0", "off", "false"):
+            return ""
+        rect = res.get("canvas_rect") or res.get("canvas") or res.get("region")
+        region = ",".join(str(v) for v in rect) if isinstance(rect, (list, tuple)) and len(rect) == 4 else "canvas"
+        try:
+            r = await shot[1]({"region": region, "grid": True})
+        except Exception as e:  # noqa: BLE001
+            __import__("logging").getLogger("aiw.loop").info("canvas verify: %s", e)
+            return ""
+        if not (isinstance(r, dict) and r.get("image_b64")):
+            return ""
+        self._ext_image_size = (r.get("width") or 0, r.get("height") or 0, *(r.get("screen") or [0, 0])[:2])
+        self._ext_image = r.pop("image_b64")
+        self._ext_image_note = r.pop("image_note", None)
+        self._ext_is_crop = True
+        await self.emit(EventType.OBSERVATION, vision=f"画布特写（带 0-1 网格）已截取，区域 {r.get('region')}", canvas_verify=True)
+        return ("\n[画布特写（0-1 网格）已附在下一步：对照任务只补缺的/偏的笔画；已经完成就直接 done]")
+
+    async def _phone_slider(self, a: dict, fn) -> dict:
+        """device_ui_slider: vision finds the handle / gap (auto, or on the retry), a human-like drag, verdict from the
+        tree; re-detect once after a failure; at most 2 drags per task."""
+        left = 2 - int(getattr(self, "_slider_used", 0))
+        if left <= 0:
+            return {"ok": False, "error": "这个任务已经拖过 2 次滑块都没通过，不再重试：用 ask_user 请用户在手机上手动完成验证"}
+        shot = self.extra_tools.get("device_ui_screenshot")
+        given = a.get("handle") is not None and not a.get("auto")
+
+        async def locate(n: int):
+            if n == 1 and given:
+                return a
+            if not (shot and self.vision_llm):
+                return None
+            r = await shot[1]({"max_side": 1280})
+            b64 = r.get("image_b64") if isinstance(r, dict) else None
+            if not b64:
+                return None
+            w, h = r.get("width") or 0, r.get("height") or 0
+            try:
+                ans = await _vg.read(self, self.vision_llm, "You locate slider captchas on iPhone screenshots.",
+                                     _cv.SLIDER_LOCATE_PROMPT.format(w=w, h=h), b64, 300, self.cfg.vision_timeout_s,
+                                     count_timeout=False)
+            except Exception as e:  # noqa: BLE001
+                __import__("logging").getLogger("aiw.loop").info("slider locate: %s", e)
+                return None
+            j = _cv.parse_json_obj(ans)
+            if not j or not isinstance(j.get("handle"), (list, tuple)) or j.get("gap_x") is None:
+                return None
+            out = {"space": "image", "handle": list(j["handle"])[:2]}
+            if j.get("piece_x") is not None:
+                out.update(piece_x=j["piece_x"], gap_x=j["gap_x"])
+            else:
+                out["target_x"] = j["gap_x"]
+            await self.emit(EventType.OBSERVATION, vision=f"滑块定位（第 {n} 次）：{out}")
+            return out
+
+        async def attempt(args: dict) -> dict:
+            self._slider_used = int(getattr(self, "_slider_used", 0)) + 1
+            r = await fn({k: v for k, v in args.items() if k != "auto"})
+            r = r if isinstance(r, dict) else {}
+            return {"passed": r.get("passed") if r.get("ok") is not False else False, "raw": r,
+                    **({"distance": r["distance"]} if r.get("distance") is not None else {}),
+                    **({"error": r["error"]} if r.get("error") else {})}
+
+        sol = await _cv.solve_slider(locate, attempt, max_tries=left)
+        raw = dict((sol.get("result") or {}).get("raw") or {})
+        raw["tries"] = sol.get("tries")
+        raw["passed"] = sol.get("passed")
+        if not sol.get("tries"):
+            raw.setdefault("ok", False)
+            raw.setdefault("error", "没找到滑块或缺口：先 device_ui_screenshot 截图，再给 handle=[x,y] 和 gap_x（截图像素时 space=\"image\"）")
+        elif sol.get("passed") is False:
+            raw["note"] = ("滑块 2 次都没通过：用 ask_user 请用户在手机上手动完成" if int(self._slider_used) >= 2 else
+                           "滑块没通过：重新截图找准缺口再调用一次 device_ui_slider（最后 1 次）")
+        return raw
+
     async def _look_phone(self, shot: str) -> Optional[str]:
         """v4.0.9: describe a phone screenshot with every position in iPhone screen points (4.0.8 used the computer's
         screen size, (0, 0) for a phone task, so every coordinate came back as (0, 0))."""
@@ -1569,7 +1672,9 @@ class AgentLoop:
         if not (sw and sh):
             sw, sh = 390, 844
         last = self.history[-1] if self.history else "(first step)"
-        prompt = _ph.vision_prompt(self.task.prompt or "", last, self._eyes_mode, (iw, ih), (sw, sh))
+        crop = bool(getattr(self, "_ext_is_crop", False))
+        prompt = (_ph.canvas_vision_prompt(self.task.prompt or "", last) if crop else
+                  _ph.vision_prompt(self.task.prompt or "", last, self._eyes_mode, (iw, ih), (sw, sh)))
         try:
             await self.emit(EventType.THINKING, phase="vision")
             desc = (await _vg.read(self, self.vision_llm, "You are the eyes of an iPhone-control agent.", prompt, shot, 700,
@@ -1579,7 +1684,8 @@ class AgentLoop:
             return None
         if not desc:
             return None
-        desc = _ph.to_points(desc, self._eyes_mode, (iw, ih), (sw, sh))
+        if not crop:   # a canvas close-up answers in 0-1 canvas coordinates already
+            desc = _ph.to_points(desc, self._eyes_mode, (iw, ih), (sw, sh))
         self._seen_hash, self._seen_desc = h, desc
         await self.emit(EventType.OBSERVATION, vision=desc[:1500])
         return desc
@@ -1695,6 +1801,14 @@ class AgentLoop:
         if t in self.extra_tools:
             _schema, fn = self.extra_tools[t]
             await self.emit(EventType.TOOL_CALL, tool=t, args=a)
+            if self._phone_guard is not None and t.startswith("device_ui_"):   # v4.0.23 画面模式
+                blk = self._phone_guard.precheck(t, a)
+                if blk:
+                    await self.emit(EventType.ACTION_RESULT, tool=t, success=False, error="画面模式拦截", result={"blocked": blk})
+                    return "REFUSED: " + blk
+                cvs = self._phone_guard.canvas
+                if cvs is not None and cvs.on and t in ("device_ui_tap", "device_ui_swipe"):
+                    a = {**a, "region_check": True}
             _need = getattr(fn, "needs_confirm", None)   # a tool may judge its own calls (remote_exec: by host + command)
             t_tool, w_tool = time.monotonic(), self._waited
             need = _need(a) if callable(_need) else _RISKY_EXT.search(t)
@@ -1707,13 +1821,14 @@ class AgentLoop:
                     await self.emit(EventType.ACTION_RESULT, tool=t, success=False, error="user declined", result={})
                     return "user declined this external action; choose another approach or ask_user"
             try:
-                res = await fn(a)
+                res = await (self._phone_slider(a, fn) if (t == "device_ui_slider" and self._phone) else fn(a))
                 ok, err = True, None
             except Exception as e:  # noqa: BLE001
                 res, ok, err = {}, False, f"{type(e).__name__}: {e}"
             if isinstance(res, dict) and res.get("files"):   # v3.9.41: connector result files -> task card + computer
                 await self._ext_files(res, getattr(fn, "save_dir", "") or "connectors/" + t[:40])
             if isinstance(res, dict) and res.get("image_b64"):   # MCP screenshot: shown to the model next step
+                self._ext_is_crop = bool(res.get("region"))   # v4.0.23: a canvas close-up, not the whole screen
                 self._ext_image_size = (res.get("width") or 0, res.get("height") or 0, *(res.get("screen") or [0, 0])[:2])
                 self._ext_image = res.pop("image_b64")
                 res.pop("image_mime", None)
@@ -1735,6 +1850,9 @@ class AgentLoop:
                     self._guard_note = ((self._guard_note + "\n") if self._guard_note else "") + pn
                 if stop:
                     self._phone_stop = stop
+                await self._canvas_events()
+                if t == "device_ui_draw" and ok and isinstance(res, dict) and res.get("ok") is not False:
+                    text += await self._canvas_verify(res)
             bn = self.breaker.feed(t, a, ok, str(err or ""))
             if bn:
                 self._guard_note = ((self._guard_note + "\n") if self._guard_note else "") + bn

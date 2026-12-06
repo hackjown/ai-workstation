@@ -45,7 +45,7 @@ device_ui_swipe / device_ui_key / device_ui_screenshot 操作：
   ui_type 会替换框里原有的文字，不用先删。
 - 每步看返回的 changed：changed=false 表示界面没有变化（注入可能未生效），不要重复同样的操作，换一种方法
   （index 点击 / 换个元素 / open_app）。连续 2 次操作界面都没变化，就停下用 fail 报告“触摸注入未生效”（附上最后的返回），
-  不要继续乱滑乱点。
+  不要继续乱滑乱点。（画面模式例外，见下）
 - 已经拿到用户要的信息（比如设置首页有哪些项）就立刻用 done 把看到的内容写清楚，不要多做。
 - 发消息：device_ui_type(text, index=输入框序号, enter=true) 会自动点「发送」按钮（找不到才按回车），返回 sent=true
   表示输入框已清空、消息已发出；sent=true 就不要再截图/读树核对，直接 done。sent=false 时看返回的 tree 找「发送」点一下。
@@ -54,13 +54,28 @@ device_ui_swipe / device_ui_key / device_ui_screenshot 操作：
   done 会自动把清单全部勾上。每一步都直接做下一个界面操作。
 - 扫描/清理系统与应用缓存：直接用 device_ui_cache_scan（先扫描并汇报各 App 与系统缓存大小），需要清理时再用 device_ui_cache_clean（传具体 ids 或 all=true，只清安全缓存目录，不用去点设置界面）。
 - 电话控制与陌生电话拦截：如果设备开了「全面控制电话（巨魔）」，直接用 device_phone_status（看当前通话与拦截策略）、device_phone_rules（开关陌生来电拦截 / 自动接听外放提示音 / 管理黑白名单与话术）、device_phone_control（拨号 / 接听 / 挂断 / 静音 / 免提 / 发送 DTMF 按键音转人工 / 播放提示音）、device_phone_history（读取最近通话记录）。
+- 画面模式（v4.0.23，画画/手写/签名/滑块验证/拖动排序/裁剪/地图缩放/游戏/画布网页等结果只在像素里、不在控件树里的任务）：
+  1) 先看一眼：进入画布（如备忘录点「手写」/打开画板）后，调用一次 device_ui_screenshot 确认画布范围；动作返回里的 canvas_rect
+     （屏幕点 x,y,w,h）是自动识别的画布区域。
+  2) **一次规划整幅画，不要一笔一笔地想**：用 device_ui_draw 一次画完整个图形——space="canvas"（0-1 画布相对坐标，x 按画布宽、
+     y 按画布高；r/rx/ry 按画布短边），canvas="auto"（或给 canvas={x,y,w,h} 屏幕点），shapes 里放 circle/ellipse/arc/line/
+     bezier/polyline/polygon/dot，或者 svg 给一条 SVG 路径 d（可带 viewbox）。例：小鸡 = 身体 circle + 头 circle + 眼睛 dot +
+     嘴 polygon + 两条腿 polyline + 翅膀 arc，一次调用画完。device_ui_swipe 只用于翻页/滚动，不要用它画线。
+  3) 画完会自动截一张画布特写（带 0-1 网格）给你核对：只补缺的、偏了的笔画（再调用一次 device_ui_draw 只画补的部分），
+     不要清空重画，也不要连续点「撤销/清除」（会被拦截）。看起来已经完成就直接 done。
+  4) 画面模式下控件树不反映画布内容：changed=false 不代表没画上，看返回的 region_change（区域像素变化比例，>0 就是画上了）。
+  5) 拖动：device_ui_drag（path 或 from/to，hold_ms 按住时长，human=true 拟人轨迹）用于拖动排序、移动图标、裁剪框、地图平移；
+     双指缩放/旋转用 device_ui_pinch（scale>1 放大，<1 缩小，rotation 角度）。
+  6) 滑块验证码：device_ui_slider(auto=true) 会截图让视觉模型找滑块和缺口，用先快后慢带抖动的轨迹拖过去，失败自动重新识别
+     再试一次（最多 2 次）；也可以自己给 handle=[x,y] 和 gap_x / distance。2 次都失败就 ask_user 请用户手动完成。
 - 手机不在线（工具返回“设备不在线/超过等待时间”）时：不要反复重试，用 ask_user 告诉用户“请在 iPhone 上打开 aiw App（巨魔版）保持前台”，
   或用 fail 说明原因。不要改用任何电脑或虚拟机去做。
 """
 
 # v4.0.9 limits of an iPhone task: it ends (fail) at MAX_STEPS steps, or after NO_CHANGE_STOP actions in a row that
 # changed nothing on the screen (the injection is not working; 4.0.8 swiped for 51 steps / 6 min)
-ACTION_TOOLS = ("device_ui_open_app", "device_ui_tap", "device_ui_type", "device_ui_swipe", "device_ui_key")
+ACTION_TOOLS = ("device_ui_open_app", "device_ui_tap", "device_ui_type", "device_ui_swipe", "device_ui_key",
+                "device_ui_draw", "device_ui_drag", "device_ui_pinch", "device_ui_slider")
 NO_CHANGE_NOTE = "界面没有变化，注入可能未生效，不要重复同样操作"
 
 
@@ -86,15 +101,42 @@ class Guard:
     """Counts consecutive device_ui_* actions whose verification said changed=False, OR identical repeated non-scroll
     actions / back-to-back redundant screenshots (real stuck loops). feed() -> (note or None, stop reason or None)."""
 
-    def __init__(self, stop_after: Optional[int] = None):
+    def __init__(self, stop_after: Optional[int] = None, canvas: Any = None):
         self.stop_after = stop_after or no_change_stop()
+        self.canvas = canvas          # v4.0.23 画面模式 (agent_runtime.canvas.CanvasState) or None
+        self.tree = ""                # the last tree a device_ui_* result carried (for the 撤销 guard's labels)
         self.nochange = 0
         self.last: Optional[dict] = None
         self._last_sig: Optional[str] = None
         self._same_count = 0
         self._consec_shots = 0
 
+    def precheck(self, tool: str, args: Optional[dict]) -> Optional[str]:
+        """v4.0.23: refuse a call before it runs (画面模式: an undo / clear tap with nothing to undo)."""
+        if self.canvas is None or tool != "device_ui_tap":
+            return None
+        a = args or {}
+        from . import canvas as _cv
+        return self.canvas.check_undo(_cv.label_of(self.tree, a.get("index"), a.get("x"), a.get("y")))
+
+    def _canvas_feed(self, tool: str, ok: bool, r: dict, args: Optional[dict]) -> None:
+        if self.canvas is None:
+            return
+        from . import canvas as _cv
+        label = _cv.label_of(self.tree, (args or {}).get("index"), (args or {}).get("x"), (args or {}).get("y")) \
+            if tool == "device_ui_tap" else ""
+        self.canvas.note_action(tool, label, r.get("changed"), _region_change(r), ok and r.get("ok") is not False)
+        if isinstance(r.get("tree"), str) and r["tree"].lstrip().startswith("["):
+            self.tree = r["tree"]
+        self.canvas.update(self.tree if isinstance(r.get("tree"), str) else "", str(r.get("foreground") or ""),
+                           r.get("screen"))
+
     def feed(self, tool: str, ok: bool, res: Any, args: Optional[dict] = None) -> tuple[Optional[str], Optional[str]]:
+        r0 = res if isinstance(res, dict) else {}
+        if tool.startswith("device_ui_"):
+            self._canvas_feed(tool, ok, r0, args)
+        elif isinstance(r0.get("tree"), str):
+            self.tree = r0["tree"]
         if tool == "device_ui_screenshot":
             self._consec_shots += 1
             if self._consec_shots >= 3:
@@ -108,6 +150,9 @@ class Guard:
         failed = (not ok) or r.get("ok") is False
         if r.get("expired") or r.get("offline") or "不在线" in str(r.get("error") or ""):
             return None, None   # the phone is offline: not an injection problem (the prompt says ask_user / fail)
+        rc = _region_change(r)
+        if rc is not None and rc > 0 and not failed:   # v4.0.23: pixels in the action's region moved = progress
+            changed = True
         # Repeat-loop check for identical non-swipe actions (swiping down a list naturally repeats swipe up)
         if args is not None and tool != "device_ui_swipe":
             import json
@@ -127,6 +172,12 @@ class Guard:
             return None, None
         if changed is None and not failed:   # an older phone app without the verification read: nothing to count
             return None, None
+        if self.canvas is not None and self.canvas.on and not failed and r.get("screen_identical") is not True:
+            # v4.0.23 画面模式: the tree never shows a stroke and the coarse pixel grid misses thin lines, so a
+            # gesture / tap "without change" only counts when the phone compared the whole screen at full detail and
+            # found it identical (screen_identical=True). Anything else is not evidence that the touch did nothing.
+            return ("画面模式：控件树不反映画布内容，changed=false 不代表没画上/没拖动（看 region_change；不确定就 "
+                    "device_ui_screenshot(region=画布, grid=true) 核对）。不要因此撤销或重复同样的笔画。"), None
         self.nochange += 1
         self.last = {"tool": tool, **{k: r.get(k) for k in ("error", "foreground", "method", "sender") if r.get(k)}}
         if self.nochange >= self.stop_after:
@@ -140,6 +191,16 @@ class Guard:
                     "call done; otherwise call fail with reason \"触摸注入未生效\" and the last result."), None
         return (f"{NO_CHANGE_NOTE}（changed=false）。Do not repeat the same action: try device_ui_tap with an index from "
                 "the returned tree, another element, or device_ui_open_app."), None
+
+
+def _region_change(r: dict) -> Optional[float]:
+    v = r.get("region_change")
+    if isinstance(v, bool) or v is None:
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
 
 
 def screenshot_route(main_sees: bool, has_eyes: bool) -> str:
@@ -161,6 +222,16 @@ def vision_prompt(task_prompt: str, last_step: str, mode: str, img: tuple, scree
             "1. which app / page is in front, any alert or popup;\n2. the visible text that matters for the task, quoted "
             "exactly;\n3. every button, icon, cell or field the agent may need next, each as: name -> (x, y) center.\n"
             "Be factual and concise (max ~200 words). Do not suggest actions.")
+
+
+def canvas_vision_prompt(task_prompt: str, last_step: str) -> str:
+    """v4.0.23 画面模式: the vision brief for a canvas close-up with a 0-1 grid (local visual feedback)."""
+    return (f"TASK OF THE AGENT: {task_prompt}\nLAST STEP: {last_step}\nThis is a CLOSE-UP of the drawing / target area "
+            "on an iPhone, with an orange 0-1 grid (lines every 0.1, red at 0.5) in canvas coordinates (x right, y down).\n"
+            "1. Describe what is drawn and where, as canvas coordinates read off the grid (e.g. 'circle center (0.5,0.4) "
+            "r≈0.2').\n2. Compared with the task, list exactly what is MISSING or OFFSET (with the canvas coordinates "
+            "where it should go). If nothing is missing say 'COMPLETE'.\nBe factual and concise (max ~150 words). Do "
+            "not suggest clearing or redrawing.")
 
 
 def to_points(desc: str, mode: str, img: tuple, screen: tuple) -> str:

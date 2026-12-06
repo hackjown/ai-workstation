@@ -17,6 +17,11 @@ Step format ({"kind": "phone", "op": …}; any step may add "expect": "签到成
   key         {"key": "home|back|…"}
   wait        {"seconds": 2}
   expect      {"text": "签到成功|已签到", "timeout": 6}        the screen (AX tree) must show it
+  draw        {"strokes": [[[x,y],…],…], "canvas": "auto" | [x,y,w,h]}   (v4.0.23 画面模式) strokes are canvas-relative
+              0-1; canvas "auto" = found again on the current screen (toolbars differ between phones), or a ratio rect
+              of the screen. Visual check: the drawn region's pixels must change (region_change > 0) when the phone
+              can measure it.
+  drag        {"path": [[x,y],…], "hold_ms": 120, "duration_ms": 700, "human": false}   path = 0-1 screen ratios
 """
 from __future__ import annotations
 
@@ -31,7 +36,7 @@ from typing import Any, Optional
 
 log = logging.getLogger("aiw.phone_steps")
 
-OPS = ("open_app", "tap", "long_press", "type", "swipe", "key", "wait", "expect")
+OPS = ("open_app", "tap", "long_press", "type", "swipe", "key", "wait", "expect", "draw", "drag")
 KEYS = ("home", "back", "app_switcher", "lock", "volume_up", "volume_down", "enter", "delete")
 LOCKED_TEXT = "手机已锁屏，无法执行"
 # common apps: name -> bundle id (the agent's iPhone prompt has the same list; 什么值得买 verified on the App Store
@@ -64,6 +69,7 @@ screen_text 是 iPhone 当前前台 App 的无障碍控件树，每行：[序号
   {"kind":"phone","op":"key","key":"home|back"}
   {"kind":"phone","op":"wait","seconds":2}
   {"kind":"phone","op":"expect","text":"屏幕上应出现的文字（| 分隔）"}
+  （draw / drag 是画画/拖动的轨迹步骤，原样保留，不要改写）
 tap / long_press 找不到 label 时可加 "x"、"y"（0-1 的屏幕比例）作为后备位置。任一步可加 "expect"。
 label 要用 screen_text 里真实存在的文字；不要编造。保密值只能原样写占位符，如 {{password}}。"""
 
@@ -144,6 +150,28 @@ def normalize(st: Any) -> Optional[dict]:
     elif op == "wait":
         s = _num(st.get("seconds") or st.get("s"))
         out["seconds"] = round(min(60.0, max(0.0, s if s is not None else 1.0)), 2)
+    elif op == "draw":
+        strokes = _rel_polys(st.get("strokes"), 120, 2000)
+        if not strokes:
+            return None
+        out["strokes"] = strokes
+        cv = st.get("canvas")
+        if isinstance(cv, (list, tuple)) and len(cv) == 4 and all(_num(v) is not None and 0 <= _num(v) <= 1 for v in cv):
+            out["canvas"] = [round(float(v), 4) for v in cv]
+        else:
+            out["canvas"] = "auto"
+        if st.get("speed") and _num(st.get("speed")):
+            out["speed"] = round(min(2500.0, max(60.0, _num(st["speed"]))), 1)
+    elif op == "drag":
+        path = _rel_polys([st.get("path")], 1, 80)
+        if not path or len(path[0]) < 2:
+            return None
+        out["path"] = path[0]
+        hold, dur = _num(st.get("hold_ms")), _num(st.get("duration_ms"))
+        out["hold_ms"] = int(min(3000, max(0, hold))) if hold is not None else 120
+        out["duration_ms"] = int(min(8000, max(100, dur))) if dur is not None else 700
+        if st.get("human"):
+            out["human"] = True
     elif op == "expect":
         t = _s(st.get("text") or st.get("expect"))[:300]
         if not t:
@@ -155,6 +183,34 @@ def normalize(st: Any) -> Optional[dict]:
         return out
     else:
         return None
+    return out
+
+
+def _rel_polys(v: Any, max_polys: int, max_pts: int) -> list:
+    """[[[x,y],…],…] with every value in 0-1 (rounded to 4 places); bad points dropped; capped."""
+    out = []
+    for poly in (v or [])[:max_polys] if isinstance(v, list) else []:
+        pts = []
+        for p in (poly or [])[:max_pts] if isinstance(poly, list) else []:
+            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                x, y = _num(p[0]), _num(p[1])
+                if x is not None and y is not None and -0.05 <= x <= 1.05 and -0.05 <= y <= 1.05:
+                    pts.append([round(min(1.0, max(0.0, x)), 4), round(min(1.0, max(0.0, y)), 4)])
+        if pts:
+            out.append(pts)
+    return out
+
+
+def _decimate(pts: list, step: float) -> list:
+    """Keep a point every `step` (in the points' units) plus the last one: recipes stay small."""
+    import math
+    if len(pts) <= 2:
+        return list(pts)
+    out = [pts[0]]
+    for p in pts[1:-1]:
+        if math.dist(p, out[-1]) >= step:
+            out.append(p)
+    out.append(pts[-1])
     return out
 
 
@@ -177,6 +233,10 @@ def describe(st: dict) -> str:
         return f"📱 等 {st.get('seconds')} 秒"
     if op == "expect":
         return f"📱 确认屏幕出现「{st.get('text')}」"
+    if op == "draw":
+        return f"📱 画 {len(st.get('strokes') or [])} 笔（画布相对坐标）"
+    if op == "drag":
+        return f"📱 拖动（{len(st.get('path') or [])} 个点）"
     return f"📱 {op}"
 
 
@@ -288,7 +348,7 @@ class PhoneDriver:
         if not r.get("ok"):
             return False, r, str(r.get("error") or "手机执行失败")
         res = r.get("result") if isinstance(r.get("result"), dict) else {}
-        if tool in ("ui_open_app", "ui_tap", "ui_type", "ui_swipe", "ui_key"):
+        if tool in ("ui_open_app", "ui_tap", "ui_type", "ui_swipe", "ui_key", "ui_draw", "ui_drag", "ui_pinch"):
             from .device_bridge import ui_action_result
             res = ui_action_result(tool, res)
             if res.get("ok") is False:
@@ -433,6 +493,46 @@ class PhoneReplayer(_replayer_base()):
             return False, err
         return True, "" if "index" in args else f"没找到「{label}」，按记录的位置点了 ({args['x']},{args['y']})" if label else ""
 
+    def _size(self) -> tuple[float, float]:
+        return screen_size(parse_tree(self.tree_text), self.screen)
+
+    async def _draw(self, st: dict) -> tuple[bool, str]:
+        """v4.0.23: canvas-relative strokes on this phone's canvas (found again when canvas is "auto"), then the
+        visual check: the region's pixels must change (when the phone measures it)."""
+        from agent_runtime import canvas as _cv
+        if not self.tree_text:
+            await self.page_text()
+        w, h = self._size()
+        cv = st.get("canvas")
+        if isinstance(cv, list) and len(cv) == 4:
+            rect = {"x": cv[0] * w, "y": cv[1] * h, "w": cv[2] * w, "h": cv[3] * h}
+        else:
+            r = _cv.canvas_rect(self.tree_text, (w, h))
+            rect = {k: r[k] for k in ("x", "y", "w", "h")}
+        args = {"space": "canvas", "canvas": ",".join(str(round(rect[k], 1)) for k in ("x", "y", "w", "h")),
+                "strokes": st["strokes"]}
+        if st.get("speed"):
+            args["speed"] = st["speed"]
+        ok, res, err = await self.driver.call("ui_draw", args, ttl=max(self.driver.ttl, 60))
+        self._took(res if isinstance(res, dict) else {})
+        if not ok:
+            return False, err
+        rc = _num(res.get("region_change")) if isinstance(res, dict) else None
+        if rc is not None and rc <= 0:
+            return False, "画完后画布区域的像素没有变化（可能没进入画布/画笔没选中）"
+        return True, ""
+
+    async def _drag(self, st: dict) -> tuple[bool, str]:
+        if not self.tree_text:
+            await self.page_text()
+        w, h = self._size()
+        path = [[round(p[0] * w, 1), round(p[1] * h, 1)] for p in st["path"]]
+        args = {"space": "screen", "path": path, "hold_ms": st.get("hold_ms", 120),
+                "duration_ms": st.get("duration_ms", 700), "human": bool(st.get("human"))}
+        ok, res, err = await self.driver.call("ui_drag", args)
+        self._took(res if isinstance(res, dict) else {})
+        return (True, "") if ok else (False, err)
+
     async def run_step(self, st: dict) -> tuple[bool, str]:
         from . import automation_steps as ST
         if st.get("kind") != "phone":
@@ -459,6 +559,10 @@ class PhoneReplayer(_replayer_base()):
             elif op == "key":
                 ok, res, out = await self.driver.call("ui_key", {"key": st["key"]})
                 self._took(res if isinstance(res, dict) else {})
+            elif op == "draw":
+                ok, out = await self._draw(st)
+            elif op == "drag":
+                ok, out = await self._drag(st)
             elif op == "wait":
                 await asyncio.sleep(float(st.get("seconds") or 0) * _sleep_scale())
                 self.fresh, ok = False, True
@@ -555,6 +659,8 @@ def plan_from_events(events: list[dict]) -> list[dict]:
                 st = normalize({"op": "swipe", "direction": dr})
             elif tool == "ui_key":
                 st = normalize({"op": "key", "key": a.get("key")})
+            elif tool in ("ui_draw", "ui_drag"):
+                st = _gesture_step(tool, a, res, tree, screen)
         t, sc = _result_tree(res)
         if t:
             tree, screen = t, sc or screen
@@ -563,11 +669,42 @@ def plan_from_events(events: list[dict]) -> list[dict]:
     return plan[:30]
 
 
+def _gesture_step(tool: str, a: dict, res: Any, tree: str, screen: Any) -> Optional[dict]:
+    """v4.0.23: a device_ui_draw / drag of a finished task -> a draw / drag step in canvas-relative / screen-ratio
+    coordinates, so the recipe replays on any screen size."""
+    from agent_runtime import canvas as _cv
+    if isinstance(res, str):
+        with contextlib.suppress(ValueError):
+            res = json.loads(res)
+    res = res if isinstance(res, dict) else {}
+    w, h = screen_size(parse_tree(tree), res.get("screen") or screen)
+    cr = res.get("canvas_rect") or res.get("canvas")
+    rect = _cv.rect_of(cr, (w, h)) if isinstance(cr, (list, tuple, dict)) else None
+    try:
+        if tool == "ui_draw":
+            if rect is None and str(a.get("space") or "").lower() == "canvas":
+                r = _cv.canvas_rect(tree, (w, h))
+                rect = {k: r[k] for k in ("x", "y", "w", "h")}
+            n = _cv.normalize_draw(a, (w, h), rect)
+            box = rect or {"x": 0.0, "y": 0.0, "w": w, "h": h}
+            strokes = [_cv.to_canvas(_decimate(s, 6.0), box) for s in n["strokes"]]
+            auto = rect is not None and (a.get("canvas") in (None, "auto", "canvas", True))
+            canvas = "auto" if auto else [round(box["x"] / w, 4), round(box["y"] / h, 4), round(box["w"] / w, 4), round(box["h"] / h, 4)]
+            return normalize({"op": "draw", "strokes": strokes, "canvas": canvas, "speed": a.get("speed")})
+        n = _cv.normalize_drag(a, (w, h), rect)
+        path = [[p[0] / w, p[1] / h] for p in _decimate(n["path"], 8.0)]
+        return normalize({"op": "drag", "path": path, "hold_ms": n["hold_ms"], "duration_ms": sum(n["dts"]),
+                          "human": a.get("human")})
+    except ValueError:
+        return None
+
+
 # ------------------------------------------------------------------ the one-step-per-line text (web / iOS editors)
 LINE_OPS = {"打开": "open_app", "启动": "open_app", "点": "tap", "点击": "tap", "长按": "long_press", "输入": "type",
-            "滑动": "swipe", "按键": "key", "等": "wait", "等待": "wait", "确认": "expect", "检查": "expect"}
+            "滑动": "swipe", "按键": "key", "等": "wait", "等待": "wait", "确认": "expect", "检查": "expect",
+            "画": "draw", "拖动": "drag"}
 LINE_NAMES = {"open_app": "打开", "tap": "点", "long_press": "长按", "type": "输入", "swipe": "滑动", "key": "按键",
-              "wait": "等", "expect": "确认"}
+              "wait": "等", "expect": "确认", "draw": "画", "drag": "拖动"}
 _DIR_CN = {"上": "up", "下": "down", "左": "left", "右": "right"}
 
 
@@ -584,6 +721,17 @@ def parse_lines(text: str) -> list[dict]:
             raise ValueError(f"看不懂这一行：{ln}（开头要是 打开/点/长按/输入/滑动/按键/等/确认）")
         arg = m.group(2).strip()
         st: dict = {"op": op}
+        if op in ("draw", "drag"):   # v4.0.23: 「画 {"strokes": …}」 / 「拖动 {"path": …}」 (JSON, as to_lines writes it)
+            try:
+                st.update(json.loads(arg))
+            except ValueError:
+                raise ValueError(f"这一行的轨迹不是 JSON：{ln[:60]}")
+            st["op"] = op
+            n = normalize(st)
+            if not n:
+                raise ValueError(f"这一行少了内容：{ln[:60]}")
+            out.append(n)
+            continue
         pm = re.search(r"@\s*([\d.]+)\s*,\s*([\d.]+)\s*$", arg)
         if pm:
             st["x"], st["y"] = float(pm.group(1)), float(pm.group(2))
@@ -614,6 +762,10 @@ def to_lines(plan: list[dict]) -> str:
     lines = []
     for s in plan or []:
         op = s.get("op")
+        if op in ("draw", "drag"):
+            body = {k: v for k, v in s.items() if k not in ("kind", "op", "expect")}
+            lines.append(f"{LINE_NAMES[op]} {json.dumps(body, ensure_ascii=False, separators=(',', ':'))}")
+            continue
         a = {"open_app": s.get("app") or s.get("bundle_id"), "swipe": rev.get(s.get("direction"), s.get("direction")),
              "key": s.get("key"), "wait": s.get("seconds"), "tap": s.get("label"), "long_press": s.get("label")}.get(op, s.get("text"))
         pos = f" @{s['x']},{s['y']}" if s.get("x") is not None and s.get("y") is not None else ""

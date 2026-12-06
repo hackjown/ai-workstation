@@ -13,7 +13,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-UI = ["ui_open_app", "ui_tree", "ui_tap", "ui_type", "ui_swipe", "ui_key", "ui_screenshot", "ui_cache_scan", "ui_cache_clean"]
+UI = ["ui_open_app", "ui_tree", "ui_tap", "ui_type", "ui_swipe", "ui_key", "ui_screenshot", "ui_cache_scan", "ui_cache_clean",
+      "ui_draw", "ui_drag", "ui_pinch", "ui_slider"]   # v4.0.23 画面模式
 
 
 def _hub(tmp_path):
@@ -224,6 +225,8 @@ def test_ios_wiring():
     assert '("ui.control", "控制 iPhone 界面（巨魔）")' in br and "UIControl.shared.available" in br
     assert "ForEach(DeviceBridge.caps" in br and "Self.caps.map" in br     # hidden outside TrollStore
     for t in UI:
+        if t == "ui_slider":   # v4.0.23: composed on the server, played on the phone as ui_drag
+            continue
         assert f'"{t}"' in br and f'"{t}"' in uc
     for s in ("dlsym", "NSClassFromString(\"LSApplicationWorkspace\")", "openApplicationWithBundleID:",
               "IOHIDEventSystemClientDispatchEvent", "CARenderServerRenderDisplay", "_AXSSetAutomationEnabled",

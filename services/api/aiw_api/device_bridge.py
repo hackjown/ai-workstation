@@ -110,14 +110,56 @@ TOOLS: dict[str, tuple] = {
                  {"x1": {"type": "number"}, "y1": {"type": "number"}, "x2": {"type": "number"}, "y2": {"type": "number"},
                   "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
                   "duration_ms": {"type": "integer", "description": "滑动用时 50-3000 毫秒，默认 300"}}, []),
+    # v4.0.23 画面模式: continuous gestures played on the phone with IOHID down / move / up (dense points, steady timing).
+    # The server turns shapes / SVG paths / canvas-relative coordinates into screen-point polylines (agent_runtime.canvas).
+    "ui_draw": ("ui.control", True, "在 iPhone 画布上一次画完整幅图（画画/手写/签名/涂鸦），每笔是一次连续的按下-移动-抬起。"
+                "坐标 space：canvas（0-1 画布相对坐标，x 按画布宽、y 按画布高，r/rx/ry 按画布短边；canvas=\"auto\" 自动识别画布，"
+                "或给 canvas={x,y,w,h} 屏幕点）、screen（屏幕点）、image（截图像素，÷scale）。内容可以混用："
+                "strokes（折线列表 [[[x,y],…],…]）、shapes（{type:circle,cx,cy,r} / ellipse(cx,cy,rx,ry,rotation) / "
+                "arc(cx,cy,r,start,end 角度,0=右,顺时针) / line(x1,y1,x2,y2) / dot(x,y) / bezier(points 3或4个) / "
+                "polyline / polygon(points)）、svg（SVG 路径 d，可带 viewbox=[minx,miny,w,h]，不给 viewbox 时按 0-1 画布坐标）。"
+                "一次最多 80 笔。返回 region_change（画的区域像素变化比例，>0 就是画上了）。会先请用户确认",
+                {"space": {"type": "string", "enum": ["canvas", "screen", "image"]},
+                 "canvas": {"type": "string", "description": "\"auto\"（自动识别画布，默认）或 \"x,y,w,h\"（屏幕点；都 ≤1 时按屏幕比例）"},
+                 "strokes": {"type": "array", "items": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
+                             "description": "折线列表，每笔一串点 [[x,y],…]"},
+                 "shapes": {"type": "array", "items": {"type": "object"}, "description": "图形列表（见说明）"},
+                 "svg": {"type": "string", "description": "SVG 路径 d，如 M0.3 0.5 C0.3 0.2 0.7 0.2 0.7 0.5"},
+                 "viewbox": {"type": "array", "items": {"type": "number"}},
+                 "speed": {"type": "number", "description": "笔速 点/秒，默认 500"}}, []),
+    "ui_drag": ("ui.control", True, "在 iPhone 上按住-拖动-松开（拖动排序、移动图标/贴纸、裁剪框、地图平移、进度条）：path 给一串点，"
+                "或 from/to；hold_ms 先按住多久（拖动排序要长按 400-800），human=true 用先快后慢带轻微抖动的拟人轨迹。"
+                "坐标 space 同 device_ui_draw。会先请用户确认",
+                {"space": {"type": "string", "enum": ["canvas", "screen", "image"]}, "canvas": {"type": "string", "description": "\"auto\"（自动识别画布）或 \"x,y,w,h\"（屏幕点）"},
+                 "path": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
+                 "from": {"type": "array", "items": {"type": "number"}}, "to": {"type": "array", "items": {"type": "number"}},
+                 "duration_ms": {"type": "integer", "description": "移动用时，默认 700"},
+                 "hold_ms": {"type": "integer", "description": "按下后先停多久再动，默认 120"},
+                 "human": {"type": "boolean"}}, []),
+    "ui_pinch": ("ui.control", True, "在 iPhone 上双指捏合/张开/旋转（地图、照片缩放）：center 中心点，scale>1 放大、<1 缩小（或 "
+                 "start_distance/end_distance），rotation 旋转角度。坐标 space 同 device_ui_draw。会先请用户确认",
+                 {"space": {"type": "string", "enum": ["canvas", "screen", "image"]}, "canvas": {"type": "string", "description": "\"auto\"（自动识别画布）或 \"x,y,w,h\"（屏幕点）"},
+                  "center": {"type": "array", "items": {"type": "number"}}, "scale": {"type": "number"},
+                  "start_distance": {"type": "number"}, "end_distance": {"type": "number"},
+                  "rotation": {"type": "number"}, "duration_ms": {"type": "integer"}}, []),
+    "ui_slider": ("ui.control", True, "完成滑块验证码 / 滑动解锁条：auto=true 时自动截图让视觉模型找滑块和缺口；也可以自己给 "
+                  "handle=[x,y]（滑块按钮中心）加 gap_x+piece_x（缺口中心、拼图块中心的 x）或 distance / target_x。"
+                  "用先快后慢带轻微抖动的拟人轨迹拖动，失败自动重新识别再试一次，最多 2 次。会先请用户确认",
+                  {"auto": {"type": "boolean"}, "space": {"type": "string", "enum": ["screen", "image", "canvas"]},
+                   "handle": {"type": "array", "items": {"type": "number"}}, "gap_x": {"type": "number"},
+                   "piece_x": {"type": "number"}, "distance": {"type": "number"}, "target_x": {"type": "number"},
+                   "duration_ms": {"type": "integer", "description": "拖动用时，默认随机 700-1100"}}, []),
     "ui_key": ("ui.control", True, "按 iPhone 的系统键：home（回主屏）、back（左边缘右滑返回）、app_switcher（多任务）、lock（锁屏键）、"
                "volume_up、volume_down、enter、delete。会先请用户确认",
                {"key": {"type": "string", "enum": ["home", "back", "app_switcher", "lock", "volume_up", "volume_down",
                                                    "enter", "delete"]}}, ["key"]),
     "ui_screenshot": ("ui.control", False, "截 iPhone 全屏（包括其他 App），图片附在下一步给你看。慢（要看图），只在用户要求"
-                      "截图/看屏幕、或控件树为空/看不懂时用；平时靠 ui_tree 和动作返回的 tree。坐标按图片像素 ÷ scale 换算成屏幕点",
+                      "截图/看屏幕、或控件树为空/看不懂时用；平时靠 ui_tree 和动作返回的 tree。坐标按图片像素 ÷ scale 换算成屏幕点。"
+                      "画面模式核对：region=\"canvas\"（或 {x,y,w,h} 屏幕点）只截那一块的高清特写，grid=true 叠加 0-1 网格（画布坐标）",
                       {"max_side": {"type": "integer", "description": "长边像素上限 400-2000，默认 1280"},
-                       "quality": {"type": "number", "description": "JPEG 质量 0.3-0.95，默认 0.7"}}, []),
+                       "quality": {"type": "number", "description": "JPEG 质量 0.3-0.95，默认 0.7"},
+                       "region": {"type": "string", "description": "\"canvas\"（自动识别的画布）或 \"x,y,w,h\"（屏幕点）：只看这一块（高清裁剪）"},
+                       "grid": {"type": "boolean", "description": "在裁剪图上叠加 0-1 网格（每 0.1 一条线）"}}, []),
     "ui_cache_scan": ("ui.control", False, "通过巨魔底层辅助程序扫描 iPhone 各 App 与系统的安全缓存大小（只含 Library/Caches、tmp 与崩溃日志，"
                       "绝不碰聊天记录、文档与登录态），返回按体积排序的清单和每个可清理项的 id",
                       {}, []),
@@ -153,7 +195,10 @@ PHONE_TOOLS = tuple(t for t, v in TOOLS.items() if v[0] == "phone.control")
 # v4.0.9 界面控制自检: not an agent tool (it puts a test window over aiw); POST /api/ui_control/selftest runs it
 SELFTEST_TOOL = "ui_selftest"
 NO_CHANGE_NOTE = "界面没有变化，注入可能未生效，不要重复同样操作"
-UI_ACTIONS = ("ui_open_app", "ui_tap", "ui_type", "ui_swipe", "ui_key")
+UI_ACTIONS = ("ui_open_app", "ui_tap", "ui_type", "ui_swipe", "ui_key", "ui_draw", "ui_drag", "ui_pinch", "ui_slider")
+# v4.0.23: gesture tools the server converts before they reach the phone (ui_slider is played as ui_drag)
+CANVAS_TOOLS = ("ui_draw", "ui_drag", "ui_pinch", "ui_slider")
+OLD_APP_NOTE = "手机上的 aiw 版本太旧，不支持连续手势（{tool}）：请更新巨魔版 aiw（4.0.23 及以上）"
 UI_KEYS = ("home", "back", "app_switcher", "lock", "volume_up", "volume_down", "enter", "delete")
 
 
@@ -197,6 +242,8 @@ def validate_ui(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dict
             out["x"], out["y"] = x, y
         if a.get("mode") in ("auto", "ax", "touch"):
             out["mode"] = a["mode"]
+        if a.get("region_check"):   # v4.0.23 画面模式: the phone compares pixels at full detail too
+            out["region_check"] = True
         if a.get("long_ms") is not None:
             ms = _num(a.get("long_ms"))
             if ms is None:
@@ -221,6 +268,8 @@ def validate_ui(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dict
     if tool == "ui_swipe":
         dur = _num(a.get("duration_ms"))
         out = {"duration_ms": int(min(3000, max(50, dur))) if dur is not None else 300}
+        if a.get("region_check"):   # v4.0.23 画面模式
+            out["region_check"] = True
         d = a.get("direction")
         if d:
             if d not in ("up", "down", "left", "right"):
@@ -262,6 +311,99 @@ def validate_ui(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dict
             out["ids"] = ids[:60]
         return None, out
     return None, a
+
+
+def _screen_of(screen, tree: str) -> tuple:
+    from agent_runtime import canvas as _cv
+    return _cv.screen_of(_cv.parse_tree(tree), screen)
+
+
+def canvas_of(a: dict, tree: str = "", screen: Any = None) -> Optional[dict]:
+    """The canvas rect (screen points) an argument set means: canvas={x,y,w,h} | "auto" (from the last tree) | none."""
+    from agent_runtime import canvas as _cv
+    sc = _screen_of(screen, tree)
+    c = a.get("canvas")
+    if isinstance(c, (dict, list, tuple)) or (isinstance(c, str) and c not in ("auto", "canvas", "")):
+        r = _cv.rect_of(c, sc)
+        if r:
+            return r
+    if c == "auto" or str(a.get("space") or "").lower() == "canvas" or c is True:
+        r = _cv.canvas_rect(tree, sc)
+        return {k: r[k] for k in ("x", "y", "w", "h")}
+    return None
+
+
+def prepare_canvas(tool: str, a: dict, tree: str = "", screen: Any = None, scale: float = 1.0) -> tuple[Optional[str], str, dict]:
+    """v4.0.23: device_ui_draw / drag / pinch / slider args -> (error, phone tool, phone args). The phone only plays
+    screen-point polylines; shapes, SVG paths and canvas / image coordinates are resolved here."""
+    from agent_runtime import canvas as _cv
+    a = dict(a or {})
+    sc = _screen_of(screen, tree)
+    try:
+        cv = canvas_of(a, tree, screen)
+        if tool == "ui_draw":
+            return None, "ui_draw", _cv.normalize_draw(a, sc, cv, scale)
+        if tool == "ui_drag":
+            return None, "ui_drag", _cv.normalize_drag(a, sc, cv, scale)
+        if tool == "ui_pinch":
+            return None, "ui_pinch", _cv.normalize_pinch(a, sc, cv, scale)
+        if tool == "ui_slider":
+            sp = _cv.Space(str(a.get("space") or "screen").lower(), cv, scale)
+            start, end = _cv.slider_target(a, sp)
+            import random as _r
+            dur = int(_num(a.get("duration_ms")) or _r.randint(700, 1100))
+            d = _cv.normalize_drag({"from": list(start), "to": list(end), "human": True, "duration_ms": dur,
+                                    "hold_ms": a.get("hold_ms", 90), "release_ms": 120, "jitter": 1.2,
+                                    "overshoot": 0.03 if abs(end[0] - start[0]) > 60 else 0.0}, sc, None, 1.0)
+            d["distance"] = round(end[0] - start[0], 1)
+            return None, "ui_drag", d
+    except ValueError as e:
+        return str(e), tool, a
+    return f"未知的手势工具 {tool}", tool, a
+
+
+def crop_region(r: dict, region: Any, grid: bool = False, tree: str = "") -> dict:
+    """v4.0.23 画面模式 verification: crop the phone's screenshot to a region (screen points) and optionally draw a 0-1
+    grid with labels, so the vision model can say what is missing / offset in canvas coordinates."""
+    import base64
+    import io
+    try:
+        from PIL import Image, ImageDraw
+    except Exception:  # noqa: BLE001
+        return r
+    b64 = r.get("jpeg_b64") or ""
+    if not b64:
+        return r
+    try:
+        img = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
+    except Exception:  # noqa: BLE001
+        return r
+    sc = float(r.get("scale") or 1.0)
+    screen = r.get("screen") or [img.width / sc, img.height / sc]
+    rect = canvas_of({"canvas": region if region not in ("canvas", True) else "auto"}, tree, screen) or \
+        {"x": 0, "y": 0, "w": float(screen[0]), "h": float(screen[1])}
+    x0, y0 = max(0, int(rect["x"] * sc)), max(0, int(rect["y"] * sc))
+    x1, y1 = min(img.width, int((rect["x"] + rect["w"]) * sc)), min(img.height, int((rect["y"] + rect["h"]) * sc))
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return r
+    crop = img.crop((x0, y0, x1, y1))
+    if grid:
+        dr = ImageDraw.Draw(crop)
+        for k in range(1, 10):
+            gx, gy = int(crop.width * k / 10), int(crop.height * k / 10)
+            col = (255, 0, 0) if k == 5 else (255, 140, 0)
+            dr.line([(gx, 0), (gx, crop.height)], fill=col, width=1)
+            dr.line([(0, gy), (crop.width, gy)], fill=col, width=1)
+            dr.text((gx + 2, 2), f"{k / 10:.1f}", fill=(220, 0, 0))
+            dr.text((2, gy + 2), f"{k / 10:.1f}", fill=(220, 0, 0))
+    buf = io.BytesIO()
+    crop.save(buf, "JPEG", quality=85)
+    out = dict(r)
+    out["jpeg_b64"] = base64.b64encode(buf.getvalue()).decode()
+    out["width"], out["height"] = crop.width, crop.height
+    out["region"] = [round(rect["x"], 1), round(rect["y"], 1), round(rect["w"], 1), round(rect["h"], 1)]
+    out["grid"] = bool(grid)
+    return out
 
 
 def validate_phone(tool: str, a: dict) -> tuple[Optional[str], dict]:
@@ -345,7 +487,18 @@ def ui_action_result(tool: str, r: dict) -> dict:
                 out["changed"] = True
         elif out.get("sent") is False:
             out["warning"] = out.get("send_note") or "回车/发送后输入框仍有文字：如果是发消息，可能没发出，看 tree 找「发送」按钮再点"
+    rc = _num(out.get("region_change"))
+    if rc is not None and rc > 0 and out.get("changed") is False:   # v4.0.23: pixels in the region moved
+        out["changed"] = True
+        if out.get("note") == NO_CHANGE_NOTE:
+            out.pop("note")
+    if tool == "ui_slider":
+        out["note"] = {True: "滑块验证已通过", False: "滑块验证没有通过（缺口位置可能不准）",
+                       None: "看不出滑块验证是否通过：截图确认"}.get(out.get("passed"), "")
     if tool in UI_ACTIONS and out.get("changed") is False:
+        if tool in CANVAS_TOOLS and rc is None:   # an old app / no capture: not evidence of no change
+            out.setdefault("note", "没有像素比对结果（region_change），用 device_ui_screenshot(region=\"canvas\", grid=true) 核对")
+            return out
         out["warning"] = NO_CHANGE_NOTE
         out.setdefault("note", NO_CHANGE_NOTE)
     return out
@@ -532,6 +685,8 @@ class DeviceHub:
         self.pending: dict[str, dict] = {}      # call id -> {tool, args, cap, expires, future, sent_to}
         self.fast_ttl = float(os.environ.get("AIW_DEVICE_FAST_TTL", "8"))
         self.ui_trees: dict[str, str] = {}      # v4.0.17: device_id -> the last control tree it sent (risk of ui_tap)
+        self.ui_screens: dict[str, list] = {}   # v4.0.23: device_id -> [w, h] screen points (from a screenshot)
+        self.ui_scales: dict[str, float] = {}   # v4.0.23: device_id -> the last screenshot's image px per point
         self._reload()
 
     # ------------------------------------------------------------- persistence (v3.9.28)
@@ -644,12 +799,20 @@ class DeviceHub:
         if cap == "ui.control":
             if not ui_settings(self.store)["enabled"]:
                 return {"ok": False, "error": "「iPhone 界面控制」已在 设置 › 进阶 里关闭"}
+            if tool in CANVAS_TOOLS:   # v4.0.23 画面模式 gestures
+                return await self._canvas_call(tool, args or {}, ttl, device_id, fast)
+            shot = {}
+            if tool == "ui_screenshot" and (args or {}).get("region"):   # v4.0.23: a high-res crop (+ grid)
+                shot = {"region": args["region"], "grid": bool(args.get("grid"))}
+                args = {**args, "max_side": 2000, "quality": max(0.8, float(_num(args.get("quality")) or 0.8))}
             err, args = validate_ui(tool, args or {}, self.last_tree(device_id) if tool == "ui_type" else "")
             if err:
                 return {"ok": False, "error": err, "bad_args": True}
             res = await self._call(tool, args, ttl, device_id, fast)
             self._ui_last(tool, res)
             self._keep_tree(device_id, res)
+            if shot and res.get("ok") and isinstance(res.get("result"), dict):
+                res = {**res, "result": crop_region(res["result"], shot["region"], shot["grid"], self.last_tree(device_id))}
             return res
         if cap == "phone.control":
             err, args = validate_phone(tool, args or {})
@@ -658,9 +821,51 @@ class DeviceHub:
             return await self._call(tool, args, ttl, device_id, fast)
         return await self._call(tool, args, ttl, device_id, fast)
 
+    async def _canvas_call(self, tool: str, args: dict, ttl: Optional[float], device_id: str, fast: bool) -> dict:
+        """v4.0.23: draw / drag / pinch / slider -> dense screen-point polylines (prepare_canvas) -> the phone's
+        IOHID gesture player. The result carries the region's pixel change (region_change) and, for ui_slider, passed."""
+        key = device_id or ""
+        pre_tree = self.last_tree(device_id)
+        err, ptool, pargs = prepare_canvas(tool, args, pre_tree, self.ui_screens.get(key) or self.ui_screens.get(""),
+                                           self.ui_scales.get(key) or self.ui_scales.get("") or 1.0)
+        if err:
+            return {"ok": False, "error": err, "bad_args": True}
+        res = await self._call(ptool, pargs, ttl, device_id, fast, cap="ui.control")
+        if not res.get("ok") and "不支持" in str(res.get("error") or ""):
+            if ptool == "ui_drag":   # an older phone app: a straight timed swipe is the nearest it can do
+                p = pargs["path"]
+                res = await self._call("ui_swipe", {"x1": p[0][0], "y1": p[0][1], "x2": p[-1][0], "y2": p[-1][1],
+                                                    "duration_ms": int(min(3000, max(50, sum(pargs["dts"]))))},
+                                       ttl, device_id, fast, cap="ui.control")
+                if res.get("ok") and isinstance(res.get("result"), dict):
+                    res["result"]["note"] = OLD_APP_NOTE.format(tool=tool) + "；已改用直线滑动代替"
+            else:
+                res = {**res, "error": OLD_APP_NOTE.format(tool=tool)}
+        self._ui_last(tool, res)
+        self._keep_tree(device_id, res)
+        r = res.get("result") if res.get("ok") and isinstance(res.get("result"), dict) else None
+        if r is not None:
+            r = dict(r)
+            for k in ("canvas", "points", "est_ms", "distance", "region"):
+                if pargs.get(k) is not None and k not in r:
+                    r[k] = pargs[k]
+            if r.get("canvas"):
+                r["canvas_rect"] = r["canvas"]
+            if tool == "ui_slider":
+                from agent_runtime import canvas as _cv
+                r["passed"] = _cv.slider_verdict(pre_tree, str(r.get("tree") or ""), r.get("region_change"))
+            res = {**res, "result": r}
+        return res
+
     def _keep_tree(self, device_id: str, res: dict):
         r = res.get("result") if isinstance(res, dict) and res.get("ok") else None
         if isinstance(r, dict):
+            key = device_id or str(res.get("device") or "")
+            scr = r.get("screen")
+            if isinstance(scr, (list, tuple)) and len(scr) == 2:
+                self.ui_screens[key] = self.ui_screens[""] = list(scr)
+                if r.get("jpeg_b64") and _num(r.get("scale")):
+                    self.ui_scales[key] = self.ui_scales[""] = float(r["scale"])
             tree = r.get("tree") if isinstance(r.get("tree"), str) else r.get("text") if isinstance(r.get("text"), str) else None
             if tree:
                 key = device_id or str(res.get("device") or "")
@@ -823,6 +1028,16 @@ def ui_screenshot_result(r: dict) -> dict:
                          + "), NOT the computer. To tap something seen here use device_ui_tap with x = px_x / scale, "
                          "y = px_y / scale.")
     out["text"] = f"iPhone 截图 {w}x{h}，scale={sc}"
+    if out.get("region"):   # v4.0.23 画面模式: a crop of one region (canvas), maybe with a 0-1 grid
+        x, y, rw, rh = out["region"]
+        out["image_note"] = ("text:The image is a CLOSE-UP CROP of the iPhone screen (device_ui_screenshot region), "
+                             f"covering screen points x {x}..{round(x + rw, 1)}, y {y}..{round(y + rh, 1)} = the canvas "
+                             f"{{x:{x}, y:{y}, w:{rw}, h:{rh}}}. "
+                             + ("The orange/red lines are a 0-1 grid in canvas coordinates (every 0.1; red = 0.5): read "
+                                "positions off the grid and use them directly with space=\"canvas\". " if out.get("grid") else "")
+                             + "Check the drawing against the task: say what is missing or offset and patch only that "
+                             "(one more device_ui_draw with just the missing strokes); do not clear and redraw.")
+        out["text"] = f"iPhone 画布特写 {w}x{h}（区域 {out['region']}，{'带 0-1 网格' if out.get('grid') else '无网格'}）"
     return out
 
 
@@ -920,7 +1135,7 @@ def mount(app, hub: DeviceHub, auth, ws_ok) -> None:
                 hub.unregister(did, send)
 
 
-__all__ = ["DeviceHub", "TOOLS", "UI_TOOLS", "PHONE_TOOLS", "validate_ui", "validate_phone", "ui_settings",
+__all__ = ["DeviceHub", "TOOLS", "UI_TOOLS", "CANVAS_TOOLS", "prepare_canvas", "crop_region", "canvas_of", "PHONE_TOOLS", "validate_ui", "validate_phone", "ui_settings",
            "ui_screenshot_result", "ui_action_result", "SELFTEST_TOOL", "NO_CHANGE_NOTE", "hub_for",
            "existing_hub", "mount", "Any", "iphone_auto_mode", "iphone_auto_approve", "mark_call_task", "is_call_task", "device_risk",
            "IPHONE_AUTO_MODES", "HIGH_RISK_RE", "RISK_LOW", "RISK_MEDIUM", "RISK_HIGH"]

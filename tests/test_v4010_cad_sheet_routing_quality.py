@@ -329,3 +329,147 @@ def test_cad_fresh_start_is_not_high_risk():
         s = explain.summarize("shell", {"command": cmd})
         assert s["risk"] != "high", (cmd, s)
         assert "移动工作区以外" not in json.dumps(s, ensure_ascii=False)
+
+
+# ------------------------------------------------------------------ 6. Generic CAD rendering & QA fixes
+
+def test_generic_sheetset_titles_notes_dims_layers_legends_and_enlarge(ss, tmp_path):
+    pytest.importorskip("PIL")
+    os.environ["DRAWKIT_DWG"] = "0"
+
+    # A) Duplicate note numbers, trailing scale in title, colliding/duplicate dims, floating layers callout,
+    #    unrecognized legend symbols, and no_scale system view
+    spec = {
+        "kind": "sheet_set",
+        "project": "通用测试施工图",
+        "sheets": [
+            {
+                "no": "S-01",
+                "title": "构造与图例测试",
+                "paper": "A3",
+                "notes": ["1. 第一条说明。", "2、第二条说明。"],
+                "legend": [
+                    {"sym": "gravel", "text": "级配碎石垫层"},
+                    {"sym": "unknown_sym", "text": "热镀锌型钢"},
+                    {"sym": "unknown_sym", "text": "AL 户外配电箱"},
+                    {"sym": "unknown_sym", "text": "9m LED 双头灯杆"},
+                    {"sym": "unknown_sym", "text": "-40×4 热镀锌扁钢接地网"},
+                ],
+                "views": [
+                    {
+                        "title": "基础构造剖面 1:25",
+                        "scale": 25,
+                        "entities": [
+                            {"type": "rect", "box": [0, -600, 3000, 0]},
+                            {"type": "hatch", "pattern": "concrete", "box": [0, -300, 3000, 0], "material": "C25混凝土"},
+                            {"type": "hatch", "pattern": "gravel", "box": [0, -600, 3000, -300], "material": "级配碎石"},
+                            # Floating callout anchor way outside geometry -> snapped back onto section edge
+                            {"type": "layers", "at": [4500, 2000], "title": "构造做法", "items": ["① C25混凝土 300mm", "② 级配碎石 300mm"]},
+                        ],
+                        "dims": [
+                            # Identical dim repeated twice -> deduplicated
+                            {"a": [0, -600], "b": [3000, -600], "offset": -10},
+                            {"a": [0, -600], "b": [3000, -600], "offset": -10},
+                            # Overlapping chain at same offset -> staggered cleanly
+                            {"chain": [0, 1500, 3000], "axis": "x", "base": -600, "offset": -10},
+                        ],
+                    },
+                    {
+                        "title": "配电系统图",
+                        "scale": 75,
+                        "entities": [
+                            {"type": "rect", "box": [0, 0, 6000, 4000]},
+                            {"type": "line", "a": [0, 2000], "b": [6000, 2000]},
+                            {"type": "text", "at": [3000, 3000], "text": "AL 总配电箱", "h": 3.0},
+                        ],
+                    },
+                ],
+            },
+            {
+                "no": "S-02",
+                "title": "微缩视图自动放大测试",
+                "paper": "A2",
+                "views": [
+                    {
+                        "title": "照明平面图 1:300",
+                        "scale": 300,
+                        "entities": [
+                            {"type": "rect", "box": [0, 0, 12000, 9000]},
+                            {"type": "rect", "box": [1000, 1000, 11000, 8000]},
+                            *[{"type": "circle", "c": [2000 + i * 1600, 1500 + (i % 2) * 5500], "r": 300} for i in range(6)],
+                            *[{"type": "line", "a": [2000 + i * 1600, 1500], "b": [2000 + i * 1600, 7000]} for i in range(6)],
+                            *[{"type": "text", "at": [2000 + i * 1600, 2500 + (i % 2) * 3500], "text": f"D{i + 1}", "h": 2.5} for i in range(6)],
+                        ],
+                        "dims": [{"a": [0, 0], "b": [12000, 0], "offset": -10}],
+                    }
+                ],
+            },
+        ],
+    }
+    rep = ss.build_set(spec, tmp_path, "generic_qa", dxf=False, style="plain")
+    assert rep["ok"] is True, rep["errors"]
+    # Verify S-01: clean title (no trailing '1:25'), no_scale on system diagram, no '1. 1.' duplicate numbering,
+    # deduplicated/staggered dims, and legend items all have non-empty symbol geometry
+    b0 = ss.SheetBuild(spec, spec["sheets"][0], 0, 2).compose().check()
+    all_texts = [t["s"] for t in b0.sh.texts]
+    assert not any(t.startswith("1. 1.") or t.startswith("2. 2") for t in all_texts), all_texts
+    assert any(t == "基础构造剖面" for t in all_texts)
+    assert any(t == "不按比例" for t in all_texts)
+    # 3000 total dim was deduplicated (appears once, not twice)
+    assert sum(1 for t in b0.sh.texts if t["s"] == "3000" and t.get("role") == "dim") == 1
+    # S-02 tiny view (40×30mm at 1:300) was automatically enlarged for legibility
+    assert any("enlarged tiny view" in i for i in rep["info"]), rep["info"]
+
+
+def test_generic_cramped_fixed_view_is_error_and_vision_qa_checks_accuracy(ss, tmp_path):
+    pytest.importorskip("PIL")
+    os.environ["DRAWKIT_DWG"] = "0"
+    # Fixed tiny scale that cannot auto-enlarge -> hard cramped error
+    spec = {
+        "kind": "sheet_set",
+        "project": "微缩报错测试",
+        "sheets": [{
+            "no": "S-01", "title": "太小", "paper": "A3", "scale_fixed": True,
+            "views": [{
+                "title": "微缩平面", "scale": 300,
+                "entities": [
+                    {"type": "rect", "box": [0, 0, 9000, 6000]},
+                    *[{"type": "text", "at": [1000 + i * 1200, 3000], "text": f"L{i}", "h": 2.5} for i in range(6)],
+                ],
+            }],
+        }],
+    }
+    rep = ss.build_set(spec, tmp_path, "cramped", dxf=False, style="plain")
+    assert not rep["ok"] and any("cramped" in e for e in rep["errors"]), rep["errors"]
+
+    # Vision QA turns dims_match=False and geometry_ok=False into hard errors
+    from agent_runtime import drawing_site as ds
+    from PIL import Image
+    png = tmp_path / "sheet.png"
+    Image.new("RGB", (400, 300), "white").save(png)
+
+    class FakeEyes:
+        async def describe(self, *a, **kw):
+            return json.dumps({
+                "legible": True, "empty": False,
+                "dims_match": False, "geometry_ok": False,
+                "items": [],
+                "critical_problems": ["表格写36.6m但图面标17420", "素土填充画到了地面上方"],
+                "problems": [],
+            }, ensure_ascii=False)
+
+    async def load_img(p):
+        return Image.open(png), None
+
+    L = SimpleNamespace(
+        task=SimpleNamespace(prompt="室外施工图"),
+        vision_llm=FakeEyes(),
+        llm=None,
+        cfg=SimpleNamespace(vision_timeout_s=10),
+        _load_ws_image=load_img,
+        emit=lambda *a, **kw: asyncio.sleep(0),
+    )
+    vis = asyncio.run(ds.verify_sheets(L, {"sheets": [{"no": "S-01", "key": "s1", "title": "平面及剖面", "paper": "A2", "png": str(png)}], "requirements": []}, str(tmp_path)))
+    err_s = " | ".join(vis["errors"])
+    assert "图面尺寸/编号与表格说明不一致" in err_s and "构造/几何表达有误" in err_s
+

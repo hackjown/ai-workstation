@@ -171,9 +171,13 @@ async def read_inputs(L, images: list, quotes: list, quote_imgs: list) -> tuple:
 SHEETSET_CHEATSHEET = (
     "sheet_set JSON 速查（直接写 Python 生成 cad/spec.json，不要反复翻源码）：\n"
     '  {"schema":"aiw-drawing/1","kind":"sheet_set","project":"...","source_note":"...","sheets":[\n'
-    '    {"no":"JZ-02","title":"图名","paper":"A2","notes":["说明1"],"legend":[{"sym":"concrete","text":"C20混凝土"}],\n'
-    '     "views":[{"title":"视图名","scale":100,"entities":[...],"dims":[...]}]}]}\n'
-    "  坐标一律用 MODEL mm（如 36.6m = 36600），文字 h（2.5~5）和 dims offset（±8~18）一律用 PAPER mm：\n"
+    '    {"no":"JZ-02","title":"图名","paper":"A2","notes":["说明条文(不要自带1.序号)"],"legend":[{"sym":"concrete","text":"C20混凝土"}],\n'
+    '     "views":[{"title":"视图名(不要自带1:50)","scale":100,"no_scale":false,"entities":[...],"dims":[...]}]}]}\n'
+    "  通用工程制图铁律（室内/室外施工图一律遵守）：\n"
+    "  1) 坐标一律 MODEL mm（36.6m=36600），Y 轴向上：立面/剖面以地坪 y=0（±0.000）为界，地上构件 y>0，地下基础/垫层/素土填充一律 y<0（绝不把素土画在地面之上）。\n"
+    "  2) 文字 h（2.5~5）和 dims offset（±8~18）一律 PAPER mm；所有图形坐标、dims、表格与说明必须共用脚本顶部同一套 PARAMS 计算，严禁图面尺寸与表格/说明打架。\n"
+    "  3) 视图在纸上不得缩成微缩邮票（平面/系统图在纸上至少 120mm 宽）；系统图/原理图设 no_scale:true；序号标签用循环生成防重复或漏字。\n"
+    "  4) 剖面/基础/节点大样必须完整表达：地面基准线 + level 标高 + 分层 hatch 填充 + 分层厚度尺寸链与总厚 + layers 做法引出线（at 落在剖面实体边上）。\n"
     "  常用实体 entities：\n"
     '  - line: {"type":"line","a":[x0,y0],"b":[x1,y1],"layer":"构造","lw":0.25,"ls":"dashed|dashdot|center"}\n'
     '  - poly/rect: {"type":"poly","points":[[x,y],...],"closed":true,"layer":"构造","lw":0.35,"fill":0.15} / {"type":"rect","box":[x0,y0,x1,y1],"layer":"构造","lw":0.35}\n'
@@ -301,17 +305,24 @@ def site_state(L) -> dict:
 
 # ---- VERIFY --------------------------------------------------------------------------------------------------------
 
-SHEET_Q = ("这是一套施工图中的一张：{no} {title}（图幅 {paper}）。逐项核对，只按图上能看到的回答，看不清就说看不清。\n"
+SHEET_Q = ("这是一套施工图中的一张：{no} {title}（图幅 {paper}）。请以注册工程师审图标准逐项严格核对，只按图上真实看到的回答：\n"
            "必须出现的内容：\n{items}\n"
-           "只输出 JSON：{{\"legible\": true/false（文字和尺寸能看清、没有大面积重叠）, \"empty\": true/false（图面基本空白）, "
+           "同时必须核查 4 项通用工程制图硬指标：\n"
+           "1) 数图一致（dims_match）：图上标注的尺寸数值、构件编号（如 D1/M1 等）是否与本图表格和说明一致，无明显算错、写错或重复编号？\n"
+           "2) 图面清晰（legible）：文字、尺寸、标注是否清晰可读，无文字互相压字、无文字压在框线/粗线上、无缩成一团看不清的微缩视图？\n"
+           "3) 构造合理（geometry_ok）：地面线与基础埋深/素土填充方向是否合乎常识（土层在地下而非空中）、引出线是否指到构件、图例无空白框、比例前后一致？\n"
+           "4) 表达完整：剖面/大样是否有标高/各层厚度/材料填充，平面/立面是否有主控制尺寸与定位尺寸？\n"
+           "只输出 JSON：{{\"legible\": true/false, \"empty\": true/false, \"dims_match\": true/false, \"geometry_ok\": true/false, "
            "\"items\": [{{\"what\": \"...\", \"seen\": true/false, \"note\": \"\"}}], "
-           "\"problems\": [\"最严重的问题，例如 文字压线/尺寸看不清/图形跑出图框/与说明不符\"]}}")
+           "\"critical_problems\": [\"必须返工修正的硬伤，例如 表格写36.6m但图面标17420/素土画到地面以上/编号重复成0/平面缩成一团压字\"], "
+           "\"problems\": [\"其它可改进意见\"]}}")
 
 
 async def verify_sheets(L, rep: dict, out_dir: str) -> dict:
     """the vision checklist per sheet, against the brief's requirements. Mechanical checks are the ground truth for
     presence (a tagged entity is there); the vision model judges what a person sees: legibility, empty sheets,
-    elements that are not recognisable. -> {"errors": [...], "warnings": [...], "sheets": {no: verdict}}"""
+    dimension-vs-table consistency, engineering geometry sanity, and recognisable elements.
+    -> {"errors": [...], "warnings": [...], "sheets": {no: verdict}}"""
     st = site_state(L)
     reqs = {}
     for r in rep.get("requirements") or []:
@@ -331,7 +342,7 @@ async def verify_sheets(L, rep: dict, out_dir: str) -> dict:
             items = [r.get("what") for r in reqs.get(s.get("key"), [])] or ["图名对应的主要图形、尺寸和文字说明"]
             q = SHEET_Q.format(no=s["no"], title=s["title"], paper=s.get("paper"), items="\n".join(f"- {i}" for i in items))
             try:
-                text = await _vision(L, _b64(img, 2000), q, 900)
+                text = await _vision(L, _b64(img, 2000), q, 1100)
             except Exception as e:  # noqa: BLE001
                 return s, {"error": str(e)[:120]}
             m = re.search(r"\{.*\}", text or "", re.S)
@@ -349,10 +360,16 @@ async def verify_sheets(L, rep: dict, out_dir: str) -> dict:
         if v.get("error"):
             out["warnings"].append(f"{tag} 视觉复核没做成（{v['error']}）")
             continue
+        crits = [str(p) for p in (v.get("critical_problems") or []) if str(p).strip()]
+        probs = [str(p) for p in (v.get("problems") or []) if str(p).strip()]
         if v.get("empty") is True:
             out["errors"].append(f"{tag} 视觉复核：图面基本空白")
         if v.get("legible") is False:
-            out["errors"].append(f"{tag} 视觉复核：看不清（" + "；".join(str(p) for p in (v.get("problems") or [])[:2]) + "）")
+            out["errors"].append(f"{tag} 视觉复核：看不清（" + "；".join((crits + probs)[:2]) + "）")
+        if v.get("dims_match") is False:
+            out["errors"].append(f"{tag} 视觉复核：图面尺寸/编号与表格说明不一致（" + "；".join((crits or probs)[:2]) + "）")
+        if v.get("geometry_ok") is False:
+            out["errors"].append(f"{tag} 视觉复核：构造/几何表达有误（" + "；".join((crits or probs)[:2]) + "）")
         mech = {r.get("what"): r.get("ok") for r in reqs.get(s.get("key"), [])}
         for it in v.get("items") or []:
             if isinstance(it, dict) and it.get("seen") is False:
@@ -361,8 +378,8 @@ async def verify_sheets(L, rep: dict, out_dir: str) -> dict:
                     out["warnings"].append(f"{tag} 视觉复核没认出「{what}」（图中已有，可能太小/不清楚）")
                 else:
                     out["errors"].append(f"{tag} 视觉复核：缺「{what}」")
-        for p in (v.get("problems") or [])[:2]:
-            if v.get("legible") is not False:
+        for p in probs[:2]:
+            if v.get("legible") is not False and v.get("dims_match") is not False and v.get("geometry_ok") is not False:
                 out["warnings"].append(f"{tag} 视觉复核意见：{p}")
     st["vision"] = out
     return out

@@ -40,6 +40,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -150,6 +151,22 @@ def _rand(*k):
 
 # ============================================================================================ one view
 
+_TITLE_SCALE_RE = re.compile(r"[\s（(]*(?:比例\s*)?1\s*[:：]\s*\d+(?:\.\d+)?[\s）)]*$")
+_NO_SCALE_TITLE_RE = re.compile(r"系统图|原理图|示意图|框图|不按比例")
+_NOTE_NUM_RE = re.compile(r"^\s*\d+\s*[\.、\)）]\s*")
+
+
+def _clean_view_title(title: str) -> str:
+    """strip redundant trailing '1:50' from view titles (the title bar prints the real scale on the right)."""
+    t = str(title or "").strip()
+    cleaned = _TITLE_SCALE_RE.sub("", t).strip()
+    return cleaned or t
+
+
+def _strip_note_num(s: str) -> str:
+    return _NOTE_NUM_RE.sub("", str(s or "").strip())
+
+
 class View:
     def __init__(self, v: dict, sheet_no: str):
         self.v = v
@@ -157,7 +174,10 @@ class View:
         self.sh = dk.Sheet()
         self.errors, self.warns = [], []
         self.no = sheet_no
-        self.title = v.get("title") or ""
+        self.title = _clean_view_title(v.get("title") or "")
+        self.no_scale = bool(v.get("no_scale") or _NO_SCALE_TITLE_RE.search(self.title))
+        self._dim_seen: set = set()
+        self._dim_rows: list = []   # (axis, side, row, lo, hi) to stagger colliding dim lines
 
     def P(self, p):
         return (float(p[0]) / self.s, float(p[1]) / self.s)
@@ -512,8 +532,24 @@ class View:
             off = math.copysign(10, off)
         P = [p / self.s for p in pos]
         b0 = base / self.s
+        side = 1 if off >= 0 else -1
+        # Deduplicate identical dimension spans on the same axis & side
+        sig = (axis, side, round(b0, 1), tuple(round(p, 1) for p in P), tuple(round(float(v), 1) for v in vals))
+        if sig in self._dim_seen:
+            return
+        self._dim_seen.add(sig)
         row = b0 + off
-        side = 1 if off > 0 else -1
+        lo, hi = min(P), max(P)
+        # Stagger colliding dimension rows on the same axis/side so segment & total dims never stack on top of each other
+        for _ in range(6):
+            clash = any(
+                ax == axis and sd == side and abs(rw - row) < 5.2 and not (hi < rlo - 1.0 or lo > rhi + 1.0)
+                for ax, sd, rw, rlo, rhi in self._dim_rows
+            )
+            if not clash:
+                break
+            row += side * 6.8
+        self._dim_rows.append((axis, side, row, lo, hi))
         tick = 1.2
         if axis == "x":
             sh.line((P[0] - 1.5, row), (P[-1] + 1.5, row), "尺寸", 0.13)
@@ -612,16 +648,27 @@ class View:
         sh = self.sh
         h = self._h(e, 2.5)
         x, y = self.P(e["at"])
+        # If the callout anchor floats far outside the view geometry (>8 mm away), snap it onto the geometry edge
+        # so the leader physically touches the section instead of floating in empty whitespace.
+        g = sh.extents(geom_only=True)
+        if g[2] > g[0] and g[3] > g[1]:
+            if x < g[0] - 8.0 or x > g[2] + 8.0 or y < g[1] - 8.0 or y > g[3] + 8.0:
+                x = min(max(x, g[0]), g[2])
+                y = min(max(y, g[1]), g[3])
         items = [str(i) for i in e.get("items") or []]
         title = e.get("title")
         lines = ([title] if title else []) + items
-        w = max(dk.text_width(s, h) for s in lines) + 1
+        # Account for circled index prefix ("① ") that sheetstyle.py adds when items don't already start with one
+        circled = "①②③④⑤⑥⑦⑧⑨⑩"
+        pref_w = dk.text_width("① ", h) if (title and any(s and s[0] not in circled for s in items)) else 0.0
+        w = max(dk.text_width(s, h) + (pref_w if (title and idx > 0 and s and s[0] not in circled) else 0.0)
+                for idx, s in enumerate(lines)) + 1.5
         step = h * 1.75
         tot = step * len(lines)
         side = e.get("side", "right")
         best = None
-        for dx in ((8, 14, 22, 32) if side == "right" else (-8, -14, -22, -32)):
-            for dy in (10, 16, 24, 34, 46, -10, -24):
+        for dx in ((6, 10, 16, 24) if side == "right" else (-6, -10, -16, -24)):
+            for dy in (4, 8, 14, 20, -6, -14, 28):
                 x0 = x + dx if dx > 0 else x + dx - w
                 y_top = y + dy + tot
                 box = (x0 - 0.5, y + dy - 0.5, x0 + w, y_top + 0.5)
@@ -631,7 +678,7 @@ class View:
                 break
         if not best:
             self.warns.append(f"[{self.no} {self.title}] build-up callout at {e['at']} has no free place")
-            best = (x + 10, y + 10, y + 10 + tot)
+            best = (x + 8, y + 6, y + 6 + tot)
         x0, yb, yt = best
         sh.circle((x, y), 0.4, "标注", 0.35)
         ax = x0 if x0 > x else x0 + w
@@ -731,7 +778,8 @@ class SheetBuild:
                 _shift_meta(vb.sh, dx, dy)
                 cx = x + w / 2
                 ty = y - (hrow - h) / 2 - (ex[3] - ex[1]) - 6.5
-                vrec = {"k": "view", "title": vb.title, "scale": vb.s, "bbox": (ex[0] + dx, ex[1] + dy, ex[2] + dx, ex[3] + dy),
+                vrec = {"k": "view", "title": vb.title, "scale": vb.s, "no_scale": vb.no_scale,
+                        "bbox": (ex[0] + dx, ex[1] + dy, ex[2] + dx, ex[3] + dy),
                         "slot": (x, x + w), "ty": ty}
                 for it in vb.sh.items:
                     it["_v"] = vrec
@@ -739,17 +787,19 @@ class SheetBuild:
                 self._absorb(vb.sh)
                 n_t = len(self.sh.items)
                 tw = dk.text_width(vb.title, 5)
-                sw = dk.text_width(f"1:{vb.s:g}", 3.5)
+                sc_txt = "不按比例" if vb.no_scale else f"1:{vb.s:g}"
+                sw = dk.text_width(sc_txt, 3.5)
                 tx = cx - (tw + 3 + sw) / 2
                 self.sh.text(tx, ty, vb.title, 5, "文字", "bl", role="title")
-                self.sh.text(tx + tw + 3, ty, f"1:{vb.s:g}", 3.5, "文字", "bl", role="title")
+                self.sh.text(tx + tw + 3, ty, sc_txt, 3.5, "文字", "bl", role="title")
                 self.sh.line((tx, ty - 1.0), (tx + tw, ty - 1.0), "文字", 0.7)
                 self.sh.line((tx, ty - 2.0), (tx + tw, ty - 2.0), "文字", 0.18)
                 for it in self.sh.items[n_t:]:
                     it["_vt"] = vrec
                 x += w + gx
             y -= hrow + gap
-        self.scales = [v.s for v in views]
+        self.scales = [v.s for v in views if not v.no_scale]
+        self._views = views
 
     def _absorb(self, other):
         self.sh.items += other.items
@@ -765,7 +815,8 @@ class SheetBuild:
         if notes:
             sh.text(x, y - 3, "说明", 5, "说明", "ml", role="notes"); sh.items[-1]["_hdr"] = True; y -= 9
             for i, n in enumerate(notes, 1):
-                for k, part in enumerate(dk._wrap(f"{i}. {n}", h, NOTES_W - 11)):
+                clean = _strip_note_num(n)
+                for k, part in enumerate(dk._wrap(f"{i}. {clean}", h, NOTES_W - 11)):
                     sh.text(x + (0 if k == 0 else 3.5), y, part, h, "说明", "ml", role="notes"); y -= h * 1.6
                 y -= 1.2
         leg = self.s.get("legend") or []
@@ -785,13 +836,43 @@ class SheetBuild:
 
     def _legend_item(self, x, y, it):
         sh = self.sh
-        sym = it.get("sym")
+        sym = str(it.get("sym") or "").strip().lower()
+        txt = str(it.get("text") or "")
         b = (x, y - 2.5, x + 12, y + 2.5)
         poly = [(b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3])]
         tmp = View({"scale": 1, "title": "图例"}, self.no)
-        if sym in ("tile", "grass", "grate", "stone", "earth", "concrete", "water"):
-            e = {"type": "hatch", "pattern": sym, "points": [list(p) for p in poly], "size": [2, 2], "spacing": 2.2, "layer": "铺装" if sym == "tile" else
-                 ("绿化" if sym == "grass" else "排水" if sym == "grate" else "填充")}
+        hatch_syms = ("tile", "grass", "grass_section", "grate", "stone", "earth", "concrete", "gravel",
+                      "mortar", "water", "ansi", "ansi31", "solid")
+        # Infer a meaningful symbol from the legend text when sym is unrecognized so no legend renders as a blank box
+        if sym not in hatch_syms and sym not in ("entities", "parquet", "tree_remove", "dashed", "joint", "level", "slope",
+                                                 "steel", "metal", "rebar", "lamp", "light", "box", "panel", "ground", "line"):
+            if any(k in txt for k in ("碎石", "石粉", "砾石", "卵石")):
+                sym = "gravel"
+            elif any(k in txt for k in ("混凝土", "砼", "垫层")):
+                sym = "concrete"
+            elif any(k in txt for k in ("素土", "回填", "原土", "土")):
+                sym = "earth"
+            elif any(k in txt for k in ("砂浆", "找平")):
+                sym = "mortar"
+            elif any(k in txt for k in ("草", "绿化")):
+                sym = "grass"
+            elif any(k in txt for k in ("石材", "花岗岩", "大理石")):
+                sym = "stone"
+            elif any(k in txt for k in ("砖", "铺装")):
+                sym = "tile"
+            elif any(k in txt for k in ("灯", "照明")):
+                sym = "lamp"
+            elif any(k in txt for k in ("配电箱", "电箱", "控制箱")):
+                sym = "panel"
+            elif any(k in txt for k in ("接地", "扁钢", "电缆", "管", "线")):
+                sym = "ground"
+            elif any(k in txt for k in ("钢", "型钢", "铁", "铝", "金属")):
+                sym = "steel"
+        if sym in hatch_syms:
+            e = {"type": "hatch", "pattern": sym, "points": [list(p) for p in poly], "size": [2, 2], "spacing": 2.2,
+                 "material": it.get("material") or txt,
+                 "layer": "铺装" if sym == "tile" else ("绿化" if sym in ("grass", "grass_section") else
+                                                        "排水" if sym == "grate" else "填充")}
             tmp._hatch(e)
             tmp.sh.poly(poly, True, "构造", 0.25)
         elif sym == "entities":
@@ -810,10 +891,25 @@ class SheetBuild:
             tmp._level((x + 4, y - 2), "+0.300")
         elif sym == "slope":
             tmp._arrow((x, y), (x + 12, y), "标注")
+        elif sym in ("steel", "metal", "rebar"):
+            tmp._hatch({"type": "hatch", "pattern": "ansi", "points": [list(p) for p in poly], "layer": "填充"})
+            tmp.sh.poly(poly, True, "构造", 0.35)
+        elif sym in ("lamp", "light"):
+            cx, cy = x + 6, y
+            tmp.sh.circle((cx, cy), 2.0, "构造", 0.28)
+            tmp.sh.line((cx - 1.4, cy - 1.4), (cx + 1.4, cy + 1.4), "构造", 0.22)
+            tmp.sh.line((cx - 1.4, cy + 1.4), (cx + 1.4, cy - 1.4), "构造", 0.22)
+        elif sym in ("panel", "box"):
+            tmp.sh.rect((x + 2, y - 2.2, x + 10, y + 2.2), "构造", 0.3)
+            tmp.sh.fill([(x + 2, y - 2.2), (x + 10, y - 2.2), (x + 10, y + 2.2)], "填充", 0.75)
+        elif sym in ("ground", "line"):
+            tmp.sh.line((x, y), (x + 12, y), "排水" if "水" in txt else "中心线", 0.4)
+            tmp.sh.items[-1]["ls"] = "dashdot"
         else:
+            tmp._hatch({"type": "hatch", "pattern": "ansi", "points": [list(p) for p in poly], "layer": "填充"})
             tmp.sh.rect(b, "构造", 0.25)
         self._absorb_items(tmp.sh)
-        sh.text(x + 16, y, it.get("text", ""), 3.0, "说明", "ml", role="notes")
+        sh.text(x + 16, y, txt, 3.0, "说明", "ml", role="notes")
         sh.items[-1]["_legtext"] = True
 
     def _absorb_items(self, other):
@@ -882,7 +978,8 @@ class SheetBuild:
         def block(title, items, x, y, w):
             self.sh.text(x, y - 3, title, 5, "文字", "ml", role="title"); self.sh.items[-1]["_hdr"] = True; y -= 9
             for i, n in enumerate([n for n in items if n], 1):
-                for k, part in enumerate(dk._wrap(f"{i}. {n}", h, w - 9)):
+                clean = _strip_note_num(n)
+                for k, part in enumerate(dk._wrap(f"{i}. {clean}", h, w - 9)):
                     self.sh.text(x + (0 if k == 0 else 3.5), y, part, h, "说明", "ml", role="notes"); y -= h * 1.55
                 y -= 1.0
             return y
@@ -902,8 +999,9 @@ class SheetBuild:
         _meta(sh).append({"k": "tb", "box": (x0, y0, x1, y1)})
         sh.rect((x0, y0, x1, y1), "图框", 0.5)
         views = self.s.get("views") or []
-        scales = sorted({float(v.get("scale") or 100) for v in views})
-        sc = "、".join(f"1:{s:g}" for s in scales) if scales else "—"
+        scales = sorted({float(v.get("scale") or 100) for v in views
+                         if not (v.get("no_scale") or _NO_SCALE_TITLE_RE.search(str(v.get("title") or "")))})
+        sc = "、".join(f"1:{s:g}" for s in scales) if scales else ("不按比例" if views else "—")
         src = self.spec.get("source_note") or "—"
         rows = [("工程名称", self.spec.get("project") or "", None, None),
                 ("图名", self.title, "图号", self.no),
@@ -970,14 +1068,14 @@ class SheetBuild:
         if geom < 12 and not self.s.get("table"):
             E.append(f"[{self.no} {self.title}] the sheet is (nearly) EMPTY: {geom} drawn items" +
                      (f" ({self.s.get('todo')})" if self.s.get("todo") else ""))
-        # Drafting richness checks: warn when section/detail views are bare hollow rectangles or lack annotations
+        # Drafting richness & readability checks
         if self.s.get("layout") != "cover" and not self.s.get("table"):
             views = self.s.get("views") or []
             total_dims = sum(len(v.get("dims") or []) for v in views)
-            if views and total_dims == 0:
+            if views and total_dims == 0 and not all(v.get("no_scale") or _NO_SCALE_TITLE_RE.search(str(v.get("title") or "")) for v in views):
                 W.append(f"[{self.no} {self.title}] 整张图纸缺少尺寸标注（dims），请补充主要定位与控制尺寸")
             for v in views:
-                vt = str(v.get("title") or "")
+                vt = _clean_view_title(v.get("title") or "")
                 ents = v.get("entities") or []
                 etypes = {e.get("type") for e in ents if isinstance(e, dict)}
                 if any(k in vt for k in ("剖面", "构造", "基础", "做法", "节点", "大样")):
@@ -985,6 +1083,13 @@ class SheetBuild:
                         W.append(f"[{self.no} {self.title}] 视图「{vt}」缺少材料截面填充（hatch），请补充混凝土/碎石/素土/砂浆等构造填充，避免空心矩形简笔画")
                     if not (v.get("dims") or etypes & {"layers", "level"}):
                         W.append(f"[{self.no} {self.title}] 视图「{vt}」缺少尺寸标注/标高/做法引出线（dims/level/layers）")
+        # Catch overcrowded postage-stamp views (e.g. 40×30 mm with 6+ labels; wide shallow cross-sections like 200×35 mm are fine)
+        for vb in getattr(self, "_views", None) or []:
+            vw, vh = getattr(vb, "paper_wh", (999, 999))
+            n_txt = len(vb.sh.texts)
+            if n_txt >= 6 and max(vw, vh) < 65.0 and (vw * vh) < 2800.0:
+                E.append(f"[{self.no} {self.title}] view '{vb.title}' is cramped ({vw:.0f}×{vh:.0f} mm on paper with {n_txt} labels at 1:{vb.s:g}): "
+                         f"use a larger scale (smaller denominator) or draw in true model millimetres")
         self.counts = {"items": len(sh.items), "texts": len(T), "geometry": geom}
         return self
 
@@ -1293,6 +1398,35 @@ def _next_std_scale(cur: float) -> float:
     return cur * 1.5
 
 
+def _prev_std_scale(cur: float) -> float | None:
+    prev = None
+    for sc in STD_SCALES:
+        if sc >= cur - 1e-6:
+            return float(prev) if prev is not None else None
+        prev = sc
+    return float(prev) if prev is not None else None
+
+
+def _sync_view_scale_texts(v: dict, old_s: float, new_s: float) -> dict:
+    """When auto-scaling changes a view's scale (e.g. 1:10 -> 1:25), update any hardcoded '1:10' in its title or
+    internal text/label entities so the drawing never displays two contradictory scales."""
+    if abs(old_s - new_s) < 1e-6:
+        return v
+    pat = re.compile(rf"1\s*[:：]\s*{re.escape(f'{old_s:g}')}(?!\d)")
+    rep = f"1:{new_s:g}"
+    v2 = dict(v)
+    if v2.get("title"):
+        v2["title"] = pat.sub(rep, str(v2["title"]))
+    if v2.get("entities"):
+        ents = []
+        for e in v2["entities"]:
+            if isinstance(e, dict) and e.get("type") in ("text", "label") and e.get("text"):
+                e = dict(e, text=pat.sub(rep, str(e["text"])))
+            ents.append(e)
+        v2["entities"] = ents
+    return v2
+
+
 def _auto_fit_sheet(spec, s: dict, idx: int, total: int, paper: str, b: SheetBuild, info: list) -> SheetBuild:
     """When views still overflow the largest allowed paper (e.g. A1), step oversized views up along the standard
     engineering scale ladder (1:10 -> 1:20 -> 1:25 -> 1:50 -> 1:100 ...) until all views fit cleanly."""
@@ -1313,7 +1447,10 @@ def _auto_fit_sheet(spec, s: dict, idx: int, total: int, paper: str, b: SheetBui
         if not cands:
             break
         k = max(cands, key=lambda j: ms[j][1] * ms[j][2])
-        views[k]["scale"] = _next_std_scale(float(views[k].get("scale") or 100))
+        old_k = float(views[k].get("scale") or 100)
+        new_k = _next_std_scale(old_k)
+        views[k] = _sync_view_scale_texts(views[k], old_k, new_k)
+        views[k]["scale"] = new_k
         s2 = dict(s, paper=paper, views=views)
         cur_b = SheetBuild(spec, s2, idx, total)
         cur_b.compose()
@@ -1321,10 +1458,55 @@ def _auto_fit_sheet(spec, s: dict, idx: int, total: int, paper: str, b: SheetBui
         for k, v in enumerate(views):
             ns = float(v.get("scale") or 100)
             if ns != orig_scales[k]:
-                info.append(f"[{cur_b.no} {cur_b.title}] auto-scaled '{v.get('title') or f'view{k + 1}'}' "
+                info.append(f"[{cur_b.no} {cur_b.title}] auto-scaled '{_clean_view_title(v.get('title') or f'view{k + 1}')}' "
                             f"1:{orig_scales[k]:g} -> 1:{ns:g} so views fit {paper}")
         return cur_b
     return b
+
+
+def _auto_enlarge_tiny_views(spec, s: dict, idx: int, total: int, paper: str, b: SheetBuild, info: list) -> SheetBuild:
+    """When a view with multiple labels is rendered as an unreadable tiny postage stamp (<55 mm) while the sheet has
+    plenty of empty room, step its scale UP (smaller denominator) along STD_SCALES as long as all views still fit."""
+    if s.get("paper_fixed") or s.get("scale_fixed"):
+        return b
+    views = [dict(v) for v in (b.s.get("views") or [])]
+    if not views:
+        return b
+    orig_scales = [float(v.get("scale") or 100) for v in views]
+    cur_b = b
+    for _ in range(4):
+        vbs = getattr(cur_b, "_views", None) or []
+        if len(vbs) != len(views):
+            break
+        tiny = [k for k, vb in enumerate(vbs)
+                if not views[k].get("scale_fixed")
+                and len(vb.sh.texts) >= 5
+                and max(vb.paper_wh) < 75.0
+                and (vb.paper_wh[0] * vb.paper_wh[1]) < 3600.0
+                and _prev_std_scale(float(views[k].get("scale") or 100)) is not None]
+        if not tiny:
+            break
+        k = min(tiny, key=lambda j: vbs[j].paper_wh[0] * vbs[j].paper_wh[1])
+        old_k = float(views[k].get("scale") or 100)
+        new_k = _prev_std_scale(old_k)
+        if not new_k:
+            break
+        trial_views = [dict(v) for v in views]
+        trial_views[k] = _sync_view_scale_texts(trial_views[k], old_k, new_k)
+        trial_views[k]["scale"] = new_k
+        tb = SheetBuild(spec, dict(b.s, paper=paper, views=trial_views), idx, total)
+        tb.compose()
+        if any("do not fit" in e or "runs into the title block" in e for e in tb.errors):
+            break
+        views = trial_views
+        cur_b = tb
+    if cur_b is not b:
+        for k, v in enumerate(views):
+            ns = float(v.get("scale") or 100)
+            if ns != orig_scales[k]:
+                info.append(f"[{cur_b.no} {cur_b.title}] enlarged tiny view '{_clean_view_title(v.get('title') or f'view{k + 1}')}' "
+                            f"1:{orig_scales[k]:g} -> 1:{ns:g} for legibility")
+    return cur_b
 
 
 def _build_set(spec, out_dir, name="drawings", dxf=True, style="plain"):
@@ -1348,6 +1530,8 @@ def _build_set(spec, out_dir, name="drawings", dxf=True, style="plain"):
                     break
             if b is not None and any("do not fit" in e for e in b.errors):
                 b = _auto_fit_sheet(spec, s, i, len(sheets), b.paper, b, I)
+            if b is not None and not any("do not fit" in e for e in b.errors):
+                b = _auto_enlarge_tiny_views(spec, s, i, len(sheets), b.paper, b, I)
             if b.paper != p0:
                 I.append(f"[{b.no} {b.title}] paper {p0} -> {b.paper} so the views fit at their scales")
             b.check()

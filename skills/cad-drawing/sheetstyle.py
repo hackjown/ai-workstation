@@ -364,10 +364,10 @@ class Renderer:
         size = h / 0.86 * PT
         kw = dict(fontproperties=fp, fontsize=size, color=color, ha=ha, va=va, rotation=rot or 0, rotation_mode="anchor")
         if bold and not self.fpb:
-            # no bold CJK face: a stroked outline copy under the real text (the text itself stays searchable / copyable)
+            # no bold CJK face: a subtle stroked outline copy under the real text (never thick enough to blur CJK strokes)
             from matplotlib import patheffects as pe
             u = ax.text(x, y, s, zorder=z - 0.01, **kw)
-            u.set_path_effects([pe.Stroke(linewidth=max(0.25, h * 0.05 * PT), foreground=color)])
+            u.set_path_effects([pe.Stroke(linewidth=min(0.45, max(0.15, h * 0.025 * PT)), foreground=color)])
         return ax.text(x, y, s, zorder=z, **kw)
 
     # -------------------------------------------------------------- one sheet
@@ -547,7 +547,8 @@ class Renderer:
             ax.add_patch(Rectangle((x0, y0), 1.6, y1 - y0, facecolor=NAVY, edgecolor="none", zorder=4.6))
             ax.plot([x0, x1], [y0, y0], color=NAVY, lw=0.6 * PT, zorder=4.6, solid_capstyle="butt")
             self.text(ax, x0 + 3.5, ty, r["title"], 4.6, NAVY, "bl", bold=True, z=7)
-            self.text(ax, x1 - 1.5, ty, f"比例 1:{r['scale']:g}", 3.0, GREY_TXT, "br", z=7)
+            sc_label = "不按比例" if r.get("no_scale") else f"比例 1:{r['scale']:g}"
+            self.text(ax, x1 - 1.5, ty, sc_label, 3.0, GREY_TXT, "br", z=7)
 
         # ---- 6. tables: navy header row, zebra rows
         for r in meta:
@@ -602,8 +603,10 @@ class Renderer:
                 if rec["title"] and kk == 0:
                     col = NAVY; bold = True
                 elif rec["title"]:
-                    num = "①②③④⑤⑥⑦⑧⑨⑩"[kk - 1] if kk - 1 < 10 else f"{kk}."
-                    s = f"{num} {s}"
+                    circled = "①②③④⑤⑥⑦⑧⑨⑩"
+                    if not (s and (s[0] in circled or re.match(r"^\d+[\.、\)）]", s))):
+                        num = circled[kk - 1] if kk - 1 < 10 else f"{kk}."
+                        s = f"{num} {s}"
             lab = t.get("_lab")
             if lab is not None and id(lab) not in lab_done:
                 lab_done.add(id(lab))
@@ -664,8 +667,9 @@ class Renderer:
         ax.add_patch(Rectangle((x0, y0), x1 - x0, y1 - y0, facecolor="white", edgecolor="#1b1b1b", linewidth=0.5 * PT, zorder=5))
         spec = b.spec
         views = b.s.get("views") or []
-        scales = sorted({float(v.get("scale") or 100) for v in views})
-        sc = " / ".join(f"1:{s:g}" for s in scales) if scales else "—"
+        scales = sorted({float(v.get("scale") or 100) for v in views
+                         if not (v.get("no_scale") or re.search(r"系统图|原理图|示意图|框图|不按比例", str(v.get("title") or "")))})
+        sc = " / ".join(f"1:{s:g}" for s in scales) if scales else ("不按比例" if views else "—")
         import time as _t
         rows = [("工程名称", spec.get("project") or "", "设计阶段", "施工图"),
                 ("图纸名称", b.title, "图　号", b.no),

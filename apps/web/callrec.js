@@ -39,7 +39,19 @@
     const asr = s.asr || {};
     g.innerHTML = `${st}
       <div>转写模型：<code>${esc(asr.model || "")}</code>（${asr.field && asr.field.indexOf("omni_model") >= 0 ? "设置 › 模型 › 通话模型" : "主模型的供应商"}）· 摘要/待办模型：<code>${esc(s.summary_model || "")}</code>（设置 › 模型 › 主模型）</div>
-      ${s.ffmpeg ? "" : ' <span class="chip">服务器没有 ffmpeg：长录音无法切段转写</span>'}`;
+      ${s.ffmpeg ? "" : ' <span class="chip">服务器没有 ffmpeg：长录音无法切段转写</span>'}
+      <div style="margin-top:4px"><button class="btn sm" id="crTestAsr" type="button">测试转写</button> <span id="crTestOut" class="muted small"></span></div>`;
+    // v4.0.26 测试转写: 1 s of built-in silence -> the gateway's HTTP status + error as is
+    const tb = document.getElementById("crTestAsr");
+    if (tb) tb.onclick = async () => {
+      const out = document.getElementById("crTestOut"); out.textContent = "测试中…"; tb.disabled = true;
+      try {
+        const r = await api("POST", "/api/callrec/test_asr", {});
+        const att = (r.attempts || []).map((a) => `${a.variant}: HTTP ${a.status}${a.code ? " " + a.code : ""}${a.message ? " " + a.message : ""}`).join("；");
+        out.textContent = (r.ok ? `✅ 正常（HTTP 200，${r.ms} ms，${r.variant}）` : `❌ ${r.error || "失败"}`) + (att ? ` ［${att}］` : "");
+      } catch (e) { out.textContent = "测试接口调用失败：" + e.message; }
+      tb.disabled = false;
+    };
     const devs = Object.entries(s.devices || {});
     dv.innerHTML = devs.map(([id, d]) => {
       const w = d.watchdog || {}; const ll = w.last_launch || {};

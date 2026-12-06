@@ -37,7 +37,14 @@ final class CallRecorder: ObservableObject {
         "/var/mobile/Library/Preferences/wiki.qaq.trapp",
         "/var/mobile/Media/TrollRecorder/Recordings",
         "/var/mobile/Media/TrollRecorder",
+        // v4.0.26: TrollRecorder writing Recordings/<YYYY-MM-DD>/<numeric id>/audio.mixed.m4a under DCIM (user report)
+        "/var/mobile/Media/DCIM/TrollRecorder/Recordings",
+        "/var/mobile/Media/DCIM/TrollRecorder",
     ]
+    /// v4.0.26 (= callrec.BACKOFF / callrec_scan.PHONE_BACKOFF): after a failed run the same file (md5) waits
+    /// 10 min, 30 min, 2 h, then every 6 h; 「立即处理一次」skips the wait (force)
+    static let backoffSteps: [Double] = [600, 1800, 7200, 21600]
+    static func backoffSeconds(_ fails: Int) -> Double { backoffSteps[max(0, min(max(fails, 1), backoffSteps.count) - 1)] }
     static let audioExts: Set<String> = ["m4a", "caf", "wav", "aac", "mp3"]
     static let skipDirs = try! NSRegularExpression(pattern: "^(\\.?trash|\\.trashes|recycle|回收站|已删除|deleted|tmp|temp|\\.tmp|caches?|\\.cache|backup)$", options: [.caseInsensitive])
     static let channelFile = try! NSRegularExpression(pattern: "(^|[._\\-\\s])(mic|microphone|speaker|uplink|downlink|channel ?[12]|ch[12]|麦克风|扬声器)([._\\-\\s]|$)", options: [.caseInsensitive])
@@ -59,7 +66,9 @@ final class CallRecorder: ObservableObject {
     // ---------------------------------------------------------------- state shown in the page
     struct DirProbe: Identifiable { let id = UUID(); let path: String; let exists: Bool; let readable: Bool; let writable: Bool
         let files: Int; let via: String }
-    struct Event: Codable, Identifiable { var id = UUID(); var at: Date; var name: String; var result: String; var ok: Bool }
+    /// one row of 最近处理: ONE row per file (key = md5, else path), updated in place with the latest result + count
+    struct Event: Codable, Identifiable { var id = UUID(); var at: Date; var name: String; var result: String; var ok: Bool
+        var key: String? = nil; var count: Int? = nil }
     struct Proc { let pid: Int32; let name: String; let path: String }
     struct Watch { var checkedAt: Date?; var running: Bool?; var processes: [String] = []; var via = ""
         var lastLaunchAt: Date?; var lastLaunchOK: Bool?; var lastLaunchText = ""; var deferred = ""; var installed: Bool?; var fails = 0 }
@@ -75,6 +84,9 @@ final class CallRecorder: ObservableObject {
     private struct FileState: Codable { var size: Int64; var mtime: Double; var since: Double; var md5 = ""; var serverId = ""
         var attempts = 0; var nextTry: Double = 0; var lastError = "" }
     private var files: [String: FileState] = [:]
+    /// per-file (md5) back-off after a failed run; survives the file list being rebuilt / an app restart
+    private struct Backoff: Codable { var fails = 0; var nextTry: Double = 0; var lastError = ""; var at: Double = 0 }
+    private var backoffs: [String: Backoff] = [:]
     private var timer: DispatchSourceTimer?
     private let q = DispatchQueue(label: "aiw.callrec", qos: .utility)
     private let lock = NSLock()
@@ -162,14 +174,19 @@ final class CallRecorder: ObservableObject {
             let now = Date().timeIntervalSince1970
             for f in listAudio(dir) {
                 guard finished(f.path, size: f.size, mtime: f.mtime, now: now, inCall: inCall) else { continue }
-                if !force, let st = files[f.path], st.nextTry > now { continue }
-                let r = await handle(f.path, size: f.size, mtime: f.mtime)
+                if !force, let st = files[f.path] {
+                    if st.nextTry > now { continue }
+                    if !st.md5.isEmpty, let b = backoffs[st.md5], b.nextTry > now { continue }
+                }
+                guard let r = await handle(f.path, size: f.size, mtime: f.mtime, force: force) else { continue }
                 if r { done += 1 } else { kept += 1 }
             }
         }
         // forget files that are gone
         let alive = Set(listAudio(dir).map { $0.path })
         files = files.filter { alive.contains($0.key) }
+        let weekAgo = Date().timeIntervalSince1970 - 7 * 86400
+        backoffs = backoffs.filter { $0.value.at > weekAgo }
         saveState()
         let pending = files.count
         ui {
@@ -201,16 +218,34 @@ final class CallRecorder: ObservableObject {
     func phoneInUse() -> Bool { PhoneLock.screenOn == true && PhoneLock.locked == false }
 
     // ---------------------------------------------------------------- one file
-    /// true = processed and deleted from the phone
-    private func handle(_ path: String, size: Int64, mtime: Double) async -> Bool {
+    /// true = processed and deleted from the phone, false = kept for a later try, nil = skipped (still backing off)
+    private func handle(_ path: String, size: Int64, mtime: Double, force: Bool = false) async -> Bool? {
         let name = (path as NSString).lastPathComponent
+        let shown = CallRecorder.displayName(path, mtime: mtime)
         var st = files[path] ?? FileState(size: size, mtime: mtime, since: Date().timeIntervalSince1970)
         st.attempts += 1
-        func keep(_ why: String) -> Bool {
+        /// transient = come back next round (the server is still working); otherwise back off per md5:
+        /// 10 min, 30 min, 2 h, then every 6 h (retryAt / serverFails: what the server already counted)
+        func keep(_ why: String, transient: Bool = false, retryAt: Double = 0, serverFails: Int = 0) -> Bool {
+            let now = Date().timeIntervalSince1970
             st.lastError = why
-            st.nextTry = Date().timeIntervalSince1970 + min(3600, 120 * pow(2, Double(min(st.attempts, 5)) - 1))
+            var fails = st.attempts
+            if transient {
+                st.nextTry = now + 60
+            } else if !st.md5.isEmpty {
+                var b = backoffs[st.md5] ?? Backoff()
+                b.fails = serverFails > 0 ? max(b.fails, serverFails) : b.fails + 1
+                b.nextTry = max(now + CallRecorder.backoffSeconds(b.fails), retryAt)
+                b.lastError = why; b.at = now
+                backoffs[st.md5] = b
+                fails = b.fails; st.nextTry = b.nextTry
+            } else {
+                st.nextTry = max(now + CallRecorder.backoffSeconds(st.attempts), retryAt)
+            }
             files[path] = st
-            log(name, why, ok: false)
+            let f = DateFormatter(); f.dateFormat = "M/d HH:mm"
+            let tail = transient ? "" : "（失败 \(fails) 次，\(f.string(from: Date(timeIntervalSince1970: st.nextTry))) 自动重试，可点「立即处理一次」）"
+            log(st.md5.isEmpty ? path : st.md5, shown, why + tail, ok: false)
             return false
         }
         // readable in-process, else a root-helper copy into aiw's tmp
@@ -223,8 +258,18 @@ final class CallRecorder: ObservableObject {
         defer { if let t = tmpCopy { try? FileManager.default.removeItem(atPath: t) } }
         guard let md5 = CallRecorder.md5(readPath) else { return keep("计算 MD5 失败") }
         st.md5 = md5
+        if !force, let b = backoffs[md5], b.nextTry > Date().timeIntervalSince1970 {
+            // the same recording under another path / after the list was rebuilt: still waiting, nothing to log
+            st.attempts -= 1; st.nextTry = b.nextTry; files[path] = st
+            return nil
+        }
         do {
-            var s = try await API.shared.obj("POST", "/api/callrec/check", ["md5": md5, "size": size, "name": name])
+            var s = try await API.shared.obj("POST", "/api/callrec/check", ["md5": md5, "size": size, "name": name, "force": force])
+            if s.b("backoff") && !s.b("need_audio") && !s.b("transcript_ok") {
+                // the server is backing off this file (transcription failed lately): do not re-send it
+                let why = s.s("error").isEmpty ? "转写失败，等待重试" : s.s("error")
+                return keep("已保留：" + why, retryAt: s.d("retry_at"), serverFails: Int(s.d("asr_fails")))
+            }
             if s.b("need_audio") {
                 let meta = metaFor(path, mtime: mtime, readPath: readPath)
                 var comps = URLComponents()
@@ -249,7 +294,7 @@ final class CallRecorder: ObservableObject {
                 s = try await API.shared.obj("GET", "/api/callrec/items/\(rid)/status")
                 tries += 1
             }
-            if s.b("processing") { return keep("服务器还在处理，下一轮再看") }
+            if s.b("processing") { return keep("服务器还在处理，下一轮再看", transient: true) }
             // the delete gate: re-read the file right now
             let nowSize = CallRecorder.fileSize(path)
             let nowMd5 = tmpCopy == nil ? CallRecorder.md5(path) : (helperCopy(path).flatMap { c -> String? in
@@ -261,12 +306,13 @@ final class CallRecorder: ObservableObject {
                 if why.isEmpty {
                     why = !s.b("transcript_ok") ? "转写未完成" : !s.b("summary_ok") ? "摘要未完成" : !s.b("drive_ok") ? "云盘未核对通过" : "核对不一致"
                 }
-                return keep("已保留：" + why)
+                return keep("已保留：" + why, retryAt: s.d("retry_at"), serverFails: Int(s.d("asr_fails")))
             }
             guard deleteFile(path) else { return keep("核对通过，但删除失败（权限），下次再试") }
             _ = try? await API.shared.obj("POST", "/api/callrec/items/\(rid)/deleted", ["md5": md5, "size": size])
             files[path] = nil
-            log(name, "已转写、摘要、存入云盘并核对一致，已从手机删除", ok: true)
+            backoffs[md5] = nil
+            log(md5, shown, "已转写、摘要、存入云盘并核对一致，已从手机删除", ok: true)
             return true
         } catch {
             return keep("上传/处理失败：\(error.localizedDescription)")
@@ -344,8 +390,8 @@ final class CallRecorder: ObservableObject {
         var list = (customDir.isEmpty ? [] : [customDir]) + CallRecorder.candidates
         list += trContainerDirs()
         var seen = Set<String>(), out: [DirProbe] = []
-        for p in list where !p.isEmpty && !seen.contains(p) {
-            seen.insert(p)
+        for p in list where !p.isEmpty && !seen.contains(CallRecorder.normPath(p)) {
+            seen.insert(CallRecorder.normPath(p))
             var isDir: ObjCBool = false
             let exists = FileManager.default.fileExists(atPath: p, isDirectory: &isDir) && isDir.boolValue
             let readable = exists && (try? FileManager.default.contentsOfDirectory(atPath: p)) != nil
@@ -356,7 +402,7 @@ final class CallRecorder: ObservableObject {
             out.append(DirProbe(path: p, exists: exists, readable: readable || via == "root helper", writable: writable, files: n, via: via))
         }
         var pick = ""
-        if !customDir.isEmpty, let c = out.first(where: { $0.path == customDir && $0.readable }) { pick = c.path }
+        if !customDir.isEmpty, let c = out.first(where: { CallRecorder.normPath($0.path) == CallRecorder.normPath(customDir) && $0.readable }) { pick = c.path }
         if pick.isEmpty { pick = out.first(where: { $0.readable && $0.files > 0 })?.path ?? "" }
         if pick.isEmpty { pick = out.first(where: { $0.readable && CallRecorder.candidates.contains($0.path) })?.path ?? "" }
         let chosen = pick, found = out
@@ -408,6 +454,40 @@ final class CallRecorder: ObservableObject {
         go(dir, 0)
         return out.sorted { $0.path < $1.path }
     }
+    /// /private/var/... == /var/... on iOS (/var is a symlink): compared without the /private prefix
+    static func normPath(_ p: String) -> String {
+        var s = p.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.count > 1 && s.hasSuffix("/") { s.removeLast() }
+        if s.hasPrefix("/private/var/") || s == "/private/var" { s.removeFirst("/private".count) }
+        return s
+    }
+    static let dateDir = try! NSRegularExpression(pattern: "^\\d{4}-\\d{2}-\\d{2}$")
+    static let genericStem = try! NSRegularExpression(pattern: "^(audio|recording|record|mixed|output)([._\\-](mixed|merged|full))?$", options: [.caseInsensitive])
+    /// what 最近处理 shows (callrec_scan.display_name): TrollRecorder's <YYYY-MM-DD>/<id>/audio.mixed.m4a all share
+    /// one name -> "<date> HH:mm:ss · #<id>" (a 10/13-digit id that is a Unix time -> that time); other names as they are
+    static func displayName(_ path: String, mtime: Double) -> String {
+        let name = (path as NSString).lastPathComponent
+        guard match(genericStem, (name as NSString).deletingPathExtension) else { return name }
+        let dir = (path as NSString).deletingLastPathComponent
+        let parent = (dir as NSString).lastPathComponent
+        let grand = ((dir as NSString).deletingLastPathComponent as NSString).lastPathComponent
+        let rid = match(dateDir, parent) ? "" : parent
+        let date = match(dateDir, grand) ? grand : (match(dateDir, parent) ? parent : "")
+        let f = DateFormatter()
+        if rid.count == 10 || rid.count == 13, rid.allSatisfy({ $0.isASCII && $0.isNumber }), let v0 = Double(rid) {
+            let v = rid.count == 13 ? v0 / 1000 : v0
+            if v >= 1_500_000_000 && v <= 4_100_000_000 {
+                f.dateFormat = "yyyy-MM-dd HH:mm:ss"; return f.string(from: Date(timeIntervalSince1970: v))
+            }
+        }
+        var parts: [String] = []
+        if !date.isEmpty { parts.append(date) } else if mtime > 0 { f.dateFormat = "yyyy-MM-dd"; parts.append(f.string(from: Date(timeIntervalSince1970: mtime))) }
+        if mtime > 0 { f.dateFormat = "HH:mm:ss"; parts.append(f.string(from: Date(timeIntervalSince1970: mtime))) }
+        var out = parts.joined(separator: " ")
+        if !rid.isEmpty { out += " · #" + rid }
+        return out.isEmpty ? name : out
+    }
+
     static func isRecording(_ path: String) -> Bool {
         let name = (path as NSString).lastPathComponent
         if name.hasPrefix(".") { return false }
@@ -624,18 +704,28 @@ final class CallRecorder: ObservableObject {
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         return d.appendingPathComponent("callrec-state.json")
     }
-    private struct Saved: Codable { var files: [String: FileState]; var recent: [Event] }
+    private struct Saved: Codable { var files: [String: FileState]; var recent: [Event]; var backoffs: [String: Backoff]? }
     private func loadState() {
         guard let d = try? Data(contentsOf: stateURL), let s = try? JSONDecoder().decode(Saved.self, from: d) else { return }
-        files = s.files; recent = s.recent
+        files = s.files; backoffs = s.backoffs ?? [:]
+        // 4.0.25 wrote one row per attempt (all named audio.mixed.m4a): drop those failure rows, keep the successes
+        recent = s.recent.filter { $0.key != nil || $0.ok }
     }
     private func saveState() {
         let rec = DispatchQueue.main.sync { self.recent }
-        if let d = try? JSONEncoder().encode(Saved(files: files, recent: rec)) { try? d.write(to: stateURL, options: .atomic) }
+        if let d = try? JSONEncoder().encode(Saved(files: files, recent: rec, backoffs: backoffs)) { try? d.write(to: stateURL, options: .atomic) }
     }
-    private func log(_ name: String, _ result: String, ok: Bool) {
-        let e = Event(at: Date(), name: name, result: result, ok: ok)
-        ui { self.recent.insert(e, at: 0); if self.recent.count > 30 { self.recent.removeLast(self.recent.count - 30) } }
+    /// one row per file (key): a new result replaces that file's row, moves it to the top and counts the runs
+    private func log(_ key: String, _ name: String, _ result: String, ok: Bool) {
+        ui {
+            var count = 1
+            if let i = self.recent.firstIndex(where: { $0.key == key }) {
+                count = (self.recent[i].count ?? 1) + 1
+                self.recent.remove(at: i)
+            }
+            self.recent.insert(Event(at: Date(), name: name, result: result, ok: ok, key: key, count: count), at: 0)
+            if self.recent.count > 30 { self.recent.removeLast(self.recent.count - 30) }
+        }
     }
 
     static func j(_ b: Bool?) -> Any { b.map { $0 as Any } ?? NSNull() }

@@ -386,8 +386,11 @@ extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 extern int proc_name(int pid, void *buffer, uint32_t buffersize);
 
 static NSArray<NSString *> *trRoots(void) {
+    // v4.0.26: + /var/mobile/Media/DCIM/TrollRecorder (Recordings/<date>/<id>/audio.mixed.m4a). Only that sub-folder of
+    // DCIM, never the camera roll; compared after realpath (so /private/var/... and /var/... both match)
     NSMutableArray *roots = [NSMutableArray arrayWithArray:@[@"/var/mobile/Library/Preferences/wiki.qaq.trapp",
-                                                             @"/var/mobile/Media/TrollRecorder"]];
+                                                             @"/var/mobile/Media/TrollRecorder",
+                                                             @"/var/mobile/Media/DCIM/TrollRecorder"]];
     NSString *base = @"/var/mobile/Containers/Data/Application";
     for (NSString *uuid in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:base error:nil] ?: @[]) {
         NSString *meta = [NSString stringWithFormat:@"%@/%@/.com.apple.mobile_container_manager.metadata.plist", base, uuid];

@@ -42,6 +42,13 @@ Endpoints (all behind the API token)
   POST   /api/callrec/items/{id}/retry    re-run the steps that need no audio (summary)
   DELETE /api/callrec/items/{id}          remove the record from aiw (the Drive file stays)
   POST   /api/callrec/device              the phone's self-check (directory probe, watchdog, recent runs)
+  POST   /api/callrec/test_asr            v4.0.26 测试转写: 1 s of built-in silence -> upstream status + error
+
+v4.0.26 (callrec-500): an HTTP error from the transcription API keeps the gateway's error code / message (scrubbed of
+keys and Base64, <= 200 chars) in the failure reason and one log line; 400 / 422 / 500 are retried with a leaner body
+(no reasoning_effort / stream_options, then stream=false) and the variant that works is remembered (kv
+callrec_asr_variant). A failed transcription backs off per file (md5): 10 min, 30 min, 2 h, then every 6 h -
+/api/callrec/check answers need_audio=false until then unless the phone sends force=true (「立即处理一次」).
 """
 from __future__ import annotations
 
@@ -88,6 +95,103 @@ TRANSCRIBE_PROMPT = ("请把这段通话录音逐字转写成文字：只输出�
                      "中文就输出中文原话（保留口语、语气词），其他语言照原语言写出；"
                      "如果能区分不同说话人，每句话前标注「说话人A：」「说话人B：」；没有人说话就什么都不输出。")
 MAX_MB = float(os.environ.get("AIW_CALLREC_MAX_MB", "500"))
+# v4.0.26 (callrec-500): when the gateway answers 400 / 422 / 500 the same audio is sent again with a leaner body
+# (some OpenAI-compatible gateways reject reasoning_effort / stream_options, or non-streaming only); the variant that
+# worked is remembered per (base, model) so the next call starts with it. Never another model, never deleting audio.
+ASR_VARIANTS = ("full", "lean", "lean_nostream")   # full = 4.0.25 body; lean = no reasoning_effort / stream_options;
+                                                   # lean_nostream = lean + stream=false
+ASR_RETRY_STATUS = (400, 422, 500)
+VARIANT_KEY = "callrec_asr_variant"
+# a transcription that failed: the next try for that file (md5) after 10 min, 30 min, 2 h, then every 6 h; the phone's
+# 「立即处理一次」sends force=true and skips the wait
+BACKOFF = (600, 1800, 7200, 21600)
+
+
+def backoff_seconds(fails: int) -> int:
+    """fails = failed transcriptions so far (>= 1) -> seconds until the next try."""
+    return BACKOFF[max(0, min(int(fails or 1), len(BACKOFF)) - 1)]
+
+
+_SECRET_RES = (
+    re.compile(r"data:[\w/+.\-]*;base64,[A-Za-z0-9+/=_\-]*", re.I),          # a data URI (audio)
+    re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-~+/=]{6,}"),                         # an Authorization value
+    re.compile(r"\b(?:sk|ak|key|api[_-]?key)[-_][A-Za-z0-9._\-]{8,}", re.I),       # sk-xxx style keys
+    re.compile(r"(?i)(api[_-]?key|access[_-]?token|authorization|token|secret)([\"']?\s*[:=]\s*[\"']?)[^\s\"',}]+"),
+    re.compile(r"[A-Za-z0-9+/=_\-]{40,}"),                                      # long base64 / hex runs (audio, keys)
+)
+
+
+def scrub(s: str, limit: int = 200) -> str:
+    """Upstream error text made safe to show and log: no keys, no Base64 / audio, one line, <= limit chars."""
+    s = str(s or "")
+    s = _SECRET_RES[0].sub("data:…", s)
+    s = _SECRET_RES[1].sub("Bearer ***", s)
+    s = _SECRET_RES[2].sub("***", s)
+    s = _SECRET_RES[3].sub(lambda m: m.group(1) + m.group(2) + "***", s)
+    s = _SECRET_RES[4].sub("…", s)
+    s = re.sub(r"<[^>]{0,200}>", " ", s)      # an HTML error page
+    s = re.sub(r"\s+", " ", s).strip()
+    return s if len(s) <= limit else s[:limit - 1] + "…"
+
+
+def error_detail(raw: Any) -> dict:
+    """{code, message} from an upstream error body: OpenAI style {"error": {"message", "code", "type"}}, DashScope
+    native {"code", "message", "request_id"}, {"error": "text"}, {"detail": ...}, or plain text / HTML. Scrubbed."""
+    if isinstance(raw, (bytes, bytearray)):
+        raw = bytes(raw[:20000]).decode("utf-8", "replace")
+    j: Any = None
+    if isinstance(raw, (dict, list)):
+        j = raw
+    else:
+        t = str(raw or "").strip()
+        if t.startswith("data:") and "{" in t:      # an SSE error event
+            t = t[t.index("{"):]
+        with contextlib.suppress(ValueError):
+            j = json.loads(t)
+        if j is None:
+            return {"code": "", "message": scrub(t)}
+    if isinstance(j, list):
+        j = j[0] if j and isinstance(j[0], dict) else {"message": json.dumps(j, ensure_ascii=False)}
+    if not isinstance(j, dict):
+        return {"code": "", "message": scrub(str(j))}
+    e = j.get("error")
+    code, msg = "", ""
+    if isinstance(e, dict):
+        code = e.get("code") or e.get("type") or ""
+        msg = e.get("message") or e.get("msg") or ""
+        if not msg and isinstance(e.get("metadata"), dict):
+            msg = str(e["metadata"].get("raw") or "")
+    elif isinstance(e, str):
+        msg = e
+    if not msg:
+        msg = j.get("message") or j.get("msg") or j.get("detail") or j.get("error_msg") or ""
+        if not isinstance(msg, str):
+            msg = json.dumps(msg, ensure_ascii=False)
+    if not code:
+        code = j.get("code") or j.get("error_code") or ""
+    return {"code": scrub(str(code), 60), "message": scrub(msg)}
+
+
+class AsrHTTPError(RuntimeError):
+    """The transcription API answered with an HTTP error (str() is safe to show: status + scrubbed code / message)."""
+
+    def __init__(self, status: int, code: str = "", message: str = "", variant: str = ""):
+        self.status, self.code, self.message, self.variant = int(status), code or "", message or "", variant
+        tail = "：" + " ".join(x for x in (self.code, self.message) if x) if (self.code or self.message) else ""
+        super().__init__(f"转写接口返回 {self.status}{tail}")
+
+
+def silence_wav(seconds: float = 1.0, rate: int = 16000) -> bytes:
+    """A short 16 kHz mono s16 silent wav (the 测试转写 sample; no recording involved)."""
+    import io
+    import wave
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(b"\x00\x00" * int(rate * seconds))
+    return buf.getvalue()
 DRIVE_API = "https://www.googleapis.com/drive/v3"
 DRIVE_UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
 TRANSPORT: Optional[httpx.AsyncBaseTransport] = None   # tests: httpx.MockTransport for Drive + ASR
@@ -270,35 +374,95 @@ class Transcriber:
         segs = sorted(f for f in os.listdir(work) if f.startswith("seg") and f.endswith(".wav"))
         return [(os.path.join(work, f), "wav") for f in segs if os.path.getsize(os.path.join(work, f)) > 1000]
 
-    async def _chat(self, ep: dict, data: bytes, fmt: str) -> str:
-        model = ep["model"]
-        b64 = base64.b64encode(data).decode()
-        if len(b64) >= MAX_B64:
-            raise StepFail("音频分段超过接口 10 MB 上限（请调小切段时长）")
-        mime = OMNI_FORMATS.get(fmt, f"audio/{fmt}")
-        content: list = [{"type": "input_audio", "input_audio": {"data": f"data:{mime};base64,{b64}", "format": fmt}}]
+    # -------------------------------------------------------------- request variants (v4.0.26)
+    def _vkey(self, ep: dict) -> str:
+        return f"{ep.get('base', '')}|{ep.get('model', '')}"
+
+    def remembered_variant(self, ep: dict) -> str:
+        v = (self.store.kv_get(VARIANT_KEY, {}) or {}).get(self._vkey(ep)) if self.store is not None else None
+        return v if v in ASR_VARIANTS else "full"
+
+    def remember_variant(self, ep: dict, variant: str):
+        if self.store is None or variant not in ASR_VARIANTS:
+            return
+        allv = self.store.kv_get(VARIANT_KEY, {}) or {}
+        if allv.get(self._vkey(ep)) != variant:
+            allv[self._vkey(ep)] = variant
+            self.store.kv_set(VARIANT_KEY, allv)
+            log.info("callrec asr: model=%s now uses request variant %s", ep.get("model"), variant)
+
+    def variant_order(self, ep: dict) -> list[str]:
+        first = self.remembered_variant(ep)
+        return [first] + [v for v in ASR_VARIANTS if v != first]
+
+    @staticmethod
+    def chat_body(model: str, b64_uri: str, fmt: str, variant: str = "full") -> dict:
+        content: list = [{"type": "input_audio", "input_audio": {"data": b64_uri, "format": fmt}}]
         asr = "asr" in model.lower()
         if not asr:   # an omni / audio-in chat model needs to be told what to do
             content.append({"type": "text", "text": TRANSCRIBE_PROMPT})
-        body = {"model": model, "messages": [{"role": "user", "content": content}], "stream": True,
-                "stream_options": {"include_usage": True}}
+        body: dict = {"model": model, "messages": [{"role": "user", "content": content}], "stream": True}
+        if variant == "full":
+            body["stream_options"] = {"include_usage": True}
+        if variant == "lean_nostream":
+            body["stream"] = False
         if not asr:
             body["modalities"] = ["text"]
-            if re.search(r"qwen3\.8-omni", model, re.I):   # thinking on by default (xhigh): off for a transcript
+            if variant == "full" and re.search(r"qwen3\.8-omni", model, re.I):   # thinking on by default: off for a transcript
                 body["reasoning_effort"] = "none"
+        return body
+
+    async def _chat(self, ep: dict, data: bytes, fmt: str, trace: Optional[list] = None) -> str:
+        """chat/completions with the remembered request variant first; on 400 / 422 / 500 the leaner variants
+        (no reasoning_effort / stream_options, then stream=false). The one that answered is remembered."""
+        b64 = base64.b64encode(data).decode()
+        if len(b64) >= MAX_B64:
+            raise StepFail("音频分段超过接口 10 MB 上限（请调小切段时长）")
+        uri = f"data:{OMNI_FORMATS.get(fmt, f'audio/{fmt}')};base64,{b64}"
+        last: Optional[AsrHTTPError] = None
+        for variant in self.variant_order(ep):
+            try:
+                text = await self._chat_once(ep, self.chat_body(ep["model"], uri, fmt, variant), variant)
+            except AsrHTTPError as e:
+                if trace is not None:
+                    trace.append({"variant": variant, "status": e.status, "code": e.code, "message": e.message})
+                last = e
+                if e.status in ASR_RETRY_STATUS:
+                    continue
+                raise
+            if trace is not None:
+                trace.append({"variant": variant, "status": 200, "code": "", "message": ""})
+            self.remember_variant(ep, variant)
+            return text
+        raise last if last is not None else StepFail("转写失败")
+
+    async def _chat_once(self, ep: dict, body: dict, variant: str) -> str:
         text = ""
         async with _client(300) as c:
             async with c.stream("POST", ep["base"] + "/chat/completions", json=body,
                                 headers={"Authorization": f"Bearer {ep['key']}"}) as r:
                 if r.status_code >= 400:
-                    raise StepFail(f"转写接口返回 {r.status_code}")
+                    raw = b""
+                    with contextlib.suppress(Exception):
+                        raw = await r.aread()
+                    d = error_detail(raw)
+                    # one line, no audio / transcript / key: status, model, variant, the gateway's code + message
+                    log.warning("callrec asr: HTTP %s model=%s variant=%s code=%s msg=%s", r.status_code, ep.get("model"),
+                                variant, d["code"], d["message"])
+                    raise AsrHTTPError(r.status_code, d["code"], d["message"], variant)
                 ctype = r.headers.get("content-type", "")
                 if "text/event-stream" not in ctype:
                     raw = await r.aread()
                     try:
                         j = json.loads(raw)
+                    except ValueError:
+                        raise StepFail("转写接口返回的不是 JSON")
+                    if isinstance(j, dict) and j.get("error"):
+                        d = error_detail(j)
+                        raise AsrHTTPError(500, d["code"], d["message"], variant)
+                    try:
                         return str(((j.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
-                    except (ValueError, AttributeError, IndexError):
+                    except (AttributeError, IndexError):
                         raise StepFail("转写接口返回的不是 JSON")
                 async for line in r.aiter_lines():
                     line = line.strip()
@@ -311,23 +475,66 @@ class Transcriber:
                         ch = json.loads(d)
                     except ValueError:
                         continue
+                    if isinstance(ch, dict) and ch.get("error"):   # an error event inside the stream
+                        det = error_detail(ch)
+                        log.warning("callrec asr: stream error model=%s variant=%s code=%s msg=%s", ep.get("model"),
+                                    variant, det["code"], det["message"])
+                        raise AsrHTTPError(500, det["code"], det["message"], variant)
                     for c0 in ch.get("choices") or []:
                         delta = c0.get("delta") or {}
                         if isinstance(delta.get("content"), str):
                             text += delta["content"]
         return text
 
-    async def _whisper(self, ep: dict, data: bytes, fmt: str) -> str:
+    async def _whisper(self, ep: dict, data: bytes, fmt: str, trace: Optional[list] = None) -> str:
         async with _client(300) as c:
             r = await c.post(ep["base"] + "/audio/transcriptions", headers={"Authorization": f"Bearer {ep['key']}"},
                              data={"model": ep["model"], "language": "zh", "response_format": "json"},
                              files={"file": (f"audio.{fmt}", data, f"audio/{fmt}")})
         if r.status_code >= 400:
-            raise StepFail(f"转写接口返回 {r.status_code}")
+            d = error_detail(r.content)
+            log.warning("callrec asr: HTTP %s model=%s variant=whisper code=%s msg=%s", r.status_code, ep.get("model"),
+                        d["code"], d["message"])
+            if trace is not None:
+                trace.append({"variant": "whisper", "status": r.status_code, "code": d["code"], "message": d["message"]})
+            raise AsrHTTPError(r.status_code, d["code"], d["message"], "whisper")
+        if trace is not None:
+            trace.append({"variant": "whisper", "status": r.status_code, "code": "", "message": ""})
         try:
             return str(r.json().get("text") or "")
         except ValueError:
             return r.text
+
+    def _is_whisper(self, ep: dict) -> bool:
+        return bool(re.search(r"whisper|transcribe", ep["model"], re.I))
+
+    async def probe(self, seconds: float = 1.0) -> dict:
+        """设置 ›「测试转写」: ~1 s of built-in silence through the same request path; every attempt's HTTP status and
+        the gateway's (scrubbed) error come back as they are. No recording involved."""
+        ep = self.endpoint()
+        host = re.sub(r"^https?://", "", ep.get("base") or "").split("/")[0]
+        out = {"ok": False, "model": ep.get("model") or "", "provider": ep.get("provider") or "", "host": host,
+               "status": 0, "code": "", "error": "", "variant": "", "attempts": [], "ms": 0, "chars": 0}
+        if not ep.get("key"):
+            out["error"] = "没有配置模型密钥，无法转写"
+            return out
+        trace: list = []
+        t0 = time.monotonic()
+        try:
+            data = silence_wav(seconds)
+            text = await (self._whisper(ep, data, "wav", trace) if self._is_whisper(ep) else self._chat(ep, data, "wav", trace))
+            out.update(ok=True, status=200, chars=len(text or ""))
+        except AsrHTTPError as e:
+            out.update(status=e.status, code=e.code, error=str(e))
+        except StepFail as e:
+            out["error"] = str(e)
+        except httpx.HTTPError as e:
+            out["error"] = f"连不上转写接口：{type(e).__name__}"
+        out["ms"] = int((time.monotonic() - t0) * 1000)
+        out["attempts"] = trace
+        if trace:
+            out["variant"] = trace[-1]["variant"]
+        return out
 
     async def __call__(self, path: str) -> str:
         ep = self.endpoint()
@@ -338,7 +545,7 @@ class Transcriber:
             segs = await self.segments(path, settings(self.store)["segment_seconds"], work)
             if not segs:
                 raise StepFail("录音里没有可转写的音频")
-            whisper = bool(re.search(r"whisper|transcribe", ep["model"], re.I))
+            whisper = self._is_whisper(ep)
             parts = []
             for f, fmt in segs:
                 with open(f, "rb") as fh:
@@ -350,10 +557,17 @@ class Transcriber:
                         parts.append(t.strip())
                         last = None
                         break
+                    except AsrHTTPError as e:
+                        last = e
+                        # 400 / 422 / 500 already went through every request variant; a 4xx will not change on a
+                        # repeat - only 502 / 503 / 504 / 429 get one more go
+                        if e.status in ASR_RETRY_STATUS or (400 <= e.status < 500 and e.status != 429):
+                            break
                     except (StepFail, httpx.HTTPError) as e:
                         last = e
                 if last is not None:
-                    raise StepFail(str(last) if isinstance(last, StepFail) else f"转写请求失败：{type(last).__name__}")
+                    raise StepFail(str(last) if isinstance(last, (StepFail, AsrHTTPError))
+                                   else f"转写请求失败：{type(last).__name__}")
             return "\n".join(p for p in parts if p).strip()
         finally:
             shutil.rmtree(work, ignore_errors=True)
@@ -567,6 +781,19 @@ class Drive:
         return {**j, "folder": f"{ROOT_FOLDER}/{month}"}
 
 
+GENERIC_NAME = re.compile(r"^(audio|recording|record|mixed|output)([._\-](mixed|merged|full))?\.[a-z0-9]+$", re.I)
+
+
+def drive_name(rec: dict, audio: str = "") -> str:
+    """The Drive file name: the phone's file name, unless it is TrollRecorder's generic audio.mixed.m4a (every recording
+    has that name, in <date>/<id>/) - then 通话录音_YYYYMMDD_HHMMSS.<ext> from the recording time."""
+    name = os.path.basename(rec.get("file_name") or audio or "audio.m4a")
+    if GENERIC_NAME.match(name):
+        ts = time.strftime("%Y%m%d_%H%M%S", time.localtime(float(rec.get("recorded_at") or _now())))
+        return f"通话录音_{ts}.{ext_of(name) or 'm4a'}"
+    return name
+
+
 MIME = {"m4a": "audio/mp4", "caf": "audio/x-caf", "wav": "audio/wav", "aac": "audio/aac", "mp3": "audio/mpeg",
         "amr": "audio/amr", "flac": "audio/flac", "ogg": "audio/ogg", "opus": "audio/ogg", "webm": "audio/webm"}
 
@@ -586,6 +813,9 @@ class CallRec:
         self.sem = asyncio.Semaphore(int(os.environ.get("AIW_CALLREC_PARALLEL", "1")))
         store._x(SCHEMA)
         store._x("CREATE INDEX IF NOT EXISTS ix_callrec_time ON call_records(recorded_at)")
+        for col in ("asr_fails INTEGER DEFAULT 0", "next_try_at REAL DEFAULT 0"):   # v4.0.26 per-file back-off
+            with contextlib.suppress(Exception):
+                store._x(f"ALTER TABLE call_records ADD COLUMN {col}")
         self.sweep_tmp()
 
     # -------------------------------------------------------------- records
@@ -646,9 +876,18 @@ class CallRec:
             return True
         return not rec.get("drive_ok") and self.drive_ready()
 
+    @staticmethod
+    def in_backoff(rec: Optional[dict], now: Optional[float] = None) -> bool:
+        """A transcription failed lately and the next try for this file (md5) is not due yet."""
+        if not rec or rec.get("transcript_ok"):
+            return False
+        return float(rec.get("next_try_at") or 0) > (now if now is not None else _now())
+
     def status(self, rec: dict) -> dict:
         rid = rec["id"]
-        return {"id": rid, "status": rec.get("status") or "", "error": rec.get("error") or "",
+        return {"asr_fails": int(rec.get("asr_fails") or 0), "retry_at": float(rec.get("next_try_at") or 0),
+                "backoff": self.in_backoff(rec), "attempts": int(rec.get("attempts") or 0),
+                "id": rid, "status": rec.get("status") or "", "error": rec.get("error") or "",
                 "transcript_ok": bool(rec.get("transcript_ok")), "summary_ok": bool(rec.get("summary_ok")),
                 "drive_ok": bool(rec.get("drive_ok")),
                 "drive": {"id": rec.get("drive_file_id") or "", "size": rec.get("drive_size"),
@@ -718,16 +957,21 @@ class CallRec:
         # a. transcript
         if not rec.get("transcript_ok"):
             if audio:
+                failed = True
                 try:
                     text = await self.transcribe(audio)
                     if text.strip():
-                        self._upd(rid, transcript=text.strip(), transcript_ok=1)
+                        self._upd(rid, transcript=text.strip(), transcript_ok=1, asr_fails=0, next_try_at=0)
+                        failed = False
                     else:
                         errs.append("转写为空（没有识别到说话），录音保留在手机上")
-                except StepFail as e:
+                except (StepFail, AsrHTTPError) as e:
                     errs.append(f"转写失败：{e}")
                 except Exception as e:  # noqa: BLE001
                     errs.append(f"转写失败：{type(e).__name__}")
+                if failed:   # back off for this file: 10 min, 30 min, 2 h, then every 6 h (force skips it)
+                    n = int((self.get(rid) or {}).get("asr_fails") or 0) + 1
+                    self._upd(rid, asr_fails=n, next_try_at=_now() + backoff_seconds(n))
             else:
                 errs.append("等待手机重新上传录音以转写")
         rec = self.get(rid)
@@ -754,7 +998,7 @@ class CallRec:
                 try:
                     month = time.strftime("%Y-%m", time.localtime(float(rec.get("recorded_at") or _now())))
                     ext = ext_of(rec.get("file_name") or audio)
-                    j = await self.drive.upload(audio, rec.get("file_name") or os.path.basename(audio), rec["md5"], month,
+                    j = await self.drive.upload(audio, drive_name(rec, audio), rec["md5"], month,
                                                 MIME.get(ext, "application/octet-stream"))
                     dsize, dmd5 = int(j.get("size") or -1), norm_md5(j.get("md5Checksum"))
                     ok = dsize == int(rec["size"]) and dmd5 == norm_md5(rec["md5"])
@@ -916,6 +1160,10 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
             return {"known": False, "need_audio": True, "delete_ok": False}
         if int(rec["size"]) != size:
             raise HTTPException(409, "同一 MD5 的文件大小不同")
+        if svc.in_backoff(rec) and not body.get("force"):
+            # v4.0.26: transcription failed lately -> do not ask for the audio again before retry_at (the phone's
+            # 「立即处理一次」sends force=true). Stops one failing file from being re-sent every round.
+            return {"known": True, **svc.status(rec), "need_audio": False}
         # the steps that need no audio (summary from the saved transcript, Drive re-check) run now
         t = svc.running.get(rec["id"])
         if rec.get("transcript_ok") and not rec.get("summary_ok") and (t is None or t.done()):
@@ -994,6 +1242,14 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
         _rec(rid)
         store.delete("call_records", rid)
         return {"ok": True}
+
+    @app.post("/api/callrec/test_asr", dependencies=[Depends(auth)])
+    async def cr_test_asr():
+        """设置 ›「测试转写」: ~1 s of built-in silence to the transcription model; the upstream status + error as is."""
+        tr = svc.transcribe
+        if not hasattr(tr, "probe"):
+            tr = Transcriber(store, secrets)
+        return await tr.probe()
 
     @app.post("/api/callrec/device", dependencies=[Depends(auth)])
     async def cr_device(body: dict = Body(...)):

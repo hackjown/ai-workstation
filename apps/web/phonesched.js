@@ -133,16 +133,39 @@
   }
   async function upload(file, f) {
     if (!file) return;
-    toast("上传录屏、提取关键帧…");
+    const mb = Math.max(1, Math.round(file.size / 1024 / 1024));
+    toast(`上传录屏（${mb} MB）…`);
     try {
-      const r = await fetch(`/api/phone/recordings/video?name=${encodeURIComponent(f.name.value || file.name)}`, {
-        method: "POST", headers: { ...H(), "Content-Type": file.type || "application/octet-stream" }, body: file });
-      const j = await r.json(); if (!r.ok) throw new Error(j.detail || r.status);
+      const j = await new Promise((res, rej) => {
+        const x = new XMLHttpRequest();
+        x.open("POST", `/api/phone/recordings/video?name=${encodeURIComponent(f.name.value || file.name)}`);
+        const hdrs = H();
+        Object.keys(hdrs).forEach((k) => x.setRequestHeader(k, hdrs[k]));
+        x.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+        let lastPct = -10;
+        x.upload.onprogress = (ev) => {
+          if (!ev.lengthComputable) return;
+          const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+          if (pct - lastPct >= 10 || pct === 100) {
+            lastPct = pct;
+            toast(pct >= 100 ? "上传完成，服务器正在提取关键帧…" : `上传录屏 ${pct}%（${mb} MB）…`);
+          }
+        };
+        x.onload = () => {
+          let data = {};
+          try { data = JSON.parse(x.responseText || "{}"); } catch (_) { data = { detail: (x.responseText || "").slice(0, 160) }; }
+          if (x.status >= 200 && x.status < 300) res(data);
+          else rej(new Error(data.detail || (x.status === 413 ? "视频太大（超过服务器上限）" : `HTTP ${x.status}`)));
+        };
+        x.onerror = () => rej(new Error("网络断开或上传失败"));
+        x.send(file);
+      });
       toast(`提取了 ${j.frames} 张关键帧，正在生成步骤…`);
       const d = await api("POST", `/api/phone/recordings/${j.id}/plan`);
       f.steps.value = toLines(d.steps); if (!f.name.value) f.name.value = d.name || "";
       toast(d.source === "model" ? "已生成草稿步骤：检查/修改后点「保存并定时」" : (d.notes || "只识别出打开的 App，请补上要点的按钮"));
     } catch (e) { toast("没有生成：" + (e.message || e)); }
+    finally { const inp = document.getElementById("psVideo"); if (inp) inp.value = ""; }
   }
   /* v4.0.23: one line per step (each truncated with …), at most 4 shown, so a narrow phone never squeezes it */
   function stepsList(steps) {

@@ -455,7 +455,7 @@ class Recordings:
         self._save(rec)
         return {"id": rec["id"], "frames": len(frames)}
 
-    def contact_sheet(self, rid: str, limit: int = 12) -> str:
+    def contact_sheet(self, rid: str, limit: int = 16) -> str:
         rec = self.get(rid) or {}
         files = [os.path.join(self.root(rid), f["file"]) for f in rec.get("frames") or []]
         files = [f for f in files if os.path.isfile(f)]
@@ -468,20 +468,35 @@ class Recordings:
 
 
 async def extract_keyframes(video: str, out_dir: str, limit: int = 24) -> list[str]:
-    """Scene-change keyframes (≤ limit, 360 px wide) with ffmpeg; a near-static video falls back to 1 frame/s."""
+    """Scene-change keyframes (≤ limit, 480 px wide) with ffmpeg across the ENTIRE video duration.
+    Samples at 1 fps before scene detection so long 60fps iPhone screen recordings (6+ min, 500MB+) finish in seconds
+    and cover the whole video instead of stopping after the first 24 frames."""
     os.makedirs(out_dir, exist_ok=True)
     ff = shutil.which("ffmpeg") or "ffmpeg"
+    scan_cap = max(limit * 6, 200)
 
-    async def run(vf: str) -> list[str]:
+    def _subsample(files: list[str]) -> list[str]:
+        if len(files) <= limit:
+            return files
+        step = (len(files) - 1) / (limit - 1)
+        keep = [files[round(i * step)] for i in range(limit)]
+        keep_set = set(keep)
+        for f in files:
+            if f not in keep_set:
+                with contextlib.suppress(OSError):
+                    os.remove(f)
+        return keep
+
+    async def run(vf: str, max_frames: int) -> list[str]:
         for f in os.listdir(out_dir):
             if f.startswith("f") and f.endswith(".jpg"):
                 os.remove(os.path.join(out_dir, f))
         p = await asyncio.create_subprocess_exec(ff, "-hide_banner", "-loglevel", "error", "-i", video, "-vf", vf,
-                                                 "-vsync", "vfr", "-frames:v", str(limit), "-q:v", "4",
+                                                 "-vsync", "vfr", "-frames:v", str(max_frames), "-q:v", "4",
                                                  os.path.join(out_dir, "f%03d.jpg"),
                                                  stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
         try:
-            _, err = await asyncio.wait_for(p.communicate(), float(os.environ.get("AIW_FFMPEG_TIMEOUT", "120")))
+            _, err = await asyncio.wait_for(p.communicate(), float(os.environ.get("AIW_FFMPEG_TIMEOUT", "300")))
         except asyncio.TimeoutError:
             with contextlib.suppress(Exception):
                 p.kill()
@@ -490,10 +505,12 @@ async def extract_keyframes(video: str, out_dir: str, limit: int = 24) -> list[s
             raise RuntimeError("ffmpeg 失败：" + (err or b"").decode(errors="ignore")[-300:])
         return sorted(os.path.join(out_dir, f) for f in os.listdir(out_dir) if f.startswith("f") and f.endswith(".jpg"))
 
-    frames = await run("select='eq(n\\,0)+gt(scene\\,0.06)',scale=360:-2")
+    frames = await run("fps=1,scale=480:-2,select='eq(n\\,0)+gt(scene\\,0.05)'", scan_cap)
     if len(frames) < 3:
-        frames = await run("fps=1,scale=360:-2")
-    return frames[:limit]
+        frames = await run("fps=0.5,scale=480:-2", scan_cap)
+    if len(frames) < 3:
+        frames = await run("fps=1,scale=480:-2", scan_cap)
+    return _subsample(frames)
 
 
 def contact_sheet(files: list[str], cols: int = 4, width: int = 240) -> str:
@@ -697,7 +714,8 @@ def mount(app, store, sessions, auto, recs: Recordings, auth, vision=None) -> No
         d = os.path.join(artifacts_dir(sessions), "phone_rec", "_in")
         os.makedirs(d, exist_ok=True)
         p = os.path.join(d, f"{uuid.uuid4().hex[:10]}.mov")
-        cap = int(float(os.environ.get("AIW_PHONE_VIDEO_MAX_MB", "300")) * 1024 * 1024)
+        cap_mb = float(os.environ.get("AIW_PHONE_VIDEO_MAX_MB", "2048"))
+        cap = int(cap_mb * 1024 * 1024)
         n = 0
         with open(p, "wb") as f:
             async for chunk in request.stream():
@@ -705,7 +723,7 @@ def mount(app, store, sessions, auto, recs: Recordings, auth, vision=None) -> No
                 if n > cap:
                     f.close()
                     os.remove(p)
-                    raise HTTPException(413, "视频太大")
+                    raise HTTPException(413, f"视频太大（上限 {int(cap_mb)} MB）")
                 f.write(chunk)
         if n == 0:
             os.remove(p)

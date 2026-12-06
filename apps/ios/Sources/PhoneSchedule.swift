@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import ReplayKit
 import PhotosUI
+import AVFoundation
 
 /// v4.0.22 手机定时操作 + 演示学习 (server: services/api/aiw_api/phone_schedule.py, phone_steps.py).
 ///
@@ -217,16 +218,59 @@ struct PhoneRecordView: View {
 
     func upload(_ item: PhotosPickerItem?) async {
         guard let item = item else { return }
-        working = "上传录屏…"; defer { working = "" }
+        rec.error = ""
+        working = "读取录屏…"; defer { working = ""; video = nil }
         do {
             guard let mv = try await item.loadTransferable(type: PickedMovie.self) else { rec.error = "读不了这个视频"; return }
+            defer { try? FileManager.default.removeItem(at: mv.url) }
+            var uploadURL = mv.url
+            var contentType = "video/quicktime"
+            var compressedURL: URL? = nil
+            defer { if let c = compressedURL { try? FileManager.default.removeItem(at: c) } }
+
+            // Compress large screen recordings (> 40 MB) on-device with hardware VideoToolbox before uploading
+            let origBytes = (try? FileManager.default.attributesOfItem(atPath: mv.url.path)[.size] as? NSNumber)?.int64Value ?? 0
+            if origBytes > 40 * 1024 * 1024 {
+                working = "录屏较大（\(origBytes / 1024 / 1024) MB），压缩中…"
+                if let out = await Self.compressVideo(mv.url) {
+                    let compBytes = (try? FileManager.default.attributesOfItem(atPath: out.path)[.size] as? NSNumber)?.int64Value ?? 0
+                    if compBytes > 0 && compBytes < origBytes {
+                        uploadURL = out
+                        contentType = "video/mp4"
+                        compressedURL = out
+                    } else {
+                        try? FileManager.default.removeItem(at: out)
+                    }
+                }
+            }
+
+            let sendMB = max(1, ((try? FileManager.default.attributesOfItem(atPath: uploadURL.path)[.size] as? NSNumber)?.int64Value ?? 0) / 1024 / 1024)
+            working = "上传录屏（\(sendMB) MB）…"
             let q = (name.isEmpty ? "录屏" : name).addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-            let r = try await api.postFile("/api/phone/recordings/video?name=\(q)", file: mv.url, contentType: "video/quicktime") { _ in }
+            let r = try await api.postFile("/api/phone/recordings/video?name=\(q)", file: uploadURL, contentType: contentType) { p in
+                let pct = Int(p * 100)
+                working = pct >= 100 ? "上传完成，服务器正在提取关键帧…" : "上传录屏 \(pct)%（\(sendMB) MB）…"
+            }
             working = "抽了 \(r.d("frames") > 0 ? Int(r.d("frames")) : 0) 张关键帧，生成步骤中…"
-            draft = try await api.obj("POST", "/api/phone/recordings/\(r.s("id"))/plan")
-            try? FileManager.default.removeItem(at: mv.url)
+            draft = try await api.obj("POST", "/api/phone/recordings/\(r.s("id"))/plan", timeout: 180)
             showEditor = draft != nil
         } catch { rec.error = error.localizedDescription }
+    }
+
+    private static func compressVideo(_ src: URL) async -> URL? {
+        let asset = AVURLAsset(url: src)
+        guard let exp = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetMediumQuality) else { return nil }
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("aiw-rec-\(UUID().uuidString.prefix(8)).mp4")
+        try? FileManager.default.removeItem(at: out)
+        exp.outputURL = out
+        exp.outputFileType = .mp4
+        exp.shouldOptimizeForNetworkUse = true
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            exp.exportAsynchronously { cont.resume() }
+        }
+        if exp.status == .completed { return out }
+        try? FileManager.default.removeItem(at: out)
+        return nil
     }
 }
 

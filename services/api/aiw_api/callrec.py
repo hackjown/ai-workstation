@@ -1,4 +1,10 @@
 """v4.0.24 通话录音转文字 (call recordings -> transcript + summary + to-dos, audio archived to the user's Google Drive).
+v4.0.25 (callrec-reuse): no own Google connection / OAuth client / redirect any more - the Drive upload uses the token of
+the existing 设置 › 连接器「Google 云端硬盘」connector (the native Google connection whose services include "gdrive";
+requested scopes drive.readonly + drive.file, see oauth/providers.py), refreshed by Connections.access_token like every
+connector. A grant without drive or drive.file (read-only) is reported as "需要在 设置 › 连接器 重新授权", never fixed
+with a second connection. The transcription model is no longer a setting of this page: it comes from 设置 › 模型
+(asr_choice: the 通话模型 omni_model when it can transcribe over HTTP, else the main model's provider + qwen3-asr-flash).
 
 The recorder is TrollRecorder (巨魔录音机, wiki.qaq.trapp) on the iPhone; aiw does not record anything itself. The iOS app
 (CallRecorder.swift) watches TrollRecorder's folder, and for every finished recording (size stable, no call going on):
@@ -9,8 +15,8 @@ The recorder is TrollRecorder (巨魔录音机, wiki.qaq.trapp) on the iPhone; a
          a. transcribes them (ASR model over the OpenAI-compatible API: chat/completions input_audio, or
             /audio/transcriptions for whisper-style models; ffmpeg cuts long calls into segments)
          b. summarises the transcript + extracts to-dos (the small chat model, JSON answer)
-         c. uploads the ORIGINAL bytes to Google Drive「aiw 通话录音/YYYY-MM」(drive.file scope only) and reads back
-            size + md5Checksum
+         c. uploads the ORIGINAL bytes to Google Drive「aiw 通话录音/YYYY-MM」(the 连接器「Google 云端硬盘」token) and
+            reads back size + md5Checksum
        and ALWAYS removes the temp audio when the run ends (success or not): audio is never kept on the server.
   3. GET /api/callrec/items/{id}/status  -> delete_ok is true only when
          transcript saved  AND  summary saved  AND  Drive size == local size AND Drive md5 == local md5
@@ -20,14 +26,12 @@ The recorder is TrollRecorder (巨魔录音机, wiki.qaq.trapp) on the iPhone; a
      (no audio needed); a missing transcript / Drive copy asks the phone for the audio again (need_audio).
 
 Privacy: transcripts, summaries, phone numbers and audio never go to the log (only record ids, sizes, error types).
-The Google token is a normal OAuth connection (oauth/connections.py, id `google_callrec`, scope drive.file only),
-stored encrypted in the SecretBox like every connector token.
+The Google token is the 连接器「Google 云端硬盘」one (oauth/connections.py, stored encrypted in the SecretBox); this module
+only reads it through Connections.access_token (which refreshes it under the connection's lock).
 
 Endpoints (all behind the API token)
-  GET    /api/callrec/settings            settings + Google state + redirect URI + device reports
-  PUT    /api/callrec/settings            {asr_model?, segment_seconds?}
-  POST   /api/callrec/google/connect      -> {status: authorize, authorize_url} | {status: needs_client, …}
-  DELETE /api/callrec/google              disconnect (revokes the token)
+  GET    /api/callrec/settings            Drive connector state, transcription / summary model in use, device reports
+  PUT    /api/callrec/settings            {segment_seconds?}
   POST   /api/callrec/check
   POST   /api/callrec/upload
   GET    /api/callrec/items?q=&limit=&offset=
@@ -60,11 +64,15 @@ from fastapi import Body, Depends, HTTPException, Request
 
 log = logging.getLogger("aiw.callrec")
 
-CID = "google_callrec"                      # the OAuth connection that holds the Drive token
-DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+LEGACY_CID = "google_callrec"   # v4.0.24's own connection: removed at start-up (record + secrets, no revoke)
+DRIVE_SERVICE = "gdrive"        # the 连接器「Google 云端硬盘」service on the native Google connection
+SCOPE_DRIVE = "https://www.googleapis.com/auth/drive"
+SCOPE_FILE = "https://www.googleapis.com/auth/drive.file"
+SCOPE_RO = "https://www.googleapis.com/auth/drive.readonly"
 ROOT_FOLDER = "aiw 通话录音"
+FOLDER_MARK = "callrec_folder"  # appProperties aiw=callrec_folder: folders aiw created (drive.file can write into them)
 SETTINGS_KEY = "callrec_settings"
-FOLDERS_KEY = "callrec_drive_folders"
+FOLDERS_KEY = "callrec_drive_folders_v2"
 DEVICE_KEY = "callrec_devices"
 AUDIO_EXT = {"m4a", "caf", "wav", "aac", "mp3", "amr", "flac", "ogg", "opus", "webm"}
 DEFAULT_ASR = "qwen3-asr-flash"
@@ -152,8 +160,49 @@ def settings(store) -> dict:
         seg = int(s.get("segment_seconds") or os.environ.get("AIW_CALLREC_SEGMENT", "120"))
     except (TypeError, ValueError):
         seg = 120
-    return {"asr_model": str(s.get("asr_model") or os.environ.get("AIW_CALLREC_ASR_MODEL") or "").strip(),
-            "segment_seconds": max(20, min(seg, 600))}
+    return {"segment_seconds": max(20, min(seg, 600))}
+
+
+def _omni_can_transcribe(name: str) -> str:
+    """The HTTP (chat/completions or /audio/transcriptions) model to use when the 通话模型 is `name`, or "" when it can
+    not transcribe a file that way (Gemini Live, an unknown text model). A *-realtime omni / ASR name maps to its
+    non-realtime twin (qwen3-omni-flash-realtime -> qwen3-omni-flash)."""
+    from .omni_call import gemini_live_name, qwen_omni_name
+    n = (name or "").strip()
+    low = n.lower()
+    if not n or gemini_live_name(n):
+        return ""
+    if re.search(r"asr|whisper|transcribe", low) or qwen_omni_name(n) or "audio" in low:
+        return re.sub(r"-realtime(?=$|-)", "", n, flags=re.I)
+    return ""
+
+
+def asr_choice(store, secrets) -> dict:
+    """v4.0.25: the transcription model, from 设置 › 模型 (there is no separate 语音识别 field there):
+      1. models.omni_model (通话模型) when it can transcribe a file over HTTP (qwen*-omni, *asr*, whisper*, *audio*),
+         on its own provider (omni_model_provider; empty = the main provider);
+      2. else the MAIN model's provider (models.model_provider, else models.base_url + openai_api_key) with
+         qwen3-asr-flash (AIW_CALLREC_ASR_MODEL overrides the name for operators).
+    -> {base, key, model, field, provider}"""
+    from . import providers as _pv
+    m = store.kv_get("models", {}) or {}
+    omni = _omni_can_transcribe(str(m.get("omni_model") or ""))
+    if omni:
+        c = _pv.slot_conn(store, secrets, "omni_model", m)
+        if not _pv.is_gemini(c):
+            return {"base": c["base_url"].rstrip("/"), "key": c.get("key") or "", "model": omni,
+                    "field": "models.omni_model（设置 › 模型 › 通话模型）", "provider": c.get("name") or c.get("id") or ""}
+    c = _pv.slot_conn(store, secrets, "model", m)
+    return {"base": c["base_url"].rstrip("/"), "key": c.get("key") or "",
+            "model": os.environ.get("AIW_CALLREC_ASR_MODEL", "").strip() or DEFAULT_ASR,
+            "field": "models.model_provider / base_url（设置 › 模型 › 主模型的供应商）+ " + DEFAULT_ASR,
+            "provider": c.get("name") or c.get("id") or ""}
+
+
+def summary_choice(store) -> str:
+    """What chat.llm("small") resolves to (shown on the page only)."""
+    m = store.kv_get("models", {}) or {}
+    return str(m.get("small_model") or m.get("subagent_model") or m.get("chat_model") or m.get("model") or "").strip()
 
 
 def _client(timeout: float = 120) -> httpx.AsyncClient:
@@ -162,26 +211,15 @@ def _client(timeout: float = 120) -> httpx.AsyncClient:
 
 # ------------------------------------------------------------------------------------------------ ASR
 class Transcriber:
-    """Speech -> text through the OpenAI-compatible endpoint the 通话 slot already uses (omni_call.config: the call
-    provider's base URL / key, else the main model provider). Model: 设置 asr_model, else AIW_CALLREC_ASR_MODEL, else
-    qwen3-asr-flash (DashScope / Bailian compatible mode). Whisper-style names (whisper*, *transcribe*) go to
-    /audio/transcriptions; everything else is chat/completions with an input_audio part (qwen3-asr-flash, qwen-omni)."""
+    """Speech -> text over the OpenAI-compatible API, model + provider from 设置 › 模型 (asr_choice). Whisper-style
+    names (whisper*, *transcribe*) go to /audio/transcriptions; everything else is chat/completions with an input_audio
+    part (qwen3-asr-flash, qwen-omni)."""
 
     def __init__(self, store, secrets):
         self.store, self.secrets = store, secrets
 
     def endpoint(self) -> dict:
-        from . import omni_call
-        try:
-            cfg = omni_call.config(self.store, self.secrets)
-            base, key, omni_model = cfg["base_url"], cfg["key"], cfg.get("model") or ""
-        except Exception:  # noqa: BLE001
-            m = self.store.kv_get("models", {}) or {}
-            base = (m.get("base_url") or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
-            key = (self.secrets.get("openai_api_key") if self.secrets else None) or os.environ.get("OPENAI_API_KEY") or ""
-            omni_model = ""
-        model = settings(self.store)["asr_model"] or DEFAULT_ASR
-        return {"base": base.rstrip("/"), "key": key, "model": model, "omni_model": omni_model}
+        return asr_choice(self.store, self.secrets)
 
     async def segments(self, path: str, seconds: int, work: str) -> list[tuple[str, str]]:
         """[(file, format)]: 16 kHz mono wav segments with ffmpeg; without ffmpeg the original file as one piece."""
@@ -319,20 +357,86 @@ async def summarize(llm, transcript: str, meta: dict) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------ Google Drive
-class Drive:
-    """drive.file only: aiw sees just the folders / files it created itself."""
+NOT_CONNECTED = "Google 云端硬盘：未连接（去 设置 › 连接器 连接）"
+READONLY = "Google 云端硬盘：已连接但只有只读权限，不能上传（去 设置 › 连接器 重新授权 Google 云端硬盘）"
+REAUTH = "Google 云端硬盘：需要重新授权（去 设置 › 连接器 重新连接）"
 
-    def __init__(self, store, conns):
-        self.store, self.conns = store, conns
+
+def drive_connection(conns) -> Optional[dict]:
+    """The 连接器「Google 云端硬盘」connection: the native Google connection whose services include gdrive (Gmail /
+    日历 share it). None when it was never added."""
+    if conns is None:
+        return None
+    hits = [c for c in conns.all() if c.get("method") == "native" and c.get("provider") == "google"
+            and (DRIVE_SERVICE in (c.get("services") or []) or c.get("connector") == DRIVE_SERVICE)]
+    hits.sort(key=lambda c: (c.get("status") != "ok", c.get("id") != "google"))
+    return hits[0] if hits else None
+
+
+def scope_kind(scope: str) -> str:
+    """drive | drive.file | readonly | unknown (the token set has no scope string) | none"""
+    sc = set((scope or "").split())
+    if not sc:
+        return "unknown"
+    if SCOPE_DRIVE in sc:
+        return "drive"
+    if SCOPE_FILE in sc:
+        return "drive.file"
+    if SCOPE_RO in sc or any(x.startswith(SCOPE_DRIVE + ".") for x in sc):
+        return "readonly"
+    return "none"
+
+
+def drive_state(conns, secrets) -> dict:
+    """What the page shows: {connected, can_upload, status, message, scope, scope_kind, connection, name}.
+    Reads only stored state (no network)."""
+    out = {"connected": False, "can_upload": False, "status": "none", "message": NOT_CONNECTED, "scope": "",
+           "scope_kind": "none", "connection": "", "name": "Google 云端硬盘", "folder": ROOT_FOLDER + "/YYYY-MM"}
+    rec = drive_connection(conns)
+    if not rec:
+        return out
+    tok = (secrets.get_json(f"oauth_tok_{rec['id']}") if secrets else None) or {}
+    scope = tok.get("scope") or rec.get("scope") or ""
+    out.update(connection=rec["id"], status=rec.get("status") or "none", scope=scope)
+    out["connected"] = rec.get("status") == "ok" and bool(tok.get("access_token"))
+    kind = scope_kind(scope)
+    if kind == "unknown":   # no scope string kept: what the connector asks for (drive.readonly + drive.file)
+        from .oauth.providers import PROVIDERS
+        req = PROVIDERS["google"]["scopes"].get(DRIVE_SERVICE, [])
+        kind = "drive.file (按连接器申请的权限)" if SCOPE_FILE in req or SCOPE_DRIVE in req else "unknown"
+    out["scope_kind"] = kind
+    if not out["connected"]:
+        out["message"] = REAUTH if rec.get("status") == "needs_reauth" else NOT_CONNECTED
+    elif kind in ("readonly", "none"):
+        out["message"] = READONLY
+    else:
+        out["can_upload"], out["message"] = True, ""
+    return out
+
+
+class Drive:
+    """Uploads with the 连接器「Google 云端硬盘」token (drive.readonly + drive.file, or a full drive grant). With
+    drive.file a file can only be put into a folder aiw created, so aiw's folders carry appProperties aiw=callrec_folder
+    and only those are reused."""
+
+    def __init__(self, store, conns, secrets=None):
+        self.store, self.conns, self.secrets = store, conns, secrets
+
+    def state(self) -> dict:
+        return drive_state(self.conns, self.secrets if self.secrets is not None else getattr(self.conns, "secrets", None))
+
+    def ready(self) -> bool:
+        return self.state()["can_upload"]
 
     async def token(self, stale: Optional[str] = None) -> str:
-        if self.conns is None:
-            raise StepFail("Google 云盘未授权")
+        st = self.state()
+        if not st["can_upload"]:
+            raise StepFail(st["message"] or NOT_CONNECTED)
         from .oauth import core as ocore
-        try:
-            return await self.conns.access_token(CID, stale)
+        try:   # the connector's own token manager: refresh under its lock, needs_reauth status + push on failure
+            return await self.conns.access_token(st["connection"], stale)
         except ocore.ReauthRequired:
-            raise StepFail("Google 云盘需要重新授权")
+            raise StepFail(REAUTH)
         except ocore.OAuthError as e:
             raise StepFail(f"Google 授权失败：{str(e)[:80]}")
 
@@ -356,18 +460,20 @@ class Drive:
 
     async def folder(self, name: str, parent: str = "") -> str:
         cache = self.store.kv_get(FOLDERS_KEY, {}) or {}
-        ck = f"{parent}/{name}"
+        ck = f"{self.state()['connection']}:{parent}/{name}"
         if cache.get(ck):
             return cache[ck]
         esc = name.replace("\\", "\\\\").replace("'", "\\'")
-        q = f"name = '{esc}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+        q = (f"name = '{esc}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+             f" and appProperties has {{ key='aiw' and value='{FOLDER_MARK}' }}")
         if parent:
             q += f" and '{parent}' in parents"
         hit = await self._find(q)
         if hit:
             fid = hit["id"]
         else:
-            body: dict = {"name": name, "mimeType": "application/vnd.google-apps.folder"}
+            body: dict = {"name": name, "mimeType": "application/vnd.google-apps.folder",
+                          "appProperties": {"aiw": FOLDER_MARK}}
             if parent:
                 body["parents"] = [parent]
             r = await self._req("POST", DRIVE_API + "/files", json=body, params={"fields": "id"})
@@ -392,16 +498,22 @@ class Drive:
 
     async def upload(self, path: str, name: str, md5: str, month: str, mime: str) -> dict:
         """-> {id, size, md5Checksum, webViewLink, folder}. Reuses a copy aiw uploaded before (same md5)."""
-        root = await self.folder(ROOT_FOLDER)
-        sub = await self.folder(month, root)
         hit = await self.by_md5(md5)
         if hit:
             return {**hit, "folder": f"{ROOT_FOLDER}/{month}"}
         size = os.path.getsize(path)
-        meta = {"name": name, "parents": [sub], "appProperties": {"aiw_md5": md5, "aiw": "callrec"}}
-        r = await self._req("POST", DRIVE_UPLOAD, params={"uploadType": "resumable",
-                                                          "fields": "id,name,size,md5Checksum,webViewLink"}, json=meta,
-                            headers={"X-Upload-Content-Type": mime, "X-Upload-Content-Length": str(size)})
+        r = None
+        for attempt in range(2):
+            root = await self.folder(ROOT_FOLDER)
+            sub = await self.folder(month, root)
+            meta = {"name": name, "parents": [sub], "appProperties": {"aiw_md5": md5, "aiw": "callrec"}}
+            r = await self._req("POST", DRIVE_UPLOAD, params={"uploadType": "resumable",
+                                                              "fields": "id,name,size,md5Checksum,webViewLink"}, json=meta,
+                                headers={"X-Upload-Content-Type": mime, "X-Upload-Content-Length": str(size)})
+            if r.status_code in (403, 404) and attempt == 0:
+                self.store.kv_set(FOLDERS_KEY, {})   # a cached folder that is gone / not ours any more: find or make again
+                continue
+            break
         if r.status_code >= 400 or not r.headers.get("location"):
             raise StepFail(f"云盘上传初始化失败（{r.status_code}）")
         loc = r.headers["location"]
@@ -435,7 +547,7 @@ class CallRec:
         self.store, self.secrets, self.conns = store, secrets, conns
         self.llm = llm
         self.transcribe = transcriber or Transcriber(store, secrets)
-        self.drive = drive or Drive(store, conns)
+        self.drive = drive or Drive(store, conns, secrets)
         self.tmp_dir = tmp_dir or os.environ.get("AIW_CALLREC_TMP") or os.path.join(tempfile.gettempdir(), "aiw-callrec")
         os.makedirs(self.tmp_dir, exist_ok=True)
         self.running: dict[str, asyncio.Task] = {}
@@ -489,8 +601,18 @@ class CallRec:
             and int(rec.get("drive_size") or -1) == int(rec.get("size") or -2) \
             and norm_md5(rec.get("drive_md5")) != "" and norm_md5(rec.get("drive_md5")) == norm_md5(rec.get("md5"))
 
+    def drive_ready(self) -> bool:
+        try:
+            return bool(self.drive.ready()) if hasattr(self.drive, "ready") else True
+        except Exception:  # noqa: BLE001
+            return False
+
     def need_audio(self, rec: Optional[dict]) -> bool:
-        return not rec or not rec.get("transcript_ok") or not rec.get("drive_ok")
+        """The phone uploads the audio again only when it is useful: no transcript yet, or no checked Drive copy while
+        the Drive connector can take one (not connected = keep it on the phone and wait; nothing to do here)."""
+        if not rec or not rec.get("transcript_ok"):
+            return True
+        return not rec.get("drive_ok") and self.drive_ready()
 
     def status(self, rec: dict) -> dict:
         rid = rec["id"]
@@ -502,6 +624,7 @@ class CallRec:
                 "md5": rec.get("md5"), "size": rec.get("size"),
                 "processing": rid in self.running and not self.running[rid].done(),
                 "need_audio": self.need_audio(rec), "delete_ok": self.delete_ok(rec),
+                "drive_ready": self.drive_ready(),
                 "local_deleted": bool(rec.get("local_deleted_at"))}
 
     # -------------------------------------------------------------- temp audio
@@ -676,42 +799,21 @@ class CallRec:
                 "drive_folder": r.get("drive_folder") or "", "size": r.get("size"),
                 "local_deleted_at": r.get("local_deleted_at"), "state": self.status(r)}
 
-    # -------------------------------------------------------------- Google
+    # -------------------------------------------------------------- Google Drive (the 连接器 one)
     def google_state(self) -> dict:
-        from .oauth import core as ocore
-        out = {"connected": False, "status": "none", "message": "", "has_client": False,
-               "redirect_uri": ocore.redirect_uri(self.store), "scope": DRIVE_SCOPE, "folder": ROOT_FOLDER + "/YYYY-MM"}
-        if self.conns is None:
-            return out
-        out["has_client"] = bool(self.conns.provider_client("google"))
-        rec = self.conns.get(CID)
-        if rec:
-            tok = self.secrets.get_json(f"oauth_tok_{CID}") if self.secrets else None
-            out["status"] = rec.get("status") or "none"
-            out["message"] = rec.get("status_msg") or ""
-            out["connected"] = rec.get("status") == "ok" and bool((tok or {}).get("access_token"))
-        return out
+        return self.drive.state() if hasattr(self.drive, "state") else drive_state(self.conns, self.secrets)
 
-    async def google_connect(self) -> dict:
-        from .oauth import core as ocore
-        from .oauth.providers import PROVIDERS
-        if self.conns is None:
-            raise HTTPException(500, "连接器模块不可用")
-        client = self.conns.provider_client("google")
-        redirect = ocore.redirect_uri(self.store)
-        rec = self.conns.get(CID) or {"id": CID, "connector": "callrec_drive", "name": "Google 云盘（通话录音）",
-                                      "method": "native", "provider": "google", "services": ["callrec"],
-                                      "scope_fixed": [DRIVE_SCOPE], "created_at": _now()}
-        if not client:
-            rec.update(status="needs_client", status_msg="先填 Google 的 OAuth 客户端（设置 › 连接器 › 高级，或本页）")
-            self.conns.save(rec)
-            return {"status": "needs_client", "redirect_uri": redirect, "message": rec["status_msg"],
-                    "help": PROVIDERS["google"].get("help", ""), "console": PROVIDERS["google"].get("console", "")}
-        if rec.get("status") != "ok":
-            rec["status"], rec["status_msg"] = "pending", "等待授权"
-        self.conns.save(rec)
-        p = PROVIDERS["google"]
-        return self.conns._authorize(rec, client, p["authorize"], p["token"], [DRIVE_SCOPE], "", p.get("extra") or {}, redirect)
+    def drop_legacy_connection(self) -> bool:
+        """v4.0.24 kept its own drive.file connection (google_callrec). Remove its record and secrets WITHOUT revoking:
+        a revoke of that refresh token could take down the grant the 连接器 Google connection shares (same client)."""
+        if self.conns is None or not self.conns.get(LEGACY_CID):
+            return False
+        for n in (f"oauth_tok_{LEGACY_CID}", f"oauth_client_{LEGACY_CID}", f"oauth_dcr_{LEGACY_CID}"):
+            with contextlib.suppress(Exception):
+                self.secrets.delete(n)
+        self.store.kv_set("connections", [c for c in self.conns.all() if c.get("id") != LEGACY_CID])
+        self.store.kv_set("callrec_drive_folders", {})
+        return True
 
     # -------------------------------------------------------------- device reports
     def device_report(self, body: dict) -> dict:
@@ -735,6 +837,9 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
         llm = lambda: chat.llm("small")   # noqa: E731
     svc = CallRec(store, secrets, conns, llm, transcriber, drive, tmp_dir)
     app.state.callrec = svc
+    with contextlib.suppress(Exception):
+        if svc.drop_legacy_connection():
+            log.info("callrec: removed the v4.0.24 google_callrec connection (now uses the 连接器 Google 云端硬盘)")
 
     def _rec(rid: str) -> dict:
         r = svc.get(rid)
@@ -744,19 +849,19 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
 
     @app.get("/api/callrec/settings", dependencies=[Depends(auth)])
     async def cr_settings():
-        return {**settings(store), "default_asr_model": DEFAULT_ASR, "asr_endpoint_model": svc.transcribe.endpoint()["model"]
-                if hasattr(svc.transcribe, "endpoint") else "", "google": svc.google_state(),
+        asr = asr_choice(store, secrets) if not hasattr(svc.transcribe, "endpoint") else svc.transcribe.endpoint()
+        drive_st = svc.google_state()
+        return {**settings(store),
+                "asr": {"model": asr.get("model") or "", "field": asr.get("field") or "", "provider": asr.get("provider") or ""},
+                "summary_model": summary_choice(store) or "项目 small 模型",
+                "drive": drive_st, "google": drive_st,   # "google": the 4.0.24 clients' key
                 "ffmpeg": bool(shutil.which("ffmpeg")), "devices": store.kv_get(DEVICE_KEY, {}) or {},
                 "delete_policy": "转写和摘要都已保存、云盘大小和 MD5 一致后，立即从手机删除"}
 
     @app.put("/api/callrec/settings", dependencies=[Depends(auth)])
     async def cr_put(body: dict = Body(...)):
         cur = store.kv_get(SETTINGS_KEY, {}) or {}
-        if "asr_model" in body:
-            m = str(body.get("asr_model") or "").strip()
-            if m and not re.fullmatch(r"[\w.:/\-]{1,80}", m):
-                raise HTTPException(400, "模型名不对")
-            cur["asr_model"] = m
+        cur.pop("asr_model", None)   # v4.0.25: the model comes from 设置 › 模型
         if "segment_seconds" in body:
             try:
                 cur["segment_seconds"] = max(20, min(int(body["segment_seconds"]), 600))
@@ -764,20 +869,6 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
                 raise HTTPException(400, "segment_seconds 要是数字")
         store.kv_set(SETTINGS_KEY, cur)
         return await cr_settings()
-
-    @app.post("/api/callrec/google/connect", dependencies=[Depends(auth)])
-    async def cr_google():
-        from .oauth import core as ocore
-        try:
-            return await svc.google_connect()
-        except ocore.OAuthError as e:
-            raise HTTPException(400, str(e))
-
-    @app.delete("/api/callrec/google", dependencies=[Depends(auth)])
-    async def cr_google_off():
-        ok = await conns.disconnect(CID) if conns is not None else False
-        store.kv_set(FOLDERS_KEY, {})
-        return {"ok": ok}
 
     @app.post("/api/callrec/check", dependencies=[Depends(auth)])
     async def cr_check(body: dict = Body(...)):

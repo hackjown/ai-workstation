@@ -1,0 +1,879 @@
+"""v4.0.24 通话录音转文字 (call recordings -> transcript + summary + to-dos, audio archived to the user's Google Drive).
+
+The recorder is TrollRecorder (巨魔录音机, wiki.qaq.trapp) on the iPhone; aiw does not record anything itself. The iOS app
+(CallRecorder.swift) watches TrollRecorder's folder, and for every finished recording (size stable, no call going on):
+
+  1. POST /api/callrec/check {md5, size, name, ...}         -> {id?, need_audio, delete_ok, ...}
+  2. POST /api/callrec/upload?md5=&size=&name=&…  (body = the audio file, only when need_audio)
+       The server checks the bytes it got against md5/size, keeps them in a temp file, and in the background:
+         a. transcribes them (ASR model over the OpenAI-compatible API: chat/completions input_audio, or
+            /audio/transcriptions for whisper-style models; ffmpeg cuts long calls into segments)
+         b. summarises the transcript + extracts to-dos (the small chat model, JSON answer)
+         c. uploads the ORIGINAL bytes to Google Drive「aiw 通话录音/YYYY-MM」(drive.file scope only) and reads back
+            size + md5Checksum
+       and ALWAYS removes the temp audio when the run ends (success or not): audio is never kept on the server.
+  3. GET /api/callrec/items/{id}/status  -> delete_ok is true only when
+         transcript saved  AND  summary saved  AND  Drive size == local size AND Drive md5 == local md5
+     The phone checks the Drive size/md5 against ITS OWN file again, re-reads the file, and only then deletes it, and
+     reports POST /api/callrec/items/{id}/deleted. Anything missing (summary failed, Drive failed, md5 mismatch) =
+     the phone keeps the file and tries again later. A summary that failed is retried from the saved transcript
+     (no audio needed); a missing transcript / Drive copy asks the phone for the audio again (need_audio).
+
+Privacy: transcripts, summaries, phone numbers and audio never go to the log (only record ids, sizes, error types).
+The Google token is a normal OAuth connection (oauth/connections.py, id `google_callrec`, scope drive.file only),
+stored encrypted in the SecretBox like every connector token.
+
+Endpoints (all behind the API token)
+  GET    /api/callrec/settings            settings + Google state + redirect URI + device reports
+  PUT    /api/callrec/settings            {asr_model?, segment_seconds?}
+  POST   /api/callrec/google/connect      -> {status: authorize, authorize_url} | {status: needs_client, …}
+  DELETE /api/callrec/google              disconnect (revokes the token)
+  POST   /api/callrec/check
+  POST   /api/callrec/upload
+  GET    /api/callrec/items?q=&limit=&offset=
+  GET    /api/callrec/items/{id}
+  GET    /api/callrec/items/{id}/status
+  POST   /api/callrec/items/{id}/deleted  {md5, size}
+  POST   /api/callrec/items/{id}/retry    re-run the steps that need no audio (summary)
+  DELETE /api/callrec/items/{id}          remove the record from aiw (the Drive file stays)
+  POST   /api/callrec/device              the phone's self-check (directory probe, watchdog, recent runs)
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import tempfile
+import time
+import uuid
+from typing import Any, Awaitable, Callable, Optional
+from urllib.parse import quote
+
+import httpx
+from fastapi import Body, Depends, HTTPException, Request
+
+log = logging.getLogger("aiw.callrec")
+
+CID = "google_callrec"                      # the OAuth connection that holds the Drive token
+DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+ROOT_FOLDER = "aiw 通话录音"
+SETTINGS_KEY = "callrec_settings"
+FOLDERS_KEY = "callrec_drive_folders"
+DEVICE_KEY = "callrec_devices"
+AUDIO_EXT = {"m4a", "caf", "wav", "aac", "mp3", "amr", "flac", "ogg", "opus", "webm"}
+DEFAULT_ASR = "qwen3-asr-flash"
+MAX_MB = float(os.environ.get("AIW_CALLREC_MAX_MB", "500"))
+DRIVE_API = "https://www.googleapis.com/drive/v3"
+DRIVE_UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
+TRANSPORT: Optional[httpx.AsyncBaseTransport] = None   # tests: httpx.MockTransport for Drive + ASR
+
+SCHEMA = """CREATE TABLE IF NOT EXISTS call_records (id TEXT PRIMARY KEY, md5 TEXT UNIQUE, size INTEGER, file_name TEXT,
+  device_id TEXT, recorded_at REAL, duration REAL, counterpart TEXT, app TEXT, direction TEXT, meta TEXT,
+  transcript TEXT, summary TEXT, todos TEXT, transcript_ok INTEGER DEFAULT 0, summary_ok INTEGER DEFAULT 0,
+  drive_ok INTEGER DEFAULT 0, drive_file_id TEXT, drive_size INTEGER, drive_md5 TEXT, drive_link TEXT, drive_folder TEXT,
+  status TEXT, error TEXT, attempts INTEGER DEFAULT 0, local_deleted_at REAL, created_at REAL, updated_at REAL)"""
+
+SUMMARY_SYSTEM = (
+    "你是通话记录助理。下面是一通电话（或微信/FaceTime 语音）的转写文字，可能有识别错误，说话人可能没有标注。"
+    "只根据转写内容，输出一个 JSON 对象，不要输出别的：\n"
+    '{"summary": "3~6 句话的中文摘要：谁、谈了什么、结论", "todos": ["待办事项，动词开头，含时间/对象，没有就空数组"], '
+    '"counterpart": "对方的称呼或名字（转写里能听出来才填，否则空字符串）", "topic": "一句话主题，不超过 20 字"}'
+)
+
+
+class StepFail(RuntimeError):
+    """One pipeline step failed; the message is safe to show (no transcript, no numbers)."""
+
+
+# ------------------------------------------------------------------------------------------------ helpers
+def _now() -> float:
+    return time.time()
+
+
+def md5_file(path: str) -> str:
+    h = hashlib.md5()  # noqa: S324 - Drive reports md5Checksum; this is an integrity check, not security
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def norm_md5(s: Any) -> str:
+    s = str(s or "").strip().lower()
+    return s if re.fullmatch(r"[0-9a-f]{32}", s) else ""
+
+
+def ext_of(name: str) -> str:
+    return (os.path.splitext(name or "")[1][1:] or "").lower()
+
+
+def guess_meta(name: str, meta: Optional[dict] = None) -> dict:
+    """Counterpart / app / direction from what the phone sent (call history match, TrollRecorder sidecar) or else the
+    file name. Never logged."""
+    meta = meta if isinstance(meta, dict) else {}
+    base = os.path.splitext(os.path.basename(name or ""))[0]
+    out = {"counterpart": "", "app": "", "direction": ""}
+    for k in ("counterpart", "name", "contact", "remark", "display_name", "number", "address", "handle"):
+        v = str(meta.get(k) or "").strip()
+        if v:
+            out["counterpart"] = v[:80]
+            break
+    app = str(meta.get("app") or meta.get("bundle_id") or meta.get("provider") or "").lower()
+    low = base.lower()
+    if "tencent.xin" in app or "wechat" in app or "微信" in app or "wechat" in low or "微信" in base:
+        out["app"] = "微信"
+    elif "facetime" in app or "facetime" in low:
+        out["app"] = "FaceTime"
+    elif app in ("phone", "telephony", "cellular", "电话") or "mobilephone" in app:
+        out["app"] = "电话"
+    elif app:
+        out["app"] = app[:40]
+    d = str(meta.get("direction") or "").lower()
+    if d in ("in", "incoming", "呼入", "来电"):
+        out["direction"] = "呼入"
+    elif d in ("out", "outgoing", "呼出", "去电"):
+        out["direction"] = "呼出"
+    if not out["counterpart"]:
+        m = re.search(r"((?:\+\d{1,3} ?)?\d[\d\-]{5,}\d)", base)
+        if m:
+            out["counterpart"] = re.sub(r"[\s\-]", "", m.group(1))
+    return out
+
+
+def settings(store) -> dict:
+    s = store.kv_get(SETTINGS_KEY, {}) or {}
+    try:
+        seg = int(s.get("segment_seconds") or os.environ.get("AIW_CALLREC_SEGMENT", "120"))
+    except (TypeError, ValueError):
+        seg = 120
+    return {"asr_model": str(s.get("asr_model") or os.environ.get("AIW_CALLREC_ASR_MODEL") or "").strip(),
+            "segment_seconds": max(20, min(seg, 600))}
+
+
+def _client(timeout: float = 120) -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=timeout, transport=TRANSPORT, follow_redirects=True)
+
+
+# ------------------------------------------------------------------------------------------------ ASR
+class Transcriber:
+    """Speech -> text through the OpenAI-compatible endpoint the 通话 slot already uses (omni_call.config: the call
+    provider's base URL / key, else the main model provider). Model: 设置 asr_model, else AIW_CALLREC_ASR_MODEL, else
+    qwen3-asr-flash (DashScope / Bailian compatible mode). Whisper-style names (whisper*, *transcribe*) go to
+    /audio/transcriptions; everything else is chat/completions with an input_audio part (qwen3-asr-flash, qwen-omni)."""
+
+    def __init__(self, store, secrets):
+        self.store, self.secrets = store, secrets
+
+    def endpoint(self) -> dict:
+        from . import omni_call
+        try:
+            cfg = omni_call.config(self.store, self.secrets)
+            base, key, omni_model = cfg["base_url"], cfg["key"], cfg.get("model") or ""
+        except Exception:  # noqa: BLE001
+            m = self.store.kv_get("models", {}) or {}
+            base = (m.get("base_url") or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
+            key = (self.secrets.get("openai_api_key") if self.secrets else None) or os.environ.get("OPENAI_API_KEY") or ""
+            omni_model = ""
+        model = settings(self.store)["asr_model"] or DEFAULT_ASR
+        return {"base": base.rstrip("/"), "key": key, "model": model, "omni_model": omni_model}
+
+    async def segments(self, path: str, seconds: int, work: str) -> list[tuple[str, str]]:
+        """[(file, format)]: 16 kHz mono wav segments with ffmpeg; without ffmpeg the original file as one piece."""
+        ff = shutil.which("ffmpeg")
+        if not ff:
+            fmt = ext_of(path) or "wav"
+            if os.path.getsize(path) > 9 * 1024 * 1024:
+                raise StepFail("服务器没有 ffmpeg，长录音无法切段转写（请更新服务器镜像）")
+            return [(path, "mp3" if fmt == "mp3" else fmt)]
+        pat = os.path.join(work, "seg%04d.wav")
+        p = await asyncio.create_subprocess_exec(ff, "-hide_banner", "-loglevel", "error", "-y", "-i", path, "-vn", "-ac", "1",
+                                                 "-ar", "16000", "-f", "segment", "-segment_time", str(seconds),
+                                                 "-c:a", "pcm_s16le", pat,
+                                                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        try:
+            _, err = await asyncio.wait_for(p.communicate(), float(os.environ.get("AIW_FFMPEG_TIMEOUT", "300")))
+        except asyncio.TimeoutError:
+            with contextlib.suppress(Exception):
+                p.kill()
+            raise StepFail("ffmpeg 超时")
+        if p.returncode != 0:
+            raise StepFail("音频解码失败（ffmpeg）")
+        segs = sorted(f for f in os.listdir(work) if f.startswith("seg") and f.endswith(".wav"))
+        return [(os.path.join(work, f), "wav") for f in segs if os.path.getsize(os.path.join(work, f)) > 1000]
+
+    async def _chat(self, ep: dict, data: bytes, fmt: str) -> str:
+        model = ep["model"]
+        content: list = [{"type": "input_audio", "input_audio": {"data": f"data:audio/{fmt};base64," +
+                                                                          base64.b64encode(data).decode(), "format": fmt}}]
+        if "asr" not in model.lower():   # an omni / audio-in chat model needs to be told what to do
+            content.append({"type": "text", "text": "把这段通话录音逐字转写成中文文字，只输出转写结果；没有人说话就什么都不输出。"})
+        body = {"model": model, "messages": [{"role": "user", "content": content}], "stream": True}
+        if "asr" not in model.lower():
+            body["modalities"] = ["text"]
+        text = ""
+        async with _client(300) as c:
+            async with c.stream("POST", ep["base"] + "/chat/completions", json=body,
+                                headers={"Authorization": f"Bearer {ep['key']}"}) as r:
+                if r.status_code >= 400:
+                    raise StepFail(f"转写接口返回 {r.status_code}")
+                ctype = r.headers.get("content-type", "")
+                if "text/event-stream" not in ctype:
+                    raw = await r.aread()
+                    try:
+                        j = json.loads(raw)
+                        return str(((j.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+                    except (ValueError, AttributeError, IndexError):
+                        raise StepFail("转写接口返回的不是 JSON")
+                async for line in r.aiter_lines():
+                    line = line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    d = line[5:].strip()
+                    if d == "[DONE]":
+                        break
+                    try:
+                        ch = json.loads(d)
+                    except ValueError:
+                        continue
+                    for c0 in ch.get("choices") or []:
+                        delta = c0.get("delta") or {}
+                        if isinstance(delta.get("content"), str):
+                            text += delta["content"]
+        return text
+
+    async def _whisper(self, ep: dict, data: bytes, fmt: str) -> str:
+        async with _client(300) as c:
+            r = await c.post(ep["base"] + "/audio/transcriptions", headers={"Authorization": f"Bearer {ep['key']}"},
+                             data={"model": ep["model"], "language": "zh", "response_format": "json"},
+                             files={"file": (f"audio.{fmt}", data, f"audio/{fmt}")})
+        if r.status_code >= 400:
+            raise StepFail(f"转写接口返回 {r.status_code}")
+        try:
+            return str(r.json().get("text") or "")
+        except ValueError:
+            return r.text
+
+    async def __call__(self, path: str) -> str:
+        ep = self.endpoint()
+        if not ep["key"]:
+            raise StepFail("没有配置模型密钥，无法转写")
+        work = tempfile.mkdtemp(prefix="aiw-callrec-seg-")
+        try:
+            segs = await self.segments(path, settings(self.store)["segment_seconds"], work)
+            if not segs:
+                raise StepFail("录音里没有可转写的音频")
+            whisper = bool(re.search(r"whisper|transcribe", ep["model"], re.I))
+            parts = []
+            for f, fmt in segs:
+                with open(f, "rb") as fh:
+                    data = fh.read()
+                last: Optional[Exception] = None
+                for _ in range(2):
+                    try:
+                        t = await (self._whisper(ep, data, fmt) if whisper else self._chat(ep, data, fmt))
+                        parts.append(t.strip())
+                        last = None
+                        break
+                    except (StepFail, httpx.HTTPError) as e:
+                        last = e
+                if last is not None:
+                    raise StepFail(str(last) if isinstance(last, StepFail) else f"转写请求失败：{type(last).__name__}")
+            return "\n".join(p for p in parts if p).strip()
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+# ------------------------------------------------------------------------------------------------ summary
+async def summarize(llm, transcript: str, meta: dict) -> dict:
+    if llm is None:
+        raise StepFail("没有可用的摘要模型")
+    m = llm() if callable(llm) and not hasattr(llm, "complete") else llm
+    t = transcript if len(transcript) <= 24000 else transcript[:16000] + "\n……（中间省略）……\n" + transcript[-8000:]
+    user = json.dumps({"对方（可能）": meta.get("counterpart") or "", "App": meta.get("app") or "",
+                       "转写": t}, ensure_ascii=False)
+    try:
+        raw = await asyncio.wait_for(m.complete(SUMMARY_SYSTEM, user, 1200), 180)
+    except asyncio.TimeoutError:
+        raise StepFail("摘要模型超时")
+    except Exception as e:  # noqa: BLE001
+        raise StepFail(f"摘要模型调用失败：{type(e).__name__}")
+    mm = re.search(r"\{.*\}", raw or "", re.S)
+    if not mm:
+        raise StepFail("摘要模型没有返回 JSON")
+    try:
+        j = json.loads(mm.group(0))
+    except ValueError:
+        raise StepFail("摘要模型返回的 JSON 无法解析")
+    summary = str(j.get("summary") or "").strip()
+    if not summary:
+        raise StepFail("摘要为空")
+    todos = [str(x).strip()[:200] for x in (j.get("todos") or []) if str(x).strip()][:20]
+    return {"summary": summary[:4000], "todos": todos, "counterpart": str(j.get("counterpart") or "").strip()[:60],
+            "topic": str(j.get("topic") or "").strip()[:40]}
+
+
+# ------------------------------------------------------------------------------------------------ Google Drive
+class Drive:
+    """drive.file only: aiw sees just the folders / files it created itself."""
+
+    def __init__(self, store, conns):
+        self.store, self.conns = store, conns
+
+    async def token(self, stale: Optional[str] = None) -> str:
+        if self.conns is None:
+            raise StepFail("Google 云盘未授权")
+        from .oauth import core as ocore
+        try:
+            return await self.conns.access_token(CID, stale)
+        except ocore.ReauthRequired:
+            raise StepFail("Google 云盘需要重新授权")
+        except ocore.OAuthError as e:
+            raise StepFail(f"Google 授权失败：{str(e)[:80]}")
+
+    async def _req(self, method: str, url: str, **kw) -> httpx.Response:
+        extra = kw.pop("headers", {}) or {}
+        tok = await self.token()
+        async with _client(600) as c:
+            r = await c.request(method, url, headers={**extra, "Authorization": f"Bearer {tok}"}, **kw)
+            if r.status_code == 401:
+                tok = await self.token(stale=tok)
+                r = await c.request(method, url, headers={**extra, "Authorization": f"Bearer {tok}"}, **kw)
+        return r
+
+    async def _find(self, q: str) -> Optional[dict]:
+        r = await self._req("GET", DRIVE_API + "/files", params={"q": q, "fields": "files(id,name,size,md5Checksum,webViewLink)",
+                                                                 "pageSize": "10", "spaces": "drive"})
+        if r.status_code >= 400:
+            raise StepFail(f"云盘查询失败（{r.status_code}）")
+        files = r.json().get("files") or []
+        return files[0] if files else None
+
+    async def folder(self, name: str, parent: str = "") -> str:
+        cache = self.store.kv_get(FOLDERS_KEY, {}) or {}
+        ck = f"{parent}/{name}"
+        if cache.get(ck):
+            return cache[ck]
+        esc = name.replace("\\", "\\\\").replace("'", "\\'")
+        q = f"name = '{esc}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+        if parent:
+            q += f" and '{parent}' in parents"
+        hit = await self._find(q)
+        if hit:
+            fid = hit["id"]
+        else:
+            body: dict = {"name": name, "mimeType": "application/vnd.google-apps.folder"}
+            if parent:
+                body["parents"] = [parent]
+            r = await self._req("POST", DRIVE_API + "/files", json=body, params={"fields": "id"})
+            if r.status_code >= 400:
+                raise StepFail(f"云盘建文件夹失败（{r.status_code}）")
+            fid = r.json()["id"]
+        cache[ck] = fid
+        self.store.kv_set(FOLDERS_KEY, cache)
+        return fid
+
+    async def meta(self, fid: str) -> Optional[dict]:
+        r = await self._req("GET", f"{DRIVE_API}/files/{quote(fid)}", params={"fields": "id,name,size,md5Checksum,trashed,webViewLink"})
+        if r.status_code == 404:
+            return None
+        if r.status_code >= 400:
+            raise StepFail(f"云盘读取文件信息失败（{r.status_code}）")
+        j = r.json()
+        return None if j.get("trashed") else j
+
+    async def by_md5(self, md5: str) -> Optional[dict]:
+        return await self._find(f"appProperties has {{ key='aiw_md5' and value='{md5}' }} and trashed = false")
+
+    async def upload(self, path: str, name: str, md5: str, month: str, mime: str) -> dict:
+        """-> {id, size, md5Checksum, webViewLink, folder}. Reuses a copy aiw uploaded before (same md5)."""
+        root = await self.folder(ROOT_FOLDER)
+        sub = await self.folder(month, root)
+        hit = await self.by_md5(md5)
+        if hit:
+            return {**hit, "folder": f"{ROOT_FOLDER}/{month}"}
+        size = os.path.getsize(path)
+        meta = {"name": name, "parents": [sub], "appProperties": {"aiw_md5": md5, "aiw": "callrec"}}
+        r = await self._req("POST", DRIVE_UPLOAD, params={"uploadType": "resumable",
+                                                          "fields": "id,name,size,md5Checksum,webViewLink"}, json=meta,
+                            headers={"X-Upload-Content-Type": mime, "X-Upload-Content-Length": str(size)})
+        if r.status_code >= 400 or not r.headers.get("location"):
+            raise StepFail(f"云盘上传初始化失败（{r.status_code}）")
+        loc = r.headers["location"]
+
+        async def body():
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    yield chunk
+        tok = await self.token()
+        async with _client(1800) as c:
+            # no params= here: httpx would replace the session URL's own query (upload_id)
+            r2 = await c.put(loc, content=body(),
+                             headers={"Authorization": f"Bearer {tok}", "Content-Type": mime, "Content-Length": str(size)})
+        if r2.status_code >= 400:
+            raise StepFail(f"云盘上传失败（{r2.status_code}）")
+        j = r2.json()
+        if "md5Checksum" not in j or "size" not in j:
+            j = (await self.meta(j["id"])) or j
+        return {**j, "folder": f"{ROOT_FOLDER}/{month}"}
+
+
+MIME = {"m4a": "audio/mp4", "caf": "audio/x-caf", "wav": "audio/wav", "aac": "audio/aac", "mp3": "audio/mpeg",
+        "amr": "audio/amr", "flac": "audio/flac", "ogg": "audio/ogg", "opus": "audio/ogg", "webm": "audio/webm"}
+
+
+# ------------------------------------------------------------------------------------------------ service
+class CallRec:
+    def __init__(self, store, secrets=None, conns=None, llm=None,
+                 transcriber: Optional[Callable[[str], Awaitable[str]]] = None, drive: Optional[Drive] = None,
+                 tmp_dir: Optional[str] = None):
+        self.store, self.secrets, self.conns = store, secrets, conns
+        self.llm = llm
+        self.transcribe = transcriber or Transcriber(store, secrets)
+        self.drive = drive or Drive(store, conns)
+        self.tmp_dir = tmp_dir or os.environ.get("AIW_CALLREC_TMP") or os.path.join(tempfile.gettempdir(), "aiw-callrec")
+        os.makedirs(self.tmp_dir, exist_ok=True)
+        self.running: dict[str, asyncio.Task] = {}
+        self.sem = asyncio.Semaphore(int(os.environ.get("AIW_CALLREC_PARALLEL", "1")))
+        store._x(SCHEMA)
+        store._x("CREATE INDEX IF NOT EXISTS ix_callrec_time ON call_records(recorded_at)")
+        self.sweep_tmp()
+
+    # -------------------------------------------------------------- records
+    def get(self, rid: str) -> Optional[dict]:
+        return self.store.get("call_records", rid)
+
+    def by_md5(self, md5: str) -> Optional[dict]:
+        r = self.store._x("SELECT * FROM call_records WHERE md5=?", (md5,))
+        return r[0] if r else None
+
+    def _upd(self, rid: str, **f):
+        f["updated_at"] = _now()
+        self.store.update("call_records", rid, **f)
+
+    def ensure(self, md5: str, size: int, name: str, device_id: str = "", recorded_at: float = 0, duration: float = 0,
+               meta: Optional[dict] = None) -> dict:
+        rec = self.by_md5(md5)
+        g = guess_meta(name, meta)
+        if rec:
+            fix = {}
+            if not rec.get("counterpart") and g["counterpart"]:
+                fix["counterpart"] = g["counterpart"]
+            if not rec.get("duration") and duration:
+                fix["duration"] = duration
+            if fix:
+                self._upd(rec["id"], **fix)
+                rec = self.get(rec["id"])
+            return rec
+        return self.store.insert("call_records", {
+            "id": "cr-" + uuid.uuid4().hex[:12], "md5": md5, "size": int(size), "file_name": os.path.basename(name)[:200],
+            "device_id": device_id[:80], "recorded_at": float(recorded_at or _now()), "duration": float(duration or 0),
+            "counterpart": g["counterpart"], "app": g["app"], "direction": g["direction"],
+            "meta": json.dumps({k: v for k, v in (meta or {}).items() if isinstance(v, (str, int, float))}, ensure_ascii=False)[:2000],
+            "transcript": "", "summary": "", "todos": "[]", "status": "new", "error": "", "attempts": 0,
+            "updated_at": _now()})
+
+    @staticmethod
+    def delete_ok(rec: Optional[dict]) -> bool:
+        """THE rule for removing the recording from the phone: transcript AND summary saved here, AND the Drive copy's
+        size and md5 equal the phone file's. Anything missing -> keep it."""
+        if not rec:
+            return False
+        return bool(rec.get("transcript_ok")) and bool(rec.get("summary_ok")) and bool((rec.get("summary") or "").strip()) \
+            and bool(rec.get("drive_ok")) and bool(rec.get("drive_file_id")) \
+            and int(rec.get("drive_size") or -1) == int(rec.get("size") or -2) \
+            and norm_md5(rec.get("drive_md5")) != "" and norm_md5(rec.get("drive_md5")) == norm_md5(rec.get("md5"))
+
+    def need_audio(self, rec: Optional[dict]) -> bool:
+        return not rec or not rec.get("transcript_ok") or not rec.get("drive_ok")
+
+    def status(self, rec: dict) -> dict:
+        rid = rec["id"]
+        return {"id": rid, "status": rec.get("status") or "", "error": rec.get("error") or "",
+                "transcript_ok": bool(rec.get("transcript_ok")), "summary_ok": bool(rec.get("summary_ok")),
+                "drive_ok": bool(rec.get("drive_ok")),
+                "drive": {"id": rec.get("drive_file_id") or "", "size": rec.get("drive_size"),
+                          "md5": norm_md5(rec.get("drive_md5")), "folder": rec.get("drive_folder") or ""},
+                "md5": rec.get("md5"), "size": rec.get("size"),
+                "processing": rid in self.running and not self.running[rid].done(),
+                "need_audio": self.need_audio(rec), "delete_ok": self.delete_ok(rec),
+                "local_deleted": bool(rec.get("local_deleted_at"))}
+
+    # -------------------------------------------------------------- temp audio
+    def tmp_path(self, rid: str, ext: str) -> str:
+        return os.path.join(self.tmp_dir, f"{rid}.{ext or 'bin'}")
+
+    def sweep_tmp(self, older_than: float = 0):
+        """Temp audio left by a crash / restart: removed at start-up (older_than=0) - audio is never kept."""
+        with contextlib.suppress(OSError):
+            for f in os.listdir(self.tmp_dir):
+                p = os.path.join(self.tmp_dir, f)
+                with contextlib.suppress(OSError):
+                    if not older_than or _now() - os.path.getmtime(p) > older_than:
+                        if os.path.isdir(p):
+                            shutil.rmtree(p, ignore_errors=True)
+                        else:
+                            os.remove(p)
+
+    def tmp_files(self) -> list[str]:
+        with contextlib.suppress(OSError):
+            return sorted(os.listdir(self.tmp_dir))
+        return []
+
+    # -------------------------------------------------------------- pipeline
+    def start(self, rid: str, audio: Optional[str] = None) -> bool:
+        t = self.running.get(rid)
+        if t is not None and not t.done():
+            if audio:   # already working on it: this copy is not needed
+                with contextlib.suppress(OSError):
+                    os.remove(audio)
+            return False
+        self.running[rid] = asyncio.get_running_loop().create_task(self.process(rid, audio))
+        return True
+
+    async def wait_idle(self, timeout: float = 30):
+        ts = [t for t in self.running.values() if not t.done()]
+        if ts:
+            await asyncio.wait_for(asyncio.gather(*ts, return_exceptions=True), timeout)
+
+    async def process(self, rid: str, audio: Optional[str] = None):
+        try:
+            async with self.sem:
+                await self._process(rid, audio)
+        except Exception as e:  # noqa: BLE001 - never kills the server; error type only
+            log.warning("callrec %s: unexpected %s", rid, type(e).__name__)
+            with contextlib.suppress(Exception):
+                self._upd(rid, status="error", error=f"内部错误：{type(e).__name__}")
+        finally:
+            if audio:   # the temp audio goes whatever happened
+                with contextlib.suppress(OSError):
+                    os.remove(audio)
+
+    async def _process(self, rid: str, audio: Optional[str]):
+        rec = self.get(rid)
+        if not rec:
+            return
+        errs: list[str] = []
+        self._upd(rid, status="processing", attempts=int(rec.get("attempts") or 0) + 1)
+        # a. transcript
+        if not rec.get("transcript_ok"):
+            if audio:
+                try:
+                    text = await self.transcribe(audio)
+                    if text.strip():
+                        self._upd(rid, transcript=text.strip(), transcript_ok=1)
+                    else:
+                        errs.append("转写为空（没有识别到说话），录音保留在手机上")
+                except StepFail as e:
+                    errs.append(f"转写失败：{e}")
+                except Exception as e:  # noqa: BLE001
+                    errs.append(f"转写失败：{type(e).__name__}")
+            else:
+                errs.append("等待手机重新上传录音以转写")
+        rec = self.get(rid)
+        # b. summary (from the saved transcript; no audio needed)
+        if rec.get("transcript_ok") and not rec.get("summary_ok"):
+            try:
+                s = await summarize(self.llm, rec.get("transcript") or "", rec)
+                fix = {"summary": s["summary"], "todos": json.dumps(s["todos"], ensure_ascii=False), "summary_ok": 1}
+                if s.get("counterpart") and not rec.get("counterpart"):
+                    fix["counterpart"] = s["counterpart"]
+                if s.get("topic"):
+                    m = json.loads(rec.get("meta") or "{}") if (rec.get("meta") or "").startswith("{") else {}
+                    m["topic"] = s["topic"]
+                    fix["meta"] = json.dumps(m, ensure_ascii=False)[:2000]
+                self._upd(rid, **fix)
+            except StepFail as e:
+                errs.append(f"摘要失败：{e}")
+            except Exception as e:  # noqa: BLE001
+                errs.append(f"摘要失败：{type(e).__name__}")
+        rec = self.get(rid)
+        # c. Google Drive copy (the original bytes) + read-back check
+        if not rec.get("drive_ok"):
+            if audio:
+                try:
+                    month = time.strftime("%Y-%m", time.localtime(float(rec.get("recorded_at") or _now())))
+                    ext = ext_of(rec.get("file_name") or audio)
+                    j = await self.drive.upload(audio, rec.get("file_name") or os.path.basename(audio), rec["md5"], month,
+                                                MIME.get(ext, "application/octet-stream"))
+                    dsize, dmd5 = int(j.get("size") or -1), norm_md5(j.get("md5Checksum"))
+                    ok = dsize == int(rec["size"]) and dmd5 == norm_md5(rec["md5"])
+                    self._upd(rid, drive_file_id=j.get("id") or "", drive_size=dsize, drive_md5=dmd5,
+                              drive_link=j.get("webViewLink") or "", drive_folder=j.get("folder") or "", drive_ok=1 if ok else 0)
+                    if not ok:
+                        errs.append("云盘核对不一致（大小或 MD5 不同），录音保留在手机上")
+                except StepFail as e:
+                    errs.append(f"云盘上传失败：{e}")
+                except Exception as e:  # noqa: BLE001
+                    errs.append(f"云盘上传失败：{type(e).__name__}")
+            else:
+                errs.append("等待手机重新上传录音以存入云盘")
+        elif rec.get("drive_file_id"):   # already there: confirm it was not deleted / changed in the meantime
+            try:
+                m = await self.drive.meta(rec["drive_file_id"])
+                if not m or int(m.get("size") or -1) != int(rec["size"]) or norm_md5(m.get("md5Checksum")) != norm_md5(rec["md5"]):
+                    self._upd(rid, drive_ok=0, drive_file_id="" if not m else rec["drive_file_id"])
+                    errs.append("云盘上的文件不见了或已改变，需要重新上传")
+            except StepFail as e:
+                errs.append(f"云盘核对失败：{e}")
+        rec = self.get(rid)
+        done = self.delete_ok(rec)
+        self._upd(rid, status="done" if done else ("partial" if errs else "processing"), error="；".join(errs)[:600])
+        log.info("callrec %s: transcript=%s summary=%s drive=%s", rid, bool(rec.get("transcript_ok")),
+                 bool(rec.get("summary_ok")), bool(rec.get("drive_ok")))
+
+    # -------------------------------------------------------------- list / search
+    def list(self, q: str = "", limit: int = 50, offset: int = 0) -> dict:
+        limit = max(1, min(int(limit or 50), 200))
+        offset = max(0, int(offset or 0))
+        where, args = "1=1", []
+        q = (q or "").strip()
+        if q:
+            for w in q.split()[:5]:
+                like = f"%{w}%"
+                where += " AND (transcript LIKE ? OR summary LIKE ? OR counterpart LIKE ? OR todos LIKE ? OR file_name LIKE ? OR app LIKE ?)"
+                args += [like] * 6
+        total = self.store._x(f"SELECT COUNT(*) AS n FROM call_records WHERE {where}", tuple(args))[0]["n"]
+        rows = self.store._x(f"SELECT * FROM call_records WHERE {where} ORDER BY recorded_at DESC LIMIT ? OFFSET ?",
+                             (*args, limit, offset))
+        return {"total": total, "items": [self.brief(r, q) for r in rows]}
+
+    def brief(self, r: dict, q: str = "") -> dict:
+        tr = r.get("transcript") or ""
+        snip = ""
+        if q:
+            w = q.split()[0]
+            i = tr.find(w)
+            if i >= 0:
+                snip = ("…" if i > 30 else "") + tr[max(0, i - 30): i + 60] + "…"
+        meta = {}
+        with contextlib.suppress(ValueError):
+            meta = json.loads(r.get("meta") or "{}")
+        return {"id": r["id"], "recorded_at": r.get("recorded_at"), "duration": r.get("duration") or 0,
+                "counterpart": r.get("counterpart") or "", "app": r.get("app") or "", "direction": r.get("direction") or "",
+                "topic": meta.get("topic") or "", "summary": r.get("summary") or "", "todos": self._todos(r),
+                "status": r.get("status") or "", "error": r.get("error") or "", "snippet": snip,
+                "drive_ok": bool(r.get("drive_ok")), "local_deleted": bool(r.get("local_deleted_at")),
+                "file_name": r.get("file_name") or ""}
+
+    @staticmethod
+    def _todos(r: dict) -> list:
+        with contextlib.suppress(ValueError, TypeError):
+            v = json.loads(r.get("todos") or "[]")
+            return v if isinstance(v, list) else []
+        return []
+
+    def full(self, rid: str) -> Optional[dict]:
+        r = self.get(rid)
+        if not r:
+            return None
+        return {**self.brief(r), "transcript": r.get("transcript") or "", "drive_link": r.get("drive_link") or "",
+                "drive_folder": r.get("drive_folder") or "", "size": r.get("size"),
+                "local_deleted_at": r.get("local_deleted_at"), "state": self.status(r)}
+
+    # -------------------------------------------------------------- Google
+    def google_state(self) -> dict:
+        from .oauth import core as ocore
+        out = {"connected": False, "status": "none", "message": "", "has_client": False,
+               "redirect_uri": ocore.redirect_uri(self.store), "scope": DRIVE_SCOPE, "folder": ROOT_FOLDER + "/YYYY-MM"}
+        if self.conns is None:
+            return out
+        out["has_client"] = bool(self.conns.provider_client("google"))
+        rec = self.conns.get(CID)
+        if rec:
+            tok = self.secrets.get_json(f"oauth_tok_{CID}") if self.secrets else None
+            out["status"] = rec.get("status") or "none"
+            out["message"] = rec.get("status_msg") or ""
+            out["connected"] = rec.get("status") == "ok" and bool((tok or {}).get("access_token"))
+        return out
+
+    async def google_connect(self) -> dict:
+        from .oauth import core as ocore
+        from .oauth.providers import PROVIDERS
+        if self.conns is None:
+            raise HTTPException(500, "连接器模块不可用")
+        client = self.conns.provider_client("google")
+        redirect = ocore.redirect_uri(self.store)
+        rec = self.conns.get(CID) or {"id": CID, "connector": "callrec_drive", "name": "Google 云盘（通话录音）",
+                                      "method": "native", "provider": "google", "services": ["callrec"],
+                                      "scope_fixed": [DRIVE_SCOPE], "created_at": _now()}
+        if not client:
+            rec.update(status="needs_client", status_msg="先填 Google 的 OAuth 客户端（设置 › 连接器 › 高级，或本页）")
+            self.conns.save(rec)
+            return {"status": "needs_client", "redirect_uri": redirect, "message": rec["status_msg"],
+                    "help": PROVIDERS["google"].get("help", ""), "console": PROVIDERS["google"].get("console", "")}
+        if rec.get("status") != "ok":
+            rec["status"], rec["status_msg"] = "pending", "等待授权"
+        self.conns.save(rec)
+        p = PROVIDERS["google"]
+        return self.conns._authorize(rec, client, p["authorize"], p["token"], [DRIVE_SCOPE], "", p.get("extra") or {}, redirect)
+
+    # -------------------------------------------------------------- device reports
+    def device_report(self, body: dict) -> dict:
+        dev = re.sub(r"[^\w.:\-]", "", str(body.get("device_id") or "iphone"))[:60] or "iphone"
+        allowed = ("enabled", "dirs", "dir", "watchdog", "recent", "pending", "keepalive", "app_version", "errors")
+        rep = {k: body[k] for k in allowed if k in body}
+        raw = json.dumps(rep, ensure_ascii=False)
+        if len(raw) > 20000:
+            rep.pop("recent", None)
+        rep["at"] = _now()
+        allv = self.store.kv_get(DEVICE_KEY, {}) or {}
+        allv[dev] = rep
+        self.store.kv_set(DEVICE_KEY, allv)
+        return rep
+
+
+# ------------------------------------------------------------------------------------------------ routes
+def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=None, drive=None, tmp_dir=None) -> CallRec:
+    conns = conns if conns is not None else getattr(app.state, "connections", None)
+    if llm is None and chat is not None:
+        llm = lambda: chat.llm("small")   # noqa: E731
+    svc = CallRec(store, secrets, conns, llm, transcriber, drive, tmp_dir)
+    app.state.callrec = svc
+
+    def _rec(rid: str) -> dict:
+        r = svc.get(rid)
+        if not r:
+            raise HTTPException(404, "没有这条通话记录")
+        return r
+
+    @app.get("/api/callrec/settings", dependencies=[Depends(auth)])
+    async def cr_settings():
+        return {**settings(store), "default_asr_model": DEFAULT_ASR, "asr_endpoint_model": svc.transcribe.endpoint()["model"]
+                if hasattr(svc.transcribe, "endpoint") else "", "google": svc.google_state(),
+                "ffmpeg": bool(shutil.which("ffmpeg")), "devices": store.kv_get(DEVICE_KEY, {}) or {},
+                "delete_policy": "转写和摘要都已保存、云盘大小和 MD5 一致后，立即从手机删除"}
+
+    @app.put("/api/callrec/settings", dependencies=[Depends(auth)])
+    async def cr_put(body: dict = Body(...)):
+        cur = store.kv_get(SETTINGS_KEY, {}) or {}
+        if "asr_model" in body:
+            m = str(body.get("asr_model") or "").strip()
+            if m and not re.fullmatch(r"[\w.:/\-]{1,80}", m):
+                raise HTTPException(400, "模型名不对")
+            cur["asr_model"] = m
+        if "segment_seconds" in body:
+            try:
+                cur["segment_seconds"] = max(20, min(int(body["segment_seconds"]), 600))
+            except (TypeError, ValueError):
+                raise HTTPException(400, "segment_seconds 要是数字")
+        store.kv_set(SETTINGS_KEY, cur)
+        return await cr_settings()
+
+    @app.post("/api/callrec/google/connect", dependencies=[Depends(auth)])
+    async def cr_google():
+        from .oauth import core as ocore
+        try:
+            return await svc.google_connect()
+        except ocore.OAuthError as e:
+            raise HTTPException(400, str(e))
+
+    @app.delete("/api/callrec/google", dependencies=[Depends(auth)])
+    async def cr_google_off():
+        ok = await conns.disconnect(CID) if conns is not None else False
+        store.kv_set(FOLDERS_KEY, {})
+        return {"ok": ok}
+
+    @app.post("/api/callrec/check", dependencies=[Depends(auth)])
+    async def cr_check(body: dict = Body(...)):
+        md5 = norm_md5(body.get("md5"))
+        if not md5:
+            raise HTTPException(400, "md5 不对")
+        try:
+            size = int(body.get("size"))
+        except (TypeError, ValueError):
+            raise HTTPException(400, "size 不对")
+        rec = svc.by_md5(md5)
+        if not rec:
+            return {"known": False, "need_audio": True, "delete_ok": False}
+        if int(rec["size"]) != size:
+            raise HTTPException(409, "同一 MD5 的文件大小不同")
+        # the steps that need no audio (summary from the saved transcript, Drive re-check) run now
+        t = svc.running.get(rec["id"])
+        if rec.get("transcript_ok") and not rec.get("summary_ok") and (t is None or t.done()):
+            svc.start(rec["id"])
+        return {"known": True, **svc.status(svc.get(rec["id"]))}
+
+    @app.post("/api/callrec/upload", dependencies=[Depends(auth)])
+    async def cr_upload(request: Request, md5: str = "", size: int = -1, name: str = "", device_id: str = "",
+                        recorded_at: float = 0, duration: float = 0, meta: str = ""):
+        md5 = norm_md5(md5)
+        if not md5 or size < 0:
+            raise HTTPException(400, "缺少 md5 / size")
+        if ext_of(name) not in AUDIO_EXT:
+            raise HTTPException(400, "不是录音文件")
+        try:
+            mobj = json.loads(meta) if meta else {}
+        except ValueError:
+            mobj = {}
+        tmp = os.path.join(svc.tmp_dir, f"in-{uuid.uuid4().hex[:10]}.part")
+        cap = int(MAX_MB * 1024 * 1024)
+        n, h = 0, hashlib.md5()  # noqa: S324
+        try:
+            with open(tmp, "wb") as f:
+                async for chunk in request.stream():
+                    n += len(chunk)
+                    if n > cap:
+                        raise HTTPException(413, "录音太大")
+                    h.update(chunk)
+                    f.write(chunk)
+            if n != size or h.hexdigest() != md5:
+                raise HTTPException(422, "上传的数据和手机上的文件不一致（大小或 MD5 不同），请重试")
+            rec = svc.ensure(md5, size, name, device_id, recorded_at, duration, mobj if isinstance(mobj, dict) else {})
+            dest = svc.tmp_path(rec["id"] + "-" + uuid.uuid4().hex[:6], ext_of(name))
+            os.replace(tmp, dest)
+            tmp = ""
+            started = svc.start(rec["id"], dest)
+            return {"id": rec["id"], "started": started, **svc.status(svc.get(rec["id"]))}
+        finally:
+            if tmp:
+                with contextlib.suppress(OSError):
+                    os.remove(tmp)
+
+    @app.get("/api/callrec/items", dependencies=[Depends(auth)])
+    async def cr_items(q: str = "", limit: int = 50, offset: int = 0):
+        return svc.list(q, limit, offset)
+
+    @app.get("/api/callrec/items/{rid}", dependencies=[Depends(auth)])
+    async def cr_item(rid: str):
+        r = svc.full(rid)
+        if not r:
+            raise HTTPException(404, "没有这条通话记录")
+        return r
+
+    @app.get("/api/callrec/items/{rid}/status", dependencies=[Depends(auth)])
+    async def cr_status(rid: str):
+        return svc.status(_rec(rid))
+
+    @app.post("/api/callrec/items/{rid}/deleted", dependencies=[Depends(auth)])
+    async def cr_deleted(rid: str, body: dict = Body(default={})):
+        r = _rec(rid)
+        if not svc.delete_ok(r):
+            raise HTTPException(409, "还不能删除：转写/摘要/云盘核对没有全部完成")
+        if body.get("md5") and norm_md5(body.get("md5")) != norm_md5(r["md5"]):
+            raise HTTPException(409, "MD5 不一致")
+        svc._upd(rid, local_deleted_at=_now())
+        return svc.status(svc.get(rid))
+
+    @app.post("/api/callrec/items/{rid}/retry", dependencies=[Depends(auth)])
+    async def cr_retry(rid: str):
+        r = _rec(rid)
+        started = svc.start(rid)
+        return {"started": started, **svc.status(svc.get(r["id"]))}
+
+    @app.delete("/api/callrec/items/{rid}", dependencies=[Depends(auth)])
+    async def cr_del(rid: str):
+        _rec(rid)
+        store.delete("call_records", rid)
+        return {"ok": True}
+
+    @app.post("/api/callrec/device", dependencies=[Depends(auth)])
+    async def cr_device(body: dict = Body(...)):
+        return svc.device_report(body)
+
+    return svc

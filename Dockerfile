@@ -3,6 +3,8 @@ FROM python:3.11-slim
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 COPY requirements.txt .
+# v4.0.24 ffmpeg: 通话录音转文字 cuts long recordings into ASR segments (callrec.py); also used by 演示学习 keyframes
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 RUN pip install -r requirements.txt
 COPY . .
 ARG AIW_VERSION=dev

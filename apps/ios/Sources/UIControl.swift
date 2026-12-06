@@ -1966,6 +1966,19 @@ final class KeepAlive {
         }
     }
 
+    /// v4.0.25: immediately release audio when an external phone / WeChat call starts so we never block it
+    func yieldForExternalCall() {
+        DispatchQueue.main.async {
+            self.player?.pause()
+            if !self.inCall {
+                ExternalAudioGuard.shared.deactivateSession()
+            }
+            if self.wanted && UIApplication.shared.applicationState != .active {
+                LocationKeepAlive.shared.begin("外部通话让路")
+            }
+        }
+    }
+
     func enterCall() {
         VoiceWake.shared.pauseForCall()
         DispatchQueue.main.async {
@@ -2020,11 +2033,22 @@ final class KeepAlive {
                   let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             if type == .began {
-                // v4.0.22: the loop is down until the interruption ends - hold aiw with location meanwhile
-                if UIApplication.shared.applicationState != .active { LocationKeepAlive.shared.begin("音频被打断（来电 / Siri / 其他 App）") }
+                // v4.0.25: pause & deactivate AVAudioSession immediately so WeChat/Phone calls are never blocked
+                ExternalAudioGuard.shared.noteInterruptionBegan("KeepAlive")
+                self.player?.pause()
+                ExternalAudioGuard.shared.deactivateSession()
+                if UIApplication.shared.applicationState != .active { LocationKeepAlive.shared.begin("音频被打断（微信/电话/其他 App）") }
                 return
             }
-            self.tryResumeAudio("打断结束")
+            // Wait briefly for the other app to finish releasing audio before checking whether we may resume
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self = self else { return }
+                let ses = AVAudioSession.sharedInstance()
+                if !ExternalAudioGuard.shared.hasActiveSystemCall && !ses.secondaryAudioShouldBeSilencedHint {
+                    ExternalAudioGuard.shared.noteInterruptionEnded()
+                    self.tryResumeAudio("打断结束")
+                }
+            }
         }
         NotificationCenter.default.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self = self, !self.inCall, self.player != nil else { return }
@@ -2037,7 +2061,10 @@ final class KeepAlive {
     func tryResumeAudio(_ why: String) {
         DispatchQueue.main.async {
             if self.inCall { LocationKeepAlive.shared.end("通话音频接管保活"); return }
+            // v4.0.25: NEVER call AVAudioSession.setActive(true) while a phone / WeChat voice/video call is active!
+            if ExternalAudioGuard.shared.shouldYield(forMic: false) { return }
             if VoiceWake.shared.shouldOwnAudio {
+                if ExternalAudioGuard.shared.shouldYield(forMic: true) { return }
                 self.player?.stop(); self.player = nil
                 VoiceWake.shared.ensureListening()
                 return
@@ -2118,7 +2145,12 @@ final class KeepAlive {
             }
             self.observe()
             guard !self.inCall else { return }
+            if ExternalAudioGuard.shared.shouldYield(forMic: false) {
+                if UIApplication.shared.applicationState != .active { LocationKeepAlive.shared.begin("外部通话进行中，暂不启用音频保活") }
+                return
+            }
             if VoiceWake.shared.shouldOwnAudio {
+                if ExternalAudioGuard.shared.shouldYield(forMic: true) { return }
                 self.player?.stop(); self.player = nil
                 VoiceWake.shared.ensureListening()
                 return

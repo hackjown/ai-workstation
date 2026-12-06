@@ -2,6 +2,7 @@ import Foundation
 import UIKit
 import CoreLocation
 import AVFoundation
+import CallKit
 
 /// v4.0.22 排查信息 log shared by 自动解锁 and the background keep-alive: a small ring buffer in UserDefaults (≤200 lines),
 /// shown in 设置 › 📱 手机自动化 / 例程 › 自动解锁与后台保活（也在 设置 › 设备能力、全面控制电话 页，和对话页右上角「＋」› 例程 › 📱 手机自动化） and appended to 全面控制电话 › 自检. Never put a passcode,
@@ -141,5 +142,84 @@ final class LocationKeepAlive: NSObject, CLLocationManagerDelegate {
     }
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         AiwDiag.log("保活", "定位权限：\(authText)")
+    }
+}
+
+/// v4.0.25 外部通话/音频让路守卫：防止 Aiw 的后台音频保活（KeepAlive）、离线语音唤醒（VoiceWake）或后台通话
+/// 抢占微信语音/视频通话、系统电话、FaceTime 等应用的音频会话（导致微信提示「当前被其他应用占用，通话已暂停」）。
+///
+/// 判断依据（任一成立即让路，绝不调用 AVAudioSession.setActive(true)）：
+/// 1. CXCallObserver 存在未结束的系统/CallKit 通话；
+/// 2. AVAudioSession.secondaryAudioShouldBeSilencedHint == true（微信/QQ/腾讯会议等非 CallKit VoIP 正在通话）；
+/// 3. 后台收到系统音频打断（.began）且尚未结束（或其它 App 仍在播放/占用音频，isOtherAudioPlaying == true）。
+/// 让路期间保持 LocationKeepAlive 低功耗定位保活，不碰 AVAudioSession；等外部通话/打断真正结束后再恢复。
+final class ExternalAudioGuard: NSObject, CXCallObserverDelegate {
+    static let shared = ExternalAudioGuard()
+    private let callObserver = CXCallObserver()
+    private(set) var externalInterrupted = false
+    private(set) var lastBeganAt: Date = .distantPast
+
+    private override init() {
+        super.init()
+        callObserver.setDelegate(self, queue: .main)
+    }
+
+    /// True when a phone call, FaceTime, or CallKit VoIP call is active.
+    var hasActiveSystemCall: Bool {
+        callObserver.calls.contains { !$0.hasEnded }
+    }
+
+    /// True when an external app (WeChat voice/video, FaceTime, phone call, etc.) owns audio and Aiw must NOT touch AVAudioSession.
+    func shouldYield(forMic: Bool) -> Bool {
+        if hasActiveSystemCall { return true }
+        let ses = AVAudioSession.sharedInstance()
+        if ses.secondaryAudioShouldBeSilencedHint { return true }
+        if externalInterrupted {
+            // While interrupted in background, never fight another app that is still playing/calling.
+            if ses.isOtherAudioPlaying { return true }
+            // Even if isOtherAudioPlaying briefly drops during a WeChat voice/video switch, wait at least 6s before probing.
+            if Date().timeIntervalSince(lastBeganAt) < 6.0 { return true }
+            if forMic { return true }
+        }
+        if forMic && UIApplication.shared.applicationState != .active && ses.isOtherAudioPlaying {
+            return true
+        }
+        return false
+    }
+
+    /// Called by KeepAlive / VoiceWake on AVAudioSession.interruptionNotification (.began).
+    func noteInterruptionBegan(_ source: String) {
+        externalInterrupted = true
+        lastBeganAt = Date()
+        AiwDiag.log("保活", "检测到外部音频/通话打断（\(source)），立即释放音频会话让路")
+    }
+
+    /// Called on interruption (.ended) or when Aiw returns to foreground.
+    func noteInterruptionEnded() {
+        externalInterrupted = false
+    }
+
+    /// Release AVAudioSession cleanly so WeChat / Phone immediately regains exclusive mic & speaker.
+    func deactivateSession() {
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
+        if !call.hasEnded {
+            noteInterruptionBegan("系统/VoIP 通话开始")
+            KeepAlive.shared.yieldForExternalCall()
+            VoiceWake.shared.yieldForExternalCall()
+        } else if !hasActiveSystemCall {
+            // All CallKit calls ended: clear flag and gently resume after a short settle delay
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                guard let self = self, !self.hasActiveSystemCall else { return }
+                self.noteInterruptionEnded()
+                if UIApplication.shared.applicationState != .active {
+                    KeepAlive.shared.tryResumeAudio("系统通话结束")
+                } else {
+                    VoiceWake.shared.ensureListening()
+                }
+            }
+        }
     }
 }

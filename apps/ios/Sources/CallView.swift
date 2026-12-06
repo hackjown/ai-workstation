@@ -141,6 +141,7 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     private var linkUp = false
     private var lastPong = Date()
     private var watchdogAt: TimeInterval = 0
+    private var interruptedByExternal = false   // v4.0.25: yield audio to incoming phone / WeChat calls instead of fighting them
 
     let capture = AVCaptureSession()
     private let engine = AVAudioEngine()
@@ -360,9 +361,17 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
                   let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             if type == .began {
-                self.reportAudio("engine", why: "interruption began")   // the watchdog restarts it when it can
+                self.interruptedByExternal = true
+                ExternalAudioGuard.shared.noteInterruptionBegan("CallEngine")
+                if self.engine.isRunning { self.engine.stop() }
+                ExternalAudioGuard.shared.deactivateSession()
+                self.reportAudio("engine", why: "interruption began (yielded to external call)")
             } else {
-                self.scheduleRestart("interruption")
+                self.interruptedByExternal = false
+                ExternalAudioGuard.shared.noteInterruptionEnded()
+                if !ExternalAudioGuard.shared.hasActiveSystemCall {
+                    self.scheduleRestart("interruption")
+                }
             }
         })
         observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: session, queue: .main) { [weak self] n in
@@ -379,7 +388,8 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         // v4.0.17: back in front (or the media server restarted): a stopped engine starts again at once
         observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self = self, !self.ended else { return }
-            if !self.engine.isRunning { self.scheduleRestart("foreground (engine stopped)") }
+            self.interruptedByExternal = false
+            if !self.engine.isRunning && !ExternalAudioGuard.shared.hasActiveSystemCall { self.scheduleRestart("foreground (engine stopped)") }
             if !self.linkUp && !self.reconnecting { self.reconnect("foreground") }
         })
         observers.append(nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: .main) { [weak self] _ in
@@ -403,6 +413,10 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         // v4.0.17 watchdog: an engine stopped by an interruption that never "ended" (another app took the audio while
         // aiw drove it) is restarted every 2 s until it runs again - otherwise iOS suspends the app and the call drops
         if !engine.isRunning {
+            if interruptedByExternal || ExternalAudioGuard.shared.hasActiveSystemCall
+                || AVAudioSession.sharedInstance().secondaryAudioShouldBeSilencedHint {
+                return
+            }
             if now - watchdogAt >= 2 {
                 watchdogAt = now
                 scheduleRestart("watchdog (engine stopped)")

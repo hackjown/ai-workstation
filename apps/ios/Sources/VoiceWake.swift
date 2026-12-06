@@ -361,7 +361,7 @@ final class VoiceWake: NSObject, ObservableObject {
             if enabled {
                 requestPermissionsAndStart()
             } else {
-                stopEngine(reason: "用户关闭语音唤醒")
+                stopEngine(reason: "用户关闭语音唤醒", deactivate: true)
                 refreshState()
             }
         }
@@ -469,7 +469,8 @@ final class VoiceWake: NSObject, ObservableObject {
 
     /// True when VoiceWake should own AVAudioSession (.playAndRecord) instead of KeepAlive's silent .playback loop.
     var shouldOwnAudio: Bool {
-        enabled && !enrolling && !pausedForCall && !pausedForSpeech && !waitingForCharger && !interrupted && hasPermissions
+        enabled && !enrolling && !pausedForCall && !pausedForSpeech && !waitingForCharger && !interrupted
+            && hasPermissions && !ExternalAudioGuard.shared.shouldYield(forMic: true)
     }
 
     private var hasPermissions: Bool {
@@ -723,6 +724,18 @@ final class VoiceWake: NSObject, ObservableObject {
         }
     }
 
+    func yieldForExternalCall() {
+        DispatchQueue.main.async {
+            guard self.enabled || self.listening else { return }
+            self.interrupted = true
+            self.stopEngine(reason: "外部通话让路（微信/电话）", deactivate: true)
+            if self.enabled && UIApplication.shared.applicationState != .active {
+                LocationKeepAlive.shared.begin("外部通话期间暂停语音唤醒")
+            }
+            self.refreshState()
+        }
+    }
+
     func pauseForCall() {
         DispatchQueue.main.async {
             self.pausedForCall = true
@@ -792,9 +805,9 @@ final class VoiceWake: NSObject, ObservableObject {
 
     private func evaluateBatteryAndRun() {
         DispatchQueue.main.async {
-            guard self.enabled else { self.stopEngine(reason: "已关闭"); self.refreshState(); return }
+            guard self.enabled else { self.stopEngine(reason: "已关闭", deactivate: true); self.refreshState(); return }
             if self.waitingForCharger {
-                self.stopEngine(reason: "未充电，省电暂停")
+                self.stopEngine(reason: "未充电，省电暂停", deactivate: true)
                 if KeepAlive.shared.wanted, UIApplication.shared.applicationState == .background {
                     KeepAlive.shared.start()
                 }
@@ -819,28 +832,38 @@ final class VoiceWake: NSObject, ObservableObject {
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             if type == .began {
                 self.interrupted = true
-                self.stopEngine(reason: "系统音频被打断")
+                ExternalAudioGuard.shared.noteInterruptionBegan("VoiceWake")
+                self.stopEngine(reason: "系统音频被打断", deactivate: true)
                 if UIApplication.shared.applicationState != .active {
                     LocationKeepAlive.shared.begin("语音唤醒音频被打断")
                 }
                 self.refreshState()
             } else {
-                self.interrupted = false
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+                // Wait 2.0 s before resuming and verify no WeChat/Phone call is still active
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
                     guard let self = self else { return }
+                    let ses = AVAudioSession.sharedInstance()
+                    if ExternalAudioGuard.shared.hasActiveSystemCall || ses.secondaryAudioShouldBeSilencedHint || ses.isOtherAudioPlaying {
+                        return
+                    }
+                    ExternalAudioGuard.shared.noteInterruptionEnded()
+                    self.interrupted = false
                     if self.shouldOwnAudio {
                         self.startEngine()
+                    } else {
+                        self.refreshState()
                     }
                 }
             }
         }
         nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] n in
-            guard let self = self, self.shouldOwnAudio,
+            guard let self = self, self.shouldOwnAudio, !self.interrupted,
                   let raw = n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
                   let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
-            if reason == .newDeviceAvailable || reason == .oldDeviceUnavailable || reason == .categoryChange {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    guard let self = self, self.shouldOwnAudio else { return }
+            // Never restart on .categoryChange (triggered when WeChat/Phone grabs .playAndRecord)
+            if reason == .newDeviceAvailable || reason == .oldDeviceUnavailable {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                    guard let self = self, self.shouldOwnAudio, !self.interrupted else { return }
                     if self.engine?.isRunning != true { self.startEngine() }
                 }
             }
@@ -849,14 +872,14 @@ final class VoiceWake: NSObject, ObservableObject {
             guard let self = self, self.shouldOwnAudio else { return }
             AiwDiag.log("唤醒", "媒体服务重置，重启监听")
             self.stopEngine(reason: "媒体服务重置")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                 self?.ensureListening()
             }
         }
         nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] _ in
-            guard let self = self, self.shouldOwnAudio else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                guard let self = self, self.shouldOwnAudio else { return }
+            guard let self = self, self.shouldOwnAudio, !self.interrupted else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self = self, self.shouldOwnAudio, !self.interrupted else { return }
                 if self.engine?.isRunning != true { self.startEngine() }
             }
         }
@@ -950,7 +973,7 @@ final class VoiceWake: NSObject, ObservableObject {
         AiwDiag.log("唤醒", "已启动离线监听（词：\(phrases.joined(separator: "/"))，声纹：\(voiceprintActive ? "开" : "关")）")
     }
 
-    private func stopEngine(reason: String?, keepWatchdog: Bool = false) {
+    private func stopEngine(reason: String?, keepWatchdog: Bool = false, deactivate: Bool = false) {
         if !keepWatchdog {
             watchdog?.invalidate()
             watchdog = nil
@@ -967,6 +990,9 @@ final class VoiceWake: NSObject, ObservableObject {
             if eng.isRunning { eng.stop() }
             engine = nil
         }
+        if deactivate && !KeepAlive.shared.inCall {
+            ExternalAudioGuard.shared.deactivateSession()
+        }
         listening = false
         recognizing = false
         level = 0
@@ -977,11 +1003,23 @@ final class VoiceWake: NSObject, ObservableObject {
 
     private func startWatchdog() {
         guard watchdog == nil else { return }
-        watchdog = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
+        watchdog = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             if !self.enabled {
                 self.watchdog?.invalidate(); self.watchdog = nil
                 return
+            }
+            if ExternalAudioGuard.shared.shouldYield(forMic: true) {
+                return
+            }
+            if self.interrupted {
+                let ses = AVAudioSession.sharedInstance()
+                if !ses.secondaryAudioShouldBeSilencedHint && !ses.isOtherAudioPlaying && !ExternalAudioGuard.shared.hasActiveSystemCall {
+                    ExternalAudioGuard.shared.noteInterruptionEnded()
+                    self.interrupted = false
+                } else {
+                    return
+                }
             }
             if self.shouldOwnAudio && self.engine?.isRunning != true {
                 AiwDiag.log("唤醒", "Watchdog 检测到监听中断，正在恢复")

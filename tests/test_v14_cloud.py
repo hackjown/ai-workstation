@@ -29,6 +29,10 @@ def fake_instabox(state):
                 return httpx.Response(409, json={"error": {"code": "invalid_state", "message": "cannot resume"}})
             state["vm"] = "running"
             return httpx.Response(202, json={"id": "op1", "state": "queued", "machineId": "m_1"})
+        if p.endswith("/stop"):
+            state["vm"] = "stopped"
+            state["desktop_running"] = False
+            return httpx.Response(202, json={"id": "op1", "state": "queued", "machineId": "m_1"})
         if p.endswith("/start"):
             state["vm"] = "running"
             return httpx.Response(202, json={"id": "op1", "state": "queued", "machineId": "m_1"})
@@ -45,7 +49,11 @@ def fake_instabox(state):
                 out = "INSTALLING start"
             return httpx.Response(200, json={"stdout": out, "stderr": "", "exitCode": 0})
         if p.endswith("/desktop"):
-            return httpx.Response(200, json={"running": True})
+            act = body.get("action")
+            state.setdefault("desktop_actions", []).append(act)
+            if act == "start":
+                state["desktop_running"] = True
+            return httpx.Response(200, json={"running": state.get("desktop_running", True)})
         if p.endswith("/desktop/stream"):
             return httpx.Response(200, json={"url": "https://view.instabox.sh/x", "expiresAt": "z"})
         if p.endswith("/ports"):
@@ -134,3 +142,27 @@ async def test_power_start_drops_stale_ws_on_agent_up_and_falls_back_resume_to_s
     paths = [p for _, p, _ in state["calls"]]
     assert any(p.endswith("/resume") for p in paths) and any(p.endswith("/start") for p in paths)
     assert mid in dropped
+
+
+async def test_restart_and_desktop_url_start_stopped_instabox_desktop(mgr):
+    m, store, state, dropped = mgr
+    e = await m.add("d", "ibk_test", "m_1")
+    mid = e["id"]
+    await m._jobs[mid]
+
+    # Cold restart stops the VM and kills Xvnc desktop; wake must restart desktop before ensure
+    state["calls"].clear()
+    state["desktop_actions"] = []
+    await m.power(mid, "restart")
+    assert "status" in state["desktop_actions"] and "start" in state["desktop_actions"]
+    assert state["desktop_running"] is True
+    paths = [p for _, p, _ in state["calls"]]
+    assert paths.index("/v1/machines/m_1/desktop") < paths.index("/v1/machines/m_1/exec")
+
+    # Opening desktop_url when desktop is down also auto-starts it before requesting stream URL
+    state["desktop_running"] = False
+    state["desktop_actions"] = []
+    u = await m.desktop_url(mid, True)
+    assert u.startswith("https://view.instabox.sh")
+    assert state["desktop_actions"] == ["status", "start"]
+    assert state["desktop_running"] is True

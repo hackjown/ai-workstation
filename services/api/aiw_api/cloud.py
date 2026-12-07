@@ -366,6 +366,45 @@ class CloudManager:
         if out.startswith("AGENT_STARTED") and self.on_change:
             self.on_change(mid)   # a fresh agent process: drop the old WebSocket
 
+    async def _ensure_desktop(self, ib: InstaBox, rid: str, mid: str):
+        """Ensure InstaBox's Xvnc desktop (:1) is running (cold stop/start leaves it stopped, causing
+        'Waiting for the desktop… The sandbox may still be starting.')."""
+        def _is_running(d: dict) -> bool:
+            if not isinstance(d, dict):
+                return False
+            if d.get("running") is True:
+                return True
+            st = str(d.get("state") or d.get("status") or "").lower()
+            return st in ("running", "active", "ready", "started")
+
+        try:
+            st = await ib.desktop(rid, "status")
+            if _is_running(st):
+                return
+        except CloudError as e:
+            log.info("desktop status %s: %s", mid, e)
+
+        self._log(mid, "starting InstaBox desktop…")
+        last_err: Optional[Exception] = None
+        for attempt in range(2):
+            try:
+                res = await ib.desktop(rid, "start")
+                if _is_running(res):
+                    return
+                break
+            except CloudError as e:
+                last_err = e
+                if attempt == 0:
+                    await asyncio.sleep(2)
+        if last_err is not None:
+            log.warning("desktop start %s: %s", mid, last_err)
+            return
+        for _ in range(10):
+            await asyncio.sleep(1)
+            with contextlib.suppress(CloudError):
+                if _is_running(await ib.desktop(rid, "status")):
+                    return
+
     async def wake(self, mid: str, lease_ttl: int = 300):
         """Make sure the machine runs and its agent answers (before a task, or when the user opens/starts it)."""
         e = self.entry(mid) or {}
@@ -376,6 +415,7 @@ class CloudManager:
             ib = self.client(mid)
             woke = await self._wake_remote(ib, e["remote_id"], mid)
             await ib.lease(e["remote_id"], f"aiw-wake-{mid}", lease_ttl)   # keep awake after wake / manual start
+            await self._ensure_desktop(ib, e["remote_id"], mid)            # cold stop/restart needs desktop start
             await self._ensure_agent(ib, e["remote_id"], mid)
             # Even when ensure returns AGENT_UP (resumed from RAM), any cached WebSocket from before suspend is dead.
             if woke and self.on_change:
@@ -407,7 +447,9 @@ class CloudManager:
     async def desktop_url(self, mid: str, view_only: bool) -> str:
         e = self.entry(mid) or {}
         ib = self.client(mid)
-        return await ib.stream_url(e["remote_id"], view_only=view_only, ttl=3600)
+        rid = e["remote_id"]
+        await self._ensure_desktop(ib, rid, mid)
+        return await ib.stream_url(rid, view_only=view_only, ttl=3600)
 
     async def power(self, mid: str, op: str):
         e = self.entry(mid) or {}

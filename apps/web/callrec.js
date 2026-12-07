@@ -5,9 +5,22 @@
    The switch itself is on the iPhone: aiw App › 设置 › 📱 手机自动化 / 例程 › 通话录音转文字. */
 (function () {
   let q = "";
+  let tab = "records";   // "records" | "drive"
+  let dq = "";
   const when = (ts) => { if (!ts) return ""; const d = new Date(ts * 1000);
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
+  const whenISO = (s) => { if (!s) return ""; const d = new Date(s); if (isNaN(d.getTime())) return String(s).slice(0, 16);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
   const dur = (s) => { s = Math.round(s || 0); if (!s) return "—"; return s >= 60 ? `${Math.floor(s / 60)}分${s % 60}秒` : `${s}秒`; };
+  const fsize = (b) => { b = Number(b || 0); if (b >= 1024 * 1024) return (b / 1024 / 1024).toFixed(1) + " MB";
+    if (b >= 1024) return Math.round(b / 1024) + " KB"; return b + " B"; };
+  const audioUrl = (fid, download) => {
+    const tok = (typeof TOKEN !== "undefined" && TOKEN) ? TOKEN : (localStorage.getItem("aiw_token") || "");
+    const qs = [];
+    if (tok) qs.push("token=" + encodeURIComponent(tok));
+    if (download) qs.push("download=1");
+    return `/api/callrec/drive/files/${encodeURIComponent(fid)}/audio` + (qs.length ? "?" + qs.join("&") : "");
+  };
 
   function card() {
     const page = document.querySelector("#v-routines .page");
@@ -16,16 +29,43 @@
     el.className = "card"; el.id = "callRecCard";
     el.innerHTML = `<div class="heading">📞 通话记录</div>
       <div class="muted">巨魔录音机在 iPhone 上录下的电话 / FaceTime / 微信通话，aiw 自动转文字、写摘要和待办；录音原文件存到你的 Google 云盘「aiw 通话录音/年-月」，
-        转写、摘要都保存好并且云盘文件大小和 MD5 核对一致后，才从手机删除。开关在 iPhone aiw App › 设置 › 📱 手机自动化 / 例程 › 通话录音转文字。</div>
+        可直接在这里在线播放、下载或删除。开关在 iPhone aiw App › 设置 › 📱 手机自动化 / 例程 › 通话录音转文字。</div>
       <div id="crGoogle" class="muted small" style="margin-top:6px"></div>
       <div id="crDevices" class="muted small" style="margin-top:4px"></div>
-      <form id="crSearch" onsubmit="return false" style="display:flex;gap:6px;margin-top:8px">
-        <input name="q" placeholder="搜索 对方、摘要、待办、转写内容" style="flex:1" />
-        <button class="btn">搜索</button>
-      </form>
-      <div id="crList" class="list" style="margin-top:6px"></div>`;
+      <div class="row gap" style="margin-top:10px;align-items:center">
+        <button type="button" class="btn sm primary" id="crTabRec">通话记录</button>
+        <button type="button" class="btn sm" id="crTabDrive">☁️ 云盘录音文件</button>
+        <span id="crDriveSummary" class="muted small" style="margin-left:auto"></span>
+      </div>
+      <div id="crPaneRec">
+        <form id="crSearch" onsubmit="return false" style="display:flex;gap:6px;margin-top:8px">
+          <input name="q" placeholder="搜索 对方、摘要、待办、转写内容" style="flex:1" />
+          <button class="btn">搜索</button>
+        </form>
+        <div id="crList" class="list" style="margin-top:6px"></div>
+      </div>
+      <div id="crPaneDrive" hidden>
+        <form id="crDriveSearch" onsubmit="return false" style="display:flex;gap:6px;margin-top:8px">
+          <input name="dq" placeholder="按文件名搜索 Google 云盘录音" style="flex:1" />
+          <button class="btn">搜索</button>
+          <button type="button" class="btn" id="crDriveRefresh">刷新</button>
+        </form>
+        <div id="crDriveList" class="list" style="margin-top:6px"></div>
+      </div>`;
     page.appendChild(el);
+    const setTab = (t) => {
+      tab = t;
+      el.querySelector("#crTabRec").classList.toggle("primary", t === "records");
+      el.querySelector("#crTabDrive").classList.toggle("primary", t === "drive");
+      el.querySelector("#crPaneRec").hidden = t !== "records";
+      el.querySelector("#crPaneDrive").hidden = t !== "drive";
+      if (t === "drive") loadDrive(); else load();
+    };
+    el.querySelector("#crTabRec").onclick = () => setTab("records");
+    el.querySelector("#crTabDrive").onclick = () => setTab("drive");
     el.querySelector("#crSearch").onsubmit = (e) => { e.preventDefault(); q = e.target.q.value.trim(); load(); return false; };
+    el.querySelector("#crDriveSearch").onsubmit = (e) => { e.preventDefault(); dq = e.target.dq.value.trim(); loadDrive(); return false; };
+    el.querySelector("#crDriveRefresh").onclick = () => loadDrive();
   }
 
   async function status() {
@@ -150,17 +190,100 @@
         <div class="cr-full" hidden></div></div></div>`).join("")
       || `<div class="empty">${q ? "没有找到" : "还没有通话记录。在 iPhone aiw App 里打开「通话录音转文字」后，挂断的电话会出现在这里。"}</div>`;
     box.querySelectorAll(".cr-item").forEach((row) => row.onclick = async (ev) => {
-      if (ev.target.closest("a,button")) return;
+      if (ev.target.closest("a,button,audio")) return;
       const full = row.querySelector(".cr-full");
       if (!full.hidden) { full.hidden = true; return; }
       try {
         const d = await api("GET", `/api/callrec/items/${row.dataset.id}`);
-        full.innerHTML = `${(d.todos || []).length ? `<div><b>待办</b><ul>${d.todos.map((t) => `<li>${esc(t)}</li>`).join("")}</ul></div>` : ""}
-          ${d.drive_link ? `<div><a href="${esc(d.drive_link)}" target="_blank" rel="noopener">在 Google 云盘打开录音</a>（${esc(d.drive_folder)}）</div>` : ""}
+        const fid = d.drive_id || "";
+        const player = fid ? `<div style="margin:8px 0">
+            <audio controls preload="none" src="${esc(audioUrl(fid, false))}" style="width:100%;max-width:520px"></audio>
+            <div class="row gap wrap" style="margin-top:6px">
+              <a class="btn sm" href="${esc(audioUrl(fid, true))}" download="${esc(d.file_name || "recording.m4a")}">下载录音</a>
+              ${d.drive_link ? `<a class="btn sm" href="${esc(d.drive_link)}" target="_blank" rel="noopener">Google 云盘打开</a>` : ""}
+              <button type="button" class="btn sm" data-del-drive="${esc(fid)}" data-rid="${esc(d.id)}">仅删云盘录音</button>
+              <button type="button" class="btn sm danger" data-del-all="${esc(d.id)}">删除记录和云盘录音</button>
+            </div>
+          </div>` : `<div class="row gap wrap" style="margin:6px 0">
+            ${d.drive_link ? `<a class="btn sm" href="${esc(d.drive_link)}" target="_blank" rel="noopener">Google 云盘打开</a>` : ""}
+            <button type="button" class="btn sm danger" data-del-rec="${esc(d.id)}">删除这条记录</button>
+          </div>`;
+        full.innerHTML = `${player}
+          ${(d.todos || []).length ? `<div><b>待办</b><ul>${d.todos.map((t) => `<li>${esc(t)}</li>`).join("")}</ul></div>` : ""}
           <div><b>全文</b></div><div style="white-space:pre-wrap">${esc(d.transcript || "（还没有转写）")}</div>`;
+        const bDrive = full.querySelector("[data-del-drive]");
+        if (bDrive) bDrive.onclick = async () => {
+          if (!confirm("确定从 Google 云盘永久删除这个录音文件？（文字记录会保留）")) return;
+          bDrive.disabled = true;
+          try { await api("DELETE", `/api/callrec/drive/files/${encodeURIComponent(fid)}`); toast("已从 Google 云盘删除录音"); load(); }
+          catch (e) { toast("删除失败：" + e.message); bDrive.disabled = false; }
+        };
+        const bAll = full.querySelector("[data-del-all]");
+        if (bAll) bAll.onclick = async () => {
+          if (!confirm("确定同时删除这条通话记录以及 Google 云盘上的录音文件？")) return;
+          bAll.disabled = true;
+          try { await api("DELETE", `/api/callrec/items/${encodeURIComponent(d.id)}?delete_drive=1`); toast("已删除记录和云盘录音"); load(); }
+          catch (e) { toast("删除失败：" + e.message); bAll.disabled = false; }
+        };
+        const bRec = full.querySelector("[data-del-rec]");
+        if (bRec) bRec.onclick = async () => {
+          if (!confirm("确定删除这条通话记录？")) return;
+          bRec.disabled = true;
+          try { await api("DELETE", `/api/callrec/items/${encodeURIComponent(d.id)}`); toast("已删除记录"); load(); }
+          catch (e) { toast("删除失败：" + e.message); bRec.disabled = false; }
+        };
         full.hidden = false;
       } catch (e) { toast(e.message); }
     });
+  }
+
+  async function loadDrive() {
+    const box = document.getElementById("crDriveList");
+    const sum = document.getElementById("crDriveSummary");
+    if (!box) return;
+    box.innerHTML = `<div class="muted small" style="padding:8px 0">正在读取 Google 云盘录音列表…</div>`;
+    try {
+      const r = await api("GET", `/api/callrec/drive/files?limit=150&q=${encodeURIComponent(dq)}`);
+      const files = r.files || [];
+      if (sum) sum.textContent = files.length ? `共 ${files.length} 个文件 · ${fsize(r.total_bytes || 0)}` : "";
+      box.innerHTML = files.map((f) => `<div class="item cr-dfile" data-fid="${esc(f.id)}"><div class="iconbox sm">🎵</div><div class="grow">
+          <div><b>${esc(f.counterpart ? f.counterpart + " · " + f.name : f.name)}</b> ${f.app ? `<span class="chip">${esc(f.app)}</span>` : ""}</div>
+          <div class="muted small">${whenISO(f.created_time)} · ${fsize(f.size)}${f.duration ? " · " + dur(f.duration) : ""} · ${esc(f.folder || "aiw 通话录音")}</div>
+          ${f.summary ? `<div class="small" style="margin-top:2px">${esc(f.summary)}</div>` : ""}
+          <div class="cr-dplayer" hidden style="margin-top:6px"></div>
+          <div class="row gap wrap" style="margin-top:6px">
+            <button type="button" class="btn sm primary" data-play="${esc(f.id)}">播放</button>
+            <a class="btn sm" href="${esc(audioUrl(f.id, true))}" download="${esc(f.name || "recording.m4a")}">下载</a>
+            ${f.web_link ? `<a class="btn sm" href="${esc(f.web_link)}" target="_blank" rel="noopener">云盘打开</a>` : ""}
+            <button type="button" class="btn sm danger" data-del="${esc(f.id)}" data-name="${esc(f.name)}">删除</button>
+          </div>
+        </div></div>`).join("")
+        || `<div class="empty">${dq ? "没有匹配的云盘录音文件" : "Google 云盘「aiw 通话录音」里还没有文件"}</div>`;
+      box.querySelectorAll("[data-play]").forEach((b) => b.onclick = () => {
+        const row = b.closest(".cr-dfile");
+        const holder = row.querySelector(".cr-dplayer");
+        if (!holder.hidden) {
+          const au = holder.querySelector("audio"); if (au) au.pause();
+          holder.hidden = true; b.textContent = "播放"; return;
+        }
+        // Pause any other playing Drive audio row
+        box.querySelectorAll(".cr-dplayer audio").forEach((a) => a.pause());
+        holder.innerHTML = `<audio controls autoplay src="${esc(audioUrl(b.dataset.play, false))}" style="width:100%;max-width:520px"></audio>`;
+        holder.hidden = false; b.textContent = "收起播放器";
+      });
+      box.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {
+        if (!confirm(`确定从 Google 云盘永久删除「${b.dataset.name}」？`)) return;
+        b.disabled = true;
+        try {
+          await api("DELETE", `/api/callrec/drive/files/${encodeURIComponent(b.dataset.del)}`);
+          toast("已从 Google 云盘删除");
+          loadDrive();
+        } catch (e) { toast("删除失败：" + e.message); b.disabled = false; }
+      });
+    } catch (e) {
+      if (sum) sum.textContent = "";
+      box.innerHTML = `<div class="empty">读取失败：${esc(e.message || String(e))}</div>`;
+    }
   }
 
   function init() { card(); status(); load(); }

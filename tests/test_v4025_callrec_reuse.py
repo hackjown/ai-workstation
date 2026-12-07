@@ -385,3 +385,85 @@ def test_settings_page_shows_model_source_and_no_model_setting(tmp_path, monkeyp
         assert "asr_model" not in s and "default_asr_model" not in s
         s = c.put("/api/callrec/settings", json={"asr_model": "x"}).json()
         assert "asr_model" not in s and "asr_model" not in (env["store"].kv_get(CR.SETTINGS_KEY, {}) or {})
+
+
+def test_drive_list_stream_and_delete(tmp_path, monkeypatch):
+    """List Google Drive call recordings, stream audio with HTTP Range, and delete from Drive or together with record."""
+    env = _mk(tmp_path, monkeypatch)
+    audio_bytes = b"0123456789ABCDEF" * 4
+    files = {
+        "fid_1": {"id": "fid_1", "name": "通话录音_20261207_100000.m4a", "mimeType": "audio/mp4",
+                  "size": str(len(audio_bytes)), "md5Checksum": md5(audio_bytes),
+                  "createdTime": "2026-12-07T02:00:00Z", "webViewLink": "https://drive.google.com/file/d/fid_1/view",
+                  "parents": ["sub_1"]},
+        "fid_2": {"id": "fid_2", "name": "通话录音_20261207_110000.m4a", "mimeType": "audio/mp4",
+                  "size": str(len(audio_bytes)), "md5Checksum": md5(b"other"),
+                  "createdTime": "2026-12-07T03:00:00Z", "webViewLink": "https://drive.google.com/file/d/fid_2/view",
+                  "parents": ["sub_1"]},
+    }
+    deleted = []
+
+    def h(req: httpx.Request):
+        p, m = req.url.path, req.method
+        if p == "/drive/v3/files" and m == "GET":
+            return httpx.Response(200, json={"files": list(files.values())})
+        if p.startswith("/drive/v3/files/"):
+            fid = p.rsplit("/", 1)[-1]
+            if m == "GET":
+                if fid not in files:
+                    return httpx.Response(404, json={"error": {"message": "not found"}})
+                if req.url.params.get("alt") == "media":
+                    rng = req.headers.get("range", "")
+                    if rng.startswith("bytes="):
+                        a, b = rng[6:].split("-", 1)
+                        start = int(a or 0)
+                        end = int(b) if b else len(audio_bytes) - 1
+                        chunk = audio_bytes[start:end + 1]
+                        return httpx.Response(206, content=chunk, headers={
+                            "Content-Type": "audio/mp4",
+                            "Content-Length": str(len(chunk)),
+                            "Content-Range": f"bytes {start}-{end}/{len(audio_bytes)}",
+                        })
+                    return httpx.Response(200, content=audio_bytes, headers={
+                        "Content-Type": "audio/mp4", "Content-Length": str(len(audio_bytes))
+                    })
+                return httpx.Response(200, json=files[fid])
+            if m == "DELETE":
+                deleted.append(fid)
+                files.pop(fid, None)
+                return httpx.Response(204)
+        return httpx.Response(404)
+
+    monkeypatch.setattr(CR, "TRANSPORT", httpx.MockTransport(h))
+    # Seed two call records linked to fid_1 and fid_2
+    r1 = env["svc"].ensure(md5(audio_bytes), len(audio_bytes), "通话录音_20261207_100000.m4a")
+    env["svc"]._upd(r1["id"], counterpart="张三", duration=45, summary="聊项目",
+                    drive_ok=1, drive_file_id="fid_1", drive_link="https://drive.google.com/file/d/fid_1/view")
+    r2 = env["svc"].ensure(md5(b"other"), len(audio_bytes), "通话录音_20261207_110000.m4a")
+    env["svc"]._upd(r2["id"], counterpart="李四", duration=20, summary="约饭",
+                    drive_ok=1, drive_file_id="fid_2", drive_link="https://drive.google.com/file/d/fid_2/view")
+
+    with TestClient(env["app"]) as c:
+        # 1. List Drive files enriched with call_record metadata
+        ls = c.get("/api/callrec/drive/files").json()
+        assert ls["total"] == 2 and ls["total_bytes"] == len(audio_bytes) * 2
+        by_id = {f["id"]: f for f in ls["files"]}
+        assert by_id["fid_1"]["counterpart"] == "张三" and by_id["fid_1"]["record_id"] == r1["id"]
+
+        # 2. Stream full audio and Range audio (206 Partial Content)
+        a_full = c.get(f"/api/callrec/items/{r1['id']}/audio")
+        assert a_full.status_code == 200 and a_full.content == audio_bytes
+        a_rng = c.get("/api/callrec/drive/files/fid_1/audio", headers={"Range": "bytes=0-15"})
+        assert a_rng.status_code == 206 and a_rng.content == audio_bytes[:16]
+        assert a_rng.headers["content-range"] == f"bytes 0-15/{len(audio_bytes)}"
+
+        # 3. Delete Drive file only -> keeps record but clears drive_id/drive_ok
+        d1 = c.delete("/api/callrec/drive/files/fid_1").json()
+        assert d1["ok"] is True and "fid_1" in deleted and r1["id"] in d1["affected_records"]
+        rec1 = c.get(f"/api/callrec/items/{r1['id']}").json()
+        assert rec1["drive_id"] == "" and rec1["drive_ok"] is False
+
+        # 4. Delete record WITH delete_drive=1 -> removes both record and Drive file
+        d2 = c.delete(f"/api/callrec/items/{r2['id']}?delete_drive=1").json()
+        assert d2["ok"] is True and d2["drive_deleted"] == ["fid_2"] and "fid_2" in deleted
+        assert c.get(f"/api/callrec/items/{r2['id']}").status_code == 404

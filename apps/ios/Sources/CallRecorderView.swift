@@ -1,4 +1,5 @@
 import SwiftUI
+import AVFoundation
 
 /// v4.0.24 设置 › 📱 手机自动化 / 例程 › 通话录音转文字 + 通话记录 (CallRecorder.swift does the work).
 
@@ -16,6 +17,7 @@ struct CallRecorderEntrySection: View {
                 }
             }
             NavigationLink { CallRecordsView() } label: { Label("通话记录", systemImage: "list.bullet.rectangle") }
+            NavigationLink { DriveRecordingsView() } label: { Label("云盘录音文件", systemImage: "icloud.and.arrow.down") }
         }
     }
 }
@@ -293,6 +295,11 @@ struct CallRecordsView: View {
         .onSubmit(of: .search) { Task { await load() } }
         .onChange(of: q) { v in if v.isEmpty { Task { await load() } } }
         .navigationTitle(total > 0 ? "通话记录（\(total)）" : "通话记录").navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                NavigationLink { DriveRecordingsView() } label: { Label("云盘录音", systemImage: "icloud") }
+            }
+        }
         .task { await load() }
         .refreshable { await load() }
     }
@@ -331,16 +338,289 @@ struct CallRecordRow: View {
     }
 }
 
+/// Native AVPlayer wrapper for streaming Google Drive call recordings through Aiw API (/api/callrec/drive/files/{fid}/audio).
+final class CallAudioPlayer: ObservableObject {
+    @Published var playing = false
+    @Published var loading = false
+    @Published var activeId = ""
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0
+    @Published var rate: Float = 1.0
+    @Published var error = ""
+
+    private var player: AVPlayer?
+    private var timeObs: Any?
+    private var endObs: NSObjectProtocol?
+    private var statusObs: NSKeyValueObservation?
+
+    func toggle(fileId: String, api: API) {
+        if activeId == fileId, let p = player {
+            if playing {
+                p.pause()
+                playing = false
+            } else {
+                if duration > 0 && currentTime >= duration - 0.3 {
+                    p.seek(to: .zero)
+                }
+                configureSession()
+                p.playImmediately(atRate: rate)
+                playing = true
+            }
+            return
+        }
+        play(fileId: fileId, api: api)
+    }
+
+    func play(fileId: String, api: API) {
+        stop()
+        guard !fileId.isEmpty, let u = api.url("/api/callrec/drive/files/\(fileId)/audio") else {
+            error = "音频地址无效"
+            return
+        }
+        error = ""
+        activeId = fileId
+        loading = true
+        configureSession()
+        var headers: [String: String] = [:]
+        if !api.token.isEmpty { headers["Authorization"] = "Bearer \(api.token)" }
+        let asset = AVURLAsset(url: u, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        let item = AVPlayerItem(asset: asset)
+        let p = AVPlayer(playerItem: item)
+        player = p
+        statusObs = item.observe(\.status, options: [.new]) { [weak self] it, _ in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if it.status == .readyToPlay {
+                    self.loading = false
+                    let d = it.duration.seconds
+                    if d.isFinite && d > 0 { self.duration = d }
+                } else if it.status == .failed {
+                    self.loading = false
+                    self.playing = false
+                    self.error = it.error?.localizedDescription ?? "加载录音失败"
+                }
+            }
+        }
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        timeObs = p.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] t in
+            guard let self = self else { return }
+            let s = t.seconds
+            if s.isFinite && s >= 0 { self.currentTime = s }
+            if let d = p.currentItem?.duration.seconds, d.isFinite && d > 0 { self.duration = d }
+        }
+        endObs = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            self.playing = false
+            self.currentTime = self.duration
+        }
+        p.playImmediately(atRate: rate)
+        playing = true
+    }
+
+    func seek(to seconds: Double) {
+        guard let p = player else { return }
+        let t = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+        p.seek(to: t)
+        currentTime = max(0, seconds)
+    }
+
+    func cycleRate() {
+        let next: Float = rate < 1.25 ? 1.5 : (rate < 1.75 ? 2.0 : 1.0)
+        rate = next
+        if playing { player?.rate = next }
+    }
+
+    func stop() {
+        if let o = timeObs, let p = player { p.removeTimeObserver(o) }
+        timeObs = nil
+        if let e = endObs { NotificationCenter.default.removeObserver(e) }
+        endObs = nil
+        statusObs?.invalidate(); statusObs = nil
+        player?.pause()
+        player = nil
+        playing = false
+        loading = false
+        activeId = ""
+        currentTime = 0
+        duration = 0
+    }
+
+    private func configureSession() {
+        let s = AVAudioSession.sharedInstance()
+        try? s.setCategory(.playback, mode: .spokenAudio, options: [])
+        try? s.setActive(true)
+    }
+
+    deinit { stop() }
+
+    static func fmt(_ s: Double) -> String {
+        guard s.isFinite && s >= 0 else { return "0:00" }
+        let n = Int(s)
+        return String(format: "%d:%02d", n / 60, n % 60)
+    }
+}
+
+struct InlineDriveAudioBar: View {
+    @EnvironmentObject var api: API
+    @ObservedObject var player: CallAudioPlayer
+    let fileId: String
+    var body: some View {
+        let isThis = player.activeId == fileId
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                Button {
+                    player.toggle(fileId: fileId, api: api)
+                } label: {
+                    Image(systemName: (isThis && player.playing) ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 30))
+                        .foregroundColor(amber)
+                }
+                .buttonStyle(.plain)
+                if isThis && player.loading {
+                    ProgressView().controlSize(.small)
+                    Text("缓冲中…").font(.caption).foregroundColor(.secondary)
+                } else {
+                    Text(isThis ? "\(CallAudioPlayer.fmt(player.currentTime)) / \(CallAudioPlayer.fmt(player.duration))" : "点击直接播放录音")
+                        .font(.caption.monospacedDigit()).foregroundColor(.secondary)
+                }
+                Spacer()
+                if isThis {
+                    Button {
+                        player.cycleRate()
+                    } label: {
+                        Text(player.rate == 1.0 ? "1x" : (player.rate == 1.5 ? "1.5x" : "2x"))
+                            .font(.caption.bold())
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(Color.secondary.opacity(0.16)).cornerRadius(6)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            if isThis && player.duration > 0 {
+                Slider(value: Binding(get: { player.currentTime }, set: { player.seek(to: $0) }),
+                       in: 0...max(player.duration, 1))
+                    .tint(amber)
+            }
+            if isThis && !player.error.isEmpty {
+                Text(player.error).font(.caption2).foregroundColor(.orange)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+struct DriveRecordingsView: View {
+    @EnvironmentObject var api: API
+    @StateObject private var player = CallAudioPlayer()
+    @State private var files: [JSON] = []
+    @State private var totalBytes: Double = 0
+    @State private var q = ""
+    @State private var loading = false
+    @State private var err = ""
+    @State private var pendingDelete: JSON? = nil
+
+    private func fmtSize(_ b: Double) -> String {
+        if b >= 1024 * 1024 { return String(format: "%.1f MB", b / 1024 / 1024) }
+        if b >= 1024 { return "\(Int(b / 1024)) KB" }
+        return "\(Int(b)) B"
+    }
+    private func fmtISO(_ s: String) -> String {
+        String(s.replacingOccurrences(of: "T", with: " ").prefix(16))
+    }
+
+    var body: some View {
+        List {
+            if !err.isEmpty { Text(err).foregroundColor(.orange).font(.caption) }
+            if loading && files.isEmpty {
+                HStack { ProgressView(); Text("正在读取 Google 云盘录音…").font(.caption).foregroundColor(.secondary) }
+            }
+            if !loading && files.isEmpty && err.isEmpty {
+                Text(q.isEmpty ? "Google 云盘「aiw 通话录音」里还没有文件" : "没有找到匹配文件").foregroundColor(.secondary)
+            }
+            if !files.isEmpty {
+                Section(footer: Text("共 \(files.count) 个录音文件 · 合计 \(fmtSize(totalBytes)) · 直接经 Aiw 在线播放或左滑删除")) {
+                    ForEach(files.indices, id: \.self) { i in
+                        let f = files[i]
+                        let fid = f.s("id")
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(f.s("counterpart").isEmpty ? f.s("name") : "\(f.s("counterpart")) · \(f.s("name"))")
+                                    .font(.subheadline.bold()).lineLimit(1)
+                                Spacer()
+                                Text(fmtSize(f.d("size"))).font(.caption2).foregroundColor(.secondary)
+                            }
+                            Text("\(fmtISO(f.s("created_time"))) · \(f.s("folder"))\(f.d("duration") > 0 ? " · " + CallRecordRow.dur(f.d("duration")) : "")")
+                                .font(.caption2).foregroundColor(.secondary)
+                            if !f.s("summary").isEmpty {
+                                Text(f.s("summary")).font(.caption).foregroundColor(.secondary).lineLimit(2)
+                            }
+                            InlineDriveAudioBar(player: player, fileId: fid)
+                        }
+                        .padding(.vertical, 2)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) { pendingDelete = f } label: { Label("删除", systemImage: "trash") }
+                        }
+                    }
+                }
+            }
+        }
+        .searchable(text: $q, prompt: "按文件名搜索云盘录音")
+        .onSubmit(of: .search) { Task { await load() } }
+        .onChange(of: q) { v in if v.isEmpty { Task { await load() } } }
+        .navigationTitle("云盘录音文件").navigationBarTitleDisplayMode(.inline)
+        .task { await load() }
+        .refreshable { await load() }
+        .onDisappear { player.stop() }
+        .alert("删除云盘录音", isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } })) {
+            Button("取消", role: .cancel) { pendingDelete = nil }
+            Button("永久删除", role: .destructive) {
+                if let f = pendingDelete { Task { await deleteFile(f) } }
+                pendingDelete = nil
+            }
+        } message: {
+            Text("确定从 Google 云盘永久删除「\(pendingDelete?.s("name") ?? "")」？")
+        }
+    }
+
+    private func load() async {
+        loading = true; defer { loading = false }
+        do {
+            let enc = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)?.replacingOccurrences(of: "+", with: "%2B") ?? ""
+            let r = try await api.obj("GET", "/api/callrec/drive/files?limit=150&q=\(enc)", nil, timeout: 60)
+            files = r.a("files"); totalBytes = r.d("total_bytes"); err = ""
+        } catch { err = "读取云盘失败：\(error.localizedDescription)" }
+    }
+
+    private func deleteFile(_ f: JSON) async {
+        let fid = f.s("id")
+        guard !fid.isEmpty else { return }
+        if player.activeId == fid { player.stop() }
+        do {
+            _ = try await api.obj("DELETE", "/api/callrec/drive/files/\(fid)", nil, timeout: 60)
+            files.removeAll { $0.s("id") == fid }
+            totalBytes = files.reduce(0) { $0 + $1.d("size") }
+        } catch { err = "删除失败：\(error.localizedDescription)" }
+    }
+}
+
 struct CallRecordDetail: View {
     @EnvironmentObject var api: API
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var player = CallAudioPlayer()
     let id: String
     @State private var r: JSON = [:]
     @State private var err = ""
+    @State private var busy = false
+    @State private var confirmDeleteDrive = false
+    @State private var confirmDeleteAll = false
     var body: some View {
         List {
             if !err.isEmpty { Text(err).foregroundColor(.orange) }
             Section {
                 CallRecordRow(it: r)
+                if !r.s("drive_id").isEmpty {
+                    InlineDriveAudioBar(player: player, fileId: r.s("drive_id"))
+                }
                 if !r.s("drive_link").isEmpty, let u = URL(string: r.s("drive_link")) {
                     Link(destination: u) { Label("在 Google 云盘打开录音（\(r.s("drive_folder"))）", systemImage: "externaldrive") }
                 }
@@ -353,10 +633,55 @@ struct CallRecordDetail: View {
             Section(header: Text("全文").textCase(nil)) {
                 Text(r.s("transcript").isEmpty ? "（还没有转写）" : r.s("transcript")).textSelection(.enabled).font(.body)
             }
+            Section(header: Text("管理").textCase(nil)) {
+                if !r.s("drive_id").isEmpty {
+                    Button("仅删除 Google 云盘录音", role: .destructive) { confirmDeleteDrive = true }
+                        .disabled(busy)
+                    Button("删除记录和云盘录音", role: .destructive) { confirmDeleteAll = true }
+                        .disabled(busy)
+                } else {
+                    Button("删除这条通话记录", role: .destructive) { confirmDeleteAll = true }
+                        .disabled(busy)
+                }
+            }
         }
         .navigationTitle("通话详情").navigationBarTitleDisplayMode(.inline)
         .task {
             do { r = try await api.obj("GET", "/api/callrec/items/\(id)") } catch { err = error.localizedDescription }
         }
+        .onDisappear { player.stop() }
+        .alert("删除 Google 云盘录音", isPresented: $confirmDeleteDrive) {
+            Button("取消", role: .cancel) {}
+            Button("永久删除", role: .destructive) { Task { await deleteDriveOnly() } }
+        } message: {
+            Text("确定从 Google 云盘永久删除这个录音文件？（文字记录和摘要会保留）")
+        }
+        .alert("删除通话记录", isPresented: $confirmDeleteAll) {
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) { Task { await deleteRecordAndDrive() } }
+        } message: {
+            Text(r.s("drive_id").isEmpty ? "确定删除这条通话记录？" : "确定同时删除这条通话记录以及 Google 云盘上的录音文件？")
+        }
+    }
+
+    private func deleteDriveOnly() async {
+        let fid = r.s("drive_id")
+        guard !fid.isEmpty else { return }
+        busy = true; defer { busy = false }
+        player.stop()
+        do {
+            _ = try await api.obj("DELETE", "/api/callrec/drive/files/\(fid)", nil, timeout: 60)
+            r = try await api.obj("GET", "/api/callrec/items/\(id)")
+        } catch { err = "删除云盘录音失败：\(error.localizedDescription)" }
+    }
+
+    private func deleteRecordAndDrive() async {
+        busy = true; defer { busy = false }
+        player.stop()
+        do {
+            let suffix = r.s("drive_id").isEmpty ? "" : "?delete_drive=1"
+            _ = try await api.obj("DELETE", "/api/callrec/items/\(id)\(suffix)", nil, timeout: 60)
+            dismiss()
+        } catch { err = "删除失败：\(error.localizedDescription)" }
     }
 }

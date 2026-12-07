@@ -1176,15 +1176,137 @@ class Drive:
         except ocore.OAuthError as e:
             raise StepFail(f"Google 授权失败：{str(e)[:80]}")
 
+    def _proxy(self) -> str:
+        try:
+            from .oauth import core as ocore
+            return ocore.proxy_for(self.store, drive_connection(self.conns))
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _http(self, timeout: float = 600) -> httpx.AsyncClient:
+        kw: dict = {}
+        p = self._proxy()
+        if p and TRANSPORT is None:
+            kw["proxy"] = p
+        return httpx.AsyncClient(timeout=timeout, transport=TRANSPORT, follow_redirects=True, **kw)
+
     async def _req(self, method: str, url: str, **kw) -> httpx.Response:
         extra = kw.pop("headers", {}) or {}
         tok = await self.token()
-        async with _client(600) as c:
+        async with self._http(600) as c:
             r = await c.request(method, url, headers={**extra, "Authorization": f"Bearer {tok}"}, **kw)
             if r.status_code == 401:
                 tok = await self.token(stale=tok)
                 r = await c.request(method, url, headers={**extra, "Authorization": f"Bearer {tok}"}, **kw)
         return r
+
+    async def list_files(self, limit: int = 100, q: str = "") -> list[dict]:
+        """List audio recordings uploaded by aiw in Google Drive (newest first)."""
+        limit = max(1, min(int(limit or 100), 200))
+        query = "appProperties has { key='aiw' and value='callrec' } and trashed = false"
+        if q and q.strip():
+            esc = q.strip().replace("\\", "\\\\").replace("'", "\\'")
+            query += f" and name contains '{esc}'"
+        params = {
+            "q": query,
+            "fields": "files(id,name,mimeType,size,md5Checksum,createdTime,modifiedTime,webViewLink,parents)",
+            "orderBy": "createdTime desc",
+            "pageSize": str(limit),
+            "spaces": "drive",
+        }
+        r = await self._req("GET", DRIVE_API + "/files", params=params)
+        if r.status_code >= 400:
+            raise StepFail(f"云盘列出录音失败（{r.status_code}）")
+        files = r.json().get("files") or []
+        # Map cached folder IDs back to readable names (e.g. aiw 通话录音/2026-12)
+        fmap: dict[str, str] = {}
+        cache = self.store.kv_get(FOLDERS_KEY, {}) or {}
+        for ck, fid in cache.items():
+            if not isinstance(fid, str):
+                continue
+            part = ck.split(":", 1)[-1].lstrip("/")
+            if "/" in part:
+                fmap[fid] = f"{ROOT_FOLDER}/{part.split('/', 1)[1]}"
+            else:
+                fmap[fid] = part
+        out = []
+        for f in files:
+            parents = f.get("parents") or []
+            folder = next((fmap[p] for p in parents if p in fmap), ROOT_FOLDER)
+            out.append({
+                "id": f.get("id") or "",
+                "name": f.get("name") or "",
+                "mime": f.get("mimeType") or MIME.get(ext_of(f.get("name") or ""), "audio/mp4"),
+                "size": int(f.get("size") or 0),
+                "md5": norm_md5(f.get("md5Checksum") or ""),
+                "created_time": f.get("createdTime") or "",
+                "modified_time": f.get("modifiedTime") or "",
+                "web_link": f.get("webViewLink") or "",
+                "folder": folder,
+            })
+        return out
+
+    async def delete_file(self, fid: str, trash: bool = False) -> dict:
+        """Delete a Drive recording permanently (default) or move to Drive Trash (trash=True)."""
+        if trash:
+            r = await self._req("PATCH", f"{DRIVE_API}/files/{quote(fid)}", json={"trashed": True}, params={"fields": "id,trashed"})
+        else:
+            r = await self._req("DELETE", f"{DRIVE_API}/files/{quote(fid)}")
+        if r.status_code == 404:
+            return {"ok": True, "already_deleted": True}
+        if r.status_code >= 400:
+            raise StepFail(f"云盘删除失败（{r.status_code}）")
+        return {"ok": True, "trashed": bool(trash)}
+
+    async def open_audio_stream(self, fid: str, range_header: str = ""):
+        """Open an upstream streaming GET to Google Drive media (supports HTTP Range for seeking).
+        Returns (status_code, headers_dict, async_iterator_closing_client)."""
+        meta = await self.meta(fid)
+        if not meta:
+            return 404, {}, None
+        name = meta.get("name") or f"{fid}.m4a"
+        mime = MIME.get(ext_of(name), "audio/mp4")
+        url = f"{DRIVE_API}/files/{quote(fid)}?alt=media"
+        tok = await self.token()
+        req_headers = {"Authorization": f"Bearer {tok}"}
+        if range_header:
+            req_headers["Range"] = range_header
+        client = self._http(600)
+        cm = client.stream("GET", url, headers=req_headers)
+        resp = await cm.__aenter__()
+        if resp.status_code == 401:
+            await cm.__aexit__(None, None, None)
+            tok = await self.token(stale=tok)
+            req_headers["Authorization"] = f"Bearer {tok}"
+            cm = client.stream("GET", url, headers=req_headers)
+            resp = await cm.__aenter__()
+        if resp.status_code >= 400:
+            code = resp.status_code
+            await cm.__aexit__(None, None, None)
+            await client.aclose()
+            return code, {}, None
+        out_headers = {
+            "Content-Type": mime,
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, max-age=300",
+        }
+        for hk in ("content-length", "content-range"):
+            if resp.headers.get(hk):
+                out_headers[hk.title()] = resp.headers[hk]
+        out_headers["X-Aiw-File-Name"] = quote(name)
+        status_code = resp.status_code
+
+        async def _gen():
+            try:
+                async for chunk in resp.aiter_bytes(65536):
+                    yield chunk
+            finally:
+                with contextlib.suppress(Exception):
+                    await cm.__aexit__(None, None, None)
+                with contextlib.suppress(Exception):
+                    await client.aclose()
+
+        return status_code, out_headers, _gen()
 
     async def _find(self, q: str) -> Optional[dict]:
         r = await self._req("GET", DRIVE_API + "/files", params={"q": q, "fields": "files(id,name,size,md5Checksum,webViewLink)",
@@ -1700,7 +1822,8 @@ class CallRec:
                 "counterpart": r.get("counterpart") or "", "app": r.get("app") or "", "direction": r.get("direction") or "",
                 "topic": meta.get("topic") or "", "summary": r.get("summary") or "", "todos": self._todos(r),
                 "status": r.get("status") or "", "error": r.get("error") or "", "snippet": snip,
-                "drive_ok": bool(r.get("drive_ok")), "local_deleted": bool(r.get("local_deleted_at")),
+                "drive_ok": bool(r.get("drive_ok")), "drive_id": r.get("drive_file_id") or "",
+                "local_deleted": bool(r.get("local_deleted_at")),
                 "file_name": r.get("file_name") or ""}
 
     @staticmethod
@@ -1714,9 +1837,63 @@ class CallRec:
         r = self.get(rid)
         if not r:
             return None
-        return {**self.brief(r), "transcript": r.get("transcript") or "", "drive_link": r.get("drive_link") or "",
-                "drive_folder": r.get("drive_folder") or "", "size": r.get("size"),
+        return {**self.brief(r), "transcript": r.get("transcript") or "", "drive_id": r.get("drive_file_id") or "",
+                "drive_link": r.get("drive_link") or "", "drive_folder": r.get("drive_folder") or "",
+                "size": r.get("size"), "parts": self.parts_of(r),
                 "local_deleted_at": r.get("local_deleted_at"), "state": self.status(r)}
+
+    def detach_drive_file(self, fid: str, also_record: bool = False) -> list[str]:
+        """Clear references to a deleted Drive file from call_records (optionally removing the record itself)."""
+        rows = self.store._x("SELECT * FROM call_records WHERE drive_file_id = ? OR parts LIKE ?", (fid, f"%{fid}%"))
+        affected: list[str] = []
+        for r in rows:
+            rid = r["id"]
+            if r.get("drive_file_id") == fid:
+                affected.append(rid)
+                if also_record:
+                    self.store.delete("call_records", rid)
+                    continue
+                self._upd(rid, drive_ok=0, drive_file_id="", drive_link="", drive_folder="", drive_size=0, drive_md5="")
+            parts = self.parts_of(r)
+            changed = False
+            for p in parts:
+                if p.get("drive_id") == fid:
+                    p["drive_ok"] = False
+                    p["drive_id"] = ""
+                    p["drive_link"] = ""
+                    changed = True
+            if changed and not (also_record and r.get("drive_file_id") == fid):
+                self._upd(rid, parts=json.dumps(parts, ensure_ascii=False))
+                if rid not in affected:
+                    affected.append(rid)
+        return affected
+
+    def enrich_drive_files(self, files: list[dict]) -> list[dict]:
+        """Attach local call_record summary / counterpart / duration to Drive file entries."""
+        rows = self.store._x("SELECT id, drive_file_id, md5, counterpart, app, recorded_at, duration, summary, parts FROM call_records")
+        by_fid: dict[str, dict] = {}
+        by_md5: dict[str, dict] = {}
+        for r in rows:
+            if r.get("drive_file_id"):
+                by_fid[r["drive_file_id"]] = r
+            if r.get("md5"):
+                by_md5[norm_md5(r["md5"])] = r
+            for p in self.parts_of(r):
+                if p.get("drive_id"):
+                    by_fid[p["drive_id"]] = r
+        out = []
+        for f in files:
+            rec = by_fid.get(f.get("id") or "") or by_md5.get(f.get("md5") or "")
+            item = dict(f)
+            if rec:
+                item["record_id"] = rec["id"]
+                item["counterpart"] = rec.get("counterpart") or ""
+                item["app"] = rec.get("app") or ""
+                item["recorded_at"] = rec.get("recorded_at") or 0
+                item["duration"] = rec.get("duration") or 0
+                item["summary"] = rec.get("summary") or ""
+            out.append(item)
+        return out
 
     # -------------------------------------------------------------- Google Drive (the 连接器 one)
     def google_state(self) -> dict:
@@ -1992,10 +2169,72 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
         return {"started": started, **svc.status(svc.get(r["id"]))}
 
     @app.delete("/api/callrec/items/{rid}", dependencies=[Depends(auth)])
-    async def cr_del(rid: str):
-        _rec(rid)
+    async def cr_del(rid: str, delete_drive: int = 0, trash: int = 0):
+        r = _rec(rid)
+        drive_deleted: list[str] = []
+        drive_errors: list[str] = []
+        if delete_drive:
+            fids: list[str] = []
+            if r.get("drive_file_id"):
+                fids.append(r["drive_file_id"])
+            for p in svc.parts_of(r):
+                if p.get("drive_id") and p["drive_id"] not in fids:
+                    fids.append(p["drive_id"])
+            for fid in fids:
+                try:
+                    await svc.drive.delete_file(fid, trash=bool(trash))
+                    drive_deleted.append(fid)
+                except Exception as e:  # noqa: BLE001
+                    drive_errors.append(f"{fid}: {e}")
         store.delete("call_records", rid)
-        return {"ok": True}
+        return {"ok": True, "drive_deleted": drive_deleted, "drive_errors": drive_errors}
+
+    @app.get("/api/callrec/drive/files", dependencies=[Depends(auth)])
+    async def cr_drive_files(q: str = "", limit: int = 100):
+        if not hasattr(svc.drive, "list_files"):
+            raise HTTPException(501, "当前存储后端不支持列出云盘文件")
+        try:
+            files = await svc.drive.list_files(limit=limit, q=q)
+        except StepFail as e:
+            raise HTTPException(502, str(e))
+        enriched = svc.enrich_drive_files(files)
+        total_bytes = sum(int(f.get("size") or 0) for f in enriched)
+        return {"files": enriched, "total": len(enriched), "total_bytes": total_bytes}
+
+    @app.get("/api/callrec/drive/files/{fid}/audio", dependencies=[Depends(auth)])
+    async def cr_drive_audio(fid: str, request: Request, download: int = 0):
+        from fastapi.responses import StreamingResponse
+        if not hasattr(svc.drive, "open_audio_stream"):
+            raise HTTPException(501, "当前存储后端不支持在线播放")
+        try:
+            code, hdrs, gen = await svc.drive.open_audio_stream(fid, request.headers.get("range", ""))
+        except StepFail as e:
+            raise HTTPException(502, str(e))
+        if code == 404 or gen is None:
+            raise HTTPException(404 if code == 404 else 502, "云盘里找不到这个录音文件" if code == 404 else f"云盘读取失败（{code}）")
+        fname = hdrs.pop("X-Aiw-File-Name", f"{fid}.m4a")
+        disp = "attachment" if download else "inline"
+        hdrs["Content-Disposition"] = f"{disp}; filename*=UTF-8''{fname}"
+        return StreamingResponse(gen, status_code=code, headers=hdrs, media_type=hdrs.get("Content-Type", "audio/mp4"))
+
+    @app.get("/api/callrec/items/{rid}/audio", dependencies=[Depends(auth)])
+    async def cr_item_audio(rid: str, request: Request, download: int = 0):
+        r = _rec(rid)
+        fid = r.get("drive_file_id") or ""
+        if not fid:
+            raise HTTPException(404, "这条记录没有已上传的 Google 云盘录音")
+        return await cr_drive_audio(fid, request, download=download)
+
+    @app.delete("/api/callrec/drive/files/{fid}", dependencies=[Depends(auth)])
+    async def cr_drive_del(fid: str, also_record: int = 0, trash: int = 0):
+        if not hasattr(svc.drive, "delete_file"):
+            raise HTTPException(501, "当前存储后端不支持删除云盘文件")
+        try:
+            res = await svc.drive.delete_file(fid, trash=bool(trash))
+        except StepFail as e:
+            raise HTTPException(502, str(e))
+        affected = svc.detach_drive_file(fid, also_record=bool(also_record))
+        return {**res, "affected_records": affected}
 
     @app.post("/api/callrec/test_asr", dependencies=[Depends(auth)])
     async def cr_test_asr(body: dict = Body(default={})):

@@ -100,6 +100,27 @@ def _kick_toolbox():
         log.warning("toolbox install not started: %s", ex)
 
 
+def _kick_asr():
+    """Local call transcription (FunASR, deploy/vm/asr-setup.sh): `auto` installs it in the background only when it was
+    asked for (~/.config/aiw/asr-wanted) and the marker of the script's version is missing; otherwise it does nothing.
+    The AIW API's own copy in ~/.config/aiw wins over the checkout's."""
+    import subprocess
+    from pathlib import Path
+    cfg = Path.home() / ".config" / "aiw"
+    if os.environ.get("AIW_NO_ASR") or not (cfg / "asr-wanted").is_file():
+        return
+    script = cfg / "asr-setup.sh"
+    if not script.is_file():
+        script = Path(__file__).resolve().parents[2] / "deploy" / "vm" / "asr-setup.sh"
+    if not script.is_file():
+        return
+    try:
+        subprocess.Popen(["bash", str(script), "auto"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception as ex:  # noqa: BLE001
+        log.warning("asr auto-install not started: %s", ex)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default=os.environ.get("VM_AGENT_HOST", "0.0.0.0"))
@@ -112,6 +133,7 @@ def main():
     if not token:
         log.warning("VM_AGENT_TOKEN not set: agent is UNAUTHENTICATED")
     _kick_toolbox()
+    _kick_asr()
     router = Router(make_backend(args.backend), args.max_width)
     asyncio.run(serve(args.host, args.port, router, token))
 

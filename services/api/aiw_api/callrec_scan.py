@@ -14,6 +14,15 @@ server calls the scanner; `may_delete` is the phone's final gate and mirrors cal
                  with its last change already STABLE_SECONDS + MIN_AGE_SECONDS old counts as finished at once.
   delete         only when the server says transcript AND summary are saved AND the Drive copy is verified, AND the
                  Drive size / md5 equal this file's, AND the file still has that size / md5 right before deleting.
+  groups         v4.0.27 (callrec-split, 分声道转写): one recording = one group. TrollRecorder's 正式版「保留通道」
+                 (Preserve All Channels) keeps each channel's audio file (microphone = 我, speaker = 对方) at the end of
+                 a recording, next to the mixed file. In a folder holding a generic file (audio.mixed.m4a: one folder
+                 per recording) every audio file of that folder belongs to the recording; elsewhere files whose names
+                 differ only by a channel word (x.m4a, x_mic.caf, x_speaker.caf) form one group. The primary is the
+                 mixed / generic file (else a plain file, else the first channel file); the rest are its parts, uploaded
+                 and deleted together with it. part_role: mic/microphone/local/self/me/uplink/input/麦克风/本机 = me,
+                 speaker/remote/other/peer/downlink/output/扬声器/对方 = other, combined/stereo/merged = combined;
+                 two parts nobody can tell apart: the first by name = me (设置「交换我/对方」flips it).
 """
 from __future__ import annotations
 
@@ -40,6 +49,12 @@ CHANNEL_FILE = re.compile(r"(^|[._\-\s])(mic|microphone|speaker|uplink|downlink|
 STABLE_SECONDS = 30.0
 MIN_AGE_SECONDS = 20.0
 MAX_DEPTH = 4
+# v4.0.27 分声道: which side a channel file is (keep in step with CallRecorder.swift + callrec_split.py)
+ROLE_ME = re.compile(r"(^|[._\-\s])(mic|microphone|local|self|me|uplink|input|麦克风|本机|我)([._\-\s]|$)", re.I)
+ROLE_OTHER = re.compile(r"(^|[._\-\s])(speaker|remote|other|peer|downlink|output|扬声器|对方)([._\-\s]|$)", re.I)
+ROLE_COMBINED = re.compile(r"(^|[._\-\s])(combined|stereo|merged)([._\-\s]|$)", re.I)
+CHANNEL_WORD = re.compile(r"[._\-\s]?(mic|microphone|speaker|uplink|downlink|channel ?[12]|ch[12]|麦克风|扬声器|local|remote|"
+                          r"self|other|peer|me|input|output|本机|对方|我)(?=[._\-\s]|$)", re.I)
 
 
 def norm_path(p: str) -> str:
@@ -157,4 +172,117 @@ def may_delete(local_size: int, local_md5: str, status: Optional[dict], now_size
         return False
     if now_md5 is not None and now_md5.lower() != md5:
         return False
+    return True
+
+
+# ------------------------------------------------------------------------------------------------ v4.0.27 groups
+def part_role(name: str) -> str:
+    """me | other | combined | "" (cannot tell) from a channel file's name."""
+    stem = os.path.splitext(os.path.basename(name or ""))[0]
+    me, other = bool(ROLE_ME.search(stem)), bool(ROLE_OTHER.search(stem))
+    if me and not other:
+        return "me"
+    if other and not me:
+        return "other"
+    if ROLE_COMBINED.search(stem):
+        return "combined"
+    return ""
+
+
+def assign_roles(names: list[str]) -> dict:
+    """{name: me|other|combined|""} for a recording's parts: the named ones first, then the unnamed ones in name order
+    fill whichever side is still empty (first = me). A side taken twice keeps only its first file (the rest "")."""
+    out = {n: part_role(n) for n in names}
+    taken = {}
+    for n in sorted(names):
+        r = out[n]
+        if r in ("me", "other"):
+            if r in taken:
+                out[n] = ""
+            else:
+                taken[r] = n
+    for n in sorted(names):
+        if out[n] == "":
+            for side in ("me", "other"):
+                if side not in taken:
+                    out[n], taken[side] = side, n
+                    break
+    return out
+
+
+def is_audio(path: str) -> bool:
+    name = os.path.basename(path)
+    return not name.startswith(".") and os.path.splitext(name)[1][1:].lower() in AUDIO_EXTS
+
+
+def group_key(path: str, generic_dirs: set) -> str:
+    d, name = os.path.split(path)
+    if d in generic_dirs:
+        return d + "/"
+    stem = os.path.splitext(name)[0]
+    return d + "/" + (CHANNEL_WORD.sub("", stem) or stem).lower()
+
+
+def primary_rank(path: str) -> tuple:
+    stem = os.path.splitext(os.path.basename(path))[0]
+    if GENERIC.match(stem):
+        return (0 if "mix" in stem.lower() else 1, path)
+    if CHANNEL_FILE.search(stem) or part_role(path) in ("me", "other"):
+        return (4, path)
+    if ROLE_COMBINED.search(stem):
+        return (3, path)
+    return (2, path)
+
+
+def group_recordings(paths: list[str]) -> list[dict]:
+    """[{primary, parts: [path], roles: {part name: role}}] from a flat list of audio files (any order)."""
+    files = sorted(p for p in paths if is_audio(p))
+    generic_dirs = {os.path.dirname(p) for p in files if GENERIC.match(os.path.splitext(os.path.basename(p))[0])}
+    groups: dict[str, list[str]] = {}
+    for p in files:
+        groups.setdefault(group_key(p, generic_dirs), []).append(p)
+    out = []
+    for key in sorted(groups):
+        members = sorted(groups[key], key=primary_rank)
+        primary, parts = members[0], sorted(members[1:])
+        out.append({"primary": primary, "parts": parts,
+                    "roles": assign_roles([os.path.basename(x) for x in parts]) if parts else {}})
+    return sorted(out, key=lambda g: g["primary"])
+
+
+def scan_groups(root: str, max_depth: int = MAX_DEPTH) -> list[dict]:
+    files: list[str] = []
+    root = root.rstrip("/")
+    base_depth = root.count("/")
+    for d, dirs, names in os.walk(root):
+        if d.count("/") - base_depth >= max_depth:
+            dirs[:] = []
+        dirs[:] = [x for x in dirs if not SKIP_DIRS.match(x) and not x.startswith(".")]
+        files += [os.path.join(d, f) for f in names if is_audio(f)]
+    return group_recordings(files)
+
+
+def may_delete_group(primary: tuple, parts: list[tuple], status: Optional[dict], now: Optional[dict] = None) -> bool:
+    """The whole recording may go only when the primary passes may_delete AND every part (name, size, md5) the phone
+    holds is listed by the server with a verified Drive copy of the same size + md5 (now: path -> (size, md5) re-read
+    right before deleting)."""
+    size, md5 = primary[1], primary[2]
+    now = now or {}
+    ns, nm = now.get(primary[0], (None, None))
+    if not may_delete(size, md5, status, ns, nm):
+        return False
+    srv = {str(p.get("md5") or "").lower(): p for p in (status or {}).get("parts") or [] if isinstance(p, dict)}
+    for name, psize, pmd5 in parts:
+        p = srv.get((pmd5 or "").lower())
+        if not p or not p.get("drive_ok"):
+            return False
+        try:
+            if int(p.get("drive_size")) != int(psize) or int(p.get("size")) != int(psize):
+                return False
+        except (TypeError, ValueError):
+            return False
+        if str(p.get("drive_md5") or "").lower() != (pmd5 or "").lower():
+            return False
+        if name in now and (int(now[name][0] or -1) != int(psize) or str(now[name][1] or "").lower() != pmd5.lower()):
+            return False
     return True

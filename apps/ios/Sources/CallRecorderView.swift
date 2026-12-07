@@ -29,9 +29,26 @@ struct CallRecorderSettingsView: View {
     @State private var loading = false
     @State private var asrTest: JSON = [:]
     @State private var asrTesting = false
+    @State private var localSt: JSON = [:]
+    @State private var localBusy = false
+    private let localTick = Timer.publish(every: 15, on: .main, in: .common).autoconnect()
 
     private var drive: JSON { server.o("drive") }
     private var asr: JSON { server.o("asr") }
+    // v4.0.27 本地转写（云电脑 FunASR）
+    private var local: JSON { server.o("local") }
+    private var lst: JSON { localSt.isEmpty ? local.o("status") : localSt }
+    private var isLocal: Bool { server.s("asr_mode_effective") == "local" }
+    private func localStateText(_ st: JSON) -> String {
+        switch st.s("state") {
+        case "ready": return "就绪"
+        case "installing": return "安装中"
+        case "failed": return "安装失败"
+        case "none": return "未安装"
+        case "no_machine": return "没有云电脑"
+        default: return "未知（点刷新状态）"
+        }
+    }
     private func t(_ d: Date?) -> String {
         guard let d = d else { return "—" }
         let f = DateFormatter(); f.dateFormat = "M/d HH:mm:ss"; return f.string(from: d)
@@ -111,8 +128,12 @@ struct CallRecorderSettingsView: View {
                 }
             }
 
+            transcribeSection
+
+            splitSection
+
             Section(header: Text("模型（服务器）").textCase(nil),
-                    footer: Text("转写：通话模型能转写文件时用它，否则用主模型供应商的 qwen3.8-omni-flash；摘要和待办用主模型。都取自 设置 › 模型，这里不单独设置。\(server.b("ffmpeg") ? "" : "服务器没有 ffmpeg，长录音无法切段，请更新服务器镜像。")")) {
+                    footer: Text("转写：选「主模型供应商」时，通话模型能转写文件就用它，否则用主模型供应商的 qwen3.8-omni-flash；选「云电脑本地」时用云电脑上的 FunASR。摘要和待办用主模型（设置 › 模型）。\(server.b("ffmpeg") ? "" : "服务器没有 ffmpeg，长录音无法切段，请更新服务器镜像。")")) {
                 HStack { Text("转写"); Spacer(); Text(asr.s("model").isEmpty ? "—" : asr.s("model")).font(.caption).foregroundColor(.secondary) }
                 HStack { Text("摘要/待办"); Spacer(); Text(server.s("summary_model").isEmpty ? "—" : server.s("summary_model")).font(.caption).foregroundColor(.secondary) }
                 // v4.0.26 测试转写: 1 s of built-in silence through the server's transcription request; the gateway's
@@ -122,8 +143,10 @@ struct CallRecorderSettingsView: View {
                 }.disabled(asrTesting)
                 if !asrTest.isEmpty {
                     let ok = asrTest.b("ok")
-                    Text(ok ? "✅ 转写接口正常（HTTP 200，\(Int(asrTest.d("ms"))) ms，请求方式 \(asrTest.s("variant"))）"
-                            : "❌ \(asrTest.s("error").isEmpty ? "失败" : asrTest.s("error"))")
+                    let isLocalTest = asrTest.s("mode") == "local"
+                    Text(ok ? (isLocalTest ? "✅ 本地转写正常（1 秒内置音频，总耗时 \(Int(asrTest.d("ms"))) ms，其中模型推理 \(String(format: "%.1f", asrTest.d("asr_s"))) s）"
+                                           : "✅ 转写接口正常（HTTP 200，\(Int(asrTest.d("ms"))) ms，请求方式 \(asrTest.s("variant"))）")
+                            : "❌ \(asrTest.s("error").isEmpty ? "失败" : asrTest.s("error"))\(isLocalTest ? "（\(Int(asrTest.d("ms"))) ms）" : "")")
                         .font(.caption).foregroundColor(ok ? .green : .orange).textSelection(.enabled)
                     Text("模型 \(asrTest.s("model")) · 供应商 \(asrTest.s("provider")) · \(asrTest.s("host"))").font(.caption2).foregroundColor(.secondary)
                     ForEach(Array(asrTest.a("attempts").enumerated()), id: \.offset) { _, a in
@@ -137,12 +160,108 @@ struct CallRecorderSettingsView: View {
         .navigationTitle("通话录音转文字").navigationBarTitleDisplayMode(.inline)
         .task { await load(); CallRecorder.shared.probeAsync() }
         .refreshable { await load() }
+        .onReceive(localTick) { _ in
+            // while the cloud machine installs, the server keeps reading its status: show the latest one
+            guard isLocal, lst.s("state") == "installing" else { return }
+            Task { if let s = try? await api.obj("GET", "/api/callrec/local?machine=\(local.s("machine_pref"))") { localSt = s } }
+        }
+    }
+
+    /// v4.0.27 转写方式 + 云电脑 + 本地转写安装状态 (own property: keeps the Form body small for the type checker)
+    @ViewBuilder private var transcribeSection: some View {
+        // v4.0.27 转写方式: 云电脑本地（FunASR）or 主模型供应商 omni; which cloud machine; local install state
+        Section(header: Text("转写方式").textCase(nil),
+                footer: Text("云电脑本地（FunASR）：录音传到你的 InstaBox 云电脑，用 FunASR（paraformer-zh + 标点 + cam++ 说话人分离）转成「说话人A：/说话人B：」逐字稿（录音带分声道时不用 cam++，两路分别转写后标成「我：/对方：」），转完立即删除云电脑上的临时音频和结果文件；需要时自动唤醒云电脑并保持唤醒到转完。第一次要安装（下载约 2.3 GB 模型，10-30 分钟）。失败时录音留在手机上，按 10 分钟、30 分钟、2 小时、6 小时重试，不会自动改用 omni（除非打开下面的回退）。")) {
+            Picker("转写方式", selection: Binding(get: { server.s("asr_mode_effective") },
+                                                set: { v in Task { await put(["asr_mode": v]) } })) {
+                ForEach(Array(server.a("asr_modes").enumerated()), id: \.offset) { _, m in
+                    Text(m.s("label")).tag(m.s("id"))
+                }
+            }
+            if isLocal {
+                Picker("云电脑", selection: Binding(get: { local.s("machine_pref") },
+                                                 set: { v in Task { await put(["local_machine": v]); localSt = [:] } })) {
+                    Text("自动（第一台可用）").tag("")
+                    ForEach(Array(local.a("machines").enumerated()), id: \.offset) { _, m in
+                        Text(m.s("name") + (m.b("ready") ? "" : "（未就绪）")).tag(m.s("id"))
+                    }
+                }
+                HStack {
+                    Text("本地转写"); Spacer()
+                    Text(localStateText(lst)).foregroundColor(lst.s("state") == "ready" ? .green : .orange)
+                }
+                if !lst.s("detail").isEmpty && lst.s("state") != "ready" {
+                    Text(lst.s("detail")).font(.caption).foregroundColor(lst.s("state") == "failed" ? .red : .secondary).textSelection(.enabled)
+                }
+                if !lst.s("error").isEmpty { Text(lst.s("error")).font(.caption).foregroundColor(.orange) }
+                if lst.b("asleep") { Text("云电脑休眠中，显示的是上次读到的状态").font(.caption2).foregroundColor(.secondary) }
+                if !lst.o("info").isEmpty {
+                    let i = lst.o("info")
+                    Text("云电脑剩余磁盘 \(String(format: "%.1f", i.d("free_gb"))) GB · 内存 \(String(format: "%.1f", i.d("mem_gb"))) GB · 模型 \(Int(i.d("models_mb"))) MB")
+                        .font(.caption2).foregroundColor(.secondary)
+                }
+                Button { Task { await installLocal() } } label: {
+                    HStack { Label("安装/更新本地转写", systemImage: "square.and.arrow.down"); Spacer(); if localBusy { ProgressView() } }
+                }.disabled(localBusy || local.a("machines").isEmpty || lst.s("state") == "installing")
+                Button("刷新状态") { Task { await refreshLocal() } }.disabled(localBusy)
+                Toggle("本地失败时改用 omni 转写", isOn: Binding(get: { local.b("fallback_omni") },
+                                                          set: { v in Task { await put(["local_fallback_omni": v]) } }))
+            }
+        }
+    }
+
+    /// v4.0.27 分声道（我/对方）: did the latest recording come with its channels apart, how the server split the last
+    /// one, and the 交换我/对方 switch
+    private var split: JSON { server.o("split") }
+    private func splitModeText(_ last: JSON) -> String {
+        switch last.s("mode") {
+        case "files": return "最近一次转写：按两个分通道文件分开转写（我 = \(last.o("src").s("me"))，对方 = \(last.o("src").s("other"))）"
+        case "stereo": return "最近一次转写：按双声道分开转写（我 = \(last.o("src").s("me"))，对方 = \(last.o("src").s("other"))）"
+        case "mono": return "最近一次转写：没有分声道，整段转写（说话人A/B）"
+        default: return "服务器还没有转写过录音"
+        }
+    }
+    @ViewBuilder private var splitSection: some View {
+        Section(header: Text("分声道（我 / 对方）").textCase(nil),
+                footer: Text(split.s("hint").isEmpty ? "在巨魔录音机 › 设置 › 后处理与输出（旧版叫「混音器与合并器」）里打开「保留通道」（正式版功能），录音会把麦克风（我）和扬声器（对方）分开保存；aiw 会分别转写两路，逐字稿标成「我：」「对方：」。没打开时仍按「说话人A/B」区分。" : split.s("hint"))) {
+            Text(cr.splitInfo.isEmpty ? "还没有检查过录音（点「立即处理一次」）" : cr.splitInfo)
+                .font(.caption).foregroundColor(cr.splitInfo.contains("检测到分声道") ? .green : .secondary)
+            Text(splitModeText(split.o("last"))).font(.caption).foregroundColor(.secondary)
+            ForEach(Array(((split.o("last")["notes"] as? [String]) ?? []).enumerated()), id: \.offset) { _, n in
+                Text("⚠️ " + n).font(.caption2).foregroundColor(.orange)
+            }
+            Toggle("交换我/对方", isOn: Binding(get: { split.b("swap") }, set: { v in Task { await put(["swap_channels": v]) } }))
+            Text("转写出来「我」和「对方」说反了就打开它：两个分通道文件时交换两者，双声道文件时交换左右声道（对之后的录音生效）。")
+                .font(.caption2).foregroundColor(.secondary)
+        }
+    }
+
+    private func put(_ body: JSON) async {
+        do { server = try await api.obj("PUT", "/api/callrec/settings", body); msg = "" }
+        catch { msg = "保存失败：\(error.localizedDescription)（服务器需要更新到 4.0.27）" }
+    }
+
+    private func refreshLocal() async {
+        localBusy = true
+        defer { localBusy = false }
+        do { localSt = try await api.obj("GET", "/api/callrec/local?refresh=1&machine=\(local.s("machine_pref"))", nil, timeout: 90) }
+        catch { msg = "读取本地转写状态失败：\(error.localizedDescription)（服务器需要更新到 4.0.27）" }
+    }
+
+    private func installLocal() async {
+        localBusy = true
+        defer { localBusy = false }
+        var body: JSON = ["update": lst.s("state") == "ready"]
+        if !local.s("machine_pref").isEmpty { body["machine"] = local.s("machine_pref") }
+        do { localSt = try await api.obj("POST", "/api/callrec/local/install", body, timeout: 60) }
+        catch { msg = "开始安装失败：\(error.localizedDescription)" }
     }
 
     private func testASR() async {
         asrTesting = true
         defer { asrTesting = false }
-        do { asrTest = try await api.obj("POST", "/api/callrec/test_asr", JSON(), timeout: 120) }
+        // local: wakes the cloud machine and may load the models first (up to a few minutes)
+        do { asrTest = try await api.obj("POST", "/api/callrec/test_asr", JSON(), timeout: isLocal ? 420 : 120) }
         catch { asrTest = ["ok": false, "error": "调用测试接口失败：\(error.localizedDescription)（服务器需要更新到 4.0.26）"] }
     }
 

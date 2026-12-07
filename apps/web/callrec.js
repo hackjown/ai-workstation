@@ -81,10 +81,23 @@
       <div>转写模型：<code>${esc(asr.model || "")}</code>（${asr.mode === "local" ? "云电脑本地 " + esc(asr.provider || "") : asr.field && asr.field.indexOf("omni_model") >= 0 ? "设置 › 模型 › 通话模型" : "主模型的供应商"}）· 摘要/待办模型：<code>${esc(s.summary_model || "")}</code>（设置 › 模型 › 主模型）</div>
       ${s.ffmpeg ? "" : ' <span class="chip">服务器没有 ffmpeg：长录音无法切段转写</span>'}
       <div id="crLocal" style="margin-top:4px"></div>
+      <div id="crHistory" style="margin-top:4px"></div>
       <div id="crSplit" style="margin-top:4px"></div>
-      <div style="margin-top:4px"><button class="btn sm" id="crTestAsr" type="button">测试转写</button> <span id="crTestOut" class="muted small"></span></div>`;
+      <div style="margin-top:4px"><button class="btn sm" id="crTestAsr" type="button">测试转写</button> <button class="btn sm" id="crCleanErr" type="button">清理错误记录</button> <span id="crTestOut" class="muted small"></span></div>`;
     localBox(s);
+    historyBox(s);
     splitBox(s);
+    const cb = document.getElementById("crCleanErr");
+    if (cb) cb.onclick = async () => {
+      if (!confirm("确定清理所有之前转换失败/报错的通话记录？（不会删除 Google 云盘里的录音文件）")) return;
+      cb.disabled = true;
+      try {
+        const r = await api("POST", "/api/callrec/cleanup_failed", {});
+        toast(`已清理 ${r.deleted || 0} 条错误通话记录`);
+        load();
+      } catch (e) { toast("清理失败：" + e.message); }
+      cb.disabled = false;
+    };
     // v4.0.26 测试转写: 1 s of built-in silence -> the gateway's HTTP status + error as is
     const tb = document.getElementById("crTestAsr");
     if (tb) tb.onclick = async () => {
@@ -152,6 +165,30 @@
       if (el.dataset.state !== "installing") return;
       try { showLocal(await api("GET", `/api/callrec/local?${mq().slice(1)}`)); } catch (e) { /* ignore */ }
     }, 15000);
+  }
+  function historyBox(s) {
+    const box = document.getElementById("crHistory"); if (!box) return;
+    const hm = s.history_mode || "all";
+    const hd = Number(s.history_archive_days || 0);
+    const curVal = hm === "from_now" ? "from_now" : (hm === "days" ? `days:${hd || 1}` : "all");
+    const cutText = hm === "from_now" && s.history_cutoff_ts ? `（切分时间：${when(s.history_cutoff_ts)}，之前仅转存云盘并删除，之后的新通话正常转写摘要）`
+      : hm === "days" ? `（${hd || 1} 天前的历史录音仅转存云盘并删除，最近的新通话正常转写摘要）`
+      : "（所有录音都会完整转写并生成摘要）";
+    box.innerHTML = `历史旧录音策略：<select id="crHistSel">
+        <option value="all" ${curVal === "all" ? "selected" : ""}>全部录音都转写并写摘要</option>
+        <option value="from_now" ${curVal === "from_now" ? "selected" : ""}>此刻之前的历史录音仅转存删除，新通话转写摘要（推荐）</option>
+        <option value="days:1" ${curVal === "days:1" ? "selected" : ""}>1 天前的历史录音仅转存删除</option>
+        <option value="days:3" ${curVal === "days:3" ? "selected" : ""}>3 天前的历史录音仅转存删除</option>
+        <option value="days:7" ${curVal === "days:7" ? "selected" : ""}>7 天前的历史录音仅转存删除</option>
+      </select> <span class="muted small">${esc(cutText)}</span>`;
+    box.querySelector("#crHistSel").onchange = async (e) => {
+      const v = e.target.value;
+      const body = v === "from_now" ? { history_mode: "from_now" }
+        : v.startsWith("days:") ? { history_mode: "days", history_archive_days: Number(v.split(":")[1] || 1) }
+        : { history_mode: "all" };
+      try { await api("PUT", "/api/callrec/settings", body); toast("已更新历史录音策略"); status(); }
+      catch (err) { toast(err.message); }
+    };
   }
   // v4.0.27 分声道（我/对方）: how the last recording was split, 交换我/对方, the 保留通道 hint
   function splitBox(s) {

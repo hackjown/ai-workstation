@@ -183,15 +183,26 @@ final class CallRecorder: ObservableObject {
         if API.shared.configured, !dir.isEmpty {
             let inCall = callActive()
             let now = Date().timeIntervalSince1970
+            let roundStart = now
+            var processedInPass = 0
             for f in listAudio(dir) {
+                if !enabled { break }
+                // If a new phone call started while clearing historical backlog, pause so the brand-new call gets handled first after hang-up
+                if callActive() { break }
                 // a group is finished when none of its files (mixed + channel files) changed for stableSeconds
-                guard finished(f.path, size: f.groupSize, mtime: f.groupMtime, now: now, inCall: inCall) else { continue }
+                guard finished(f.path, size: f.groupSize, mtime: f.groupMtime, now: Date().timeIntervalSince1970, inCall: inCall) else { continue }
                 if !force, let st = files[f.path] {
                     if st.nextTry > now { continue }
                     if !st.md5.isEmpty, let b = backoffs[st.md5], b.nextTry > now { continue }
                 }
                 guard let r = await handle(f, force: force) else { continue }
                 if r { done += 1 } else { kept += 1 }
+                processedInPass += 1
+                // Every 8 backlog files, check if a brand-new recording appeared; if so, restart round newest-first immediately
+                if processedInPass % 8 == 0 {
+                    let newest = listAudio(dir).first
+                    if let n = newest, n.groupMtime > roundStart { break }
+                }
             }
         }
         // forget files that are gone
@@ -332,10 +343,11 @@ final class CallRecorder: ObservableObject {
             }
             let rid = s.s("id")
             st.serverId = rid
-            // wait for the server (transcribe + summary + Drive), at most ~3 minutes in this round
+            // wait for the server (archive-only takes ~1-2s; full transcribe + summary takes longer), at most ~3 minutes
             var tries = 0
-            while !rid.isEmpty && (s.b("processing") || s.s("status") == "new") && tries < 36 {
-                try await Task.sleep(nanoseconds: 5_000_000_000)
+            while !rid.isEmpty && (s.b("processing") || s.s("status") == "new") && tries < 40 {
+                let waitNs: UInt64 = tries < 4 ? 1_500_000_000 : 5_000_000_000
+                try await Task.sleep(nanoseconds: waitNs)
                 s = try await API.shared.obj("GET", "/api/callrec/items/\(rid)/status")
                 tries += 1
             }
@@ -373,7 +385,10 @@ final class CallRecorder: ObservableObject {
             _ = try? await API.shared.obj("POST", "/api/callrec/items/\(rid)/deleted", ["md5": md5, "size": size])
             files[path] = nil
             backoffs[md5] = nil
-            log(md5, shown, "已转写、摘要、存入云盘并核对一致，已从手机删除" + (parts.isEmpty ? "" : "（连同 \(parts.count) 个分声道文件）"), ok: true)
+            let summaryMsg = s.b("archive_only")
+                ? "历史录音已仅转存云盘并核对一致，已从手机删除"
+                : "已转写、摘要、存入云盘并核对一致，已从手机删除"
+            log(md5, shown, summaryMsg + (parts.isEmpty ? "" : "（连同 \(parts.count) 个分声道文件）"), ok: true)
             return true
         } catch {
             return keep("上传/处理失败：\(error.localizedDescription)")
@@ -384,7 +399,8 @@ final class CallRecorder: ObservableObject {
     static func mayDelete(localSize: Int64, localMd5: String, _ s: JSON, nowSize: Int64?, nowMd5: String?) -> Bool {
         let md5 = localMd5.lowercased()
         let drive = s.o("drive")
-        guard s.b("transcript_ok"), s.b("summary_ok"), s.b("drive_ok"), s.b("delete_ok") else { return false }
+        let contentOK = s.b("archive_only") || (s.b("transcript_ok") && s.b("summary_ok"))
+        guard contentOK, s.b("drive_ok"), s.b("delete_ok") else { return false }
         guard !md5.isEmpty, drive.s("md5").lowercased() == md5, s.s("md5").lowercased() == md5 else { return false }
         guard Int64(drive.d("size")) == localSize, Int64(s.d("size")) == localSize else { return false }
         guard let ns = nowSize, ns == localSize, let nm = nowMd5, nm.lowercased() == md5 else { return false }
@@ -542,7 +558,11 @@ final class CallRecorder: ObservableObject {
             }
         }
         go(dir, 0)
-        return out.sorted { $0.path < $1.path }
+        // Process newest recordings first so brand-new calls are transcribed/summarized immediately ahead of old backlog
+        return out.sorted {
+            if $0.groupMtime != $1.groupMtime { return $0.groupMtime > $1.groupMtime }
+            return $0.path > $1.path
+        }
     }
     /// /private/var/... == /var/... on iOS (/var is a symlink): compared without the /private prefix
     static func normPath(_ p: String) -> String {
@@ -630,7 +650,11 @@ final class CallRecorder: ObservableObject {
             p.parts = Array(m.dropFirst()).sorted { $0.path < $1.path }
             out.append(p)
         }
-        return out.sorted { $0.path < $1.path }
+        // Process newest recordings first so brand-new calls are transcribed/summarized immediately ahead of old backlog
+        return out.sorted {
+            if $0.groupMtime != $1.groupMtime { return $0.groupMtime > $1.groupMtime }
+            return $0.path > $1.path
+        }
     }
     /// channels of an audio file (2 = a stereo / combined recording); 0 when it cannot be read
     static func channelCount(_ path: String) -> Int {

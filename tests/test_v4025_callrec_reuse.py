@@ -467,3 +467,57 @@ def test_drive_list_stream_and_delete(tmp_path, monkeypatch):
         d2 = c.delete(f"/api/callrec/items/{r2['id']}?delete_drive=1").json()
         assert d2["ok"] is True and d2["drive_deleted"] == ["fid_2"] and "fid_2" in deleted
         assert c.get(f"/api/callrec/items/{r2['id']}").status_code == 404
+
+
+def test_history_archive_only_and_cleanup_failed(tmp_path, monkeypatch):
+    """Old recordings before cutoff are archived to Drive & marked delete_ok WITHOUT running ASR or LLM summary;
+    new recordings after cutoff still get full transcription + summary; cleanup_failed removes only errored rows."""
+    env = _mk(tmp_path, monkeypatch)
+    cutoff = time.time() - 60
+    old_audio = b"old-call-bytes-2024" * 20
+    new_audio = b"new-call-bytes-2026" * 20
+    asr_calls = []
+
+    async def fake_asr(path):
+        asr_calls.append(path)
+        return "我：你好\n对方：明天见"
+
+    env["svc"].transcribe = fake_asr
+    with TestClient(env["app"]) as c:
+        env["c"] = c
+        s = c.put("/api/callrec/settings", json={"history_mode": "from_now", "history_cutoff_ts": cutoff}).json()
+        assert s["history_mode"] == "from_now" and s["history_cutoff_ts"] == cutoff
+
+        # 1. Old recording (2024) -> archive-only (0 ASR calls, 0 LLM calls, drive_ok + delete_ok = True)
+        r_old = c.post("/api/callrec/upload", params={
+            "md5": md5(old_audio), "size": len(old_audio), "name": "20240324_084743.m4a",
+            "recorded_at": cutoff - 86400 * 300,
+        }, content=old_audio).json()
+        wait(env)
+        st_old = c.get(f"/api/callrec/items/{r_old['id']}/status").json()
+        assert st_old["archive_only"] is True and st_old["drive_ok"] is True and st_old["delete_ok"] is True
+        assert st_old["status"] == "archived"
+        assert len(asr_calls) == 0 and env["llm"].calls == 0
+
+        # 2. New recording (after cutoff) -> full ASR + LLM summary + Drive
+        r_new = c.post("/api/callrec/upload", params={
+            "md5": md5(new_audio), "size": len(new_audio), "name": "20261207_153000.m4a",
+            "recorded_at": cutoff + 120,
+        }, content=new_audio).json()
+        wait(env)
+        st_new = c.get(f"/api/callrec/items/{r_new['id']}/status").json()
+        assert st_new["archive_only"] is False and st_new["transcript_ok"] is True and st_new["summary_ok"] is True
+        assert st_new["delete_ok"] is True and len(asr_calls) == 1 and env["llm"].calls == 1
+
+        # Default items list hides archived-only historical rows, shows the transcribed new call
+        ls = c.get("/api/callrec/items").json()
+        assert ls["total"] == 1 and ls["archived_count"] == 1 and ls["items"][0]["id"] == r_new["id"]
+
+        # 3. Seed an errored record and run cleanup_failed -> removes errored record only
+        bad = env["svc"].ensure(md5(b"bad"), 3, "bad.m4a")
+        env["svc"]._upd(bad["id"], status="partial", error="转写失败：HTTP 500")
+        cl = c.post("/api/callrec/cleanup_failed", json={}).json()
+        assert cl["ok"] is True and cl["deleted"] == 1
+        assert c.get(f"/api/callrec/items/{bad['id']}").status_code == 404
+        assert c.get(f"/api/callrec/items/{r_new['id']}").status_code == 200
+        assert c.get(f"/api/callrec/items/{r_old['id']}").status_code == 200

@@ -132,6 +132,8 @@ struct CallRecorderSettingsView: View {
 
             transcribeSection
 
+            historySection
+
             splitSection
 
             Section(header: Text("模型（服务器）").textCase(nil),
@@ -208,6 +210,53 @@ struct CallRecorderSettingsView: View {
                 Button("刷新状态") { Task { await refreshLocal() } }.disabled(localBusy)
                 Toggle("本地失败时改用 omni 转写", isOn: Binding(get: { local.b("fallback_omni") },
                                                           set: { v in Task { await put(["local_fallback_omni": v]) } }))
+            }
+        }
+    }
+
+    /// v4.0.28 历史旧录音策略（仅转存云盘并删除，不转写/不写摘要）+ 一键清理错误记录
+    private var historyTag: String {
+        let m = server.s("history_mode")
+        if m == "from_now" { return "from_now" }
+        if m == "days" {
+            let d = Int(server.d("history_archive_days"))
+            return "days:\(d > 0 ? d : 1)"
+        }
+        return "all"
+    }
+    @ViewBuilder private var historySection: some View {
+        Section(header: Text("历史录音策略与清理").textCase(nil),
+                footer: Text("手机里积压几千条旧录音时，建议选「此刻之前仅转存删除」或「1 天前仅转存删除」：历史旧录音直接上传 Google 云盘核对 MD5 后从手机删除（不跑转写、不消耗摘要 token、速度快 10 倍以上），挂断的新通话始终排在最前面及时完成转写和摘要。")) {
+            Picker("历史旧录音", selection: Binding(get: { historyTag }, set: { v in
+                Task {
+                    if v == "from_now" {
+                        await put(["history_mode": "from_now"])
+                    } else if v.hasPrefix("days:"), let d = Int(v.dropFirst(5)) {
+                        await put(["history_mode": "days", "history_archive_days": d])
+                    } else {
+                        await put(["history_mode": "all"])
+                    }
+                }
+            })) {
+                Text("全部转写并写摘要").tag("all")
+                Text("此刻之前仅转存删除（推荐）").tag("from_now")
+                Text("1 天前仅转存删除").tag("days:1")
+                Text("3 天前仅转存删除").tag("days:3")
+                Text("7 天前仅转存删除").tag("days:7")
+            }
+            if server.s("history_mode") == "from_now", server.d("history_cutoff_ts") > 0 {
+                Text("切分时间：\(CallRecordRow.when(server.d("history_cutoff_ts")))（之前仅转存删除，之后新通话正常转写摘要）")
+                    .font(.caption2).foregroundColor(.secondary)
+            }
+            Button(role: .destructive) {
+                Task {
+                    do {
+                        let r = try await api.obj("POST", "/api/callrec/cleanup_failed", JSON())
+                        msg = "已清理 \(Int(r.d("deleted"))) 条错误通话记录"
+                    } catch { msg = "清理失败：\(error.localizedDescription)" }
+                }
+            } label: {
+                Label("一键清理之前转换失败/错误的记录", systemImage: "trash.slash")
             }
         }
     }

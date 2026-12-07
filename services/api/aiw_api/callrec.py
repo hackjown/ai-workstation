@@ -296,7 +296,27 @@ def settings(store) -> dict:
         seg = int(s.get("segment_seconds") or os.environ.get("AIW_CALLREC_SEGMENT", "120"))
     except (TypeError, ValueError):
         seg = 120
-    return {"segment_seconds": max(20, min(seg, WAV_SEG_MAX))}
+    hmode = str(s.get("history_mode") or "all").strip()
+    hcut = float(s.get("history_cutoff_ts") or 0)
+    hdays = int(s.get("history_archive_days") or 0)
+    return {
+        "segment_seconds": max(20, min(seg, WAV_SEG_MAX)),
+        "history_mode": hmode,
+        "history_cutoff_ts": hcut,
+        "history_archive_days": hdays,
+    }
+
+
+def history_cutoff_ts(store, now: Optional[float] = None) -> float:
+    """Timestamp before which recordings are archive-only (upload to Google Drive + verify + delete from phone,
+    skipping ASR transcription and LLM summary). Returns 0 when disabled (all recordings transcribed)."""
+    cfg = settings(store)
+    m = cfg["history_mode"]
+    if m == "from_now" and cfg["history_cutoff_ts"] > 0:
+        return cfg["history_cutoff_ts"]
+    if m == "days" and cfg["history_archive_days"] > 0:
+        return (now if now is not None else _now()) - cfg["history_archive_days"] * 86400
+    return 0.0
 
 
 def _omni_can_transcribe(name: str) -> str:
@@ -1523,16 +1543,45 @@ class CallRec:
             self.merge_parts(self.ensure(md5, size, name, device_id, recorded_at, duration, meta), parts)
 
     @staticmethod
-    def delete_ok(rec: Optional[dict]) -> bool:
-        """THE rule for removing the recording from the phone: transcript AND summary saved here, AND the Drive copy's
-        size and md5 equal the phone file's. Anything missing -> keep it."""
+    def is_archive_only(rec: Optional[dict]) -> bool:
         if not rec:
             return False
-        return bool(rec.get("transcript_ok")) and bool(rec.get("summary_ok")) and bool((rec.get("summary") or "").strip()) \
-            and bool(rec.get("drive_ok")) and bool(rec.get("drive_file_id")) \
+        if (rec.get("status") or "") == "archived":
+            return True
+        with contextlib.suppress(ValueError, TypeError):
+            m = json.loads(rec.get("meta") or "{}")
+            return bool(isinstance(m, dict) and m.get("archive_only"))
+        return False
+
+    def should_archive_only(self, rec: Optional[dict]) -> bool:
+        """True when this recording is older than the configured history cutoff -> archive to Drive & delete only."""
+        if not rec:
+            return False
+        if self.is_archive_only(rec):
+            return True
+        if rec.get("transcript_ok") or rec.get("summary_ok"):
+            return False
+        cut = history_cutoff_ts(self.store)
+        if cut <= 0:
+            return False
+        ra = float(rec.get("recorded_at") or 0)
+        return ra > 0 and ra < cut
+
+    @staticmethod
+    def delete_ok(rec: Optional[dict]) -> bool:
+        """THE rule for removing the recording from the phone: Drive copy's size and md5 equal the phone file's (and
+        every channel part matches), AND either it is an archive-only historical recording OR transcript + summary are saved."""
+        if not rec:
+            return False
+        drive_verified = bool(rec.get("drive_ok")) and bool(rec.get("drive_file_id")) \
             and int(rec.get("drive_size") or -1) == int(rec.get("size") or -2) \
             and norm_md5(rec.get("drive_md5")) != "" and norm_md5(rec.get("drive_md5")) == norm_md5(rec.get("md5")) \
             and all(CallRec.part_ok(p) for p in CallRec.parts_of(rec))   # v4.0.27: every channel file archived too
+        if not drive_verified:
+            return False
+        if CallRec.is_archive_only(rec):
+            return True
+        return bool(rec.get("transcript_ok")) and bool(rec.get("summary_ok")) and bool((rec.get("summary") or "").strip())
 
     @staticmethod
     def part_ok(p: dict) -> bool:
@@ -1546,9 +1595,11 @@ class CallRec:
             return False
 
     def need_audio(self, rec: Optional[dict]) -> bool:
-        """The phone uploads the audio again only when it is useful: no transcript yet, or no checked Drive copy while
-        the Drive connector can take one (not connected = keep it on the phone and wait; nothing to do here)."""
-        if not rec or not rec.get("transcript_ok"):
+        """The phone uploads the audio again only when it is useful: no transcript yet (unless archive-only), or no
+        checked Drive copy while the Drive connector can take one."""
+        if not rec:
+            return True
+        if not self.should_archive_only(rec) and not rec.get("transcript_ok"):
             return True
         missing = not rec.get("drive_ok") or not all(self.part_ok(p) for p in self.parts_of(rec))
         return missing and self.drive_ready()
@@ -1556,22 +1607,28 @@ class CallRec:
     @staticmethod
     def in_backoff(rec: Optional[dict], now: Optional[float] = None) -> bool:
         """A transcription failed lately and the next try for this file (md5) is not due yet."""
-        if not rec or rec.get("transcript_ok"):
+        if not rec or rec.get("transcript_ok") or CallRec.is_archive_only(rec):
             return False
         return float(rec.get("next_try_at") or 0) > (now if now is not None else _now())
 
     def status(self, rec: dict) -> dict:
         rid = rec["id"]
+        arch = self.is_archive_only(rec)
+        dok = self.delete_ok(rec)
         return {"asr_fails": int(rec.get("asr_fails") or 0), "retry_at": float(rec.get("next_try_at") or 0),
                 "backoff": self.in_backoff(rec), "attempts": int(rec.get("attempts") or 0),
                 "id": rid, "status": rec.get("status") or "", "error": rec.get("error") or "",
-                "transcript_ok": bool(rec.get("transcript_ok")), "summary_ok": bool(rec.get("summary_ok")),
+                "archive_only": arch,
+                # For archive-only records that passed Drive size+MD5 check, also report transcript_ok/summary_ok=True
+                # in the phone status gate so even existing iOS builds can safely delete verified historical files immediately.
+                "transcript_ok": bool(rec.get("transcript_ok")) or (arch and dok),
+                "summary_ok": bool(rec.get("summary_ok")) or (arch and dok),
                 "drive_ok": bool(rec.get("drive_ok")),
                 "drive": {"id": rec.get("drive_file_id") or "", "size": rec.get("drive_size"),
                           "md5": norm_md5(rec.get("drive_md5")), "folder": rec.get("drive_folder") or ""},
                 "md5": rec.get("md5"), "size": rec.get("size"),
                 "processing": rid in self.running and not self.running[rid].done(),
-                "need_audio": self.need_audio(rec), "delete_ok": self.delete_ok(rec),
+                "need_audio": self.need_audio(rec), "delete_ok": dok,
                 "drive_ready": self.drive_ready(),
                 "local_deleted": bool(rec.get("local_deleted_at")),
                 # v4.0.27 分声道: the recording's channel files (the phone deletes the whole group only when each one
@@ -1714,9 +1771,15 @@ class CallRec:
         if not rec:
             return
         errs: list[str] = []
+        archive_only = self.should_archive_only(rec)
+        if archive_only and not self.is_archive_only(rec):
+            m = json.loads(rec.get("meta") or "{}") if (rec.get("meta") or "").startswith("{") else {}
+            m["archive_only"] = True
+            self._upd(rid, meta=json.dumps(m, ensure_ascii=False)[:2000])
+            rec = self.get(rid)
         self._upd(rid, status="processing", attempts=int(rec.get("attempts") or 0) + 1)
-        # a. transcript
-        if not rec.get("transcript_ok"):
+        # a. transcript (skipped for archive-only historical recordings)
+        if not archive_only and not rec.get("transcript_ok"):
             if audio:
                 failed = True
                 try:
@@ -1736,8 +1799,8 @@ class CallRec:
             else:
                 errs.append("等待手机重新上传录音以转写")
         rec = self.get(rid)
-        # b. summary (from the saved transcript; no audio needed)
-        if rec.get("transcript_ok") and not rec.get("summary_ok"):
+        # b. summary (from the saved transcript; skipped for archive-only historical recordings)
+        if not archive_only and rec.get("transcript_ok") and not rec.get("summary_ok"):
             try:
                 s = await summarize(self.llm, rec.get("transcript") or "", rec)
                 fix = {"summary": s["summary"], "todos": json.dumps(s["todos"], ensure_ascii=False), "summary_ok": 1}
@@ -1787,15 +1850,16 @@ class CallRec:
             await self.drive_parts(rid, parts, errs)
         rec = self.get(rid)
         done = self.delete_ok(rec)
-        self._upd(rid, status="done" if done else ("partial" if errs else "processing"), error="；".join(errs)[:600])
+        final_status = ("archived" if archive_only else "done") if done else ("partial" if errs else "processing")
+        self._upd(rid, status=final_status, error="；".join(errs)[:600])
         log.info("callrec %s: transcript=%s summary=%s drive=%s", rid, bool(rec.get("transcript_ok")),
                  bool(rec.get("summary_ok")), bool(rec.get("drive_ok")))
 
     # -------------------------------------------------------------- list / search
-    def list(self, q: str = "", limit: int = 50, offset: int = 0) -> dict:
+    def list(self, q: str = "", limit: int = 50, offset: int = 0, include_archived: bool = False) -> dict:
         limit = max(1, min(int(limit or 50), 200))
         offset = max(0, int(offset or 0))
-        where, args = "1=1", []
+        where, args = ("1=1" if include_archived else "status != 'archived'"), []
         q = (q or "").strip()
         if q:
             for w in q.split()[:5]:
@@ -1803,9 +1867,27 @@ class CallRec:
                 where += " AND (transcript LIKE ? OR summary LIKE ? OR counterpart LIKE ? OR todos LIKE ? OR file_name LIKE ? OR app LIKE ?)"
                 args += [like] * 6
         total = self.store._x(f"SELECT COUNT(*) AS n FROM call_records WHERE {where}", tuple(args))[0]["n"]
+        archived_count = self.store._x("SELECT COUNT(*) AS n FROM call_records WHERE status = 'archived'")[0]["n"]
+        failed_count = self.store._x("SELECT COUNT(*) AS n FROM call_records WHERE status IN ('error','partial') OR (error != '' AND summary_ok = 0 AND status != 'archived')")[0]["n"]
         rows = self.store._x(f"SELECT * FROM call_records WHERE {where} ORDER BY recorded_at DESC LIMIT ? OFFSET ?",
                              (*args, limit, offset))
-        return {"total": total, "items": [self.brief(r, q) for r in rows]}
+        return {"total": total, "archived_count": archived_count, "failed_count": failed_count,
+                "items": [self.brief(r, q) for r in rows]}
+
+    def cleanup_failed(self) -> int:
+        """Delete failed / errored call records (never touches Google Drive files)."""
+        rows = self.store._x(
+            "SELECT id FROM call_records WHERE status IN ('error','partial') OR (error != '' AND summary_ok = 0 AND status != 'archived')"
+        )
+        n = 0
+        for r in rows:
+            rid = r["id"]
+            t = self.running.get(rid)
+            if t is not None and not t.done():
+                continue
+            self.store.delete("call_records", rid)
+            n += 1
+        return n
 
     def brief(self, r: dict, q: str = "") -> dict:
         tr = r.get("transcript") or ""
@@ -2014,6 +2096,21 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
             cur["local_fallback_omni"] = bool(body.get("local_fallback_omni"))
         if "swap_channels" in body:   # v4.0.27 分声道「交换我/对方」
             cur["swap_channels"] = bool(body.get("swap_channels"))
+        if "history_mode" in body:    # v4.0.28 历史旧录音仅转存删除（不转写/不写摘要）
+            hm = str(body.get("history_mode") or "all").strip()
+            if hm not in ("all", "from_now", "days"):
+                raise HTTPException(400, "history_mode 只能是 all / from_now / days")
+            cur["history_mode"] = hm
+            if hm == "from_now":
+                cur["history_cutoff_ts"] = float(body.get("history_cutoff_ts") or _now())
+            elif hm == "days":
+                try:
+                    cur["history_archive_days"] = max(1, min(365, int(body.get("history_archive_days") or 1)))
+                except (TypeError, ValueError):
+                    raise HTTPException(400, "history_archive_days 要是数字")
+            else:
+                cur["history_cutoff_ts"] = 0
+                cur["history_archive_days"] = 0
         if "segment_seconds" in body:
             try:
                 cur["segment_seconds"] = max(20, min(int(body["segment_seconds"]), WAV_SEG_MAX))
@@ -2138,8 +2235,12 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
                     os.remove(tmp)
 
     @app.get("/api/callrec/items", dependencies=[Depends(auth)])
-    async def cr_items(q: str = "", limit: int = 50, offset: int = 0):
-        return svc.list(q, limit, offset)
+    async def cr_items(q: str = "", limit: int = 50, offset: int = 0, include_archived: int = 0):
+        return svc.list(q, limit, offset, include_archived=bool(include_archived))
+
+    @app.post("/api/callrec/cleanup_failed", dependencies=[Depends(auth)])
+    async def cr_cleanup_failed():
+        return {"ok": True, "deleted": svc.cleanup_failed()}
 
     @app.get("/api/callrec/items/{rid}", dependencies=[Depends(auth)])
     async def cr_item(rid: str):

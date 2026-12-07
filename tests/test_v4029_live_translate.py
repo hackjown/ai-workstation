@@ -76,10 +76,10 @@ def test_build_setup_variants():
     instr = s2["systemInstruction"]["parts"][0]["text"]
     assert "商务正式" in instr and "Aiw, 球球" in instr
 
-    # 3. Minimal fallback setup omits optional fields
+    # 3. Minimal fallback setup omits optional fields and maps zh-CN -> zh-Hans
     s3 = LT.build_setup(cfg, "zh-CN", minimal=True)["setup"]
     assert "realtimeInputConfig" not in s3 and "contextWindowCompression" not in s3 and "sessionResumption" not in s3
-    assert s3["generationConfig"]["translationConfig"]["targetLanguageCode"] == "zh-CN"
+    assert s3["generationConfig"]["translationConfig"]["targetLanguageCode"] == "zh-Hans"
 
 
 def test_status_and_ws_translate_flow(tmp_path, monkeypatch):
@@ -110,7 +110,7 @@ def test_status_and_ws_translate_flow(tmp_path, monkeypatch):
     secrets.put("omni_gemini_key", "test-gem-key")
     st1 = c.get("/api/translate/status").json()
     assert st1["enabled"] and st1["model"] == "gemini-4-live-translate"
-    assert any(l["code"] == "zh-CN" for l in st1["languages"])
+    assert any(l["code"] == "zh-Hans" for l in st1["languages"])
     assert st1["voices"][0] == "original"
 
     # Mock upstream connections (1st: simultaneous -> zh-CN, 2nd: after set_target -> en)
@@ -157,7 +157,7 @@ def test_status_and_ws_translate_flow(tmp_path, monkeypatch):
     with c.websocket_connect("/ws/live-translate") as ws:
         ws.send_json({"type": "start", "mode": "face_to_face", "target": "zh-CN", "side": "b", "voice": "original", "audio_out": True})
         ready = ws.receive_json()
-        assert ready["type"] == "ready" and ready["target"] == "zh-CN" and ready["voice"] == "original"
+        assert ready["type"] == "ready" and ready["target"] == "zh-Hans" and ready["voice"] == "original"
 
         # Send mic audio
         ws.send_json({"type": "audio", "data": audio_b64})
@@ -171,7 +171,7 @@ def test_status_and_ws_translate_flow(tmp_path, monkeypatch):
                 break
         assert any(e["type"] == "source" and "Hello everyone" in e["text"] for e in evs)
         assert any(e["type"] == "audio" and e["data"] == audio_b64 for e in evs)
-        assert any(e["type"] == "translation" and "大家好" in e["text"] and e["target"] == "zh-CN" for e in evs)
+        assert any(e["type"] == "translation" and "大家好" in e["text"] and e["target"] == "zh-Hans" for e in evs)
 
         # Turn off audio_out (captions-only) and switch target language -> en
         ws.send_json({"type": "set_target", "target": "en", "side": "a", "voice": "Puck", "audio_out": False, "glossary": "Aiw"})
@@ -193,9 +193,9 @@ def test_status_and_ws_translate_flow(tmp_path, monkeypatch):
 
         ws.send_json({"type": "stop"})
 
-    # Verify two upstream sockets were opened with the right setups (translationConfig inside generationConfig)
+    # Verify two upstream sockets were opened with the right setups (translationConfig inside generationConfig, zh-CN -> zh-Hans)
     assert len(opened) == 2
-    assert opened[0].sent[0]["setup"]["generationConfig"]["translationConfig"]["targetLanguageCode"] == "zh-CN"
+    assert opened[0].sent[0]["setup"]["generationConfig"]["translationConfig"]["targetLanguageCode"] == "zh-Hans"
     assert "speechConfig" not in opened[0].sent[0]["setup"]["generationConfig"]
     assert opened[1].sent[0]["setup"]["generationConfig"]["translationConfig"]["targetLanguageCode"] == "en"
     assert opened[1].sent[0]["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Puck"

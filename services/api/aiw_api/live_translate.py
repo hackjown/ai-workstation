@@ -50,11 +50,12 @@ DEFAULT_TRANSLATE_MODEL = "gemini-4-live-translate"
 MAX_MSG = 512 * 1024
 
 LANGUAGES: list[dict[str, str]] = [
-    {"code": "zh-CN", "name": "中文", "native": "简体中文"},
+    {"code": "zh-Hans", "name": "中文（简体）", "native": "简体中文"},
     {"code": "en", "name": "英语", "native": "English"},
     {"code": "ja", "name": "日语", "native": "日本語"},
     {"code": "ko", "name": "韩语", "native": "한국어"},
-    {"code": "yue-HK", "name": "粤语", "native": "粵語"},
+    {"code": "zh-Hant", "name": "中文（繁体）", "native": "繁體中文"},
+    {"code": "yue", "name": "粤语", "native": "粵語"},
     {"code": "fr", "name": "法语", "native": "Français"},
     {"code": "de", "name": "德语", "native": "Deutsch"},
     {"code": "es", "name": "西班牙语", "native": "Español"},
@@ -71,13 +72,27 @@ LANGUAGES: list[dict[str, str]] = [
 ]
 
 LANG_NAME_MAP = {x["code"].lower(): x["name"] for x in LANGUAGES}
+# Gemini 4 Live Translate uses BCP-47 script tags (zh-Hans / zh-Hant) rather than zh-CN / zh-TW
+LANG_ALIASES = {
+    "zh": "zh-Hans",
+    "zh-cn": "zh-Hans",
+    "zh-sg": "zh-Hans",
+    "cmn": "zh-Hans",
+    "cmn-cn": "zh-Hans",
+    "zh-tw": "zh-Hant",
+    "zh-hk": "zh-Hant",
+    "yue-hk": "yue",
+}
 _BCP47_RE = re.compile(r"^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8}){0,2}$")
 
 
-def norm_lang(code: Any, default: str = "zh-CN") -> str:
+def norm_lang(code: Any, default: str = "zh-Hans") -> str:
     s = str(code or "").strip().replace("_", "-")
     if not s or not _BCP47_RE.match(s):
         return default
+    alias = LANG_ALIASES.get(s.lower())
+    if alias:
+        return alias
     # Canonical casing for common language codes
     for item in LANGUAGES:
         if item["code"].lower() == s.lower():
@@ -173,7 +188,7 @@ class LiveTranslateSession:
     PENDING_MAX = 60
 
     def __init__(self, cfg: dict, emit: Callable[[dict], Awaitable[None]],
-                 mode: str = "simultaneous", target: str = "zh-CN", side: str = "a",
+                 mode: str = "simultaneous", target: str = "zh-Hans", side: str = "a",
                  voice: str = "original", echo_target: bool = False, audio_out: bool = True,
                  glossary: str = "", style: str = "",
                  usage_sink: Optional[Callable[[dict], None]] = None):
@@ -181,7 +196,7 @@ class LiveTranslateSession:
         self.emit = emit
         self.usage_sink = usage_sink
         self.mode = mode if mode in ("simultaneous", "face_to_face") else "simultaneous"
-        self.target = norm_lang(target, "zh-CN")
+        self.target = norm_lang(target, "zh-Hans")
         self.side = "b" if str(side or "").lower() == "b" else "a"
         self.voice = str(voice or "original").strip() or "original"
         self.echo_target = bool(echo_target)
@@ -224,11 +239,19 @@ class LiveTranslateSession:
         try:
             return await self._open_once(handle)
         except RuntimeError as e:
+            msg = str(e)
+            # If Gemini rejects a Chinese regional/script code, try alternate BCP-47 form once (zh-Hans -> zh -> cmn-CN)
+            if re.search(r"language|targetLanguage|target_language|locale|code", msg, re.I):
+                alt = {"zh-Hans": "zh", "zh": "zh-CN", "zh-Hant": "zh-TW", "yue": "zh-HK"}.get(self.target)
+                if alt:
+                    log.warning("translate target %s rejected (%s), retrying with %s", self.target, msg[:120], alt)
+                    self.target = alt
+                    return await self._open_once("")
             # If Gemini / relay refuses optional setup fields (e.g. realtimeInputConfig / contextWindowCompression),
             # retry once with minimal setup containing only model + generationConfig(translationConfig) + transcriptions.
-            if self.minimal_setup or not re.search(r"Unknown name|Invalid|unsupported|realtimeInputConfig|contextWindowCompression|sessionResumption", str(e), re.I):
+            if self.minimal_setup or not re.search(r"Unknown name|Invalid|unsupported|realtimeInputConfig|contextWindowCompression|sessionResumption", msg, re.I):
                 raise
-            log.warning("translate setup rejected optional fields (%s), retrying with minimal setup", str(e)[:160])
+            log.warning("translate setup rejected optional fields (%s), retrying with minimal setup", msg[:160])
             self.minimal_setup = True
             return await self._open_once("")
 
@@ -626,7 +649,7 @@ def mount(app, store, secrets, chat, auth, ws_ok) -> None:
         sess = LiveTranslateSession(
             cfg, send,
             mode=str(first.get("mode") or "simultaneous"),
-            target=str(first.get("target") or "zh-CN"),
+            target=str(first.get("target") or "zh-Hans"),
             side=str(first.get("side") or "a"),
             voice=str(first.get("voice") or "original"),
             echo_target=bool(first.get("echo_target", False)),

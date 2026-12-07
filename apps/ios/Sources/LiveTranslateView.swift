@@ -13,11 +13,12 @@ struct LiveTranslateLang: Identifiable, Hashable {
     var id: String { code }
 
     static let all: [LiveTranslateLang] = [
-        .init(code: "zh-CN", name: "中文", native: "简体中文"),
+        .init(code: "zh-Hans", name: "中文", native: "简体中文"),
         .init(code: "en", name: "英语", native: "English"),
         .init(code: "ja", name: "日语", native: "日本語"),
         .init(code: "ko", name: "韩语", native: "한국어"),
-        .init(code: "yue-HK", name: "粤语", native: "粵語"),
+        .init(code: "zh-Hant", name: "繁体中文", native: "繁體中文"),
+        .init(code: "yue", name: "粤语", native: "粵語"),
         .init(code: "fr", name: "法语", native: "Français"),
         .init(code: "de", name: "德语", native: "Deutsch"),
         .init(code: "es", name: "西班牙语", native: "Español"),
@@ -32,6 +33,15 @@ struct LiveTranslateLang: Identifiable, Hashable {
         .init(code: "hi", name: "印地语", native: "हिन्दी"),
         .init(code: "tr", name: "土耳其语", native: "Türkçe"),
     ]
+
+    static func migrate(_ code: String) -> String {
+        switch code.lowercased() {
+        case "zh-cn", "zh": return "zh-Hans"
+        case "zh-tw", "zh-hk": return "zh-Hant"
+        case "yue-hk": return "yue"
+        default: return code
+        }
+    }
 
     static func label(_ code: String) -> String {
         all.first(where: { $0.code.lowercased() == code.lowercased() })?.name ?? code
@@ -51,9 +61,9 @@ struct TranslateTurn: Identifiable, Equatable {
 
 final class LiveTranslateEngine: NSObject, ObservableObject {
     @Published var mode: String = "simultaneous"   // "simultaneous" | "face_to_face"
-    @Published var targetLang: String = UserDefaults.standard.string(forKey: "aiw.tr.target") ?? "zh-CN"
-    @Published var myLang: String = UserDefaults.standard.string(forKey: "aiw.tr.myLang") ?? "zh-CN"
-    @Published var peerLang: String = UserDefaults.standard.string(forKey: "aiw.tr.peerLang") ?? "en"
+    @Published var targetLang: String = LiveTranslateLang.migrate(UserDefaults.standard.string(forKey: "aiw.tr.target") ?? "zh-Hans")
+    @Published var myLang: String = LiveTranslateLang.migrate(UserDefaults.standard.string(forKey: "aiw.tr.myLang") ?? "zh-Hans")
+    @Published var peerLang: String = LiveTranslateLang.migrate(UserDefaults.standard.string(forKey: "aiw.tr.peerLang") ?? "en")
     @Published var activeSide: String = "a"        // face_to_face: "a" = I speak myLang -> peerLang; "b" = peer speaks peerLang -> myLang
     @Published var voiceMode: String = UserDefaults.standard.string(forKey: "aiw.tr.voice") ?? "original"
     @Published var audioOut: Bool = true
@@ -149,6 +159,8 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         guard !running && !connecting else { return }
         persistPrefs()
         stopping = false
+        muted = false
+        micLock.lock(); isMuted = false; micLock.unlock()
         error = ""
         lastServerError = ""
         notice = ""
@@ -661,6 +673,7 @@ struct LiveTranslateView: View {
                 VStack(spacing: 8) {
                     Picker("模式", selection: Binding(get: { eng.mode }, set: { newMode in
                         eng.mode = newMode
+                        if newMode == "simultaneous" && eng.muted { eng.setMuted(false) }
                         if eng.running { eng.applySettings() }
                     })) {
                         Text("同声传译（听译）").tag("simultaneous")
@@ -819,12 +832,17 @@ struct LiveTranslateView: View {
                                 Image(systemName: "globe")
                                     .font(.system(size: 42))
                                     .foregroundColor(amber.opacity(0.7))
-                                Text(eng.running ? "正在聆听，直接说话或对准声音源…" : "点击下方按钮开始 Gemini 4 Live 实时同传")
+                                Text(eng.running
+                                     ? "正在聆听，请说非\(LiveTranslateLang.label(eng.targetLang))或播放外语声音…"
+                                     : "点击下方按钮开始 Gemini 4 Live 实时同传")
                                     .font(.subheadline)
                                     .foregroundColor(.secondary)
-                                Text("默认启用原声克隆（保留说话人音色与语速），首句延迟 < 2 秒")
+                                Text(eng.running
+                                     ? "当前目标语言为「\(LiveTranslateLang.label(eng.targetLang))」（说目标语言本身时默认不复述；想测中译英可点上方切到「英语」）"
+                                     : "默认启用原声克隆（保留说话人音色与语速），首句延迟 < 2 秒")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
+                                    .multilineTextAlignment(.center)
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.top, 70)

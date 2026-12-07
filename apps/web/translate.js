@@ -5,14 +5,22 @@
 (function () {
   const TR_WORKLET = `class P extends AudioWorkletProcessor{process(i){const c=i[0]&&i[0][0];if(c)this.port.postMessage(c.slice(0));return true}}registerProcessor("aiw-tr-in",P);`;
 
+  const MIGRATE_LANG = (c) => {
+    const k = String(c || "").toLowerCase();
+    if (k === "zh-cn" || k === "zh") return "zh-Hans";
+    if (k === "zh-tw" || k === "zh-hk") return "zh-Hant";
+    if (k === "yue-hk") return "yue";
+    return c || "zh-Hans";
+  };
+
   const STATE = {
     ws: null, ctx: null, stream: null, src: null, node: null, sink: null,
     sources: new Set(), nextPlay: 0, running: false, connecting: false, switching: false,
     mode: "simultaneous",          // "simultaneous" | "face_to_face"
     inputKind: "mic",              // "mic" | "tab"
-    target: localStorage.getItem("aiw_tr_target") || "zh-CN",
-    myLang: localStorage.getItem("aiw_tr_my") || "zh-CN",
-    peerLang: localStorage.getItem("aiw_tr_peer") || "en",
+    target: MIGRATE_LANG(localStorage.getItem("aiw_tr_target") || "zh-Hans"),
+    myLang: MIGRATE_LANG(localStorage.getItem("aiw_tr_my") || "zh-Hans"),
+    peerLang: MIGRATE_LANG(localStorage.getItem("aiw_tr_peer") || "en"),
     activeSide: "a",
     voice: localStorage.getItem("aiw_tr_voice") || "original",
     audioOut: true,
@@ -236,6 +244,7 @@
   async function startSession() {
     if (STATE.running || STATE.connecting) return;
     persist();
+    STATE.muted = false;
     STATE.connecting = true;
     setError("");
     setStatus("正在连接 Gemini 4 Live Translate…");

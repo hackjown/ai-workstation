@@ -33,7 +33,6 @@ final class SpeechInput: ObservableObject {
 
     func start(current: String, apply: @escaping (String) -> Void) {
         guard !active else { return }
-        VoiceWake.shared.pauseForSpeechInput()
         starting = true; error = ""
         self.apply = apply
         base = current
@@ -139,7 +138,6 @@ final class SpeechInput: ObservableObject {
         if engine.isRunning || recording { teardownAudio() }
         task = nil; request = nil
         recording = false; starting = false; level = 0
-        VoiceWake.shared.resumeAfterSpeechInput()
     }
 
     private func fail(_ msg: String) {

@@ -1,15 +1,15 @@
-"""v4.0.28 语音控制切 App 不再中断 + 保活/语音唤醒不再和微信语音/视频通话抢麦克风.
+"""v4.0.28 语音控制切 App 不再中断 + 保活不再和微信语音/视频通话抢音频；离线语音唤醒整体删除，只保留 Siri 唤醒球球.
 
-Root causes in 4.0.27: (1) the idle wake recorder (.playAndRecord + .mixWithOthers) gets no interruption when a WeChat
-call starts, the silence-hint notification only reaches foreground apps, and the 10 s watchdog only restarted a stopped
-engine, it never stopped a running one - so Aiw kept the microphone in the background; (2) one interruption .began
-latched ExternalAudioGuard forever (cleared only by .ended) and isOtherAudioPlaying counted as an "external call", so a
-球球 call whose user switched to an app playing video/music/voice was stopped, deactivated and never restarted, iOS
-suspended the silent app and the call dropped.
+Root causes in 4.0.27: (1) the idle offline wake recorder (.playAndRecord + .mixWithOthers) kept the microphone in the
+background while WeChat calls started - that whole engine is gone now (only 「嘿 Siri，叫球球」 + 自动解锁 remain);
+(2) one interruption .began latched ExternalAudioGuard forever (cleared only by .ended) and isOtherAudioPlaying counted
+as an "external call", so a 球球 call whose user switched to an app playing video/music/voice was stopped, deactivated
+and never restarted, iOS suspended the silent app and the call dropped.
 
-The decisions now live in VoiceAudioPolicy.swift (pure, Foundation only). These tests check (a) a Python mirror of the
-policy against the scenarios that matter and (b) that the Swift source states the same rules and wires them in: a 1 s
-poll in ExternalAudioGuard, mic-taken detection in VoiceWake, recover-not-die in CallEngine, a no-mic silent loop."""
+The decisions live in VoiceAudioPolicy.swift (pure, Foundation only). These tests check (a) a Python mirror of the
+policy against the scenarios that matter and (b) that the Swift source states the same rules and wires them in: a poll
+in ExternalAudioGuard that runs only while the silent keep-alive or a 球球 call is running (3 s while locked),
+recover-not-die in CallEngine, a no-mic silent loop, and Siri wake + auto-unlock still in place."""
 from __future__ import annotations
 
 import re
@@ -39,7 +39,7 @@ def _func(src: str, head: str, end: str = "\n    }\n") -> str:
 POLICY = _read("VoiceAudioPolicy.swift")
 POLICY_CODE = _code(POLICY)
 GUARD = _read("KeepAliveFallback.swift")
-WAKE = _read("VoiceWake.swift")
+SIRI = _read("SiriWake.swift")
 CALL = _read("CallView.swift")
 UIC = _read("UIControl.swift")
 
@@ -82,12 +82,6 @@ def external_call_likely(s):
     return s.systemCall or interruption_live(s) or (s.voipAppFront and (s.silenceHint or s.otherAudioPlaying))
 
 
-def idle_mic_must_yield(s):
-    if external_call_likely(s) or s.silenceHint or s.voipAppFront:
-        return True
-    return (not s.foreground) and s.otherAudioPlaying
-
-
 def silent_loop_must_yield(s):
     return external_call_likely(s) or s.silenceHint
 
@@ -100,14 +94,10 @@ def next_clear_since(prev, blocked, now):
     return None if blocked else (prev if prev is not None else now)
 
 
-def mic_looks_taken(running, since_tap, zero_run):
-    return running and (since_tap >= 2.0 or zero_run >= 1.5)
-
-
-def wake_backoff(strikes):
-    if strikes <= 0:
-        return 0.0
-    return min(_const("wakeBackoffMax"), _const("wakeBackoffBase") * 2 ** (min(strikes, 10) - 1))
+def guard_poll_interval(keepalive_active, call_live, locked):
+    if not (keepalive_active or call_live):
+        return None
+    return _const("lockedPollInterval") if locked else _const("pollInterval")
 
 
 def call_on_began(s, was_suspended):
@@ -133,18 +123,6 @@ def call_retry_delay(attempt):
 
 
 # ------------------------------------------------------------------------------------------------ scenarios
-def test_wechat_call_in_background_releases_idle_mic_without_any_notification():
-    bg = S(foreground=False)
-    # WeChat VoIP (no CallKit in China): only the polled properties / the front app say so
-    assert idle_mic_must_yield(replace(bg, otherAudioPlaying=True))
-    assert idle_mic_must_yield(replace(bg, silenceHint=True))
-    assert idle_mic_must_yield(replace(bg, voipAppFront=True))           # 微信在前台（按住说话 / 接听界面）
-    assert idle_mic_must_yield(replace(bg, systemCall=True))
-    assert idle_mic_must_yield(replace(bg, interruptedAt=bg.now - 5))
-    assert not idle_mic_must_yield(bg)                                     # quiet phone: wake may listen
-    assert not idle_mic_must_yield(S(foreground=True, otherAudioPlaying=True))   # Aiw in front, a song mixes
-
-
 def test_interruption_latch_no_longer_permanent():
     s = S(interruptedAt=1000.0, now=1005.0)
     assert interruption_live(s) and not latch_expired(s)
@@ -169,17 +147,21 @@ def test_resume_needs_settle_and_cooldown():
     for t, blocked in [(0, True), (1, False), (2, False), (3, True), (4, False)]:
         cs = next_clear_since(cs, blocked, t)
     assert cs == 4
-    settle = _const("wakeSettle")
+    settle = _const("keepAliveSettle")
     assert not may_resume(cs, 4 + settle - 0.1, settle)
     assert may_resume(cs, 4 + settle, settle)
     assert not may_resume(cs, 4 + settle, settle, cooldown_until=100)
     assert not may_resume(None, 1e9, settle)
 
 
-def test_mic_taken_detection_and_backoff():
-    assert mic_looks_taken(True, 2.0, 0) and mic_looks_taken(True, 0.1, 1.5)
-    assert not mic_looks_taken(True, 0.5, 0.4) and not mic_looks_taken(False, 99, 99)
-    assert [wake_backoff(n) for n in range(0, 7)] == [0, 30, 60, 120, 240, 300, 300]
+def test_poll_runs_only_for_keepalive_or_call_and_slows_when_locked():
+    assert guard_poll_interval(False, False, False) is None                # idle: timer fully stopped
+    assert guard_poll_interval(False, False, True) is None
+    assert guard_poll_interval(True, False, False) == 1.0                   # silent keep-alive running / yielded
+    assert guard_poll_interval(False, True, False) == 1.0                   # 球球 voice call live
+    assert guard_poll_interval(True, False, True) == 3.0                    # locked: every 3 s
+    assert guard_poll_interval(False, True, True) == 3.0
+    assert guard_poll_interval(True, True, True) == 3.0
 
 
 def test_voice_control_call_survives_app_switch_and_other_audio():
@@ -209,8 +191,6 @@ def test_wechat_bundle_and_call_apps_listed():
 def test_policy_is_pure_and_states_the_same_rules():
     assert "import AVFoundation" not in POLICY and "import UIKit" not in POLICY and "import Foundation" in POLICY
     c = POLICY_CODE
-    f = _func(c, "static func idleMicMustYield")
-    assert "externalCallLikely(s) || s.silenceHint || s.voipAppFront" in f and "!s.foreground && s.otherAudioPlaying" in f
     f = _func(c, "static func externalCallLikely")
     assert "s.systemCall || interruptionLive(s)" in f and "s.voipAppFront && (s.silenceHint || s.otherAudioPlaying)" in f
     assert "externalCallLikely(s) || s.silenceHint" in _func(c, "static func silentLoopMustYield")
@@ -220,47 +200,49 @@ def test_policy_is_pure_and_states_the_same_rules():
     assert "s.systemCall || s.silenceHint || s.otherAudioPlaying" in _func(c, "static func callYieldHolds")
     f = _func(c, "static func callMayRestart")
     assert "if s.systemCall { return false }" in f and "if yielded && callYieldHolds(s) { return false }" in f
-    assert "sinceLastTap >= 2.0 || zeroRun >= 1.5" in _func(c, "static func micLooksTaken")
     assert "now - c >= settle && now >= cooldownUntil" in _func(c, "static func mayResume")
     f = _func(c, "static func interruptionLatchExpired")
     assert "age >= interruptLatchMax" in f and "age >= interruptLatchMin" in f
-    assert _const("wakeSettle") >= 3 and _const("callSettle") <= 2 and _const("interruptLatchMax") <= 180
+    assert _const("keepAliveSettle") >= 2 and _const("callSettle") <= 2 and _const("interruptLatchMax") <= 180
 
 
-def test_guard_polls_every_second_and_latch_is_timed():
+def test_guard_polls_only_while_keepalive_or_call_and_latch_is_timed():
     code = _code(GUARD)
     assert "private(set) var externalInterrupted = false" not in code
     assert "private(set) var interruptedAt: TimeInterval?" in code
-    assert "Timer(timeInterval: 1.0, repeats: true)" in code and "RunLoop.main.add(t, forMode: .common)" in code
+    # policy: nil (= stop) unless keep-alive / call; 3 s while locked
+    f = _func(POLICY_CODE, "static func guardPollInterval(")
+    assert "guard keepAliveActive || callLive else { return nil }" in f
+    assert "return locked ? lockedPollInterval : pollInterval" in f
+    assert _const("pollInterval") == 1 and _const("lockedPollInterval") == 3
+    # the guard never starts an unconditional 1 s timer any more
+    assert "Timer(timeInterval: 1.0" not in code and "func startTicker" not in code and "startTicker()" not in code
+    want = _func(code, "private var wantedPollInterval: TimeInterval?")
+    assert "KeepAlive.shared.active" in want and "CallEngine.current" in want and "PhoneLock.locked" in want
+    assert "VoiceAudioPolicy.guardPollInterval(" in want
+    up = _func(code, "func updatePolling()")
+    assert "guard let iv = self.wantedPollInterval else { self.stopTicker(); return }" in up
+    assert "Timer(timeInterval: iv, repeats: true)" in up and "RunLoop.main.add(t, forMode: .common)" in up
+    assert "ticker?.invalidate()" in _func(code, "private func stopTicker()")
     tick = _func(code, "private func tick()")
+    assert tick.index("guard let iv = wantedPollInterval else { stopTicker(); return }") < tick.index("sample()")
+    assert "if iv != tickerInterval { updatePolling() }" in tick
     assert "VoiceAudioPolicy.interruptionLatchExpired(s)" in tick and "noteInterruptionEnded()" in tick
-    assert "wake.arbiterTick(s, mustYield: micBlocked" in tick and "ka.arbiterTick(s, mustYield: loopBlocked" in tick
+    assert "ka.arbiterTick(s, mustYield: loopBlocked" in tick and "wake" not in tick.lower()
+    assert "updatePolling()" in _func(code, "func noteInterruptionBegan(")
     samp = _func(code, "func sample()")
     for k in ("hasActiveSystemCall", "secondaryAudioShouldBeSilencedHint", "isOtherAudioPlaying", "VoiceAudioPolicy.isVoipApp"):
         assert k in samp, k
-    sy = _func(code, "func shouldYield(forMic: Bool)")
-    assert "VoiceAudioPolicy.idleMicMustYield(s)" in sy and "VoiceAudioPolicy.silentLoopMustYield(s)" in sy
+    sy = _func(code, "func shouldYield() -> Bool")
+    assert "VoiceAudioPolicy.silentLoopMustYield(s)" in sy and "forMic" not in code
     assert "SBSCopyFrontmostApplicationDisplayIdentifier" in _func(code, "private func frontBundle()")
     assert "noteInterruptionBegan" in code and "callObserver.setDelegate(self, queue: .main)" in code
-
-
-def test_wake_releases_mic_on_poll_and_on_taken_mic():
-    code = _code(WAKE)
-    tick = _func(code, "func arbiterTick(_ s: AudioSignals")
-    assert tick.index("if mustYield") < tick.index("VoiceAudioPolicy.micLooksTaken")
-    assert "yieldMic(reason:" in tick and "VoiceAudioPolicy.wakeBackoff(strikes: micStrikes)" in tick
-    assert "micCooldownUntil = s.now + wait" in tick
-    assert "VoiceAudioPolicy.mayResume(clearSince: clearSince, now: s.now, settle: VoiceAudioPolicy.wakeSettle" in tick
-    assert "guard interrupted else" in tick
-    y = _func(code, "private func yieldMic(reason: String)")
-    assert 'stopEngine(reason: "让出麦克风：' in y and "deactivate: true" in y and "KeepAlive.shared.start()" in y
-    own = _func(code, "var shouldOwnAudio: Bool")
-    assert "ProcessInfo.processInfo.systemUptime >= micCooldownUntil" in own
-    tap = _func(code, "private func handleAudioBuffer(")
-    assert "Self.isPureZero(copy)" in tap and "self.lastTapUptime = up" in tap and "self.zeroSince = nil" in tap
-    assert "vDSP_maxmgv" in _func(code, "private static func isPureZero")
-    stop = _func(code, "private func stopEngine(")
-    assert "eng.inputNode.removeTap(onBus: 0)" in stop and "ExternalAudioGuard.shared.deactivateSession()" in stop
+    # keep-alive and call state changes re-evaluate the poll
+    ka = _code(UIC[UIC.index("final class KeepAlive"):])
+    assert "var active: Bool { player != nil || suspendedByExternal }" in ka
+    for fn in ("func enterCall()", "func leaveCall()", "func stop()", "func yieldForExternalCall()", "func resumeAfterExternalAudio("):
+        assert "ExternalAudioGuard.shared.updatePolling()" in _func(ka, fn), fn
+    assert "ExternalAudioGuard.shared.updatePolling()" in ka[ka.index("    func start()"):ka.index("    func stop()")]
 
 
 def test_keepalive_loop_never_records_and_comes_back_by_poll():
@@ -307,10 +289,71 @@ def test_call_recovers_instead_of_dying_and_yields_only_to_real_calls():
 
 
 def test_no_private_audio_grab_and_sources_balanced():
-    for name, src in (("VoiceAudioPolicy.swift", POLICY), ("KeepAliveFallback.swift", GUARD), ("VoiceWake.swift", WAKE),
+    for name, src in (("VoiceAudioPolicy.swift", POLICY), ("KeepAliveFallback.swift", GUARD), ("SiriWake.swift", SIRI),
                       ("CallView.swift", CALL)):
         c = _code(src)
         for bad in ("AudioSessionSetProperty", "kill(", "mediaserverd", "setPrefersNoInterruptionsFromSystemAlerts"):
             assert bad not in c, (name, bad)
         assert c.count("{") == c.count("}") and c.count("(") == c.count(")"), name
 
+
+
+# ------------------------------------------------------------------------------------------------ voice wake removed, Siri kept
+WAKE_SYMBOLS = ("VoiceWake", "WakeMatcher", "VoiceprintDSP", "VoiceprintProfile", "VoiceWakeSettingsView",
+                "pauseForSpeechInput", "resumeAfterSpeechInput", "idleMicMustYield", "micLooksTaken", "wakeBackoff",
+                "wakeSettle", "yieldToWake", "shouldOwnAudio", "ensureListening")
+
+
+def _all_sources():
+    for d in (ROOT / "apps/ios", ROOT / "apps/web", ROOT / "services"):
+        for p in d.rglob("*"):
+            if p.suffix in (".swift", ".plist", ".js", ".html", ".py", ".sh", ".m", ".h") and "vendor" not in p.parts:
+                yield p
+
+
+def test_offline_voice_wake_is_gone_and_unreferenced():
+    assert not (SRC / "VoiceWake.swift").exists()
+    for p in _all_sources():
+        t = p.read_text(encoding="utf-8", errors="ignore")
+        for sym in WAKE_SYMBOLS:
+            assert sym not in t, (str(p.relative_to(ROOT)), sym)
+    # no engine left anywhere: no wake recorder, no speech-recognizer wake loop, no MFCC
+    for p in SRC.glob("*.swift"):
+        c = _code(p.read_text(encoding="utf-8"))
+        assert "contextualStrings" not in c and "MFCC" not in c, p.name
+    # settings: only Siri wake, no offline wake / voiceprint UI
+    st = _read("SettingsView.swift")
+    assert "SiriWakeSettingsView()" in st and "离线直接喊" not in st and "声纹" not in st
+    assert "声纹录制" not in SIRI and "Toggle(\"仅本人声纹唤醒\"" not in SIRI
+    # old UserDefaults keys are purged at launch, Siri settings migrated first
+    purge = _func(_code(SIRI), "static func purgeLegacyWakeSettings()")
+    assert "for k in legacyWakeKeys { d.removeObject(forKey: k) }" in purge and 'AiwDiag.removeArea("唤醒")' in purge
+    assert purge.index('"aiw.wake.siri_auto_unlock"') < purge.index("removeObject")
+    for k in ("aiw.wake.enabled", "aiw.wake.phrases", "aiw.wake.voiceprint_v1", "aiw.wake.voiceprint_only",
+              "aiw.wake.only_charging", "aiw.wake.siri_auto_unlock", "aiw.wake.auto_unlock"):
+        assert f'"{k}"' in SIRI[SIRI.index("legacyWakeKeys"):SIRI.index("@Published var autoUnlock")], k
+    assert "Self.purgeLegacyWakeSettings()" in _func(SIRI, "private init()")
+    assert "_ = SiriWake.shared" in _read("AiwApp.swift")
+    assert "func removeArea(_ area: String)" in GUARD
+    # keep-alive only for 控制 iPhone 界面 / 全面控制电话 now
+    assert "var wanted: Bool { DeviceBridge.shared.uiControlOn || DeviceBridge.shared.phoneControlOn }" in UIC
+    assert "let keep = uiControlOn || phoneControlOn\n" in _read("DeviceBridge.swift")
+    # microphone permission stays for voice calls / voice input
+    plist = (ROOT / "apps/ios/Info.plist").read_text(encoding="utf-8")
+    assert "NSMicrophoneUsageDescription" in plist and "唤醒" not in plist
+
+
+def test_siri_wake_and_auto_unlock_kept():
+    db = _read("DeviceBridge.swift")
+    assert 'case "ui_wake_call":' in db and "return await SiriWake.shared.handleRemoteWakeCall(a)" in db
+    h = _func(SIRI, "func handleRemoteWakeCall(")
+    assert "AutoUnlock.shared.attempt()" in h and "UIControl.shared.wakeKey()" in h and '"ui_open_app"' in h
+    assert "DeepLinks.shared.pending = .call(video: wantVideo)" in h and "aiwOpenCall" in h
+    assert "/api/devices/wake_call" in _func(SIRI, "func shortcutURL(")
+    assert (SRC / "AutoUnlock.swift").exists() and "func attempt()" in _read("AutoUnlock.swift")
+    intents = _read("AppIntents.swift")
+    assert "struct StartVoiceCallIntent: AppIntent" in intents and "AppShortcut(intent: StartVoiceCallIntent()" in intents
+    server = (ROOT / "services/api/aiw_api/device_bridge.py").read_text(encoding="utf-8")
+    assert '"/api/devices/wake_call"' in server and '"ui_wake_call"' in server
+    # 6257760: device-bridge heartbeat / reconnect after Siri interrupts the keep-alive
+    assert "func pingOrReconnect()" in db and "DeviceBridge.shared.pingOrReconnect()" in UIC

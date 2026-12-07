@@ -2,19 +2,14 @@ import Foundation
 
 // v4.0.28 语音控制 / 后台保活 / 微信通话 的音频让路决策（纯函数，不碰 AVAudioSession / UIKit，便于测试）。
 //
-// 4.0.27 仍失败的根因：
-// 1. 离线语音唤醒（VoiceWake）用 .playAndRecord + .mixWithOthers 持续录音。可混音的会话在微信语音/视频通话开始时
-//    收不到 AVAudioSession 打断，silenceSecondaryAudioHint 通知又只发给前台 App；10 秒 watchdog 只会「重启」停掉的
-//    引擎、从不「停止」正在录音的引擎 —— 于是后台的 Aiw 一直占着麦克风，微信提示「其他程序占用」。
-// 2. 一次打断 .began 会把全局 externalInterrupted 锁死，只有 .ended 才解开；而 isOtherAudioPlaying（切到放视频/音乐/
-//    微信语音的 App 就为 true）被当成「外部通话」。球球通话里切 App → 引擎被停、会话被关、watchdog 因让路条件永远
-//    成立不再重启 → 后台没有音频 → 25 秒后被挂起 → socket 断开 → 服务端 60 秒后结束通话（用户看到的「中断、退出」）。
+// 4.0.27 的根因之一：一次打断 .began 会把全局 externalInterrupted 锁死，只有 .ended 才解开；而 isOtherAudioPlaying
+// （切到放视频/音乐/微信语音的 App 就为 true）被当成「外部通话」。球球通话里切 App → 引擎被停、会话被关、watchdog
+// 因让路条件永远成立不再重启 → 后台没有音频 → 25 秒后被挂起 → socket 断开 → 服务端 60 秒后结束通话。
+// （另一个根因是常驻录音的离线语音唤醒抢微信麦克风；该功能已整体删除，只保留 Siri 唤醒球球。）
 //
 // v4.0.28 的规则：
-// - 「空闲」(唤醒监听) 是最低优先级：任何外部语音迹象（系统/CallKit 通话、secondaryAudioShouldBeSilencedHint、后台时
-//   其他 App 在出声、未结束的打断、前台是微信/QQ/会议等通话 App、麦克风被抢 = 输入全零/回调停了）都立即释放麦克风；
-//   一秒一次轮询（ExternalAudioGuard），不依赖只发给前台的通知；迹象消失并稳定几秒后才恢复，被抢麦克风则指数退避。
-// - 空闲保活只用静音 .playback + .mixWithOthers（不录音），只在真实通话迹象时退出。
+// - 空闲保活只用静音 .playback + .mixWithOthers（不录音），只在真实通话迹象时退出；迹象消失稳定几秒后恢复。
+// - 轮询（ExternalAudioGuard）只在静音保活或球球通话进行时运行，其余时间完全停止；锁屏时降到每 3 秒一次。
 // - 「语音控制」(球球通话，用户正在和 Aiw 说话) 是用户主动的：切 App / 别的 App 出声 / Siri 都只是可恢复的打断，
 //   不关会话、不锁全局，引擎按退避自动重启；只有真实通话（系统/CallKit 通话，或前台是通话 App 时被打断）才让路，
 //   让路后轮询到外部声音结束（不再等 .ended）就恢复。
@@ -30,7 +25,7 @@ struct AudioSignals: Equatable {
 }
 
 enum VoiceAudioPolicy {
-    /// 前台是这些 App 时，空闲的语音唤醒让出麦克风（微信按住说话、语音/视频通话、会议、电话、FaceTime…）
+    /// 语音/视频通话类 App（微信、QQ、会议、电话、FaceTime…）：前台是它们时，打断/出声按真实通话处理
     static let voipBundles: Set<String> = [
         "com.tencent.xin",            // 微信
         "com.tencent.mqq",            // QQ
@@ -56,13 +51,12 @@ enum VoiceAudioPolicy {
     static let interruptLatchMax: TimeInterval = 120
     /// 打断没有 .ended 时，至少过这么久且外部迹象全无才当作已结束
     static let interruptLatchMin: TimeInterval = 20
-    /// 外部迹象消失后要稳定这么久才恢复（唤醒 / 静音保活 / 球球通话）
-    static let wakeSettle: TimeInterval = 4
+    /// 外部迹象消失后要稳定这么久才恢复（静音保活 / 球球通话）
     static let keepAliveSettle: TimeInterval = 3
     static let callSettle: TimeInterval = 1.5
-    /// 语音唤醒在麦克风被抢后的退避：30 s, 60 s, 120 s, 240 s, 300 s 封顶
-    static let wakeBackoffBase: TimeInterval = 30
-    static let wakeBackoffMax: TimeInterval = 300
+    /// ExternalAudioGuard 轮询间隔：亮屏 1 秒，锁屏 3 秒
+    static let pollInterval: TimeInterval = 1
+    static let lockedPollInterval: TimeInterval = 3
     /// 球球通话引擎被打断后的重启退避：0.5, 1, 2, 4, 8, 8 … 秒
     static let callRetryMax: TimeInterval = 8
 
@@ -85,11 +79,20 @@ enum VoiceAudioPolicy {
         return s.voipAppFront && (s.silenceHint || s.otherAudioPlaying)
     }
 
-    /// 空闲（语音唤醒持续录音）必须立即释放麦克风吗 —— 最保守：任何外部语音迹象都让
-    static func idleMicMustYield(_ s: AudioSignals) -> Bool {
-        if externalCallLikely(s) || s.silenceHint || s.voipAppFront { return true }
-        if !s.foreground && s.otherAudioPlaying { return true }
-        return false
+    /// 让路原因（排查日志用）
+    static func yieldReason(_ s: AudioSignals) -> String {
+        if s.systemCall { return "系统/CallKit 通话" }
+        if s.voipAppFront { return "前台是通话类 App（微信/QQ/会议/电话）" }
+        if s.silenceHint { return "其他 App 独占音频" }
+        if s.interruptedAt != nil { return "音频被打断" }
+        if s.otherAudioPlaying { return "其他 App 正在出声" }
+        return "外部语音"
+    }
+
+    /// 外部音频轮询要不要跑、多久一次：只在静音保活（在跑或让路待恢复）或球球通话进行时；锁屏 3 秒；否则 nil = 完全停止
+    static func guardPollInterval(keepAliveActive: Bool, callLive: Bool, locked: Bool) -> TimeInterval? {
+        guard keepAliveActive || callLive else { return nil }
+        return locked ? lockedPollInterval : pollInterval
     }
 
     /// 静音 .playback 保活循环（不录音、可混音）要退出吗：只为真实通话迹象 / 外部非混音音频
@@ -108,19 +111,6 @@ enum VoiceAudioPolicy {
     static func nextClearSince(_ prev: TimeInterval?, blocked: Bool, now: TimeInterval) -> TimeInterval? {
         if blocked { return nil }
         return prev ?? now
-    }
-
-    /// 唤醒的录音引擎「在跑」却拿不到麦克风：别的 App 抢了（回调停了 ≥ 2 s，或连续纯零输入 ≥ 1.5 s；真实环境底噪不会是纯零）
-    static func micLooksTaken(engineRunning: Bool, sinceLastTap: TimeInterval, zeroRun: TimeInterval) -> Bool {
-        guard engineRunning else { return false }
-        return sinceLastTap >= 2.0 || zeroRun >= 1.5
-    }
-
-    /// 第 n 次被抢麦克风后的冷却
-    static func wakeBackoff(strikes: Int) -> TimeInterval {
-        guard strikes > 0 else { return 0 }
-        let v = wakeBackoffBase * pow(2.0, Double(min(strikes, 10) - 1))
-        return min(wakeBackoffMax, v)
     }
 
     enum CallInterruption: Equatable {

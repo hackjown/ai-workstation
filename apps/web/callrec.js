@@ -22,6 +22,37 @@
     return `/api/callrec/drive/files/${encodeURIComponent(fid)}/audio` + (qs.length ? "?" + qs.join("&") : "");
   };
 
+  // v4.0.29: the contact as TrollRecorder shows it (name, else number, else the model's guess, else 未知号码) and the
+  // transcript as a chat: 我 on the right in blue, the contact on the left in orange
+  const ME_COLOR = "#0a84ff";
+  const OTHER_COLOR = "#ff9500";
+  const who = (it) => it.display_name || it.counterpart || "未知号码";
+  const contactOf = (d) => d.contact_label || (d.dialog || {}).contact || "对方";
+  const hasSides = (d) => ((d.dialog || {}).lines || []).some((l) => l.who === "me" || l.who === "other");
+  const dialogTitle = (d) => hasSides(d) ? `通话内容（我 / ${esc(contactOf(d))}）` : "全文";
+  function dialogHtml(d) {
+    const lines = (d.dialog || {}).lines || [];
+    if (!lines.length) return `<div style="white-space:pre-wrap">${esc(d.transcript || "（还没有转写）")}</div>`;
+    let prev = "";
+    return `<div class="cr-chat" style="display:flex;flex-direction:column;gap:4px;margin-top:6px">` + lines.map((l) => {
+      if (l.who === "unknown") { prev = ""; return `<div class="muted" style="white-space:pre-wrap">${esc(l.text)}</div>`; }
+      const me = l.who === "me";
+      const name = prev !== l.who ? `<div class="small" style="font-weight:600;color:${me ? ME_COLOR : OTHER_COLOR};${me ? "text-align:right" : ""}">${esc(me ? "我" : l.name)}</div>` : "";
+      prev = l.who;
+      return `<div style="display:flex;flex-direction:column;align-items:${me ? "flex-end" : "flex-start"}">${name}
+        <div style="max-width:78%;white-space:pre-wrap;padding:7px 11px;border-radius:14px;${me ? `background:${ME_COLOR};color:#fff` : `background:rgba(255,149,0,.16)`}">${esc(l.text)}</div></div>`;
+    }).join("") + `</div>`;
+  }
+  function todosHtml(d) {
+    const items = (d.todo_items && d.todo_items.length) ? d.todo_items : (d.todos || []).map((t) => ({ text: t, owner: "me" }));
+    const mine = items.filter((t) => t.owner !== "other");
+    const theirs = items.filter((t) => t.owner === "other");
+    const li = (t) => `<li>${esc(t.text)}${t.due ? ` <span class="muted small">（期限 ${esc(t.due)}）</span>` : ""}${t.from_contact ? ` <span class="chip">${esc(contactOf(d))}提出</span>` : ""}</li>`;
+    return (mine.length ? `<div><b style="color:${OTHER_COLOR}">对方要你做的事</b><ul>${mine.map(li).join("")}</ul>
+        <div class="muted small">在 iPhone aiw App 的通话详情里可以一键加入 iOS 提醒事项。</div></div>` : "")
+      + (theirs.length ? `<div><b>${esc(contactOf(d))}答应做的事</b><ul>${theirs.map(li).join("")}</ul></div>` : "");
+  }
+
   function card() {
     const page = document.querySelector("#v-routines .page");
     if (!page || document.getElementById("callRecCard")) return;
@@ -220,7 +251,8 @@
     const box = document.getElementById("crList"); if (!box) return;
     let r; try { r = await api("GET", `/api/callrec/items?limit=100&q=${encodeURIComponent(q)}`); } catch (e) { box.innerHTML = ""; return; }
     box.innerHTML = (r.items || []).map((it) => `<div class="item cr-item" data-id="${esc(it.id)}" style="cursor:pointer"><div class="iconbox sm">📞</div><div class="grow">
-        <div><b>${esc(it.counterpart || "未知对方")}</b> ${it.app ? `<span class="chip">${esc(it.app)}</span>` : ""}
+        <div><b>${esc(who(it))}</b>${it.name && it.number_display ? ` <span class="muted small">${esc(it.number_display)}</span>` : ""} ${it.app ? `<span class="chip">${esc(it.app)}</span>` : ""}
+          ${it.todos_for_me ? `<span class="chip" style="color:${OTHER_COLOR}">☑︎ ${it.todos_for_me} 件要你做的事</span>` : ""}
           <span class="muted small">${when(it.recorded_at)} · ${dur(it.duration)}${it.topic ? " · " + esc(it.topic) : ""}</span></div>
         <div>${it.summary ? esc(it.summary) : `<span class="muted">${esc(it.error || "处理中…")}</span>`}</div>
         ${it.snippet ? `<div class="muted small">${esc(it.snippet)}</div>` : ""}
@@ -246,8 +278,30 @@
             <button type="button" class="btn sm danger" data-del-rec="${esc(d.id)}">删除这条记录</button>
           </div>`;
         full.innerHTML = `${player}
-          ${(d.todos || []).length ? `<div><b>待办</b><ul>${d.todos.map((t) => `<li>${esc(t)}</li>`).join("")}</ul></div>` : ""}
-          <div><b>全文</b></div><div style="white-space:pre-wrap">${esc(d.transcript || "（还没有转写）")}</div>`;
+          ${todosHtml(d)}
+          <div class="row gap" style="margin-top:6px;align-items:center"><b>${dialogTitle(d)}</b>
+            ${hasSides(d) ? `<button type="button" class="btn sm" data-swap="${esc(d.id)}">交换我/对方</button>` : ""}
+            ${d.transcript ? `<button type="button" class="btn sm" data-resum="${esc(d.id)}">重新生成摘要</button>` : ""}</div>
+          ${dialogHtml(d)}`;
+        const bSwap = full.querySelector("[data-swap]");
+        if (bSwap) bSwap.onclick = async () => {
+          bSwap.disabled = true;
+          try { await api("POST", `/api/callrec/items/${encodeURIComponent(d.id)}/swap`, {}); full.hidden = true; row.click(); }
+          catch (e) { toast("交换失败：" + e.message); bSwap.disabled = false; }
+        };
+        const bRes = full.querySelector("[data-resum]");
+        if (bRes) bRes.onclick = async () => {
+          bRes.disabled = true; bRes.textContent = "生成中…";
+          try {
+            await api("POST", `/api/callrec/items/${encodeURIComponent(d.id)}/resummarize`, {});
+            for (let i = 0; i < 45; i++) {
+              await new Promise((r) => setTimeout(r, 2000));
+              const st = await api("GET", `/api/callrec/items/${encodeURIComponent(d.id)}/status`);
+              if (!st.processing) break;
+            }
+            toast("摘要已重新生成"); load();
+          } catch (e) { toast("重新生成失败：" + e.message); bRes.disabled = false; bRes.textContent = "重新生成摘要"; }
+        };
         const bDrive = full.querySelector("[data-del-drive]");
         if (bDrive) bDrive.onclick = async () => {
           if (!confirm("确定从 Google 云盘永久删除这个录音文件？（文字记录会保留）")) return;
@@ -284,7 +338,7 @@
       const files = r.files || [];
       if (sum) sum.textContent = files.length ? `共 ${files.length} 个文件 · ${fsize(r.total_bytes || 0)}` : "";
       box.innerHTML = files.map((f) => `<div class="item cr-dfile" data-fid="${esc(f.id)}"><div class="iconbox sm">🎵</div><div class="grow">
-          <div><b>${esc(f.counterpart ? f.counterpart + " · " + f.name : f.name)}</b> ${f.app ? `<span class="chip">${esc(f.app)}</span>` : ""}</div>
+          <div><b>${esc((f.display_name || f.counterpart) ? (f.display_name || f.counterpart) + " · " + f.name : f.name)}</b> ${f.app ? `<span class="chip">${esc(f.app)}</span>` : ""}</div>
           <div class="muted small">${whenISO(f.created_time)} · ${fsize(f.size)}${f.duration ? " · " + dur(f.duration) : ""} · ${esc(f.folder || "aiw 通话录音")}</div>
           ${f.summary ? `<div class="small" style="margin-top:2px">${esc(f.summary)}</div>` : ""}
           <div class="cr-dplayer" hidden style="margin-top:6px"></div>

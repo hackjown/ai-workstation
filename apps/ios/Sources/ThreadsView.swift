@@ -27,6 +27,7 @@ struct RootView: View {
     @State private var showSettings = false
     @ObservedObject private var inbox = ImportCenter.shared
     @ObservedObject private var links = DeepLinks.shared
+    @State private var callrec: CallRecTarget?   // v4.0.29 aiw://callrec/<id>
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -39,6 +40,12 @@ struct RootView: View {
                 }
         }
         .sheet(isPresented: $showSettings) { SettingsView() }
+        .sheet(item: $callrec) { t in
+            NavigationStack {
+                CallRecordDetail(id: t.id)
+                    .toolbar { ToolbarItem(placement: .navigationBarLeading) { Button("关闭") { callrec = nil } } }
+            }.environmentObject(api)
+        }
         // v3.9.2: a file from another app (Open In / share sheet): back to the chat (HomeChatView), whose composer
         // adds it as an attachment like its own "+" › 文件 (no task is started or opened)
         .onChange(of: inbox.tick) { _ in toChatForImport() }
@@ -83,6 +90,9 @@ struct RootView: View {
             links.focusEngineConv = conv
             links.focusEngineGroup = group
             sheet = .engine
+        case .callrec(let id):
+            sheet = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { callrec = CallRecTarget(id: id) }
         case .call(let video):
             sheet = nil; path = []
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
@@ -544,3 +554,6 @@ func oneLine(_ s: String) -> String {
     line = line.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "__", with: "").replacingOccurrences(of: "`", with: "")
     return line.trimmingCharacters(in: .whitespaces)
 }
+
+/// v4.0.29: the call record a 通话待办 notification opens
+struct CallRecTarget: Identifiable, Equatable { let id: String }

@@ -42,6 +42,11 @@ Endpoints (all behind the API token)
   POST   /api/callrec/items/{id}/deleted  {md5, size}
   POST   /api/callrec/items/{id}/retry    re-run the steps that need no audio (summary)
   DELETE /api/callrec/items/{id}          remove the record from aiw (the Drive file stays)
+  POST   /api/callrec/meta                v4.0.29 better contact meta for uploaded records ({id|md5|recorded_at, name,
+                                           name_source, number, number_source, direction, app} or {items})
+  GET    /api/callrec/missing_names       v4.0.29 records still without a name from the phone (the phone back-fills)
+  POST   /api/callrec/items/{id}/swap     v4.0.29 {swap?} this record's 交换我/对方 (render time)
+  POST   /api/callrec/items/{id}/resummarize  v4.0.29 重新生成摘要 from the saved transcript (old one kept on failure)
   POST   /api/callrec/device              the phone's self-check (directory probe, watchdog, recent runs)
   POST   /api/callrec/test_asr            v4.0.26 测试转写: 1 s of built-in silence -> upstream status + error
                                            (v4.0.27: through the transcription in use, or {mode: local|omni})
@@ -69,6 +74,15 @@ Both sides are transcribed apart (local: FunASR without cam++; omni: utterance b
 「我：」/「对方：」lines (settings swap_channels「交换我/对方」flips them); a mono recording keeps cam++ 说话人A/B. Each
 channel file is archived to Drive next to the recording (<name>_我 / _对方) and delete_ok needs every one verified, so
 the phone deletes the whole group together.
+
+v4.0.29 (callrec-contacts): the contact as TrollRecorder shows it. The phone sends name and number apart with where they
+came from (trollrecorder > call_history / contacts > phone (older builds) > filename > the summary model's guess, which
+never replaces the others); records keep number + counterpart_source, and POST /api/callrec/meta upgrades records already
+uploaded. Display: name, else the number, else the model's guess, else 「未知号码」. The transcript is shown as a chat of
+「我」and the contact: split channels are known, a mono cam++ transcript uses the summary model's me_label (else the
+call direction), and each record has its own 交换我/对方 - mapped at render time, the stored transcript is unchanged.
+To-dos are {text, owner: me|other|both, due, from_contact} (older plain strings still read); the phone offers to add
+mine to iOS 提醒事项, only on the user's tap.
 """
 from __future__ import annotations
 
@@ -224,12 +238,19 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS call_records (id TEXT PRIMARY KEY, md5 TE
   status TEXT, error TEXT, attempts INTEGER DEFAULT 0, local_deleted_at REAL, created_at REAL, updated_at REAL)"""
 
 SUMMARY_SYSTEM = (
-    "你是通话记录助理。下面是一通电话（或微信/FaceTime 语音）的转写文字，可能有识别错误，说话人可能没有标注。"
+    "你是通话记录助理。下面是一通电话（或微信/FaceTime 语音）的转写文字，可能有识别错误。这是手机主人（「我」）和一位联系人的通话。"
     "只根据转写内容，输出一个 JSON 对象，不要输出别的：\n"
-    '{"summary": "3~6 句话的中文摘要：谁、谈了什么、结论", "todos": ["待办事项，动词开头，含时间/对象，没有就空数组"], '
-    '"counterpart": "对方的称呼或名字（转写里能听出来才填，否则空字符串）", "topic": "一句话主题，不超过 20 字"}'
+    '{"summary": "3~6 句话的中文摘要：谈了什么、结论", '
+    '"todos": [{"text": "待办事项，动词开头，含时间/对象", "owner": "me 或 other 或 both", "due": "YYYY-MM-DD 或空字符串", '
+    '"from_contact": true}], '
+    '"me_label": "转写里代表手机主人的标注，如 说话人A / 说话人B；转写已标成「我/对方」或判断不出时填空字符串", '
+    '"counterpart": "对方的称呼或名字（转写里能听出来才填，否则空字符串）", "topic": "一句话主题，不超过 20 字"}\n'
+    "写法要求：摘要和待办一律用「我」指手机主人，用给出的「联系人」称呼对方（没有联系人名字时用号码，再没有就写「对方」）；"
+    "绝对不要出现「A」「B」「说话人A」「说话人B」「来电者」「接听者」「甲方乙方」这类代号。"
+    "todos 只收需要有人去做的事：owner=me 表示要我去做（包括对方要求/拜托我做的事，此时 from_contact=true），"
+    "owner=other 表示对方答应要做的事，owner=both 表示双方一起做；due 只在通话里说了具体日期或能从「通话时间」推算出时填。没有待办就空数组。"
+    "判断 me_label：呼入时通常是我先接起说「喂」，呼出时通常是对方先接起；被叫出联系人名字（如「黄姐」「张总」）的那一方是对方。"
 )
-
 
 class StepFail(RuntimeError):
     """One pipeline step failed; the message is safe to show (no transcript, no numbers)."""
@@ -288,6 +309,260 @@ def guess_meta(name: str, meta: Optional[dict] = None) -> dict:
         if m:
             out["counterpart"] = re.sub(r"[\s\-]", "", m.group(1))
     return out
+
+
+# ------------------------------------------------------------------------------------------------ v4.0.29 contact name
+# Who the call was with, best source first. TrollRecorder's own metadata (the name it shows: the contact name of a phone
+# call, the WeChat remark name) beats the system call history / address book, which beats what an older phone build sent
+# without saying where it came from, which beats a number in the file name; the summary model's guess is last and never
+# replaces anything the phone found.
+SOURCE_RANK = {"trollrecorder": 50, "call_history": 40, "contacts": 40, "phone": 30, "filename": 10, "legacy": 5, "llm": 1}
+UNKNOWN_NUMBER = "未知号码"
+_NUM_RE = re.compile(r"^\+?[\d\s\-()]{5,}$")
+_MAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[a-z]{2,}$", re.I)
+
+
+def source_rank(src: str) -> int:
+    return SOURCE_RANK.get(str(src or ""), 0)
+
+
+def looks_like_number(v: Any) -> bool:
+    s = str(v or "").strip()
+    return bool(s) and ((_NUM_RE.match(s) is not None and sum(ch.isdigit() for ch in s) >= 5) or _MAIL_RE.match(s) is not None)
+
+
+def clean_number(v: Any) -> str:
+    s = str(v or "").strip()
+    if _MAIL_RE.match(s):
+        return s[:80]
+    return re.sub(r"[\s\-()]", "", s)[:40]
+
+
+def format_number(v: Any) -> str:
+    """13800138000 -> 138 0013 8000; +8613800138000 -> +86 138 0013 8000; anything else as it is."""
+    s = clean_number(v)
+    if not s or "@" in s:
+        return s
+    m = re.fullmatch(r"(\+86|0086)?(1\d{10})", s)
+    if m:
+        n = m.group(2)
+        return ("+86 " if m.group(1) else "") + f"{n[:3]} {n[3:7]} {n[7:]}"
+    return s
+
+
+def contact_identity(name: str, meta: Optional[dict] = None) -> dict:
+    """The phone's meta (+ the file name) -> {name, name_source, number, number_source, app, direction}.
+    v4.0.29 phones send name / number apart with name_source / number_source (trollrecorder | call_history | contacts);
+    older builds sent one "name" that could be a number. Never logged."""
+    meta = meta if isinstance(meta, dict) else {}
+    g = guess_meta(name, meta)
+    out = {"name": "", "name_source": "", "number": "", "number_source": "", "app": g["app"], "direction": g["direction"]}
+    src_n = str(meta.get("name_source") or "").strip().lower()
+    src_p = str(meta.get("number_source") or "").strip().lower()
+    for k in ("name", "contact", "contact_name", "remark", "display_name", "counterpart"):
+        v = str(meta.get(k) or "").strip()
+        if not v:
+            continue
+        if looks_like_number(v):
+            if not out["number"]:
+                out["number"], out["number_source"] = clean_number(v), src_p or src_n or "phone"
+            continue
+        out["name"], out["name_source"] = v[:80], src_n if src_n in SOURCE_RANK else "phone"
+        break
+    for k in ("number", "phone", "address", "handle"):
+        v = str(meta.get(k) or "").strip()
+        if v and looks_like_number(v):
+            out["number"], out["number_source"] = clean_number(v), src_p if src_p in SOURCE_RANK else "phone"
+            break
+    if not out["number"] and looks_like_number(g["counterpart"]):
+        out["number"], out["number_source"] = clean_number(g["counterpart"]), "filename"
+    return out
+
+
+def name_of(rec: Optional[dict]) -> tuple[str, str]:
+    """(stored name, its source) - a legacy row's counterpart that is a number is no name."""
+    rec = rec or {}
+    cp = str(rec.get("counterpart") or "").strip()
+    src = str(rec.get("counterpart_source") or "")
+    if not cp:
+        return "", ""
+    if not src:
+        return ("", "") if looks_like_number(cp) else (cp, "legacy")
+    return cp, src
+
+
+def number_of(rec: Optional[dict]) -> str:
+    rec = rec or {}
+    n = str(rec.get("number") or "").strip()
+    if n:
+        return n
+    cp = str(rec.get("counterpart") or "").strip()
+    return clean_number(cp) if cp and not rec.get("counterpart_source") and looks_like_number(cp) else ""
+
+
+def display_name(rec: Optional[dict]) -> str:
+    """The list / detail title: the name the phone found, else the number (formatted), else the model's guess, else
+    「未知号码」(never 「未知对方」)."""
+    nm, src = name_of(rec)
+    if nm and src != "llm":
+        return nm
+    num = number_of(rec)
+    if num:
+        return format_number(num)
+    return nm or UNKNOWN_NUMBER
+
+
+def raw_counterpart(rec: Optional[dict]) -> str:
+    """The API's "counterpart" (kept for older apps): name, else the bare number, else the model's guess."""
+    nm, src = name_of(rec)
+    if nm and src != "llm":
+        return nm
+    return number_of(rec) or nm
+
+
+def contact_label(rec: Optional[dict]) -> str:
+    """What the contact's chat bubbles are labelled with."""
+    d = display_name(rec)
+    return "对方" if d == UNKNOWN_NUMBER else d
+
+
+def meta_fix(rec: dict, ident: dict) -> dict:
+    """Column updates when the phone's (new) meta is better than what the record has. An LLM guess never replaces a
+    name from TrollRecorder / the call history."""
+    fix: dict = {}
+    cur_nm, cur_src = name_of(rec)
+    if ident.get("name") and source_rank(ident.get("name_source")) > source_rank(cur_src) and \
+            not (ident["name"] == cur_nm and ident.get("name_source") == cur_src):
+        fix["counterpart"], fix["counterpart_source"] = ident["name"], ident.get("name_source") or "phone"
+    elif cur_src == "" and rec.get("counterpart") and looks_like_number(rec.get("counterpart")):
+        # legacy row: the number sat in counterpart; move it to number
+        fix["counterpart"], fix["counterpart_source"] = "", ""
+    cur_num = str(rec.get("number") or "")
+    cur_num_src = str(rec.get("number_source") or "")
+    if ident.get("number") and (not cur_num or source_rank(ident.get("number_source")) > source_rank(cur_num_src)) and \
+            ident["number"] != cur_num:
+        fix["number"], fix["number_source"] = ident["number"], ident.get("number_source") or "phone"
+    elif not cur_num and number_of(rec):
+        fix["number"], fix["number_source"] = number_of(rec), "legacy"
+    strong = max(source_rank(ident.get("name_source")), source_rank(ident.get("number_source"))) >= SOURCE_RANK["phone"]
+    for k in ("direction", "app"):
+        if ident.get(k) and (not rec.get(k) or (strong and rec.get(k) != ident[k])):
+            fix[k] = ident[k]
+    return fix
+
+
+# ------------------------------------------------------------------------------------------------ v4.0.29 transcript
+_LINE_RE = re.compile(r"^\s*(说话人[A-Z0-9]{1,2}|我|对方)\s*[：:]\s*(.*)$")
+
+
+def parse_transcript(text: str) -> list[dict]:
+    """「说话人A：…」/「我：…」lines -> [{label, text}]; an unlabelled line joins the line before it (or is label "")."""
+    out: list[dict] = []
+    for ln in str(text or "").splitlines():
+        if not ln.strip():
+            continue
+        m = _LINE_RE.match(ln)
+        if m:
+            out.append({"label": m.group(1), "text": m.group(2).strip()})
+        elif out:
+            out[-1]["text"] += ("\n" if out[-1]["text"] else "") + ln.strip()
+        else:
+            out.append({"label": "", "text": ln.strip()})
+    return out
+
+
+def speaker_order(lines: list[dict]) -> list[str]:
+    seen: list[str] = []
+    for ln in lines:
+        if ln["label"] and ln["label"] not in seen:
+            seen.append(ln["label"])
+    return seen
+
+
+def me_label_for(rec: dict, labels: list[str]) -> tuple[str, str]:
+    """(label that is the phone owner, how it was decided: channels | llm | direction | manual-swapped variants)."""
+    if not labels:
+        return "", ""
+    if set(labels) <= {"我", "对方"}:
+        me, how = "我", "channels"
+    else:
+        ml = str(rec.get("me_label") or "")
+        if ml in labels:
+            me, how = ml, "llm"
+        else:   # incoming: I answer first; outgoing: the callee answers first
+            out = str(rec.get("direction") or "") == "呼出"
+            me, how = (labels[1] if out and len(labels) > 1 else labels[0]), "direction"
+    if int(rec.get("swap_sides") or 0):
+        if set(labels) <= {"我", "对方"}:
+            me = "对方" if me == "我" else "我"
+        else:
+            two = labels[:2]
+            me = (two[1] if me == two[0] else two[0]) if len(two) == 2 else me
+        how += "+swap"
+    return me, how
+
+
+def dialog(rec: dict) -> dict:
+    """The transcript as a two-party chat, mapped at render time (the stored transcript is never rewritten):
+    {lines: [{who: me|other|unknown, name, text}], me_label, how, contact}."""
+    lines = parse_transcript(rec.get("transcript") or "")
+    labels = speaker_order(lines)
+    me, how = me_label_for(rec, labels)
+    who = contact_label(rec)
+    out = []
+    for ln in lines:
+        if not ln["label"]:
+            out.append({"who": "unknown", "name": "", "text": ln["text"]})
+        elif ln["label"] == me:
+            out.append({"who": "me", "name": "我", "text": ln["text"]})
+        else:
+            out.append({"who": "other", "name": who, "text": ln["text"]})
+    return {"lines": out, "me_label": me, "how": how, "contact": who}
+
+
+def relabel_summary(text: str, rec: dict) -> str:
+    """A summary that still says 说话人A/B -> 我 / the contact (safety net behind the prompt)."""
+    s = str(text or "")
+    if "说话人" not in s:
+        return s
+    labels = speaker_order(parse_transcript(rec.get("transcript") or ""))
+    me, _ = me_label_for(rec, labels)
+    who = contact_label(rec)
+    for lb in sorted(set(re.findall(r"说话人[A-Z0-9]{1,2}", s)), key=len, reverse=True):
+        s = s.replace(lb, "我" if lb == me else who)
+    return s
+
+
+# ------------------------------------------------------------------------------------------------ v4.0.29 to-dos
+OWNERS = ("me", "other", "both")
+
+
+def clean_todos(raw: Any) -> list:
+    """The model's todos: v4.0.29 objects {text, owner, due, from_contact}; plain strings (older answers) stay strings."""
+    out: list = []
+    for x in raw if isinstance(raw, list) else []:
+        if isinstance(x, dict):
+            t = str(x.get("text") or x.get("todo") or "").strip()[:200]
+            if not t:
+                continue
+            owner = str(x.get("owner") or "me").strip().lower()
+            owner = owner if owner in OWNERS else "me"
+            due = str(x.get("due") or "").strip()[:25]
+            due = due if re.fullmatch(r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2})?)?", due) else ""
+            out.append({"text": t, "owner": owner, "due": due, "from_contact": bool(x.get("from_contact"))})
+        elif str(x).strip():
+            out.append(str(x).strip()[:200])
+    return out[:20]
+
+
+def todo_items(raw: Any) -> list[dict]:
+    """Every todo as an object for the apps (a plain-string todo = mine, not known to come from the contact), with a
+    stable hash the phone keys 已加入提醒事项 on."""
+    items = []
+    for x in clean_todos(raw):
+        d = x if isinstance(x, dict) else {"text": x, "owner": "me", "due": "", "from_contact": False, "legacy": True}
+        items.append({**d, "hash": hashlib.sha1(d["text"].encode("utf-8")).hexdigest()[:12]})  # noqa: S324 - an id
+    return items
 
 
 def settings(store) -> dict:
@@ -1085,14 +1360,27 @@ class AsrRouter:
 
 # ------------------------------------------------------------------------------------------------ summary
 async def summarize(llm, transcript: str, meta: dict) -> dict:
+    """meta = the record: the contact's name / number / direction / app go into the prompt so the summary says
+    「我」and the contact's name instead of A/B. -> {summary, todos, counterpart, topic, me_label}."""
     if llm is None:
         raise StepFail("没有可用的摘要模型")
     m = llm() if callable(llm) and not hasattr(llm, "complete") else llm
     t = transcript if len(transcript) <= 24000 else transcript[:16000] + "\n……（中间省略）……\n" + transcript[-8000:]
-    user = json.dumps({"对方（可能）": meta.get("counterpart") or "", "App": meta.get("app") or "",
+    nm, src = name_of(meta)
+    labels = speaker_order(parse_transcript(transcript))
+    split = bool(labels) and set(labels) <= {"我", "对方"}
+    when = ""
+    with contextlib.suppress(Exception):
+        if float(meta.get("recorded_at") or 0) > 0:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(meta["recorded_at"])))
+    user = json.dumps({"联系人": nm if nm and src != "llm" else "", "号码": format_number(number_of(meta)),
+                       "对方（可能）": nm if src == "llm" else "",
+                       "方向": meta.get("direction") or "", "App": meta.get("app") or "", "通话时间": when,
+                       "转写标注": "已按声道分好：「我：」是手机主人，「对方：」是联系人" if split
+                       else ("说话人A/B 是自动分离的，不知道哪一个是我，请判断并填 me_label" if labels else "没有说话人标注"),
                        "转写": t}, ensure_ascii=False)
     try:
-        raw = await asyncio.wait_for(m.complete(SUMMARY_SYSTEM, user, 1200), 180)
+        raw = await asyncio.wait_for(m.complete(SUMMARY_SYSTEM, user, 1500), 180)
     except asyncio.TimeoutError:
         raise StepFail("摘要模型超时")
     except Exception as e:  # noqa: BLE001
@@ -1107,9 +1395,11 @@ async def summarize(llm, transcript: str, meta: dict) -> dict:
     summary = str(j.get("summary") or "").strip()
     if not summary:
         raise StepFail("摘要为空")
-    todos = [str(x).strip()[:200] for x in (j.get("todos") or []) if str(x).strip()][:20]
-    return {"summary": summary[:4000], "todos": todos, "counterpart": str(j.get("counterpart") or "").strip()[:60],
-            "topic": str(j.get("topic") or "").strip()[:40]}
+    me_label = str(j.get("me_label") or "").strip()
+    me_label = me_label if (me_label in labels and not split) else ""
+    return {"summary": summary[:4000], "todos": clean_todos(j.get("todos")),
+            "counterpart": str(j.get("counterpart") or "").strip()[:60],
+            "topic": str(j.get("topic") or "").strip()[:40], "me_label": me_label}
 
 
 # ------------------------------------------------------------------------------------------------ Google Drive
@@ -1451,10 +1741,38 @@ class CallRec:
         store._x(SCHEMA)
         store._x("CREATE INDEX IF NOT EXISTS ix_callrec_time ON call_records(recorded_at)")
         for col in ("asr_fails INTEGER DEFAULT 0", "next_try_at REAL DEFAULT 0",   # v4.0.26 per-file back-off
-                    "parts TEXT DEFAULT '[]'", "channels TEXT DEFAULT ''"):        # v4.0.27 分声道
+                    "parts TEXT DEFAULT '[]'", "channels TEXT DEFAULT ''",         # v4.0.27 分声道
+                    # v4.0.29 联系人: the number apart from the name, where each came from, which cam++ label is me,
+                    # and the record's own 交换我/对方
+                    "number TEXT DEFAULT ''", "number_source TEXT DEFAULT ''", "counterpart_source TEXT DEFAULT ''",
+                    "me_label TEXT DEFAULT ''", "swap_sides INTEGER DEFAULT 0"):
             with contextlib.suppress(Exception):
                 store._x(f"ALTER TABLE call_records ADD COLUMN {col}")
+        with contextlib.suppress(Exception):
+            self.migrate_contacts()
         self.sweep_tmp()
+
+    def migrate_contacts(self) -> int:
+        """v4.0.29, once per row: a number that sat in counterpart moves to number; a name the phone had sent (it is in
+        the record's meta) is marked phone, any other old name was the summary model's guess (llm)."""
+        rows = self.store._x("SELECT id, counterpart, meta, number FROM call_records WHERE "
+                             "(counterpart_source IS NULL OR counterpart_source = '') AND counterpart != ''")
+        n = 0
+        for r in rows:
+            cp = str(r.get("counterpart") or "").strip()
+            m = {}
+            with contextlib.suppress(ValueError, TypeError):
+                m = json.loads(r.get("meta") or "{}") or {}
+            if looks_like_number(cp):
+                fix = {"counterpart": "", "counterpart_source": ""}
+                if not r.get("number"):
+                    fix.update(number=clean_number(cp), number_source="legacy")
+            else:
+                sent = any(str(m.get(k) or "").strip() == cp for k in ("name", "contact", "remark", "display_name"))
+                fix = {"counterpart_source": "phone" if sent else "llm"}
+            self.store.update("call_records", r["id"], **fix)
+            n += 1
+        return n
 
     # -------------------------------------------------------------- records
     def get(self, rid: str) -> Optional[dict]:
@@ -1520,13 +1838,11 @@ class CallRec:
     def ensure(self, md5: str, size: int, name: str, device_id: str = "", recorded_at: float = 0, duration: float = 0,
                meta: Optional[dict] = None, parts: Optional[list] = None) -> dict:
         rec = self.by_md5(md5)
-        g = guess_meta(name, meta)
+        ident = contact_identity(name, meta)
         if rec:
             if parts:
                 rec = self.merge_parts(rec, parts)
-            fix = {}
-            if not rec.get("counterpart") and g["counterpart"]:
-                fix["counterpart"] = g["counterpart"]
+            fix = meta_fix(rec, ident)
             if not rec.get("duration") and duration:
                 fix["duration"] = duration
             if fix:
@@ -1536,7 +1852,9 @@ class CallRec:
         return self.store.insert("call_records", {
             "id": "cr-" + uuid.uuid4().hex[:12], "md5": md5, "size": int(size), "file_name": os.path.basename(name)[:200],
             "device_id": device_id[:80], "recorded_at": float(recorded_at or _now()), "duration": float(duration or 0),
-            "counterpart": g["counterpart"], "app": g["app"], "direction": g["direction"],
+            "counterpart": ident["name"], "counterpart_source": ident["name_source"] if ident["name"] else "",
+            "number": ident["number"], "number_source": ident["number_source"] if ident["number"] else "",
+            "app": ident["app"], "direction": ident["direction"], "me_label": "", "swap_sides": 0,
             "meta": json.dumps({k: v for k, v in (meta or {}).items() if isinstance(v, (str, int, float))}, ensure_ascii=False)[:2000],
             "transcript": "", "summary": "", "todos": "[]", "status": "new", "error": "", "attempts": 0,
             "parts": "[]", "channels": "", "updated_at": _now()}) if not parts else \
@@ -1801,20 +2119,7 @@ class CallRec:
         rec = self.get(rid)
         # b. summary (from the saved transcript; skipped for archive-only historical recordings)
         if not archive_only and rec.get("transcript_ok") and not rec.get("summary_ok"):
-            try:
-                s = await summarize(self.llm, rec.get("transcript") or "", rec)
-                fix = {"summary": s["summary"], "todos": json.dumps(s["todos"], ensure_ascii=False), "summary_ok": 1}
-                if s.get("counterpart") and not rec.get("counterpart"):
-                    fix["counterpart"] = s["counterpart"]
-                if s.get("topic"):
-                    m = json.loads(rec.get("meta") or "{}") if (rec.get("meta") or "").startswith("{") else {}
-                    m["topic"] = s["topic"]
-                    fix["meta"] = json.dumps(m, ensure_ascii=False)[:2000]
-                self._upd(rid, **fix)
-            except StepFail as e:
-                errs.append(f"摘要失败：{e}")
-            except Exception as e:  # noqa: BLE001
-                errs.append(f"摘要失败：{type(e).__name__}")
+            await self.summary_step(rid, errs)
         rec = self.get(rid)
         # c. Google Drive copy (the original bytes) + read-back check
         if not rec.get("drive_ok"):
@@ -1855,6 +2160,94 @@ class CallRec:
         log.info("callrec %s: transcript=%s summary=%s drive=%s", rid, bool(rec.get("transcript_ok")),
                  bool(rec.get("summary_ok")), bool(rec.get("drive_ok")))
 
+    async def summary_step(self, rid: str, errs: list):
+        rec = self.get(rid) or {}
+        try:
+            s = await summarize(self.llm, rec.get("transcript") or "", rec)
+            fix = {"summary": s["summary"], "todos": json.dumps(s["todos"], ensure_ascii=False), "summary_ok": 1,
+                   "me_label": s.get("me_label") or ""}
+            # the model's guess only fills an empty name (never replaces TrollRecorder / call history)
+            if s.get("counterpart") and not name_of(rec)[0]:
+                fix["counterpart"], fix["counterpart_source"] = s["counterpart"], "llm"
+            if s.get("topic"):
+                m = json.loads(rec.get("meta") or "{}") if (rec.get("meta") or "").startswith("{") else {}
+                m["topic"] = s["topic"]
+                fix["meta"] = json.dumps(m, ensure_ascii=False)[:2000]
+            self._upd(rid, **fix)
+        except StepFail as e:
+            errs.append(f"摘要失败：{e}")
+        except Exception as e:  # noqa: BLE001
+            errs.append(f"摘要失败：{type(e).__name__}")
+
+    async def _resummarize(self, rid: str, old: dict):
+        errs: list = []
+        try:
+            async with self.sem:
+                await self.summary_step(rid, errs)
+        finally:
+            if errs:   # the new summary failed: the old one stays
+                self._upd(rid, summary=old.get("summary") or "", todos=old.get("todos") or "[]",
+                          summary_ok=int(old.get("summary_ok") or 0), error="；".join(errs)[:600])
+            elif (self.get(rid) or {}).get("error", "").startswith("摘要失败"):
+                self._upd(rid, error="")
+
+    # -------------------------------------------------------------- v4.0.29 better meta for an existing record
+    def find_for_meta(self, item: dict) -> Optional[dict]:
+        """id, else md5, else the record whose recorded_at is within 90 s of the item's (closest one)."""
+        rid = str(item.get("id") or "").strip()
+        if rid:
+            return self.get(rid)
+        md5 = norm_md5(item.get("md5"))
+        if md5:
+            return self.by_md5(md5)
+        try:
+            ts = float(item.get("recorded_at") or 0)
+        except (TypeError, ValueError):
+            ts = 0
+        if ts <= 0:
+            return None
+        rows = self.store._x("SELECT * FROM call_records WHERE recorded_at BETWEEN ? AND ? ORDER BY recorded_at",
+                             (ts - 90, ts + 90))
+        return min(rows, key=lambda r: abs(float(r.get("recorded_at") or 0) - ts)) if rows else None
+
+    def update_meta(self, item: dict) -> dict:
+        """One phone report {id|md5|recorded_at, name, name_source, number, number_source, direction, app} -> the
+        record updated when the new source is better. -> {id, matched, updated: [columns]}."""
+        rec = self.find_for_meta(item if isinstance(item, dict) else {})
+        if not rec:
+            return {"id": "", "matched": False, "updated": []}
+        ident = contact_identity(rec.get("file_name") or "", item)
+        fix = meta_fix(rec, ident)
+        if fix:
+            self._upd(rec["id"], **fix)
+        return {"id": rec["id"], "matched": True, "updated": sorted(fix)}
+
+    def missing_names(self, limit: int = 200) -> list[dict]:
+        """Records without a name from the phone (no name, or only the model's guess / a legacy one): what the phone
+        tries to fill from TrollRecorder / the call history."""
+        rows = self.store._x("SELECT id, md5, recorded_at, duration, counterpart, counterpart_source, number FROM call_records "
+                             "ORDER BY recorded_at DESC LIMIT 2000")
+        out = []
+        for r in rows:
+            nm, src = name_of(r)
+            if nm and source_rank(src) >= SOURCE_RANK["phone"]:
+                continue
+            out.append({"id": r["id"], "md5": r.get("md5") or "", "recorded_at": r.get("recorded_at") or 0,
+                        "duration": r.get("duration") or 0, "has_number": bool(number_of(r))})
+            if len(out) >= limit:
+                break
+        return out
+
+    def resummarize(self, rid: str) -> bool:
+        rec = self.get(rid)
+        if not rec or not rec.get("transcript_ok"):
+            return False
+        t = self.running.get(rid)
+        if t is not None and not t.done():
+            return False
+        self.running[rid] = asyncio.get_running_loop().create_task(self._resummarize(rid, dict(rec)))
+        return True
+
     # -------------------------------------------------------------- list / search
     def list(self, q: str = "", limit: int = 50, offset: int = 0, include_archived: bool = False) -> dict:
         limit = max(1, min(int(limit or 50), 200))
@@ -1864,8 +2257,9 @@ class CallRec:
         if q:
             for w in q.split()[:5]:
                 like = f"%{w}%"
-                where += " AND (transcript LIKE ? OR summary LIKE ? OR counterpart LIKE ? OR todos LIKE ? OR file_name LIKE ? OR app LIKE ?)"
-                args += [like] * 6
+                where += (" AND (transcript LIKE ? OR summary LIKE ? OR counterpart LIKE ? OR todos LIKE ? OR file_name LIKE ?"
+                          " OR app LIKE ? OR number LIKE ?)")
+                args += [like] * 6 + [f"%{re.sub(r'[^0-9+]', '', w) or w}%"]
         total = self.store._x(f"SELECT COUNT(*) AS n FROM call_records WHERE {where}", tuple(args))[0]["n"]
         archived_count = self.store._x("SELECT COUNT(*) AS n FROM call_records WHERE status = 'archived'")[0]["n"]
         failed_count = self.store._x("SELECT COUNT(*) AS n FROM call_records WHERE status IN ('error','partial') OR (error != '' AND summary_ok = 0 AND status != 'archived')")[0]["n"]
@@ -1900,9 +2294,17 @@ class CallRec:
         meta = {}
         with contextlib.suppress(ValueError):
             meta = json.loads(r.get("meta") or "{}")
+        nm, src = name_of(r)
+        items = todo_items(self._todos(r))
         return {"id": r["id"], "recorded_at": r.get("recorded_at"), "duration": r.get("duration") or 0,
-                "counterpart": r.get("counterpart") or "", "app": r.get("app") or "", "direction": r.get("direction") or "",
-                "topic": meta.get("topic") or "", "summary": r.get("summary") or "", "todos": self._todos(r),
+                "counterpart": raw_counterpart(r), "display_name": display_name(r), "contact_label": contact_label(r),
+                "name": nm if src != "llm" else "", "name_guess": nm if src == "llm" else "", "counterpart_source": src,
+                "number": number_of(r), "number_display": format_number(number_of(r)),
+                "app": r.get("app") or "", "direction": r.get("direction") or "",
+                "topic": meta.get("topic") or "", "summary": relabel_summary(r.get("summary") or "", r),
+                # todos: plain texts (what apps before 4.0.29 read); todo_items: {text, owner, due, from_contact, hash}
+                "todos": [t["text"] for t in items], "todo_items": items,
+                "todos_for_me": sum(1 for t in items if t["owner"] in ("me", "both")),
                 "status": r.get("status") or "", "error": r.get("error") or "", "snippet": snip,
                 "drive_ok": bool(r.get("drive_ok")), "drive_id": r.get("drive_file_id") or "",
                 "local_deleted": bool(r.get("local_deleted_at")),
@@ -1921,7 +2323,8 @@ class CallRec:
             return None
         return {**self.brief(r), "transcript": r.get("transcript") or "", "drive_id": r.get("drive_file_id") or "",
                 "drive_link": r.get("drive_link") or "", "drive_folder": r.get("drive_folder") or "",
-                "size": r.get("size"), "parts": self.parts_of(r),
+                "size": r.get("size"), "parts": self.parts_of(r), "dialog": dialog(r),
+                "swap_sides": bool(r.get("swap_sides")),
                 "local_deleted_at": r.get("local_deleted_at"), "state": self.status(r)}
 
     def detach_drive_file(self, fid: str, also_record: bool = False) -> list[str]:
@@ -1952,7 +2355,8 @@ class CallRec:
 
     def enrich_drive_files(self, files: list[dict]) -> list[dict]:
         """Attach local call_record summary / counterpart / duration to Drive file entries."""
-        rows = self.store._x("SELECT id, drive_file_id, md5, counterpart, app, recorded_at, duration, summary, parts FROM call_records")
+        rows = self.store._x("SELECT id, drive_file_id, md5, counterpart, counterpart_source, number, app, recorded_at, "
+                             "duration, summary, parts FROM call_records")
         by_fid: dict[str, dict] = {}
         by_md5: dict[str, dict] = {}
         for r in rows:
@@ -1969,7 +2373,8 @@ class CallRec:
             item = dict(f)
             if rec:
                 item["record_id"] = rec["id"]
-                item["counterpart"] = rec.get("counterpart") or ""
+                item["counterpart"] = raw_counterpart(rec)
+                item["display_name"] = display_name(rec)
                 item["app"] = rec.get("app") or ""
                 item["recorded_at"] = rec.get("recorded_at") or 0
                 item["duration"] = rec.get("duration") or 0
@@ -2268,6 +2673,36 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
         r = _rec(rid)
         started = svc.start(rid)
         return {"started": started, **svc.status(svc.get(r["id"]))}
+
+    # v4.0.29 联系人 / 我和对方 / 重新生成摘要
+    @app.post("/api/callrec/meta", dependencies=[Depends(auth)])
+    async def cr_meta(body: dict = Body(...)):
+        """The phone found better meta for recordings already uploaded (TrollRecorder's name / number, the call
+        history): {id|md5|recorded_at, name, name_source, number, number_source, direction, app}, or {items: [...]}
+        (at most 100). Only a better source replaces what a record has; the summary model's guess never wins."""
+        items = body.get("items") if isinstance(body.get("items"), list) else [body]
+        res = [svc.update_meta(it) for it in items[:100] if isinstance(it, dict)]
+        return {"ok": True, "results": res, "updated": sum(1 for r in res if r["updated"])}
+
+    @app.get("/api/callrec/missing_names", dependencies=[Depends(auth)])
+    async def cr_missing_names(limit: int = 200):
+        return {"items": svc.missing_names(max(1, min(int(limit or 200), 500)))}
+
+    @app.post("/api/callrec/items/{rid}/swap", dependencies=[Depends(auth)])
+    async def cr_swap(rid: str, body: dict = Body(default={})):
+        """交换我/对方 for this one record (render time only: the stored transcript is not changed)."""
+        r = _rec(rid)
+        v = body.get("swap")
+        new = (not bool(r.get("swap_sides"))) if v is None else bool(v)
+        svc._upd(rid, swap_sides=1 if new else 0)
+        return svc.full(rid)
+
+    @app.post("/api/callrec/items/{rid}/resummarize", dependencies=[Depends(auth)])
+    async def cr_resummarize(rid: str):
+        r = _rec(rid)
+        if not r.get("transcript_ok"):
+            raise HTTPException(409, "还没有转写，不能生成摘要")
+        return {"started": svc.resummarize(rid), **svc.status(svc.get(rid))}
 
     @app.delete("/api/callrec/items/{rid}", dependencies=[Depends(auth)])
     async def cr_del(rid: str, delete_drive: int = 0, trash: int = 0):

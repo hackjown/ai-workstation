@@ -211,6 +211,7 @@ final class CallRecorder: ObservableObject {
         let weekAgo = Date().timeIntervalSince1970 - 7 * 86400
         backoffs = backoffs.filter { $0.value.at > weekAgo }
         saveState()
+        await backfillNames()   // v4.0.29: at most every 6 hours
         let pending = files.count
         ui {
             self.busy = false; self.lastRun = Date(); self.pendingCount = pending
@@ -309,6 +310,9 @@ final class CallRecorder: ObservableObject {
             let partsBody: [JSON] = parts.map { ["name": ($0.file.path as NSString).lastPathComponent, "md5": $0.md5, "size": $0.file.size] }
             var s = try await API.shared.obj("POST", "/api/callrec/check", ["md5": md5, "size": size, "name": name, "force": force,
                                                                           "parts": partsBody])
+            if s.b("known") && !s.b("need_audio") {   // v4.0.29: a better name for a record already uploaded
+                await sendMetaUpdate(md5: md5, path: path, mtime: mtime, readPath: readPath)
+            }
             if s.b("backoff") && !s.b("need_audio") && !s.b("transcript_ok") {
                 // the server is backing off this file (transcription failed lately): do not re-send it
                 let why = s.s("error").isEmpty ? "转写失败，等待重试" : s.s("error")
@@ -389,6 +393,7 @@ final class CallRecorder: ObservableObject {
                 ? "历史录音已仅转存云盘并核对一致，已从手机删除"
                 : "已转写、摘要、存入云盘并核对一致，已从手机删除"
             log(md5, shown, summaryMsg + (parts.isEmpty ? "" : "（连同 \(parts.count) 个分声道文件）"), ok: true)
+            if !s.b("archive_only") { await CallTodos.shared.notifyIfNeeded(recordId: rid) }   // v4.0.29 对方要你做的事
             return true
         } catch {
             return keep("上传/处理失败：\(error.localizedDescription)")
@@ -436,48 +441,198 @@ final class CallRecorder: ObservableObject {
     }
 
     // ---------------------------------------------------------------- metadata (counterpart / app / time)
-    private struct Meta { let start: Double; let duration: Double; let json: String }
+    /// v4.0.29: name and number apart, each with where it came from (CallRecMeta.swift reads TrollRecorder's files)
+    private struct Meta { let start: Double; let duration: Double; let json: String; let fields: [String: String] }
     private func metaFor(_ path: String, mtime: Double, readPath: String) -> Meta {
         var dur = 0.0
         let asset = AVURLAsset(url: URL(fileURLWithPath: readPath))
         let d = CMTimeGetSeconds(asset.duration)
         if d.isFinite && d > 0 { dur = d }
         let start = dur > 0 ? mtime - dur : mtime
+        var diag = TRMeta.Diag()
+        let m = contactFor(audio: path, start: start, history: nil, diag: &diag)
+        let json = (try? JSONSerialization.data(withJSONObject: m)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        return Meta(start: start, duration: dur, json: json, fields: m)
+    }
+
+    /// the recording's id: the <id> folder of Recordings/<date>/<id>/audio.mixed.m4a ("" for a flat layout)
+    static func recordingId(_ audio: String) -> String {
+        let dir = (audio as NSString).deletingLastPathComponent
+        let n = (dir as NSString).lastPathComponent
+        if match(dateDir, n) || n.lowercased() == "recordings" || n.lowercased() == "trollrecorder" { return "" }
+        return n
+    }
+
+    /// Who the call was with. Priority (v4.0.29): TrollRecorder's name > the address-book name of TrollRecorder's number
+    /// > TrollRecorder's number > the call history's name > the call history's number (+ its address-book name).
+    /// The server keeps the summary model's guess below all of these. Read only; nothing is logged.
+    private func contactFor(audio: String, start: Double, history: [JSON]?, diag: inout TRMeta.Diag) -> [String: String] {
         var m: [String: String] = [:]
-        // a TrollRecorder sidecar with the same name (.plist / .json), read only
-        let stem = (path as NSString).deletingPathExtension
-        for ext in ["plist", "json"] {
-            let p = stem + "." + ext
-            guard let data = FileManager.default.contents(atPath: p) else { continue }
-            var obj: Any?
-            if ext == "plist" { obj = try? PropertyListSerialization.propertyList(from: data, format: nil) }
-            else { obj = try? JSONSerialization.jsonObject(with: data) }
-            if let o = obj as? [String: Any] {
-                for (k, v) in o {
-                    let lk = k.lowercased()
-                    guard let sv = v as? String, !sv.isEmpty, sv.count < 120 else { continue }
-                    if lk.contains("name") || lk.contains("remark") || lk.contains("number") || lk.contains("address")
-                        || lk.contains("handle") { m["name"] = m["name"] ?? sv }
-                    if lk.contains("bundle") || lk == "app" || lk.contains("provider") { m["app"] = sv }
-                    if lk.contains("direction") { m["direction"] = sv }
+        let rid = CallRecorder.recordingId(audio)
+        diag.recording = CallRecorder.displayName(audio, mtime: start)
+        diag.folder = rid.isEmpty ? (audio as NSString).deletingLastPathComponent : "…/" + rid
+        var f = TRMeta.folderLookup(audio: audio, rid: rid, start: start, diag: &diag)
+        if f.name.isEmpty || f.number.isEmpty {
+            let snap = TRMeta.snapshot(extra: trContainerDirs())
+            diag.dbs = snap.dbs
+            if let hit = TRMeta.dataLookup(rid: rid, path: audio, start: start, snap: snap) {
+                let g = hit.0
+                if f.name.isEmpty && !g.name.isEmpty { f.name = g.name; f.nameKey = g.nameKey; f.nameFrom = g.nameFrom }
+                if f.number.isEmpty && !g.number.isEmpty { f.number = g.number; f.numberKey = g.numberKey; f.numberFrom = g.numberFrom }
+                if f.direction.isEmpty { f.direction = g.direction }
+                if f.app.isEmpty { f.app = g.app }
+            }
+        }
+        if !f.name.isEmpty {
+            m["name"] = f.name; m["name_source"] = "trollrecorder"
+            diag.used.append("名字 ← 巨魔 \(f.nameFrom) · \(f.nameKey)")
+        }
+        if !f.number.isEmpty {
+            m["number"] = f.number; m["number_source"] = "trollrecorder"
+            diag.used.append("号码 ← 巨魔 \(f.numberFrom) · \(f.numberKey)")
+            if m["name"] == nil, let cn = TRMeta.contactName(for: f.number) {
+                m["name"] = cn; m["name_source"] = "contacts"; diag.used.append("名字 ← 通讯录（按巨魔的号码）")
+            }
+        }
+        if !f.direction.isEmpty { m["direction"] = f.direction }
+        if !f.app.isEmpty { m["app"] = f.app }
+        // the system call history: a call that started within 90 s of the recording (phone / FaceTime / CallKit apps)
+        let items = history ?? ((PhoneControl.shared.callHistory(limit: 30, filter: "all")["items"] as? [JSON]) ?? [])
+        if let it = items.filter({ $0.d("timestamp") > 0 && abs($0.d("timestamp") - start) < TRMeta.timeWindow })
+            .min(by: { abs($0.d("timestamp") - start) < abs($1.d("timestamp") - start) }) {
+            let nm = it.s("name"), num = it.s("number")
+            if m["name"] == nil && m["number"] == nil && !nm.isEmpty && !TRMeta.looksLikeNumber(nm) {
+                m["name"] = nm; m["name_source"] = "call_history"; diag.used.append("名字 ← 系统通话记录")
+            }
+            if m["number"] == nil && !num.isEmpty {
+                m["number"] = num; m["number_source"] = "call_history"; diag.used.append("号码 ← 系统通话记录")
+                if m["name"] == nil, let cn = TRMeta.contactName(for: num) {
+                    m["name"] = cn; m["name_source"] = "contacts"; diag.used.append("名字 ← 通讯录（按通话记录的号码）")
                 }
             }
+            if m["direction"] == nil { m["direction"] = it.b("originated") ? "outgoing" : "incoming" }
+            if m["app"] == nil { m["app"] = "phone" }
         }
-        // the system call history: a call that started within 90 s of the recording (phone / FaceTime / CallKit apps)
-        if m["name"] == nil {
-            let h = PhoneControl.shared.callHistory(limit: 30, filter: "all")
-            for it in (h["items"] as? [JSON]) ?? [] {
-                let ts = it.d("timestamp")
-                guard ts > 0, abs(ts - start) < 90 else { continue }
-                let nm = it.s("name"), num = it.s("number")
-                if !nm.isEmpty { m["name"] = nm } else if !num.isEmpty { m["number"] = num }
-                m["direction"] = it.b("originated") ? "outgoing" : "incoming"
-                m["app"] = m["app"] ?? "phone"
-                break
+        let nm = m["name"].map { "\($0)（\(CallRecorder.sourceText(m["name_source"] ?? ""))）" } ?? "没找到"
+        let num = m["number"].map { "\(TRMeta.mask($0))（\(CallRecorder.sourceText(m["number_source"] ?? ""))）" } ?? "没找到"
+        diag.result = "名字：\(nm)；号码：\(num)\(m["direction"].map { "；方向：\($0 == "outgoing" ? "呼出" : "呼入")" } ?? "")"
+        diag.contacts = TRMeta.contactsAllowed ? "通讯录：已允许" : "通讯录：未允许（允许后可按号码显示联系人姓名）"
+        return m
+    }
+    static func sourceText(_ s: String) -> String {
+        switch s {
+        case "trollrecorder": return "巨魔录音机"
+        case "contacts": return "通讯录"
+        case "call_history": return "系统通话记录"
+        default: return s
+        }
+    }
+
+    // ---------------------------------------------------------------- v4.0.29 巨魔元数据诊断 / 补全旧记录的联系人
+    @Published var metaDiag: TRMeta.Diag?
+    @Published var backfillText = ""
+    private var metaSent = Set<String>()
+    private var lastBackfill: Date = .distantPast
+
+    /// recording folders TrollRecorder left (the audio already deleted): (folder, start time)
+    private func recordingFolders(_ dir: String) -> [(String, Double)] {
+        guard !dir.isEmpty else { return [] }
+        var out: [(String, Double)] = []
+        func go(_ d: String, _ depth: Int) {
+            guard depth < CallRecorder.maxDepth, out.count < 3000, let names = try? FileManager.default.contentsOfDirectory(atPath: d) else { return }
+            for n in names where !n.hasPrefix(".") {
+                let p = (d as NSString).appendingPathComponent(n)
+                guard let a = try? FileManager.default.attributesOfItem(atPath: p), (a[.type] as? FileAttributeType) == .typeDirectory else { continue }
+                if CallRecorder.match(CallRecorder.skipDirs, n) { continue }
+                if CallRecorder.match(CallRecorder.dateDir, n) { go(p, depth + 1); continue }
+                var t = (a[.creationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                if (n.count == 10 || n.count == 13), let v = Double(n), let u = TRMeta.unixTime(v) { t = u }
+                out.append((p, t))
+                if depth < 2 { go(p, depth + 1) }
             }
         }
-        let json = (try? JSONSerialization.data(withJSONObject: m)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
-        return Meta(start: start, duration: dur, json: json)
+        go(dir, 0)
+        return out
+    }
+
+    /// 巨魔元数据诊断: what the newest recording's folder holds (file names + keys, never audio), TrollRecorder's
+    /// databases (tables + columns) and which keys gave the name
+    func runMetaDiag() {
+        q.async {
+            self.probe()
+            let dir = self.activeDirSync
+            var diag = TRMeta.Diag()
+            if let f = self.listAudio(dir).first {
+                let secs = CMTimeGetSeconds(AVURLAsset(url: URL(fileURLWithPath: f.path)).duration)
+                let start = f.mtime - (secs.isFinite && secs > 0 ? secs : 0)
+                _ = self.contactFor(audio: f.path, start: start, history: nil, diag: &diag)
+            } else if let folder = self.recordingFolders(dir).max(by: { $0.1 < $1.1 }) {
+                _ = self.contactFor(audio: (folder.0 as NSString).appendingPathComponent("audio.mixed.m4a"), start: folder.1,
+                                    history: nil, diag: &diag)
+                diag.recording += "（录音文件已删除，只看留下的文件夹）"
+            } else {
+                diag.result = dir.isEmpty ? "没找到巨魔录音机的录音目录" : "录音目录里没有录音"
+                diag.dbs = TRMeta.snapshot(extra: self.trContainerDirs(), fresh: true).dbs
+                diag.contacts = TRMeta.contactsAllowed ? "通讯录：已允许" : "通讯录：未允许"
+            }
+            let out = diag
+            self.ui { self.metaDiag = out }
+        }
+    }
+
+    /// records on the server without a name from the phone: look each one up again (left-over TrollRecorder folders,
+    /// TrollRecorder's databases, the call history) and send what was found (POST /api/callrec/meta)
+    func backfillNames(force: Bool = false) async {
+        guard API.shared.configured else { return }
+        if !force && Date().timeIntervalSince(lastBackfill) < 6 * 3600 { return }
+        lastBackfill = Date()
+        guard let r = try? await API.shared.obj("GET", "/api/callrec/missing_names?limit=200") else {
+            if force { ui { self.backfillText = "读取服务器记录失败" } }
+            return
+        }
+        let missing = r.a("items")
+        if missing.isEmpty { if force { ui { self.backfillText = "所有通话记录都已有联系人" } }; return }
+        let folders = recordingFolders(activeDirSync)
+        let alive = listAudio(activeDirSync)
+        let hist = (PhoneControl.shared.callHistory(limit: 100, filter: "all")["items"] as? [JSON]) ?? []
+        var out: [JSON] = []
+        for it in missing {
+            let start = it.d("recorded_at")
+            guard start > 0 else { continue }
+            var audio = ""
+            if let f = alive.first(where: { abs(($0.mtime - it.d("duration")) - start) < TRMeta.timeWindow }) { audio = f.path }
+            else if let fo = folders.filter({ $0.1 > 0 && abs($0.1 - start) < TRMeta.timeWindow }).min(by: { abs($0.1 - start) < abs($1.1 - start) }) {
+                audio = (fo.0 as NSString).appendingPathComponent("audio.mixed.m4a")
+            }
+            var diag = TRMeta.Diag()
+            var m: [String: String]
+            if !audio.isEmpty { m = contactFor(audio: audio, start: start, history: hist, diag: &diag) }
+            else {   // no folder left: TrollRecorder's databases by time, then the call history
+                m = contactFor(audio: "/nonexistent/\(Int(start))/audio.mixed.m4a", start: start, history: hist, diag: &diag)
+            }
+            guard m["name"] != nil || m["number"] != nil else { continue }
+            var row: JSON = ["id": it.s("id")]
+            for (k, v) in m { row[k] = v }
+            out.append(row)
+        }
+        var updated = 0
+        for chunk in stride(from: 0, to: out.count, by: 100) {
+            let part = Array(out[chunk..<min(chunk + 100, out.count)])
+            if let res = try? await API.shared.obj("POST", "/api/callrec/meta", ["items": part]) { updated += Int(res.d("updated")) }
+        }
+        let n = updated, total = missing.count
+        ui { self.backfillText = "补全联系人：\(total) 条没有姓名的记录里更新了 \(n) 条" }
+    }
+
+    /// a recording the server already has: send its (maybe better) meta once per app run
+    private func sendMetaUpdate(md5: String, path: String, mtime: Double, readPath: String) async {
+        guard !metaSent.contains(md5) else { return }
+        metaSent.insert(md5)
+        let meta = metaFor(path, mtime: mtime, readPath: readPath)
+        guard meta.fields["name"] != nil || meta.fields["number"] != nil else { return }
+        var body: JSON = ["md5": md5]
+        for (k, v) in meta.fields { body[k] = v }
+        _ = try? await API.shared.obj("POST", "/api/callrec/meta", body)
     }
 
     // ---------------------------------------------------------------- folder discovery

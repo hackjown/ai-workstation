@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import Contacts
 
 /// v4.0.24 设置 › 📱 手机自动化 / 例程 › 通话录音转文字 + 通话记录 (CallRecorder.swift does the work).
 
@@ -25,6 +26,7 @@ struct CallRecorderEntrySection: View {
 struct CallRecorderSettingsView: View {
     @EnvironmentObject var api: API
     @ObservedObject var cr = CallRecorder.shared
+    @ObservedObject var todos = CallTodos.shared
     @State private var server: JSON = [:]
     @State private var msg = ""
     @State private var dirText = CallRecorder.shared.customDir
@@ -135,6 +137,8 @@ struct CallRecorderSettingsView: View {
             historySection
 
             splitSection
+
+            contactSection
 
             Section(header: Text("模型（服务器）").textCase(nil),
                     footer: Text("转写：选「主模型供应商」时，通话模型能转写文件就用它，否则用主模型供应商的 qwen3.8-omni-flash；选「云电脑本地」时用云电脑上的 FunASR。摘要和待办用主模型（设置 › 模型）。\(server.b("ffmpeg") ? "" : "服务器没有 ffmpeg，长录音无法切段，请更新服务器镜像。")")) {
@@ -287,6 +291,25 @@ struct CallRecorderSettingsView: View {
         }
     }
 
+    /// v4.0.29 联系人（按巨魔录音机显示的姓名 / 号码）+ 通话待办提醒 + 巨魔元数据诊断
+    @ViewBuilder private var contactSection: some View {
+        Section(header: Text("联系人与待办").textCase(nil),
+                footer: Text("通话记录按巨魔录音机显示的联系人姓名（电话是通讯录姓名，微信是备注名）显示，陌生号码显示号码；只读巨魔录音机的文件和数据库，从不修改。名字还是没出来时点「巨魔元数据诊断」并截图：它只列出最新一条录音文件夹里的非音频文件名、读到的字段名和巨魔数据库的表/列名，不含录音内容。「通话待办提醒」：通话里对方要你做的事，摘要写好后发一条通知，点开后由你决定是否加入提醒事项（不会自动加入）。")) {
+            Toggle("通话待办提醒", isOn: Binding(get: { todos.notifyOn }, set: { todos.setNotify($0) }))
+            Button { Task { await cr.backfillNames(force: true) } } label: {
+                Label("补全旧通话记录的联系人", systemImage: "person.crop.circle.badge.checkmark")
+            }
+            if !cr.backfillText.isEmpty { Text(cr.backfillText).font(.caption).foregroundColor(.secondary) }
+            if CNContactStore.authorizationStatus(for: .contacts) == .notDetermined {
+                Button { CNContactStore().requestAccess(for: .contacts) { _, _ in } } label: {
+                    Label("允许读取通讯录（按号码显示姓名）", systemImage: "person.2")
+                }
+            }
+            Button { cr.runMetaDiag() } label: { Label("巨魔元数据诊断", systemImage: "doc.text.magnifyingglass") }
+            if let d = cr.metaDiag { MetaDiagView(d: d) }
+        }
+    }
+
     private func put(_ body: JSON) async {
         do { server = try await api.obj("PUT", "/api/callrec/settings", body); msg = "" }
         catch { msg = "保存失败：\(error.localizedDescription)（服务器需要更新到 4.0.27）" }
@@ -366,7 +389,10 @@ struct CallRecordRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
-                Text(it.s("counterpart").isEmpty ? "未知对方" : it.s("counterpart")).font(.headline).lineLimit(1)
+                Text(CallRecordRow.who(it)).font(.headline).lineLimit(1)
+                if !it.s("name").isEmpty && !it.s("number_display").isEmpty {
+                    Text(it.s("number_display")).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                }
                 if !it.s("app").isEmpty { Text(it.s("app")).font(.caption2).padding(.horizontal, 5).background(Color.secondary.opacity(0.15)).cornerRadius(4) }
                 Spacer()
                 Text(CallRecordRow.when(it.d("recorded_at"))).font(.caption).foregroundColor(.secondary)
@@ -375,7 +401,15 @@ struct CallRecordRow: View {
             if !it.s("summary").isEmpty { Text(it.s("summary")).font(.subheadline).lineLimit(3) }
             else { Text(it.s("error").isEmpty ? "处理中…" : it.s("error")).font(.caption).foregroundColor(.orange).lineLimit(2) }
             if !it.s("snippet").isEmpty { Text(it.s("snippet")).font(.caption).foregroundColor(.secondary).lineLimit(2) }
+            if it.d("todos_for_me") > 0 {
+                Text("☑︎ \(Int(it.d("todos_for_me"))) 件要你做的事").font(.caption2).foregroundColor(.orange)
+            }
         }.padding(.vertical, 2)
+    }
+    /// v4.0.29: the name TrollRecorder shows, else the number, else the model's guess, else 未知号码
+    static func who(_ it: JSON) -> String {
+        if !it.s("display_name").isEmpty { return it.s("display_name") }
+        return it.s("counterpart").isEmpty ? "未知号码" : it.s("counterpart")
     }
     static func when(_ ts: Double) -> String {
         guard ts > 0 else { return "" }
@@ -656,12 +690,29 @@ struct CallRecordDetail: View {
     @EnvironmentObject var api: API
     @Environment(\.dismiss) private var dismiss
     @StateObject private var player = CallAudioPlayer()
+    @ObservedObject private var todoStore = CallTodos.shared
     let id: String
     @State private var r: JSON = [:]
     @State private var err = ""
+    @State private var note = ""
     @State private var busy = false
+    @State private var resumming = false
     @State private var confirmDeleteDrive = false
     @State private var confirmDeleteAll = false
+
+    // v4.0.29: the transcript as a chat of 我 and the contact (mapped by the server at render time)
+    private var lines: [JSON] { r.o("dialog").a("lines") }
+    private var contact: String { r.s("contact_label").isEmpty ? "对方" : r.s("contact_label") }
+    private var hasSides: Bool { lines.contains { $0.s("who") == "me" } || lines.contains { $0.s("who") == "other" } }
+    /// to-dos: v4.0.29 objects; a summary from before has plain strings (shown as mine)
+    private var todoItems: [JSON] {
+        let t = r.a("todo_items")
+        if !t.isEmpty { return t }
+        return ((r["todos"] as? [String]) ?? []).map { ["text": $0, "owner": "me", "hash": String($0.hashValue), "legacy": true] }
+    }
+    private var mine: [JSON] { CallTodos.mine(todoItems) }
+    private var theirs: [JSON] { todoItems.filter { $0.s("owner") == "other" } }
+
     var body: some View {
         List {
             if !err.isEmpty { Text(err).foregroundColor(.orange) }
@@ -675,14 +726,21 @@ struct CallRecordDetail: View {
                 }
                 if r.b("local_deleted") { Text("手机上的录音已在核对后删除").font(.caption).foregroundColor(.secondary) }
             }
-            let todos = (r["todos"] as? [String]) ?? []
-            if !todos.isEmpty {
-                Section(header: Text("待办").textCase(nil)) { ForEach(todos, id: \.self) { Text("☐ " + $0) } }
+            if !mine.isEmpty { todoSection }
+            if !theirs.isEmpty {
+                Section(header: Text("\(contact)答应做的事").textCase(nil)) {
+                    ForEach(Array(theirs.enumerated()), id: \.offset) { _, t in
+                        Text("○ " + t.s("text") + (t.s("due").isEmpty ? "" : "（\(t.s("due"))）")).font(.subheadline)
+                    }
+                }
             }
-            Section(header: Text("全文").textCase(nil)) {
-                Text(r.s("transcript").isEmpty ? "（还没有转写）" : r.s("transcript")).textSelection(.enabled).font(.body)
-            }
+            transcriptSection
             Section(header: Text("管理").textCase(nil)) {
+                if r.b("transcript_ok") || r.o("state").b("transcript_ok") || !r.s("transcript").isEmpty {
+                    Button { Task { await resummarize() } } label: {
+                        HStack { Label("重新生成摘要", systemImage: "sparkles"); Spacer(); if resumming { ProgressView() } }
+                    }.disabled(resumming || busy)
+                }
                 if !r.s("drive_id").isEmpty {
                     Button("仅删除 Google 云盘录音", role: .destructive) { confirmDeleteDrive = true }
                         .disabled(busy)
@@ -694,10 +752,8 @@ struct CallRecordDetail: View {
                 }
             }
         }
-        .navigationTitle("通话详情").navigationBarTitleDisplayMode(.inline)
-        .task {
-            do { r = try await api.obj("GET", "/api/callrec/items/\(id)") } catch { err = error.localizedDescription }
-        }
+        .navigationTitle(r.isEmpty ? "通话详情" : CallRecordRow.who(r)).navigationBarTitleDisplayMode(.inline)
+        .task { await load() }
         .onDisappear { player.stop() }
         .alert("删除 Google 云盘录音", isPresented: $confirmDeleteDrive) {
             Button("取消", role: .cancel) {}
@@ -711,6 +767,89 @@ struct CallRecordDetail: View {
         } message: {
             Text(r.s("drive_id").isEmpty ? "确定删除这条通话记录？" : "确定同时删除这条通话记录以及 Google 云盘上的录音文件？")
         }
+    }
+
+    /// 对方要你做的事: each one 「加入提醒事项」, or 「全部加入」 - only on the user's tap
+    @ViewBuilder private var todoSection: some View {
+        let pending = mine.filter { !todoStore.isAdded(id, $0.s("hash")) }
+        Section(header: HStack {
+                    Text("对方要你做的事")
+                    Spacer()
+                    if pending.count > 1 {
+                        Button("全部加入") { Task { await addAll() } }.font(.caption).disabled(busy)
+                    }
+                }.textCase(nil),
+                footer: Text(note.isEmpty ? "点「加入提醒事项」才会加入 iOS 提醒事项（默认列表）。" : note)) {
+            ForEach(Array(mine.enumerated()), id: \.offset) { _, t in
+                let done = todoStore.isAdded(id, t.s("hash"))
+                HStack(alignment: .top, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(t.s("text")).font(.subheadline)
+                        let sub = [t.s("due").isEmpty ? "" : "期限 \(t.s("due"))", t.b("from_contact") ? "\(contact)提出" : "",
+                                   t.s("owner") == "both" ? "双方一起" : ""].filter { !$0.isEmpty }.joined(separator: " · ")
+                        if !sub.isEmpty { Text(sub).font(.caption2).foregroundColor(.secondary) }
+                    }
+                    Spacer()
+                    Button(done ? "已加入" : "加入提醒事项") { Task { await addOne(t) } }
+                        .buttonStyle(.bordered).font(.caption).disabled(done || busy)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var transcriptSection: some View {
+        Section(header: HStack {
+                    Text(hasSides ? "通话内容（我 / \(contact)）" : "全文")
+                    Spacer()
+                    if hasSides { Button("交换我/对方") { Task { await swap() } }.font(.caption).disabled(busy) }
+                }.textCase(nil)) {
+            if lines.isEmpty {
+                Text(r.s("transcript").isEmpty ? "（还没有转写）" : r.s("transcript")).textSelection(.enabled).font(.body)
+            } else {
+                // one List row per utterance: the List only lays out the rows on screen, so a long call stays smooth
+                ForEach(Array(lines.enumerated()), id: \.offset) { i, ln in
+                    CallChatBubble(line: ln, showName: i == 0 || lines[i - 1].s("who") != ln.s("who"))
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 3, leading: 10, bottom: 3, trailing: 10))
+                }
+            }
+        }
+    }
+
+    private func load() async {
+        do { r = try await api.obj("GET", "/api/callrec/items/\(id)"); err = "" } catch { err = error.localizedDescription }
+    }
+
+    private func addOne(_ t: JSON) async {
+        do {
+            try await todoStore.add(recordId: id, item: t, contact: contact, when: r.d("recorded_at"))
+            note = "已加入提醒事项：\(t.s("text"))"
+        } catch { note = "加入失败：\(error.localizedDescription)" }
+    }
+
+    private func addAll() async {
+        busy = true; defer { busy = false }
+        let (n, e) = await todoStore.addAll(recordId: id, items: mine, contact: contact, when: r.d("recorded_at"))
+        note = e.isEmpty ? "已加入 \(n) 条提醒事项" : "已加入 \(n) 条；\(e)"
+    }
+
+    private func swap() async {
+        busy = true; defer { busy = false }
+        do { r = try await api.obj("POST", "/api/callrec/items/\(id)/swap", JSON()) }
+        catch { err = "交换失败：\(error.localizedDescription)（服务器需要更新到 4.0.29）" }
+    }
+
+    private func resummarize() async {
+        resumming = true; defer { resumming = false }
+        do {
+            _ = try await api.obj("POST", "/api/callrec/items/\(id)/resummarize", JSON())
+            for _ in 0..<45 {
+                try await Task.sleep(nanoseconds: 2_000_000_000)
+                let st = try await api.obj("GET", "/api/callrec/items/\(id)/status")
+                if !st.b("processing") { break }
+            }
+            await load()
+        } catch { err = "重新生成摘要失败：\(error.localizedDescription)（服务器需要更新到 4.0.29）" }
     }
 
     private func deleteDriveOnly() async {
@@ -732,5 +871,68 @@ struct CallRecordDetail: View {
             _ = try await api.obj("DELETE", "/api/callrec/items/\(id)\(suffix)", nil, timeout: 60)
             dismiss()
         } catch { err = "删除失败：\(error.localizedDescription)" }
+    }
+}
+
+/// v4.0.29 one utterance: 我 on the right (blue), the contact on the left (orange) with the name above
+struct CallChatBubble: View {
+    let line: JSON
+    let showName: Bool
+    static let meColor = Color.blue
+    static let otherColor = Color.orange
+    var body: some View {
+        let who = line.s("who")
+        if who == "unknown" {
+            Text(line.s("text")).font(.body).foregroundColor(.secondary).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            let me = who == "me"
+            VStack(alignment: me ? .trailing : .leading, spacing: 2) {
+                if showName {
+                    Text(me ? "我" : line.s("name")).font(.caption2.bold())
+                        .foregroundColor(me ? CallChatBubble.meColor : CallChatBubble.otherColor)
+                }
+                Text(line.s("text")).font(.body)
+                    .foregroundColor(me ? .white : .primary)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(me ? CallChatBubble.meColor : CallChatBubble.otherColor.opacity(0.18)))
+                    .textSelection(.enabled)
+            }
+            .frame(maxWidth: .infinity, alignment: me ? .trailing : .leading)
+            .padding(me ? .leading : .trailing, 44)
+        }
+    }
+}
+
+/// v4.0.29 巨魔元数据诊断: file names + key names + database tables / columns (never audio, numbers masked)
+struct MetaDiagView: View {
+    let d: TRMeta.Diag
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("最新录音：\(d.recording.isEmpty ? "—" : d.recording)").font(.caption.bold())
+            Text("文件夹：\(d.folder)").font(.caption2.monospaced()).foregroundColor(.secondary)
+            Text(d.result).font(.caption).foregroundColor(d.result.contains("名字：没找到") ? .orange : .green)
+            ForEach(d.used, id: \.self) { u in Text("✓ " + u).font(.caption2).foregroundColor(.secondary) }
+            Text(d.contacts).font(.caption2).foregroundColor(.secondary)
+            Text(d.files.isEmpty ? "录音文件夹里没有非音频文件" : "录音文件夹里的非音频文件（\(d.files.count)）").font(.caption.bold())
+            ForEach(d.files) { f in
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("\(f.name) · \(f.note)").font(.caption2.monospaced())
+                    if !f.keys.isEmpty {
+                        Text("字段：" + f.keys.prefix(60).joined(separator: ", ")).font(.caption2.monospaced()).foregroundColor(.secondary)
+                    }
+                }
+            }
+            Text(d.dbs.isEmpty ? "巨魔数据目录里没有找到数据库 / plist" : "巨魔数据目录里的数据库 / plist（\(d.dbs.count)）").font(.caption.bold())
+            ForEach(d.dbs) { b in
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("\(b.path) · \(b.note)").font(.caption2.monospaced())
+                    if !b.tables.isEmpty {
+                        Text(b.tables.prefix(30).joined(separator: "\n")).font(.caption2.monospaced()).foregroundColor(.secondary)
+                    }
+                }
+            }
+        }.textSelection(.enabled)
     }
 }

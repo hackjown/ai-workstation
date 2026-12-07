@@ -40,6 +40,12 @@ def fake_instabox(state):
             return httpx.Response(200, json={"id": "op1", "state": "succeeded"})
         if p.endswith("/exec"):
             cmd = body["cmd"]
+            if "__AIW_CWD_" in cmd:
+                import re as _re
+                m_tok = _re.search(r"(__AIW_CWD_[a-f0-9]+__:)", cmd)
+                mark = m_tok.group(1) if m_tok else ""
+                out = f"hello-term\n{mark}/home/user/work\n"
+                return httpx.Response(200, json={"stdout": out, "stderr": "", "exitCode": 0})
             if "status" in cmd:
                 out = "INSTALLED"
             elif "ensure" in cmd:
@@ -166,3 +172,19 @@ async def test_restart_and_desktop_url_start_stopped_instabox_desktop(mgr):
     assert u.startswith("https://view.instabox.sh")
     assert state["desktop_actions"] == ["status", "start"]
     assert state["desktop_running"] is True
+
+
+async def test_cloud_exec_cmd_tracks_cwd_and_rejects_stopped(mgr):
+    m, store, state, dropped = mgr
+    from aiw_api.cloud import CloudError
+    e = await m.add("term", "ibk_test", "m_1")
+    mid = e["id"]
+    await m._jobs[mid]
+
+    r = await m.exec_cmd(mid, "echo hi", cwd="/tmp")
+    assert r["ok"] is True and r["stdout"] == "hello-term" and r["cwd"] == "/home/user/work" and r["exit_code"] == 0 and r["via"] == "instabox"
+
+    state["vm"] = "stopped"
+    m._state_cache.pop(mid, None)
+    with pytest.raises(CloudError):
+        await m.exec_cmd(mid, "ls")

@@ -451,6 +451,41 @@ class CloudManager:
         await self._ensure_desktop(ib, rid, mid)
         return await ib.stream_url(rid, view_only=view_only, ttl=3600)
 
+    async def exec_cmd(self, mid: str, cmd: str, cwd: str = "", timeout: int = 60) -> dict:
+        """Run a shell command directly on an InstaBox cloud VM via its control-plane /exec API
+        (works even if the desktop or vm-agent is down), tracking working directory across calls."""
+        import shlex
+        e = self.entry(mid) or {}
+        rid = e.get("remote_id")
+        if not rid:
+            raise CloudError("这台云电脑还没有绑定远端实例")
+        ib = self.client(mid)
+        st = await self.state(mid, max_age=5)
+        if (st.get("state") or "").lower() != "running":
+            raise CloudError(f"云电脑当前状态为 {st.get('state') or '未运行'}，请先点「开机」")
+        with contextlib.suppress(CloudError):
+            await ib.lease(rid, f"aiw-term-{mid}", 600)
+        tok = _secrets.token_hex(6)
+        marker = f"__AIW_CWD_{tok}__:"
+        prefix = f"if [ -d {shlex.quote(cwd)} ]; then cd {shlex.quote(cwd)}; fi\n" if cwd else ""
+        wrapped = (f"{prefix}{cmd}\n"
+                   f"__aiw_ec=$?\n"
+                   f"printf '\\n{marker}%s\\n' \"$PWD\"\n"
+                   f"exit $__aiw_ec\n")
+        res = await ib.exec(rid, wrapped, timeout=timeout)
+        stdout = str(res.get("stdout") or "")
+        stderr = str(res.get("stderr") or "")
+        new_cwd = cwd
+        if marker in stdout:
+            head, tail = stdout.rsplit(marker, 1)
+            new_cwd = tail.splitlines()[0].strip() if tail else cwd
+            stdout = head[:-1] if head.endswith("\n") else head
+        code = res.get("exitCode")
+        if code is None:
+            code = res.get("exit_code", 0)
+        return {"ok": True, "stdout": stdout, "stderr": stderr, "exit_code": int(code),
+                "cwd": new_cwd, "via": "instabox"}
+
     async def power(self, mid: str, op: str):
         e = self.entry(mid) or {}
         ib = self.client(mid)

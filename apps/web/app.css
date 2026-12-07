@@ -234,3 +234,22 @@ pre.code { background:#fff; border:1px solid var(--line); border-radius:16px; pa
 .deskframe:-webkit-full-screen { width:100vw; height:100vh; max-height:none; aspect-ratio:auto; border-radius:0; background:#000; }
 .deskframe:fullscreen iframe { width:100%; height:100%; border:0; }
 .deskframe:-webkit-full-screen iframe { width:100%; height:100%; border:0; }
+
+/* v4.0.25: remote VM Terminal panel */
+.vmterm { background:#11141a; color:#e5e7eb; border:1px solid rgba(255,255,255,.12); border-radius:14px; overflow:hidden; margin-top:10px; box-shadow:0 8px 24px rgba(0,0,0,.18); }
+.vmterm-head { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:8px 12px; background:#181c24; border-bottom:1px solid rgba(255,255,255,.08); font-size:12px; }
+.vmterm-dot { width:8px; height:8px; border-radius:50%; background:#22c55e; flex:none; }
+.vmterm-title { font-weight:600; color:#f9fafb; }
+.vmterm-cwd { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; color:#f59e0b; background:rgba(245,158,11,.12); padding:2px 7px; border-radius:6px; max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.vmterm-chip { border:1px solid rgba(255,255,255,.14); background:rgba(255,255,255,.06); color:#d1d5db; border-radius:7px; padding:3px 8px; font-size:12px; cursor:pointer; }
+.vmterm-chip:hover { background:rgba(255,255,255,.14); color:#fff; }
+.vmterm-out { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12.5px; line-height:1.5; padding:10px 12px; height:280px; overflow:auto; white-space:pre-wrap; word-break:break-word; }
+.vmterm-cmd { color:#fbbf24; margin-top:6px; }
+.vmterm-cmd:first-child { margin-top:0; }
+.vmterm-stdout { color:#e5e7eb; }
+.vmterm-stderr { color:#fca5a5; }
+.vmterm-meta { color:#9ca3af; font-size:11.5px; margin-bottom:4px; }
+.vmterm-in { display:flex; align-items:center; gap:8px; padding:8px 10px; background:#181c24; border-top:1px solid rgba(255,255,255,.08); }
+.vmterm-ps { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; color:#f59e0b; font-weight:700; padding-left:2px; }
+.vmterm-in input { flex:1; min-width:0; background:#0d1016; color:#f9fafb; border:1px solid rgba(255,255,255,.14); border-radius:8px; padding:7px 10px; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:13px; }
+.vmterm-in input:focus { outline:none; border-color:#f59e0b; }

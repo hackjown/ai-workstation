@@ -1003,7 +1003,137 @@ function pickMachine(id) {
   MID = id; localStorage.setItem("aiw_machine", id);
   deskLoaded = { small: null, big: null }; S.agentFails = 0;
   for (const sid of ["machineSel", "machineSel2"]) { const s = $(sid); if (s) s.value = id; }
-  loadDesktop(); refreshMachine(); renderTargetSel(); toast("已切换到 " + (((S.machines || []).find((m) => m.id === id) || {}).name || id));
+  loadDesktop(); refreshMachine(); renderTargetSel();
+  if (typeof syncVmTerminal === "function") syncVmTerminal();
+  toast("已切换到 " + (((S.machines || []).find((m) => m.id === id) || {}).name || id));
+}
+
+/* ---------------------------------------------------------------- v4.0.25 remote VM Terminal */
+const _vmTerms = {};
+function _vmTerm(mid) {
+  const id = mid || MID;
+  if (!_vmTerms[id]) {
+    let hist = [];
+    try { hist = JSON.parse(localStorage.getItem("aiw_term_hist_" + id) || "[]") || []; } catch (_) { hist = []; }
+    _vmTerms[id] = { cwd: "", entries: [], history: hist.slice(-50), histIdx: -1, busy: false };
+  }
+  return _vmTerms[id];
+}
+function _vmLabel(mid) {
+  const m = (S.machines || []).find((x) => x.id === mid);
+  if (!m) return mid;
+  const tag = m.provider === "instabox" ? "（InstaBox 云终端）" : "（本地终端）";
+  return (m.name || mid) + " " + tag;
+}
+function syncVmTerminal() {
+  const box = $("vmTermBox"); if (!box) return;
+  const st = _vmTerm(MID);
+  if ($("vmTermTitle")) $("vmTermTitle").textContent = _vmLabel(MID);
+  if ($("vmTermCwd")) $("vmTermCwd").textContent = st.cwd || "~";
+  const out = $("vmTermOut");
+  if (out) {
+    if (!st.entries.length) {
+      out.innerHTML = `<div class="vmterm-meta">已就绪：直接输入 Linux 命令（如 ls、ps aux、tail -f 之外的一次性命令）。云 VM 走 InstaBox 控制面执行，即使桌面未启动也可排障。</div>`;
+    } else {
+      out.innerHTML = st.entries.map((e) => {
+        let h = `<div class="vmterm-cmd">${esc((e.cwd || "~") + " $ " + e.cmd)}</div>`;
+        if (e.running) h += `<div class="vmterm-meta">执行中…</div>`;
+        if (e.stdout) h += `<div class="vmterm-stdout">${esc(e.stdout)}</div>`;
+        if (e.stderr) h += `<div class="vmterm-stderr">${esc(e.stderr)}</div>`;
+        if (!e.running && (e.exitCode !== 0 || e.err)) {
+          h += `<div class="vmterm-meta">${esc(e.err ? "错误：" + e.err : "退出码：" + e.exitCode)}</div>`;
+        }
+        return h;
+      }).join("");
+    }
+    out.scrollTop = out.scrollHeight;
+  }
+  const btn = $("vmTermRun");
+  if (btn) { btn.disabled = st.busy; btn.textContent = st.busy ? "执行中…" : "运行"; }
+}
+function openVmTerminal() { toggleVmTerminal(true); }
+function toggleVmTerminal(force) {
+  const box = $("vmTermBox"), btn = $("termBtn");
+  if (!box) return;
+  const show = typeof force === "boolean" ? force : box.hidden;
+  box.hidden = !show;
+  if (btn) btn.classList.toggle("primary", show);
+  if (show) {
+    syncVmTerminal();
+    const inp = $("vmTermInput");
+    if (inp) {
+      if (!inp._aiwBound) {
+        inp._aiwBound = true;
+        inp.addEventListener("keydown", (e) => {
+          const st = _vmTerm(MID);
+          if (e.key === "ArrowUp") {
+            if (!st.history.length) return;
+            e.preventDefault();
+            st.histIdx = st.histIdx < 0 ? st.history.length - 1 : Math.max(0, st.histIdx - 1);
+            inp.value = st.history[st.histIdx] || "";
+          } else if (e.key === "ArrowDown") {
+            if (st.histIdx < 0) return;
+            e.preventDefault();
+            st.histIdx += 1;
+            if (st.histIdx >= st.history.length) { st.histIdx = -1; inp.value = ""; }
+            else { inp.value = st.history[st.histIdx] || ""; }
+          } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "l") {
+            e.preventDefault();
+            clearVmTerminal();
+          }
+        });
+      }
+      setTimeout(() => inp.focus(), 40);
+    }
+  }
+}
+function clearVmTerminal() {
+  const st = _vmTerm(MID);
+  st.entries = [];
+  syncVmTerminal();
+}
+async function copyVmTerminal() {
+  const st = _vmTerm(MID);
+  const txt = st.entries.map((e) => [(e.cwd || "~") + " $ " + e.cmd, e.stdout, e.stderr].filter(Boolean).join("\n")).join("\n\n");
+  if (!txt) { toast("终端还没有输出"); return; }
+  try { await navigator.clipboard.writeText(txt); toast("已复制终端输出"); }
+  catch (_) { toast("复制失败，请手动选中复制"); }
+}
+async function runVmTerm(customCmd) {
+  const id = MID;
+  const st = _vmTerm(id);
+  if (st.busy) { toast("上一条命令还在执行中…"); return; }
+  const inp = $("vmTermInput");
+  const cmd = String(customCmd !== undefined ? customCmd : (inp ? inp.value : "")).trim();
+  if (!cmd) return;
+  if (cmd === "clear") { if (inp && customCmd === undefined) inp.value = ""; clearVmTerminal(); return; }
+  if (inp && customCmd === undefined) inp.value = "";
+  if (st.history[st.history.length - 1] !== cmd) {
+    st.history.push(cmd);
+    if (st.history.length > 50) st.history = st.history.slice(-50);
+    try { localStorage.setItem("aiw_term_hist_" + id, JSON.stringify(st.history)); } catch (_) {}
+  }
+  st.histIdx = -1;
+  const entry = { cmd, cwd: st.cwd || "~", stdout: "", stderr: "", exitCode: 0, err: "", running: true };
+  st.entries.push(entry);
+  if (st.entries.length > 80) st.entries = st.entries.slice(-80);
+  st.busy = true;
+  syncVmTerminal();
+  try {
+    const r = await api("POST", `/api/machines/${encodeURIComponent(id)}/terminal`, { command: cmd, cwd: st.cwd, timeout: 90 });
+    entry.stdout = r.stdout || "";
+    entry.stderr = r.stderr || "";
+    entry.exitCode = r.exit_code ?? 0;
+    if (r.cwd) st.cwd = r.cwd;
+  } catch (e) {
+    entry.err = e.message || String(e);
+    entry.exitCode = 1;
+  } finally {
+    entry.running = false;
+    st.busy = false;
+    if (id === MID) syncVmTerminal();
+    if (inp && !$("vmTermBox").hidden) inp.focus();
+  }
 }
 
 /* ---------------------------------------------------------------- v4.0.8 「我的 iPhone」 as a new-task target

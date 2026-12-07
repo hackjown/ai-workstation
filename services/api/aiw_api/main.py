@@ -2204,6 +2204,52 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
             raise HTTPException(502, r.error)
         return Response(base64.b64decode(r.screenshot), media_type="image/png")
 
+    @app.post("/api/machines/{mid}/terminal", dependencies=[Depends(auth)])
+    async def machine_terminal(mid: str, body: dict):
+        """Interactive remote terminal command execution (InstaBox control-plane /exec for cloud VMs,
+        vm-agent shell.exec for local VMs), preserving working directory across commands."""
+        if not store.machine(mid):
+            raise HTTPException(404, "no such computer")
+        cmd = str((body or {}).get("command") or "")
+        if not cmd.strip():
+            raise HTTPException(400, "请输入命令")
+        cwd = str((body or {}).get("cwd") or "").strip()
+        try:
+            timeout = max(5, min(180, int((body or {}).get("timeout") or 60)))
+        except (TypeError, ValueError):
+            timeout = 60
+        if cloud.is_cloud(mid):
+            try:
+                return await cloud.exec_cmd(mid, cmd, cwd=cwd, timeout=timeout)
+            except (CloudError, httpx.HTTPError) as e:
+                raise HTTPException(502, str(e))
+        import secrets as _sec, shlex
+        tok = _sec.token_hex(6)
+        marker = f"__AIW_CWD_{tok}__:"
+        prefix = f"if [ -d {shlex.quote(cwd)} ]; then cd {shlex.quote(cwd)}; fi\n" if cwd else ""
+        wrapped = (f"{prefix}{cmd}\n"
+                   f"__aiw_ec=$?\n"
+                   f"printf '\\n{marker}%s\\n' \"$PWD\"\n"
+                   f"exit $__aiw_ec\n")
+        r = await sessions.computer(mid).execute("shell.exec", {"command": wrapped, "timeout": timeout}, timeout=timeout + 8)
+        if not r.success and not isinstance(r.result, dict):
+            raise HTTPException(502, (r.error or "命令执行失败")[:300])
+        res = r.result if isinstance(r.result, dict) else {}
+        stdout = str(res.get("stdout") or "")
+        stderr = str(res.get("stderr") or "")
+        if not stderr and not r.success and r.error:
+            stderr = str(r.error)
+        new_cwd = cwd
+        if marker in stdout:
+            head, tail = stdout.rsplit(marker, 1)
+            new_cwd = tail.splitlines()[0].strip() if tail else cwd
+            stdout = head[:-1] if head.endswith("\n") else head
+        code = res.get("returncode")
+        if code is None:
+            code = res.get("exit_code", 0 if r.success else 1)
+        return {"ok": True, "stdout": stdout, "stderr": stderr, "exit_code": int(code),
+                "cwd": new_cwd, "via": "agent"}
+
     @app.get("/api/machines/{mid}/desktop", dependencies=[Depends(auth)])
     async def desktop(mid: str, view_only: bool = True, wake: bool = False):
         if not store.machine(mid):

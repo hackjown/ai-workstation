@@ -252,11 +252,32 @@
           <button class="btn" onclick="deskFull('deskBig')" title="全屏操作电脑（Esc 退出）">全屏</button>
           <button class="btn" onclick="deskPaste()" title="把本机剪贴板里的文字粘贴到电脑里光标所在的位置">粘贴到电脑</button>
           <button class="btn" onclick="deskCopyBack()" title="把电脑里刚复制（Ctrl+C）的文字拿到本机剪贴板">复制到本机</button>
+          <button class="btn" id="termBtn" onclick="toggleVmTerminal()" title="在当前电脑执行远程终端命令（云 VM 即使桌面未启动也能直接排障）">终端</button>
           <button class="btn" onclick="vmOp('start')">开机</button>
           <button class="btn" onclick="vmOp('restart')">重启</button>
           <button class="btn" onclick="vmOp('stop')">关机</button>
           <button class="btn" onclick="snapshot()">快照</button>
           <label class="toggle"><input type="checkbox" id="isoToggle" onchange="localStorage.setItem('aiw_iso', this.checked?'1':'')" /> 下个任务用一次性隔离电脑</label>
+        </div>
+        <div class="vmterm" id="vmTermBox" hidden>
+          <div class="vmterm-head">
+            <span class="vmterm-dot"></span>
+            <span class="vmterm-title" id="vmTermTitle">Terminal</span>
+            <span class="vmterm-cwd" id="vmTermCwd">~</span>
+            <span class="grow"></span>
+            <button type="button" class="vmterm-chip" onclick="runVmTerm('uptime; df -h /; free -h')">资源</button>
+            <button type="button" class="vmterm-chip" onclick="runVmTerm('ps aux | grep -E \"vm_agent|Xvnc|chromium\" | grep -v grep')">进程</button>
+            <button type="button" class="vmterm-chip" onclick="runVmTerm('tail -n 40 ~/.config/aiw/vm-agent.log 2>/dev/null || echo 暂无日志')">Agent 日志</button>
+            <button type="button" class="vmterm-chip" onclick="copyVmTerminal()">复制</button>
+            <button type="button" class="vmterm-chip" onclick="clearVmTerminal()">清空</button>
+            <button type="button" class="vmterm-chip" onclick="toggleVmTerminal(false)">关闭</button>
+          </div>
+          <div class="vmterm-out" id="vmTermOut"></div>
+          <form class="vmterm-in" onsubmit="event.preventDefault(); runVmTerm()">
+            <span class="vmterm-ps" id="vmTermPs">$</span>
+            <input id="vmTermInput" type="text" autocomplete="off" spellcheck="false" placeholder="输入 Shell 命令回车执行（支持 cd 保持目录、↑↓ 历史命令、Ctrl+L 清屏）" />
+            <button type="submit" class="btn sm primary" id="vmTermRun">运行</button>
+          </form>
         </div>
         <div class="deskframe big"><iframe id="deskBig" title="desktop"></iframe></div>
       </div>
@@ -285,6 +306,7 @@
       <div class="grow"><div class="heading" id="deskTitle">Agent 电脑</div><div class="small" id="deskMode">观看模式</div></div>
       <button class="btn sm" onclick="deskPaste()" title="粘贴到电脑">粘贴</button>
       <button class="btn sm" onclick="deskCopyBack()" title="电脑剪贴板复制到本机">取回</button>
+      <button class="btn sm" onclick="go('computer'); openVmTerminal()" title="打开远程终端">终端</button>
       <button class="btn sm" onclick="deskFull('desk')" title="全屏（Esc 退出）">全屏</button>
       <button class="btn sm" onclick="toggleTakeover()" id="takeBtn2">接管</button>
     </div>

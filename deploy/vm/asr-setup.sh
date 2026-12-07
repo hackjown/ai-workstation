@@ -10,7 +10,8 @@
 #   asr-setup.sh auto                what aiw-cloud.sh ensure / vm-agent call: install only when wanted and the
 #                                    marker of this version is missing and no install runs and it did not fail
 #   asr-setup.sh start|stop          the resident server
-#   asr-setup.sh submit <file> <job> queue one recording (inside ~/workspace/.aiw-callrec) -> {"ok":true,...}
+#   asr-setup.sh submit <file> <job> [speakers]  (speakers -1 = one channel / one person, no cam++)
+#                                    queue one recording (inside ~/workspace/.aiw-callrec) -> {"ok":true,...}
 #   asr-setup.sh result <job>        {"state":"queued|loading|running|done|error",...}
 #   asr-setup.sh clean [<job>]       remove a job's files (or every file of the jobs folder)
 #
@@ -108,8 +109,16 @@ do_install() {
 
 running() { curl -s -m 3 "http://127.0.0.1:$PORT/health" 2>/dev/null; }
 
+srv_ver() { sed -n 's/^VER = \([0-9]*\).*/\1/p' "$SRV" | head -1; }
+
 start_srv() {
-  h=$(running); [ -n "$h" ] && { echo "$h"; return 0; }
+  h=$(running)
+  # a resident server older than the asr-server.py the API just copied (and idle): restart it so new options apply
+  if [ -n "$h" ] && ! echo "$h" | grep -q "\"ver\": $(srv_ver)[,}]" && echo "$h" | grep -q '"busy": false' \
+     && echo "$h" | grep -q '"queued": 0[,}]'; then
+    stop_srv; h=""
+  fi
+  [ -n "$h" ] && { echo "$h"; return 0; }
   [ -f "$MARK" ] || { echo '{"ok":false,"state":"not_installed","error":"本地转写还没安装"}'; return 1; }
   ( cd "$JOBS" && setsid nohup "$V/bin/python" "$SRV" serve >"$S/asr-server.log" 2>&1 </dev/null & ) >/dev/null 2>&1 </dev/null
   for _ in $(seq 1 20); do h=$(running); [ -n "$h" ] && { echo "$h"; return 0; }; sleep 0.5; done
@@ -119,11 +128,12 @@ start_srv() {
 
 stop_srv() { pkill -f "asr-server.py serve" 2>/dev/null; sleep 0.5; }
 
-submit() {  # submit <file> <job>
-  f=$1; job=$2
+submit() {  # submit <file> <job> [speakers]
+  f=$1; job=$2; spk=$(echo "${3:-}" | tr -cd '0-9-')
   start_srv >/dev/null || { start_srv; return 1; }
+  extra=""; [ -n "$spk" ] && extra=",\"speakers\":$spk"
   curl -s -m 15 -X POST -H 'Content-Type: application/json' \
-    --data "{\"path\":\"$f\",\"job\":\"$job\"}" "http://127.0.0.1:$PORT/submit" \
+    --data "{\"path\":\"$f\",\"job\":\"$job\"$extra}" "http://127.0.0.1:$PORT/submit" \
     || echo '{"ok":false,"error":"本地转写服务没有响应"}'
 }
 
@@ -170,7 +180,7 @@ case "${1:-status}" in
   info) info ;;
   start) start_srv ;;
   stop) stop_srv; echo '{"ok":true}' ;;
-  submit) submit "${2:?file}" "${3:?job}" ;;
+  submit) submit "${2:?file}" "${3:?job}" "${4:-}" ;;
   result) result "${2:?job}" ;;
   clean) clean "${2:-}" ;;
   *) sed -n '2,20p' "$0"; exit 1 ;;

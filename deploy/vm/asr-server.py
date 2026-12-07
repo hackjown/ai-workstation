@@ -8,7 +8,10 @@ and removes every file of the job.
 
   asr-server.py serve       HTTP on 127.0.0.1 only (AIW_ASR_PORT, default 17861):
       GET  /health              {ok, state: loading|ready|error, error, busy, queued, rss_mb, peak_rss_mb, load_s, ver}
-      POST /submit {path, job}  queue one file (must be inside the jobs folder) -> {ok, job}
+      POST /submit {path, job, speakers?}  queue one file (must be inside the jobs folder) -> {ok, job}
+                                 speakers: 2 (default) = cam++ clusters into two people; 0 = cam++ decides;
+                                 -1 = v2 分声道: one person per file, NO cam++ - paraformer + vad + punc with
+                                 sentence timestamps only (the API merges 我 / 对方 by those times)
       GET  /result?job=ID       {state: queued|running|done|error|unknown, error?, elapsed_s?, duration_s?}
                                  done -> the transcript JSON is in <jobs>/<job>.json
   asr-server.py selftest    load the models, run 1 s of silence, print {ok, load_s, rss_mb, peak_rss_mb}
@@ -20,6 +23,7 @@ The process exits after AIW_ASR_IDLE seconds without work (default 1800) to give
 """
 from __future__ import annotations
 
+import copy
 import errno
 import json
 import logging
@@ -37,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VER = 1
+VER = 2   # v2: speakers=-1 (one channel = one person, no cam++, sentence timestamps)
 HOME = Path.home()
 CFG = HOME / ".config" / "aiw"
 JOBS = Path(os.environ.get("AIW_ASR_JOBS") or HOME / "workspace" / ".aiw-callrec")
@@ -211,6 +215,8 @@ class Engine:
             t0 = time.monotonic()
             if dur < 0.3:
                 res = [{"text": "", "sentence_info": []}]
+            elif speakers < 0:   # one channel = one person: no cam++
+                res = self._one_voice(str(wav))
             else:
                 kw = {"preset_spk_num": speakers} if speakers > 0 else {}
                 try:
@@ -237,13 +243,36 @@ class Engine:
                 "sentences": sents, "duration_s": round(dur, 2), "elapsed_s": round(el, 2),
                 "rtf": round(el / dur, 3) if dur else 0, "peak_rss_mb": peak_mb()}
 
+    def _one_voice(self, wav: str):
+        """paraformer + vad + punc with sentence timestamps, WITHOUT cam++: a shallow copy of the loaded AutoModel with
+        spk_model=None shares every loaded network (no second copy in RAM). No sentence_info back (an older FunASR) ->
+        one sentence spanning the token timestamps, else starting at 0."""
+        if not hasattr(self, "_mono"):
+            m = copy.copy(self.model)
+            m.spk_model = None
+            m.kwargs = dict(getattr(self.model, "kwargs", {}) or {}, sentence_timestamp=True)
+            self._mono = m
+        try:
+            res = self._mono.generate(input=wav, batch_size_s=300, batch_size_threshold_s=60, sentence_timestamp=True,
+                                      output_timestamp=True, return_time_stamps=True, return_spk_res=False)
+        except Exception as ex:  # noqa: BLE001
+            log.info("one-voice pass failed (%s): plain model", type(ex).__name__)
+            res = self._no_spk(wav)
+        r0 = (res or [{}])[0] if isinstance(res, list) else {}
+        if not r0.get("sentence_info") and str(r0.get("text") or "").strip():
+            ts = r0.get("timestamp") or []
+            st = ts[0][0] if ts and isinstance(ts[0], (list, tuple)) else 0
+            en = ts[-1][1] if ts and isinstance(ts[-1], (list, tuple)) else 0
+            r0["sentence_info"] = [{"text": r0["text"], "start": st, "end": en, "spk": 0}]
+        return [r0]
+
     def _no_spk(self, wav: str):
         from funasr import AutoModel
         if not hasattr(self, "_plain"):
             self._plain = AutoModel(model=model_ref(MODELS[0][0]), vad_model=model_ref(MODELS[1][0]),
                                     punc_model=model_ref(MODELS[2][0]), hub="ms",
-                                    device="cpu", disable_update=True, ncpu=THREADS)
-        return self._plain.generate(input=wav, batch_size_s=300)
+                                    device="cpu", disable_update=True, ncpu=THREADS, sentence_timestamp=True)
+        return self._plain.generate(input=wav, batch_size_s=300, sentence_timestamp=True)
 
 
 # ------------------------------------------------------------------------------------------------ service
@@ -261,7 +290,7 @@ class Service:
             return {"ok": False, "error": "文件不在转写临时目录里或不存在"}
         job = "".join(c for c in (job or uuid.uuid4().hex[:12]) if c.isalnum() or c in "-_")[:40]
         self.jobs[job] = {"state": "queued", "at": time.time()}
-        self.q.put((job, p, max(0, min(int(speakers), 10))))
+        self.q.put((job, p, max(-1, min(int(speakers), 10))))
         self.last = time.time()
         return {"ok": True, "job": job}
 

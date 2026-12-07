@@ -41,8 +41,10 @@
       <div>转写模型：<code>${esc(asr.model || "")}</code>（${asr.mode === "local" ? "云电脑本地 " + esc(asr.provider || "") : asr.field && asr.field.indexOf("omni_model") >= 0 ? "设置 › 模型 › 通话模型" : "主模型的供应商"}）· 摘要/待办模型：<code>${esc(s.summary_model || "")}</code>（设置 › 模型 › 主模型）</div>
       ${s.ffmpeg ? "" : ' <span class="chip">服务器没有 ffmpeg：长录音无法切段转写</span>'}
       <div id="crLocal" style="margin-top:4px"></div>
+      <div id="crSplit" style="margin-top:4px"></div>
       <div style="margin-top:4px"><button class="btn sm" id="crTestAsr" type="button">测试转写</button> <span id="crTestOut" class="muted small"></span></div>`;
     localBox(s);
+    splitBox(s);
     // v4.0.26 测试转写: 1 s of built-in silence -> the gateway's HTTP status + error as is
     const tb = document.getElementById("crTestAsr");
     if (tb) tb.onclick = async () => {
@@ -65,7 +67,7 @@
       const svc = w.installed === false ? "未安装巨魔录音机" : w.running === true ? "巨魔录音机服务运行中" : w.running === false ? "巨魔录音机服务没在运行" : "未检查";
       return `<div>📱 ${esc(id)} · ${d.enabled ? "已开启" : "未开启"} · 目录 ${esc((d.dir || {}).path || "没找到")}（${(d.dir || {}).files || 0} 个录音）
         · <span class="chip ${w.running ? "ok" : ""}">${esc(svc)}</span>${ll.at ? ` · 上次拉起 ${esc(ll.at.replace("T", " ").slice(0, 19))} ${ll.ok ? "成功" : "失败"}` : ""}
-        ${w.deferred ? ` · ${esc(w.deferred)}` : ""} · 待处理 ${d.pending || 0}</div>`;
+        ${w.deferred ? ` · ${esc(w.deferred)}` : ""} · 待处理 ${d.pending || 0}${d.split ? ` · ${esc(d.split)}` : ""}</div>`;
     }).join("") || "还没有 iPhone 上报状态";
   }
 
@@ -83,7 +85,7 @@
         <div id="crLocalSt" class="small" style="margin-top:4px"></div>
         <div style="margin-top:4px"><button class="btn sm" id="crInstall" type="button">安装/更新本地转写</button>
           <button class="btn sm" id="crLocalRefresh" type="button">刷新状态</button></div>
-        <div class="muted small">录音传到云电脑用 FunASR（paraformer-zh + 标点 + cam++ 说话人分离）转成「说话人A/说话人B」逐字稿，转完立即删除云电脑上的临时文件；
+        <div class="muted small">录音传到云电脑用 FunASR（paraformer-zh + 标点 + cam++ 说话人分离）转成「说话人A/说话人B」逐字稿（录音带分声道时两路分别转写，标成「我/对方」），转完立即删除云电脑上的临时文件；
           第一次要安装（下载约 2.3 GB，10-30 分钟）。失败时录音留在手机上按退避重试，不会自动改用 omni（除非勾选上面的回退）。</div>` : ""}`;
     const put = async (b) => { try { await api("PUT", "/api/callrec/settings", b); status(); } catch (e) { toast(e.message); } };
     box.querySelector("#crMode").onchange = (e) => put({ asr_mode: e.target.value });
@@ -110,6 +112,21 @@
       if (el.dataset.state !== "installing") return;
       try { showLocal(await api("GET", `/api/callrec/local?${mq().slice(1)}`)); } catch (e) { /* ignore */ }
     }, 15000);
+  }
+  // v4.0.27 分声道（我/对方）: how the last recording was split, 交换我/对方, the 保留通道 hint
+  function splitBox(s) {
+    const box = document.getElementById("crSplit"); if (!box || !s.split) return;
+    const sp = s.split; const last = sp.last || {}; const src = last.src || {};
+    const mode = last.mode === "files" ? `检测到分声道：两个分通道文件分开转写（我 = ${esc(src.me || "")}，对方 = ${esc(src.other || "")}）`
+      : last.mode === "stereo" ? `检测到分声道：双声道文件左右分开转写（我 = ${esc(src.me || "")}，对方 = ${esc(src.other || "")}）`
+      : last.mode === "mono" ? "最近一次录音没有分声道：整段转写（说话人A/B）" : "还没有转写过录音";
+    box.innerHTML = `分声道（我/对方）：<span class="chip ${last.mode === "files" || last.mode === "stereo" ? "ok" : ""}">${mode}</span>
+      ${(last.notes || []).map((n) => ` <span class="chip">⚠️ ${esc(n)}</span>`).join("")}
+      · <label><input type="checkbox" id="crSwap" ${sp.swap ? "checked" : ""}/> 交换我/对方</label>
+      <div class="muted small">${esc(sp.hint || "")}</div>`;
+    box.querySelector("#crSwap").onchange = async (e) => {
+      try { await api("PUT", "/api/callrec/settings", { swap_channels: e.target.checked }); status(); } catch (err) { toast(err.message); }
+    };
   }
   function showLocal(st) {
     const el = document.getElementById("crLocalSt"); if (!el) return;

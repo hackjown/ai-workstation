@@ -378,7 +378,7 @@ static int cmdCallHistory(int limit, NSString *filter) {
 
 // ---------------------------------------------------------------------------------------------------------------
 // v4.0.24 通话录音转文字 (CallRecorder.swift): read-only listing / copying of 巨魔录音机 TrollRecorder recordings, deleting ONE
-// verified recording, and listing TrollRecorder's processes - for when TrollRecorder's files or its root-spawned service
+// verified recording (v4.0.27: with its 保留通道 channel files), and listing TrollRecorder's processes - for when TrollRecorder's files or its root-spawned service
 // are not visible to aiw (mobile). Paths are checked against TrollRecorder's own folders after resolving symlinks; only
 // audio files are ever copied or removed; nothing else (TrollRecorder's database / settings) can be touched.
 extern int proc_listallpids(void *buffer, int buffersize);
@@ -461,13 +461,23 @@ static int cmdCallrecCp(NSString *src, NSString *dst) {
     return 0;
 }
 
-static int cmdCallrecRm(NSString *path) {
-    struct stat st;
-    if (lstat(path.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode) || !underTR(path) || !isAudio(path)) {
-        printJSON(@{@"ok": @NO, @"error": @"not a TrollRecorder recording"}); return 1;
+// v4.0.27 分声道: one recording = its mixed file + the channel files TrollRecorder's「保留通道」keeps next to it, removed
+// together: EVERY path is checked first (regular audio file under TrollRecorder's folders) and nothing is removed when
+// one of them fails the check.
+static int cmdCallrecRm(NSArray<NSString *> *paths) {
+    if (paths.count == 0 || paths.count > 8) { printJSON(@{@"ok": @NO, @"error": @"bad arguments"}); return 1; }
+    for (NSString *path in paths) {
+        struct stat st;
+        if (lstat(path.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode) || !underTR(path) || !isAudio(path)) {
+            printJSON(@{@"ok": @NO, @"error": @"not a TrollRecorder recording"}); return 1;
+        }
     }
-    if (unlink(path.fileSystemRepresentation) != 0) { printJSON(@{@"ok": @NO, @"error": @"unlink failed"}); return 1; }
-    printJSON(@{@"ok": @YES});
+    NSMutableArray *failed = [NSMutableArray array];
+    for (NSString *path in paths) {
+        if (unlink(path.fileSystemRepresentation) != 0) [failed addObject:path.lastPathComponent ?: @""];
+    }
+    if (failed.count) { printJSON(@{@"ok": @NO, @"error": @"unlink failed", @"failed": failed}); return 1; }
+    printJSON(@{@"ok": @YES, @"removed": @(paths.count)});
     return 0;
 }
 
@@ -527,7 +537,9 @@ int main(int argc, const char *argv[]) {
             return cmdCallrecCp([NSString stringWithUTF8String:argv[2]], [NSString stringWithUTF8String:argv[3]]);
         }
         if ([cmd isEqualToString:@"callrec-rm"] && argc >= 3) {
-            return cmdCallrecRm([NSString stringWithUTF8String:argv[2]]);
+            NSMutableArray *ps = [NSMutableArray array];
+            for (int i = 2; i < argc; i++) [ps addObject:[NSString stringWithUTF8String:argv[i]]];
+            return cmdCallrecRm(ps);
         }
         if ([cmd isEqualToString:@"callrec-procs"]) {
             return cmdCallrecProcs();

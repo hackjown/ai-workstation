@@ -34,7 +34,8 @@ Endpoints (all behind the API token)
   GET    /api/callrec/settings            Drive connector state, transcription / summary model in use, device reports
   PUT    /api/callrec/settings            {segment_seconds?}
   POST   /api/callrec/check
-  POST   /api/callrec/upload
+  POST   /api/callrec/upload               (v4.0.27: &parts=[{name, md5, size}] of the channel files)
+  POST   /api/callrec/upload_part          v4.0.27 one channel file of a recording, before its /upload
   GET    /api/callrec/items?q=&limit=&offset=
   GET    /api/callrec/items/{id}
   GET    /api/callrec/items/{id}/status
@@ -60,6 +61,14 @@ the file there (deploy/vm/asr-setup.sh + asr-server.py, a resident 127.0.0.1 pro
 background, version marker asr-ready-v<n>). The transcript comes back with 说话人A / 说话人B labels; the job's audio and
 JSON are removed from the machine whatever happened. A failure backs off and keeps the phone file like any other; it
 goes to the omni model only when local_fallback_omni is on.
+
+v4.0.27 (callrec-split) 分声道转写 (callrec_split.py): a recording made with TrollRecorder's「保留通道」comes as a group -
+the mixed file plus its channel files (microphone = 我, speaker = 对方), sent first with POST /api/callrec/upload_part
+?group=<mixed md5>&md5=&size=&name= and named in /api/callrec/upload?parts=[{name, md5, size}] - or as one stereo file.
+Both sides are transcribed apart (local: FunASR without cam++; omni: utterance by utterance) and merged by time into
+「我：」/「对方：」lines (settings swap_channels「交换我/对方」flips them); a mono recording keeps cam++ 说话人A/B. Each
+channel file is archived to Drive next to the recording (<name>_我 / _对方) and delete_ok needs every one verified, so
+the phone deletes the whole group together.
 """
 from __future__ import annotations
 
@@ -408,11 +417,11 @@ class Transcriber:
         return [first] + [v for v in ASR_VARIANTS if v != first]
 
     @staticmethod
-    def chat_body(model: str, b64_uri: str, fmt: str, variant: str = "full") -> dict:
+    def chat_body(model: str, b64_uri: str, fmt: str, variant: str = "full", prompt: str = "") -> dict:
         content: list = [{"type": "input_audio", "input_audio": {"data": b64_uri, "format": fmt}}]
         asr = "asr" in model.lower()
         if not asr:   # an omni / audio-in chat model needs to be told what to do
-            content.append({"type": "text", "text": TRANSCRIBE_PROMPT})
+            content.append({"type": "text", "text": prompt or TRANSCRIBE_PROMPT})
         body: dict = {"model": model, "messages": [{"role": "user", "content": content}], "stream": True}
         if variant == "full":
             body["stream_options"] = {"include_usage": True}
@@ -424,7 +433,7 @@ class Transcriber:
                 body["reasoning_effort"] = "none"
         return body
 
-    async def _chat(self, ep: dict, data: bytes, fmt: str, trace: Optional[list] = None) -> str:
+    async def _chat(self, ep: dict, data: bytes, fmt: str, trace: Optional[list] = None, prompt: str = "") -> str:
         """chat/completions with the remembered request variant first; on 400 / 422 / 500 the leaner variants
         (no reasoning_effort / stream_options, then stream=false). The one that answered is remembered."""
         b64 = base64.b64encode(data).decode()
@@ -434,7 +443,7 @@ class Transcriber:
         last: Optional[AsrHTTPError] = None
         for variant in self.variant_order(ep):
             try:
-                text = await self._chat_once(ep, self.chat_body(ep["model"], uri, fmt, variant), variant)
+                text = await self._chat_once(ep, self.chat_body(ep["model"], uri, fmt, variant, prompt), variant)
             except AsrHTTPError as e:
                 if trace is not None:
                     trace.append({"variant": variant, "status": e.status, "code": e.code, "message": e.message})
@@ -548,6 +557,48 @@ class Transcriber:
             out["variant"] = trace[-1]["variant"]
         return out
 
+    async def _one(self, ep: dict, data: bytes, fmt: str, prompt: str = "") -> str:
+        """One piece with one more go on 502 / 503 / 504 / 429 / a dropped connection (4xx will not change)."""
+        last: Optional[Exception] = None
+        for _ in range(2):
+            try:
+                return await (self._whisper(ep, data, fmt) if self._is_whisper(ep) else self._chat(ep, data, fmt, None, prompt))
+            except AsrHTTPError as e:
+                last = e
+                if e.status in ASR_RETRY_STATUS or (400 <= e.status < 500 and e.status != 429):
+                    break
+            except (StepFail, httpx.HTTPError) as e:
+                last = e
+        raise StepFail(str(last) if isinstance(last, (StepFail, AsrHTTPError)) else f"转写请求失败：{type(last).__name__}")
+
+    async def channel(self, path: str, lv: Optional[dict] = None) -> list[dict]:
+        """v4.0.27 分声道: ONE side of a call (one person, 16 kHz mono wav) -> [{start, end, text, unit: s}]. The side is
+        cut at its pauses (ffmpeg silencedetect) into utterances, each sent with the one-speaker prompt (3 at a time);
+        the utterance's start is the sentence time the two sides are merged by."""
+        from . import callrec_split as SP
+        ep = self.endpoint()
+        if not ep["key"]:
+            raise StepFail("没有配置模型密钥，无法转写")
+        lv = lv or await SP.levels(path)
+        utts = SP.utterances(lv.get("regions") or [], float(lv.get("duration") or 0))
+        if not utts:
+            return []
+        work = tempfile.mkdtemp(prefix="aiw-callrec-utt-")
+        sem = asyncio.Semaphore(int(os.environ.get("AIW_CALLREC_UTT_PARALLEL", "3")))
+
+        async def one(i: int, s: float, e: float) -> dict:
+            f = SP.cut_wav(path, os.path.join(work, f"u{i:04d}.wav"), s, e)
+            with open(f, "rb") as fh:
+                data = fh.read()
+            async with sem:
+                t = await self._one(ep, data, "wav", SP.ONE_SPEAKER_PROMPT)
+            return {"start": s, "end": e, "text": t.strip(), "unit": "s"}
+        try:
+            rows = await asyncio.gather(*(one(i, s, e) for i, (s, e) in enumerate(utts)))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        return [r for r in rows if r["text"]]
+
     async def __call__(self, path: str) -> str:
         ep = self.endpoint()
         if not ep["key"]:
@@ -644,6 +695,7 @@ def parse_local_result(raw: Any) -> dict:
         raise StepFail(f"云电脑本地转写失败：{scrub(str(j.get('error') or '未知错误'))}")
     sents = j.get("sentences") or []
     return {"text": format_speakers(sents, j.get("text") or ""), "duration_s": float(j.get("duration_s") or 0),
+            "sentences": [x for x in sents if isinstance(x, dict)], "raw": str(j.get("text") or ""),
             "elapsed_s": float(j.get("elapsed_s") or 0),
             "speakers": len({s.get("spk") for s in sents if isinstance(s, dict)})}
 
@@ -841,7 +893,9 @@ class LocalTranscriber:
             self._cache(mid, state="failed", detail=f"安装没能开始：{scrub(str(e))}")
 
     # -------------------------------------------------------------- transcription
-    async def run_file(self, path: str, mid: Optional[str] = None, auto_install: bool = True) -> dict:
+    async def run_file(self, path: str, mid: Optional[str] = None, auto_install: bool = True,
+                       speakers: Optional[int] = None) -> dict:
+        """speakers None = the server default (2, cam++); -1 = v4.0.27 分声道: one person, no cam++, sentence times."""
         if self.chan is None:
             raise StepFail("本地转写不可用：服务器没有配置云电脑")
         mid = mid or self.machine()
@@ -879,7 +933,8 @@ class LocalTranscriber:
                     raise
                 except Exception as e:  # noqa: BLE001 - PushError, a dropped WebSocket
                     raise StepFail(f"把录音传到云电脑失败：{scrub(str(e))}")
-                sub = _last_json(await self._run(mid, f"submit \"$HOME/workspace/{rel}\" {job}", 60))
+                spk = f" {int(speakers)}" if speakers is not None else ""
+                sub = _last_json(await self._run(mid, f"submit \"$HOME/workspace/{rel}\" {job}{spk}", 60))
                 if not sub.get("ok"):
                     raise StepFail(f"云电脑本地转写服务没有接收：{scrub(str(sub.get('error') or '没有响应'))}")
                 loading_since: Optional[float] = None
@@ -911,6 +966,14 @@ class LocalTranscriber:
 
     async def __call__(self, path: str) -> str:
         return (await self.run_file(path))["text"]
+
+    async def channel(self, path: str, lv: Optional[dict] = None) -> list[dict]:
+        """v4.0.27 分声道: one side (one person) -> FunASR sentences [{start, end (ms), text}] without cam++."""
+        r = await self.run_file(path, speakers=-1)
+        rows = [s for s in r.get("sentences") or [] if str(s.get("text") or "").strip()]
+        if not rows and r.get("raw", "").strip():
+            rows = [{"start": 0, "end": int(r.get("duration_s") or 0) * 1000, "text": r["raw"]}]
+        return rows
 
     async def probe(self, seconds: float = 1.0) -> dict:
         """测试转写 for the local mode: 1 s of built-in silence, end to end (wake, upload, models, read back)."""
@@ -967,6 +1030,28 @@ class AsrRouter:
             log.info("callrec: local transcription failed, falling back to omni (设置 allows it)")
             try:
                 return await self.omni(path)
+            except (StepFail, AsrHTTPError) as e2:
+                raise StepFail(f"{e}；回退到 omni 也失败：{e2}")
+
+    async def _omni_channel(self, path: str, lv: Optional[dict]) -> list[dict]:
+        if hasattr(self.omni, "channel"):
+            return await self.omni.channel(path, lv)
+        text = await self.omni(path)   # a transcriber without timestamps: the side as one sentence
+        start = (lv or {}).get("regions", [[0.0]])[0][0] if (lv or {}).get("regions") else 0.0
+        return [{"start": start, "end": (lv or {}).get("duration") or start, "text": text, "unit": "s"}]
+
+    async def channel(self, path: str, lv: Optional[dict] = None) -> list[dict]:
+        """v4.0.27 分声道: one side of the call, through the 转写方式 in use (local: FunASR without cam++)."""
+        if self.mode() != "local":
+            return await self._omni_channel(path, lv)
+        try:
+            return await self.local.channel(path, lv)
+        except StepFail as e:
+            if not local_settings(self.store)["local_fallback_omni"]:
+                raise
+            log.info("callrec: local transcription of one side failed, falling back to omni (设置 allows it)")
+            try:
+                return await self._omni_channel(path, lv)
             except (StepFail, AsrHTTPError) as e2:
                 raise StepFail(f"{e}；回退到 omni 也失败：{e2}")
 
@@ -1203,6 +1288,10 @@ MIME = {"m4a": "audio/mp4", "caf": "audio/x-caf", "wav": "audio/wav", "aac": "au
         "amr": "audio/amr", "flac": "audio/flac", "ogg": "audio/ogg", "opus": "audio/ogg", "webm": "audio/webm"}
 
 
+SPLIT_HINT = ("在巨魔录音机 › 设置 › 后处理与输出（旧版叫「混音器与合并器」）里打开「保留通道」（正式版功能），录音会把麦克风（我）"
+              "和扬声器（对方）分开保存；aiw 会分别转写两路，逐字稿标成「我：」「对方：」。没打开时仍按「说话人A/B」区分。")
+
+
 # ------------------------------------------------------------------------------------------------ service
 class CallRec:
     def __init__(self, store, secrets=None, conns=None, llm=None,
@@ -1219,7 +1308,8 @@ class CallRec:
         self.sem = asyncio.Semaphore(int(os.environ.get("AIW_CALLREC_PARALLEL", "1")))
         store._x(SCHEMA)
         store._x("CREATE INDEX IF NOT EXISTS ix_callrec_time ON call_records(recorded_at)")
-        for col in ("asr_fails INTEGER DEFAULT 0", "next_try_at REAL DEFAULT 0"):   # v4.0.26 per-file back-off
+        for col in ("asr_fails INTEGER DEFAULT 0", "next_try_at REAL DEFAULT 0",   # v4.0.26 per-file back-off
+                    "parts TEXT DEFAULT '[]'", "channels TEXT DEFAULT ''"):        # v4.0.27 分声道
             with contextlib.suppress(Exception):
                 store._x(f"ALTER TABLE call_records ADD COLUMN {col}")
         self.sweep_tmp()
@@ -1236,11 +1326,62 @@ class CallRec:
         f["updated_at"] = _now()
         self.store.update("call_records", rid, **f)
 
+    # -------------------------------------------------------------- v4.0.27 分声道: the recording's other files
+    @staticmethod
+    def parts_of(rec: Optional[dict]) -> list[dict]:
+        with contextlib.suppress(ValueError, TypeError):
+            v = json.loads((rec or {}).get("parts") or "[]")
+            return [p for p in v if isinstance(p, dict) and norm_md5(p.get("md5"))] if isinstance(v, list) else []
+        return []
+
+    @staticmethod
+    def clean_parts(parts: Any, primary_md5: str = "") -> list[dict]:
+        """[{name, md5, size}] from the phone: audio names only, valid md5 + size, not the primary, at most 6."""
+        out, seen = [], set()
+        for p in parts if isinstance(parts, list) else []:
+            if not isinstance(p, dict):
+                continue
+            md5, name = norm_md5(p.get("md5")), os.path.basename(str(p.get("name") or ""))[:120]
+            try:
+                size = int(p.get("size"))
+            except (TypeError, ValueError):
+                continue
+            if not md5 or md5 == primary_md5 or md5 in seen or size < 0 or ext_of(name) not in AUDIO_EXT:
+                continue
+            seen.add(md5)
+            out.append({"name": name, "md5": md5, "size": size})
+        return out[:6]
+
+    def merge_parts(self, rec: dict, parts: list[dict]) -> dict:
+        """Add parts the phone now reports (a recording first seen without its channel files keeps them too)."""
+        cur = self.parts_of(rec)
+        have = {p["md5"] for p in cur}
+        new = [dict(p, drive_ok=False) for p in parts if p["md5"] not in have]
+        if not new:
+            return rec
+        cur += new
+        from . import callrec_scan as SC
+        roles = SC.assign_roles([p["name"] for p in cur])
+        for p in cur:
+            p["role"] = roles.get(p["name"], "")
+        self._upd(rec["id"], parts=json.dumps(cur, ensure_ascii=False))
+        return self.get(rec["id"])
+
+    def set_part(self, rid: str, md5: str, **f):
+        rec = self.get(rid)
+        cur = self.parts_of(rec)
+        for p in cur:
+            if p["md5"] == md5:
+                p.update(f)
+        self._upd(rid, parts=json.dumps(cur, ensure_ascii=False))
+
     def ensure(self, md5: str, size: int, name: str, device_id: str = "", recorded_at: float = 0, duration: float = 0,
-               meta: Optional[dict] = None) -> dict:
+               meta: Optional[dict] = None, parts: Optional[list] = None) -> dict:
         rec = self.by_md5(md5)
         g = guess_meta(name, meta)
         if rec:
+            if parts:
+                rec = self.merge_parts(rec, parts)
             fix = {}
             if not rec.get("counterpart") and g["counterpart"]:
                 fix["counterpart"] = g["counterpart"]
@@ -1256,7 +1397,8 @@ class CallRec:
             "counterpart": g["counterpart"], "app": g["app"], "direction": g["direction"],
             "meta": json.dumps({k: v for k, v in (meta or {}).items() if isinstance(v, (str, int, float))}, ensure_ascii=False)[:2000],
             "transcript": "", "summary": "", "todos": "[]", "status": "new", "error": "", "attempts": 0,
-            "updated_at": _now()})
+            "parts": "[]", "channels": "", "updated_at": _now()}) if not parts else \
+            self.merge_parts(self.ensure(md5, size, name, device_id, recorded_at, duration, meta), parts)
 
     @staticmethod
     def delete_ok(rec: Optional[dict]) -> bool:
@@ -1267,7 +1409,13 @@ class CallRec:
         return bool(rec.get("transcript_ok")) and bool(rec.get("summary_ok")) and bool((rec.get("summary") or "").strip()) \
             and bool(rec.get("drive_ok")) and bool(rec.get("drive_file_id")) \
             and int(rec.get("drive_size") or -1) == int(rec.get("size") or -2) \
-            and norm_md5(rec.get("drive_md5")) != "" and norm_md5(rec.get("drive_md5")) == norm_md5(rec.get("md5"))
+            and norm_md5(rec.get("drive_md5")) != "" and norm_md5(rec.get("drive_md5")) == norm_md5(rec.get("md5")) \
+            and all(CallRec.part_ok(p) for p in CallRec.parts_of(rec))   # v4.0.27: every channel file archived too
+
+    @staticmethod
+    def part_ok(p: dict) -> bool:
+        return bool(p.get("drive_ok")) and bool(p.get("drive_id")) and int(p.get("drive_size") or -1) == int(p.get("size") or -2) \
+            and norm_md5(p.get("drive_md5")) != "" and norm_md5(p.get("drive_md5")) == norm_md5(p.get("md5"))
 
     def drive_ready(self) -> bool:
         try:
@@ -1280,7 +1428,8 @@ class CallRec:
         the Drive connector can take one (not connected = keep it on the phone and wait; nothing to do here)."""
         if not rec or not rec.get("transcript_ok"):
             return True
-        return not rec.get("drive_ok") and self.drive_ready()
+        missing = not rec.get("drive_ok") or not all(self.part_ok(p) for p in self.parts_of(rec))
+        return missing and self.drive_ready()
 
     @staticmethod
     def in_backoff(rec: Optional[dict], now: Optional[float] = None) -> bool:
@@ -1302,7 +1451,20 @@ class CallRec:
                 "processing": rid in self.running and not self.running[rid].done(),
                 "need_audio": self.need_audio(rec), "delete_ok": self.delete_ok(rec),
                 "drive_ready": self.drive_ready(),
-                "local_deleted": bool(rec.get("local_deleted_at"))}
+                "local_deleted": bool(rec.get("local_deleted_at")),
+                # v4.0.27 分声道: the recording's channel files (the phone deletes the whole group only when each one
+                # is archived with the same size + md5) and how the transcript was split
+                "parts": [{"name": p.get("name") or "", "md5": p["md5"], "size": p.get("size"), "role": p.get("role") or "",
+                           "drive_ok": self.part_ok(p), "drive_size": p.get("drive_size"),
+                           "drive_md5": norm_md5(p.get("drive_md5"))} for p in self.parts_of(rec)],
+                "channels": self.channels_of(rec)}
+
+    @staticmethod
+    def channels_of(rec: Optional[dict]) -> dict:
+        with contextlib.suppress(ValueError, TypeError):
+            v = json.loads((rec or {}).get("channels") or "{}")
+            return v if isinstance(v, dict) else {}
+        return {}
 
     # -------------------------------------------------------------- temp audio
     def tmp_path(self, rid: str, ext: str) -> str:
@@ -1320,20 +1482,32 @@ class CallRec:
                         else:
                             os.remove(p)
 
+    def sweep_staged(self, older_than: float = 3600):
+        """Channel files staged by /upload_part whose recording never came (an aborted round): gone after an hour."""
+        with contextlib.suppress(OSError):
+            for f in os.listdir(self.tmp_dir):
+                p = os.path.join(self.tmp_dir, f)
+                if f.startswith("part-") and f.endswith(".staged"):
+                    with contextlib.suppress(OSError):
+                        if _now() - os.path.getmtime(p) > older_than:
+                            os.remove(p)
+
     def tmp_files(self) -> list[str]:
         with contextlib.suppress(OSError):
             return sorted(os.listdir(self.tmp_dir))
         return []
 
     # -------------------------------------------------------------- pipeline
-    def start(self, rid: str, audio: Optional[str] = None) -> bool:
+    def start(self, rid: str, audio: Optional[str] = None, parts: Optional[list] = None) -> bool:
+        """parts (v4.0.27): [{path, name, md5, size}] - the recording's channel files, temp copies like audio."""
         t = self.running.get(rid)
         if t is not None and not t.done():
-            if audio:   # already working on it: this copy is not needed
-                with contextlib.suppress(OSError):
-                    os.remove(audio)
+            for f in [audio] + [p["path"] for p in parts or []]:   # already working on it: these copies are not needed
+                if f:
+                    with contextlib.suppress(OSError):
+                        os.remove(f)
             return False
-        self.running[rid] = asyncio.get_running_loop().create_task(self.process(rid, audio))
+        self.running[rid] = asyncio.get_running_loop().create_task(self.process(rid, audio, parts))
         return True
 
     async def wait_idle(self, timeout: float = 30):
@@ -1341,20 +1515,79 @@ class CallRec:
         if ts:
             await asyncio.wait_for(asyncio.gather(*ts, return_exceptions=True), timeout)
 
-    async def process(self, rid: str, audio: Optional[str] = None):
+    async def process(self, rid: str, audio: Optional[str] = None, parts: Optional[list] = None):
         try:
             async with self.sem:
-                await self._process(rid, audio)
+                await self._process(rid, audio, parts or [])
         except Exception as e:  # noqa: BLE001 - never kills the server; error type only
             log.warning("callrec %s: unexpected %s", rid, type(e).__name__)
             with contextlib.suppress(Exception):
                 self._upd(rid, status="error", error=f"内部错误：{type(e).__name__}")
         finally:
-            if audio:   # the temp audio goes whatever happened
-                with contextlib.suppress(OSError):
-                    os.remove(audio)
+            for f in [audio] + [p.get("path") for p in parts or []]:   # the temp audio goes whatever happened
+                if f:
+                    with contextlib.suppress(OSError):
+                        os.remove(f)
 
-    async def _process(self, rid: str, audio: Optional[str]):
+    def swap(self) -> bool:
+        return bool((self.store.kv_get(SETTINGS_KEY, {}) or {}).get("swap_channels"))
+
+    async def transcribe_group(self, rid: str, audio: str, parts: list) -> str:
+        """v4.0.27 分声道: both sides apart (channel files, or a stereo file) -> 「我/对方」; else the whole file as before
+        (cam++ 说话人A/B). Records how it was split (channels) - names of TrollRecorder's files only, no text."""
+        from . import callrec_split as SP
+        work = tempfile.mkdtemp(prefix="aiw-callrec-split-", dir=self.tmp_dir)
+        try:
+            plan = None
+            try:
+                plan = await SP.prepare(audio, [{"path": p["path"], "name": p.get("name") or ""} for p in parts],
+                                        work, self.swap())
+            except SP.SplitFail as e:
+                log.info("callrec %s: split skipped (%s), whole file instead", rid, type(e).__name__)
+            if plan is None:
+                self._upd(rid, channels=json.dumps({"mode": "mono", "parts": len(parts), "at": _now()}))
+                return await self.transcribe(audio)
+            try:
+                r = await SP.transcribe(self.transcribe, plan)
+            except SP.SplitFail as e:
+                raise StepFail(str(e))
+            self._upd(rid, channels=json.dumps({"mode": plan["mode"], "swap": plan["swap"], "src": plan["src"],
+                                                "notes": r["notes"], "me": plan.get("me_levels"),
+                                                "other": plan.get("other_levels"), "at": _now()}, ensure_ascii=False))
+            return r["text"]
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    async def drive_parts(self, rid: str, parts: list, errs: list):
+        """Archive each channel file next to the recording (<name>_我 / _对方 / _声道N) and check size + md5."""
+        rec = self.get(rid)
+        have = {p["md5"]: p for p in parts if p.get("path")}
+        month = time.strftime("%Y-%m", time.localtime(float(rec.get("recorded_at") or _now())))
+        base = os.path.splitext(drive_name(rec))[0]
+        for i, p in enumerate(self.parts_of(rec), 1):
+            if self.part_ok(p):
+                continue
+            src = have.get(p["md5"])
+            if not src:
+                errs.append("等待手机重新上传分声道文件以存入云盘")
+                continue
+            label = {"me": "我", "other": "对方"}.get(p.get("role") or "", f"声道{i}")
+            ext = ext_of(p.get("name") or src["path"])
+            try:
+                j = await self.drive.upload(src["path"], f"{base}_{label}.{ext or 'm4a'}", p["md5"], month,
+                                            MIME.get(ext, "application/octet-stream"))
+                dsize, dmd5 = int(j.get("size") or -1), norm_md5(j.get("md5Checksum"))
+                ok = dsize == int(p["size"]) and dmd5 == p["md5"]
+                self.set_part(rid, p["md5"], drive_id=j.get("id") or "", drive_size=dsize, drive_md5=dmd5, drive_ok=ok)
+                if not ok:
+                    errs.append("分声道文件云盘核对不一致，录音保留在手机上")
+            except StepFail as e:
+                errs.append(f"分声道文件云盘上传失败：{e}")
+            except Exception as e:  # noqa: BLE001
+                errs.append(f"分声道文件云盘上传失败：{type(e).__name__}")
+
+    async def _process(self, rid: str, audio: Optional[str], parts: Optional[list] = None):
+        parts = parts or []
         rec = self.get(rid)
         if not rec:
             return
@@ -1365,7 +1598,7 @@ class CallRec:
             if audio:
                 failed = True
                 try:
-                    text = await self.transcribe(audio)
+                    text = await self.transcribe_group(rid, audio, parts)
                     if text.strip():
                         self._upd(rid, transcript=text.strip(), transcript_ok=1, asr_fails=0, next_try_at=0)
                         failed = False
@@ -1426,6 +1659,10 @@ class CallRec:
                     errs.append("云盘上的文件不见了或已改变，需要重新上传")
             except StepFail as e:
                 errs.append(f"云盘核对失败：{e}")
+        rec = self.get(rid)
+        if self.parts_of(rec) and not all(self.part_ok(p) for p in self.parts_of(rec)) and \
+                (self.drive_ready() or audio):
+            await self.drive_parts(rid, parts, errs)
         rec = self.get(rid)
         done = self.delete_ok(rec)
         self._upd(rid, status="done" if done else ("partial" if errs else "processing"), error="；".join(errs)[:600])
@@ -1500,7 +1737,8 @@ class CallRec:
     # -------------------------------------------------------------- device reports
     def device_report(self, body: dict) -> dict:
         dev = re.sub(r"[^\w.:\-]", "", str(body.get("device_id") or "iphone"))[:60] or "iphone"
-        allowed = ("enabled", "dirs", "dir", "watchdog", "recent", "pending", "keepalive", "app_version", "errors")
+        allowed = ("enabled", "dirs", "dir", "watchdog", "recent", "pending", "keepalive", "app_version", "errors",
+                   "split")
         rep = {k: body[k] for k in allowed if k in body}
         raw = json.dumps(rep, ensure_ascii=False)
         if len(raw) > 20000:
@@ -1549,6 +1787,15 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
                 "machine_pref": ls["local_machine"], "machines": loc.machines(), "fallback_omni": ls["local_fallback_omni"],
                 "status": {**loc.cached(mid), "machine": mid or ""} if mid else {"state": "no_machine", "detail": ""}}
 
+    def _split_view() -> dict:
+        """v4.0.27 分声道: the swap switch + how the latest recordings were split (no transcript)."""
+        rows = store._x("SELECT * FROM call_records WHERE channels != '' AND channels IS NOT NULL "
+                        "ORDER BY updated_at DESC LIMIT 1")
+        last = svc.channels_of(rows[0]) if rows else {}
+        if rows:
+            last = {**last, "recorded_at": rows[0].get("recorded_at"), "parts": [p.get("name") for p in svc.parts_of(rows[0])]}
+        return {"swap": svc.swap(), "last": last, "hint": SPLIT_HINT}
+
     @app.get("/api/callrec/settings", dependencies=[Depends(auth)])
     async def cr_settings():
         asr = asr_choice(store, secrets) if not hasattr(svc.transcribe, "endpoint") else svc.transcribe.endpoint()
@@ -1566,6 +1813,7 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
                 "summary_model": summary_choice(store) or "主模型（设置 › 模型 › 主模型）",
                 "drive": drive_st, "google": drive_st,   # "google": the 4.0.24 clients' key
                 "ffmpeg": bool(shutil.which("ffmpeg")), "devices": store.kv_get(DEVICE_KEY, {}) or {},
+                "split": _split_view(),
                 "delete_policy": "转写和摘要都已保存、云盘大小和 MD5 一致后，立即从手机删除"}
 
     @app.put("/api/callrec/settings", dependencies=[Depends(auth)])
@@ -1587,6 +1835,8 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
             cur["local_machine"] = mid
         if "local_fallback_omni" in body:
             cur["local_fallback_omni"] = bool(body.get("local_fallback_omni"))
+        if "swap_channels" in body:   # v4.0.27 分声道「交换我/对方」
+            cur["swap_channels"] = bool(body.get("swap_channels"))
         if "segment_seconds" in body:
             try:
                 cur["segment_seconds"] = max(20, min(int(body["segment_seconds"]), WAV_SEG_MAX))
@@ -1609,6 +1859,9 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
             return {"known": False, "need_audio": True, "delete_ok": False}
         if int(rec["size"]) != size:
             raise HTTPException(409, "同一 MD5 的文件大小不同")
+        parts = svc.clean_parts(body.get("parts"), md5)   # v4.0.27: channel files found next to it since
+        if parts:
+            rec = svc.merge_parts(rec, parts)
         if svc.in_backoff(rec) and not body.get("force"):
             # v4.0.26: transcription failed lately -> do not ask for the audio again before retry_at (the phone's
             # 「立即处理一次」sends force=true). Stops one failing file from being re-sent every round.
@@ -1619,18 +1872,8 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
             svc.start(rec["id"])
         return {"known": True, **svc.status(svc.get(rec["id"]))}
 
-    @app.post("/api/callrec/upload", dependencies=[Depends(auth)])
-    async def cr_upload(request: Request, md5: str = "", size: int = -1, name: str = "", device_id: str = "",
-                        recorded_at: float = 0, duration: float = 0, meta: str = ""):
-        md5 = norm_md5(md5)
-        if not md5 or size < 0:
-            raise HTTPException(400, "缺少 md5 / size")
-        if ext_of(name) not in AUDIO_EXT:
-            raise HTTPException(400, "不是录音文件")
-        try:
-            mobj = json.loads(meta) if meta else {}
-        except ValueError:
-            mobj = {}
+    async def _receive(request: Request, md5: str, size: int) -> str:
+        """The request body into a temp file, checked against md5 + size; -> its path (removed on any error)."""
         tmp = os.path.join(svc.tmp_dir, f"in-{uuid.uuid4().hex[:10]}.part")
         cap = int(MAX_MB * 1024 * 1024)
         n, h = 0, hashlib.md5()  # noqa: S324
@@ -1644,11 +1887,73 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
                     f.write(chunk)
             if n != size or h.hexdigest() != md5:
                 raise HTTPException(422, "上传的数据和手机上的文件不一致（大小或 MD5 不同），请重试")
-            rec = svc.ensure(md5, size, name, device_id, recorded_at, duration, mobj if isinstance(mobj, dict) else {})
+            return tmp
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+            raise
+
+    def _staged(group: str, md5: str) -> str:
+        return os.path.join(svc.tmp_dir, f"part-{group}-{md5}.staged")
+
+    @app.post("/api/callrec/upload_part", dependencies=[Depends(auth)])
+    async def cr_upload_part(request: Request, group: str = "", md5: str = "", size: int = -1, name: str = ""):
+        """v4.0.27 分声道: one channel file of a recording (group = the primary file's md5), sent BEFORE the primary's
+        /upload; kept as a temp file until that upload picks it up (swept after an hour, never kept)."""
+        group, md5 = norm_md5(group), norm_md5(md5)
+        if not group or not md5 or size < 0:
+            raise HTTPException(400, "缺少 group / md5 / size")
+        if ext_of(name) not in AUDIO_EXT:
+            raise HTTPException(400, "不是录音文件")
+        svc.sweep_staged()
+        tmp = await _receive(request, md5, size)
+        os.replace(tmp, _staged(group, md5))
+        return {"ok": True, "md5": md5, "size": size}
+
+    @app.post("/api/callrec/upload", dependencies=[Depends(auth)])
+    async def cr_upload(request: Request, md5: str = "", size: int = -1, name: str = "", device_id: str = "",
+                        recorded_at: float = 0, duration: float = 0, meta: str = "", parts: str = ""):
+        md5 = norm_md5(md5)
+        if not md5 or size < 0:
+            raise HTTPException(400, "缺少 md5 / size")
+        if ext_of(name) not in AUDIO_EXT:
+            raise HTTPException(400, "不是录音文件")
+        try:
+            mobj = json.loads(meta) if meta else {}
+        except ValueError:
+            mobj = {}
+        try:   # v4.0.27: [{name, md5, size}] of the channel files sent before with /upload_part
+            plist = svc.clean_parts(json.loads(parts) if parts else [], md5)
+        except ValueError:
+            raise HTTPException(400, "parts 不是 JSON")
+        missing = [p["name"] for p in plist if not os.path.exists(_staged(md5, p["md5"]))]
+        if missing:
+            raise HTTPException(409, "分声道文件还没上传：" + "、".join(missing))
+        tmp = os.path.join(svc.tmp_dir, f"in-{uuid.uuid4().hex[:10]}.part")
+        cap = int(MAX_MB * 1024 * 1024)
+        n, h = 0, hashlib.md5()  # noqa: S324
+        try:
+            with open(tmp, "wb") as f:
+                async for chunk in request.stream():
+                    n += len(chunk)
+                    if n > cap:
+                        raise HTTPException(413, "录音太大")
+                    h.update(chunk)
+                    f.write(chunk)
+            if n != size or h.hexdigest() != md5:
+                raise HTTPException(422, "上传的数据和手机上的文件不一致（大小或 MD5 不同），请重试")
+            rec = svc.ensure(md5, size, name, device_id, recorded_at, duration, mobj if isinstance(mobj, dict) else {},
+                             plist)
             dest = svc.tmp_path(rec["id"] + "-" + uuid.uuid4().hex[:6], ext_of(name))
             os.replace(tmp, dest)
             tmp = ""
-            started = svc.start(rec["id"], dest)
+            jobs = []
+            for p in plist:   # the staged channel files go with this run (and are removed with it)
+                pd = svc.tmp_path(f"{rec['id']}-{uuid.uuid4().hex[:6]}-part", ext_of(p["name"]))
+                with contextlib.suppress(OSError):
+                    os.replace(_staged(md5, p["md5"]), pd)
+                    jobs.append({**p, "path": pd})
+            started = svc.start(rec["id"], dest, jobs)
             return {"id": rec["id"], "started": started, **svc.status(svc.get(rec["id"]))}
         finally:
             if tmp:

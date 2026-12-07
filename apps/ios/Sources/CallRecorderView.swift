@@ -130,6 +130,8 @@ struct CallRecorderSettingsView: View {
 
             transcribeSection
 
+            splitSection
+
             Section(header: Text("模型（服务器）").textCase(nil),
                     footer: Text("转写：选「主模型供应商」时，通话模型能转写文件就用它，否则用主模型供应商的 qwen3.8-omni-flash；选「云电脑本地」时用云电脑上的 FunASR。摘要和待办用主模型（设置 › 模型）。\(server.b("ffmpeg") ? "" : "服务器没有 ffmpeg，长录音无法切段，请更新服务器镜像。")")) {
                 HStack { Text("转写"); Spacer(); Text(asr.s("model").isEmpty ? "—" : asr.s("model")).font(.caption).foregroundColor(.secondary) }
@@ -169,7 +171,7 @@ struct CallRecorderSettingsView: View {
     @ViewBuilder private var transcribeSection: some View {
         // v4.0.27 转写方式: 云电脑本地（FunASR）or 主模型供应商 omni; which cloud machine; local install state
         Section(header: Text("转写方式").textCase(nil),
-                footer: Text("云电脑本地（FunASR）：录音传到你的 InstaBox 云电脑，用 FunASR（paraformer-zh + 标点 + cam++ 说话人分离）转成「说话人A：/说话人B：」逐字稿，转完立即删除云电脑上的临时音频和结果文件；需要时自动唤醒云电脑并保持唤醒到转完。第一次要安装（下载约 2.3 GB 模型，10-30 分钟）。失败时录音留在手机上，按 10 分钟、30 分钟、2 小时、6 小时重试，不会自动改用 omni（除非打开下面的回退）。")) {
+                footer: Text("云电脑本地（FunASR）：录音传到你的 InstaBox 云电脑，用 FunASR（paraformer-zh + 标点 + cam++ 说话人分离）转成「说话人A：/说话人B：」逐字稿（录音带分声道时不用 cam++，两路分别转写后标成「我：/对方：」），转完立即删除云电脑上的临时音频和结果文件；需要时自动唤醒云电脑并保持唤醒到转完。第一次要安装（下载约 2.3 GB 模型，10-30 分钟）。失败时录音留在手机上，按 10 分钟、30 分钟、2 小时、6 小时重试，不会自动改用 omni（除非打开下面的回退）。")) {
             Picker("转写方式", selection: Binding(get: { server.s("asr_mode_effective") },
                                                 set: { v in Task { await put(["asr_mode": v]) } })) {
                 ForEach(Array(server.a("asr_modes").enumerated()), id: \.offset) { _, m in
@@ -205,6 +207,32 @@ struct CallRecorderSettingsView: View {
                 Toggle("本地失败时改用 omni 转写", isOn: Binding(get: { local.b("fallback_omni") },
                                                           set: { v in Task { await put(["local_fallback_omni": v]) } }))
             }
+        }
+    }
+
+    /// v4.0.27 分声道（我/对方）: did the latest recording come with its channels apart, how the server split the last
+    /// one, and the 交换我/对方 switch
+    private var split: JSON { server.o("split") }
+    private func splitModeText(_ last: JSON) -> String {
+        switch last.s("mode") {
+        case "files": return "最近一次转写：按两个分通道文件分开转写（我 = \(last.o("src").s("me"))，对方 = \(last.o("src").s("other"))）"
+        case "stereo": return "最近一次转写：按双声道分开转写（我 = \(last.o("src").s("me"))，对方 = \(last.o("src").s("other"))）"
+        case "mono": return "最近一次转写：没有分声道，整段转写（说话人A/B）"
+        default: return "服务器还没有转写过录音"
+        }
+    }
+    @ViewBuilder private var splitSection: some View {
+        Section(header: Text("分声道（我 / 对方）").textCase(nil),
+                footer: Text(split.s("hint").isEmpty ? "在巨魔录音机 › 设置 › 后处理与输出（旧版叫「混音器与合并器」）里打开「保留通道」（正式版功能），录音会把麦克风（我）和扬声器（对方）分开保存；aiw 会分别转写两路，逐字稿标成「我：」「对方：」。没打开时仍按「说话人A/B」区分。" : split.s("hint"))) {
+            Text(cr.splitInfo.isEmpty ? "还没有检查过录音（点「立即处理一次」）" : cr.splitInfo)
+                .font(.caption).foregroundColor(cr.splitInfo.contains("检测到分声道") ? .green : .secondary)
+            Text(splitModeText(split.o("last"))).font(.caption).foregroundColor(.secondary)
+            ForEach(Array(((split.o("last")["notes"] as? [String]) ?? []).enumerated()), id: \.offset) { _, n in
+                Text("⚠️ " + n).font(.caption2).foregroundColor(.orange)
+            }
+            Toggle("交换我/对方", isOn: Binding(get: { split.b("swap") }, set: { v in Task { await put(["swap_channels": v]) } }))
+            Text("转写出来「我」和「对方」说反了就打开它：两个分通道文件时交换两者，双声道文件时交换左右声道（对之后的录音生效）。")
+                .font(.caption2).foregroundColor(.secondary)
         }
     }
 

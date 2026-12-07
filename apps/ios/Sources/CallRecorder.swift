@@ -25,6 +25,10 @@ import AVFoundation
 ///     visible)? If not, launch TrollRecorder in the background (FBSSystemService __ActivateSuspended, then
 ///     SBSLaunchApplicationWithIdentifier suspended); only when that does not bring the service back AND no call is
 ///     going on AND the phone is not in use (screen off or locked), open it normally. Results are kept and shown.
+///  6. v4.0.27 分声道 (callrec_scan.group_recordings): one recording = one group. TrollRecorder 正式版「保留通道」keeps the
+///     microphone (我) and speaker (对方) channel files next to audio.mixed.m4a; they are uploaded with it
+///     (/api/callrec/upload_part, then /api/callrec/upload?parts=), archived to Drive too, and the whole group is
+///     deleted only when every file's Drive copy matches (mayDeleteParts). A stereo mixed file is split on the server.
 /// Privacy: no audio, transcript or phone number goes to the console log; the page shows file names on the phone only.
 final class CallRecorder: ObservableObject {
     static let shared = CallRecorder()
@@ -48,6 +52,11 @@ final class CallRecorder: ObservableObject {
     static let audioExts: Set<String> = ["m4a", "caf", "wav", "aac", "mp3"]
     static let skipDirs = try! NSRegularExpression(pattern: "^(\\.?trash|\\.trashes|recycle|回收站|已删除|deleted|tmp|temp|\\.tmp|caches?|\\.cache|backup)$", options: [.caseInsensitive])
     static let channelFile = try! NSRegularExpression(pattern: "(^|[._\\-\\s])(mic|microphone|speaker|uplink|downlink|channel ?[12]|ch[12]|麦克风|扬声器)([._\\-\\s]|$)", options: [.caseInsensitive])
+    // v4.0.27 分声道 (= callrec_scan.ROLE_ME / ROLE_OTHER / ROLE_COMBINED / CHANNEL_WORD)
+    static let roleMe = try! NSRegularExpression(pattern: "(^|[._\\-\\s])(mic|microphone|local|self|me|uplink|input|麦克风|本机|我)([._\\-\\s]|$)", options: [.caseInsensitive])
+    static let roleOther = try! NSRegularExpression(pattern: "(^|[._\\-\\s])(speaker|remote|other|peer|downlink|output|扬声器|对方)([._\\-\\s]|$)", options: [.caseInsensitive])
+    static let roleCombined = try! NSRegularExpression(pattern: "(^|[._\\-\\s])(combined|stereo|merged)([._\\-\\s]|$)", options: [.caseInsensitive])
+    static let channelWord = try! NSRegularExpression(pattern: "[._\\-\\s]?(mic|microphone|speaker|uplink|downlink|channel ?[12]|ch[12]|麦克风|扬声器|local|remote|self|other|peer|me|input|output|本机|对方|我)(?=[._\\-\\s]|$)", options: [.caseInsensitive])
     static let stableSeconds: Double = 30
     static let minAge: Double = 20
     static let scanEvery: Double = 60
@@ -80,6 +89,8 @@ final class CallRecorder: ObservableObject {
     @Published var lastRun: Date?
     @Published var lastSummary = ""
     @Published var pendingCount = 0
+    /// v4.0.27 分声道: what the latest recording looked like (channel files next to it / a stereo file / mono)
+    @Published var splitInfo = ""
 
     private struct FileState: Codable { var size: Int64; var mtime: Double; var since: Double; var md5 = ""; var serverId = ""
         var attempts = 0; var nextTry: Double = 0; var lastError = "" }
@@ -173,12 +184,13 @@ final class CallRecorder: ObservableObject {
             let inCall = callActive()
             let now = Date().timeIntervalSince1970
             for f in listAudio(dir) {
-                guard finished(f.path, size: f.size, mtime: f.mtime, now: now, inCall: inCall) else { continue }
+                // a group is finished when none of its files (mixed + channel files) changed for stableSeconds
+                guard finished(f.path, size: f.groupSize, mtime: f.groupMtime, now: now, inCall: inCall) else { continue }
                 if !force, let st = files[f.path] {
                     if st.nextTry > now { continue }
                     if !st.md5.isEmpty, let b = backoffs[st.md5], b.nextTry > now { continue }
                 }
-                guard let r = await handle(f.path, size: f.size, mtime: f.mtime, force: force) else { continue }
+                guard let r = await handle(f, force: force) else { continue }
                 if r { done += 1 } else { kept += 1 }
             }
         }
@@ -219,7 +231,8 @@ final class CallRecorder: ObservableObject {
 
     // ---------------------------------------------------------------- one file
     /// true = processed and deleted from the phone, false = kept for a later try, nil = skipped (still backing off)
-    private func handle(_ path: String, size: Int64, mtime: Double, force: Bool = false) async -> Bool? {
+    private func handle(_ f: AudioFile, force: Bool = false) async -> Bool? {
+        let path = f.path, size = f.size, mtime = f.mtime
         let name = (path as NSString).lastPathComponent
         let shown = CallRecorder.displayName(path, mtime: mtime)
         var st = files[path] ?? FileState(size: size, mtime: mtime, since: Date().timeIntervalSince1970)
@@ -258,19 +271,50 @@ final class CallRecorder: ObservableObject {
         defer { if let t = tmpCopy { try? FileManager.default.removeItem(atPath: t) } }
         guard let md5 = CallRecorder.md5(readPath) else { return keep("计算 MD5 失败") }
         st.md5 = md5
+        // v4.0.27 分声道: the recording's channel files (保留通道), read the same way (root-helper copies removed after)
+        var parts: [PartFile] = []
+        defer { for x in parts { if let t = x.tmp { try? FileManager.default.removeItem(atPath: t) } } }
+        for p in f.parts {
+            var rp = p.path, tc: String? = nil
+            if !FileManager.default.isReadableFile(atPath: p.path) {
+                guard let c = helperCopy(p.path) else { return keep("读不到分声道文件（无权限）") }
+                rp = c; tc = c
+            }
+            guard let pm = CallRecorder.md5(rp) else { return keep("计算分声道文件 MD5 失败") }
+            parts.append(PartFile(file: p, md5: pm, read: rp, tmp: tc))
+        }
+        let chans = CallRecorder.channelCount(readPath)
+        let partNames = parts.map { ($0.file.path as NSString).lastPathComponent }
+        let info = !parts.isEmpty ? "检测到分声道：\(parts.count) 个分通道文件（\(partNames.joined(separator: "、"))）"
+            : chans == 2 ? "检测到分声道：双声道文件（左/右声道分开转写）"
+            : "未检测到分声道（单声道混音，按说话人A/B区分；可在巨魔录音机打开「保留通道」）"
+        ui { self.splitInfo = shown + "：" + info }
         if !force, let b = backoffs[md5], b.nextTry > Date().timeIntervalSince1970 {
             // the same recording under another path / after the list was rebuilt: still waiting, nothing to log
             st.attempts -= 1; st.nextTry = b.nextTry; files[path] = st
             return nil
         }
         do {
-            var s = try await API.shared.obj("POST", "/api/callrec/check", ["md5": md5, "size": size, "name": name, "force": force])
+            let partsBody: [JSON] = parts.map { ["name": ($0.file.path as NSString).lastPathComponent, "md5": $0.md5, "size": $0.file.size] }
+            var s = try await API.shared.obj("POST", "/api/callrec/check", ["md5": md5, "size": size, "name": name, "force": force,
+                                                                          "parts": partsBody])
             if s.b("backoff") && !s.b("need_audio") && !s.b("transcript_ok") {
                 // the server is backing off this file (transcription failed lately): do not re-send it
                 let why = s.s("error").isEmpty ? "转写失败，等待重试" : s.s("error")
                 return keep("已保留：" + why, retryAt: s.d("retry_at"), serverFails: Int(s.d("asr_fails")))
             }
             if s.b("need_audio") {
+                // the channel files first: the recording's upload names them and the server takes them along
+                for x in parts {
+                    let pn = (x.file.path as NSString).lastPathComponent
+                    var pc = URLComponents()
+                    pc.queryItems = [URLQueryItem(name: "group", value: md5), URLQueryItem(name: "md5", value: x.md5),
+                                     URLQueryItem(name: "size", value: String(x.file.size)), URLQueryItem(name: "name", value: pn)]
+                    let pqs = (pc.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B")
+                    _ = try await API.shared.postFile("/api/callrec/upload_part?" + pqs, file: URL(fileURLWithPath: x.read),
+                                                      contentType: "audio/" + (pn as NSString).pathExtension.lowercased(), timeout: 1800) { _ in }
+                }
+                let partsJSON = (try? JSONSerialization.data(withJSONObject: partsBody)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
                 let meta = metaFor(path, mtime: mtime, readPath: readPath)
                 var comps = URLComponents()
                 comps.queryItems = [URLQueryItem(name: "md5", value: md5), URLQueryItem(name: "size", value: String(size)),
@@ -278,7 +322,8 @@ final class CallRecorder: ObservableObject {
                                     URLQueryItem(name: "device_id", value: DeviceBridge.shared.deviceId),
                                     URLQueryItem(name: "recorded_at", value: String(format: "%.0f", meta.start)),
                                     URLQueryItem(name: "duration", value: String(format: "%.1f", meta.duration)),
-                                    URLQueryItem(name: "meta", value: meta.json)]
+                                    URLQueryItem(name: "meta", value: meta.json),
+                                    URLQueryItem(name: "parts", value: partsJSON)]
                 // URLQueryItem leaves "+" alone, which a server reads as a space (+86 numbers in meta)
                 let qs = (comps.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B")
                 let ct = "audio/" + ((name as NSString).pathExtension.lowercased())
@@ -308,11 +353,27 @@ final class CallRecorder: ObservableObject {
                 }
                 return keep("已保留：" + why, retryAt: s.d("retry_at"), serverFails: Int(s.d("asr_fails")))
             }
+            // v4.0.27: every channel file must be archived with the same size + md5, and still be that file right now
+            var nowParts: [String: (Int64?, String?)] = [:]
+            for x in parts {
+                var nm: String? = nil
+                if x.tmp == nil { nm = CallRecorder.md5(x.file.path) }
+                else if let c = helperCopy(x.file.path) {
+                    nm = CallRecorder.md5(c)
+                    try? FileManager.default.removeItem(atPath: c)
+                }
+                nowParts[x.md5] = (CallRecorder.fileSize(x.file.path), nm)
+            }
+            guard CallRecorder.mayDeleteParts(parts.map { ($0.md5, $0.file.size) }, s, now: nowParts) else {
+                return keep("已保留：分声道文件云盘未核对通过", retryAt: s.d("retry_at"))
+            }
+            // the whole group: channel files first, the recording last (a leftover recording alone is retried)
+            guard deleteFiles(parts.map { $0.file.path }) else { return keep("核对通过，但分声道文件删除失败（权限），下次再试") }
             guard deleteFile(path) else { return keep("核对通过，但删除失败（权限），下次再试") }
             _ = try? await API.shared.obj("POST", "/api/callrec/items/\(rid)/deleted", ["md5": md5, "size": size])
             files[path] = nil
             backoffs[md5] = nil
-            log(md5, shown, "已转写、摘要、存入云盘并核对一致，已从手机删除", ok: true)
+            log(md5, shown, "已转写、摘要、存入云盘并核对一致，已从手机删除" + (parts.isEmpty ? "" : "（连同 \(parts.count) 个分声道文件）"), ok: true)
             return true
         } catch {
             return keep("上传/处理失败：\(error.localizedDescription)")
@@ -328,6 +389,27 @@ final class CallRecorder: ObservableObject {
         guard Int64(drive.d("size")) == localSize, Int64(s.d("size")) == localSize else { return false }
         guard let ns = nowSize, ns == localSize, let nm = nowMd5, nm.lowercased() == md5 else { return false }
         return true
+    }
+
+    /// v4.0.27: each local channel file (md5, size) is listed by the server with a verified Drive copy of the same size
+    /// + md5 (callrec_scan.may_delete_group), and right now still has that size + md5
+    static func mayDeleteParts(_ local: [(String, Int64)], _ s: JSON, now: [String: (Int64?, String?)]) -> Bool {
+        let srv = s.a("parts")
+        for (md5, size) in local {
+            let m = md5.lowercased()
+            guard let p = srv.first(where: { $0.s("md5").lowercased() == m }), p.b("drive_ok"),
+                  p.s("drive_md5").lowercased() == m, Int64(p.d("drive_size")) == size, Int64(p.d("size")) == size else { return false }
+            guard let n = now[md5], let ns = n.0, ns == size, let nm = n.1, nm.lowercased() == m else { return false }
+        }
+        return true
+    }
+
+    /// several audio files of one recording: in-process first, the rest in one root-helper call (callrec-rm a b …)
+    private func deleteFiles(_ paths: [String]) -> Bool {
+        var left: [String] = []
+        for p in paths { if (try? FileManager.default.removeItem(atPath: p)) == nil { left.append(p) } }
+        if !left.isEmpty { _ = helper(["callrec-rm"] + left, timeout: 20) }
+        return paths.allSatisfy { !FileManager.default.fileExists(atPath: $0) }
     }
 
     private func deleteFile(_ path: String) -> Bool {
@@ -383,7 +465,13 @@ final class CallRecorder: ObservableObject {
     }
 
     // ---------------------------------------------------------------- folder discovery
-    struct AudioFile { let path: String; let size: Int64; let mtime: Double }
+    struct AudioFile { let path: String; let size: Int64; let mtime: Double
+        /// v4.0.27: the recording's channel files (保留通道), uploaded / deleted with it
+        var parts: [AudioFile] = []
+        var groupSize: Int64 { size + parts.reduce(0) { $0 + $1.size } }
+        var groupMtime: Double { max(mtime, parts.map { $0.mtime }.max() ?? 0) }
+    }
+    private struct PartFile { let file: AudioFile; let md5: String; let read: String; let tmp: String? }
     func probeAsync() { q.async { self.probe() } }
     /// probes every candidate; picks the folder to watch (the typed path wins)
     func probe() {
@@ -397,8 +485,10 @@ final class CallRecorder: ObservableObject {
             let readable = exists && (try? FileManager.default.contentsOfDirectory(atPath: p)) != nil
             let writable = exists && access(p, W_OK) == 0
             var n = 0, via = ""
-            if readable { n = walk(p).count; via = "aiw" }
-            else if exists, let r = helper(["callrec-ls", p], timeout: 20), r.b("ok") { n = r.a("files").count; via = "root helper" }
+            if readable { n = CallRecorder.group(walk(p)).count; via = "aiw" }
+            else if exists, let r = helper(["callrec-ls", p], timeout: 20), r.b("ok") {
+                n = CallRecorder.group(r.a("files").map { AudioFile(path: $0.s("path"), size: 0, mtime: 0) }).count; via = "root helper"
+            }
             out.append(DirProbe(path: p, exists: exists, readable: readable || via == "root helper", writable: writable, files: n, via: via))
         }
         var pick = ""
@@ -426,13 +516,13 @@ final class CallRecorder: ObservableObject {
     private func listAudio(_ dir: String) -> [AudioFile] {
         guard !dir.isEmpty else { return [] }
         if FileManager.default.isReadableFile(atPath: dir), (try? FileManager.default.contentsOfDirectory(atPath: dir)) != nil {
-            return walk(dir)
+            return CallRecorder.group(walk(dir))
         }
         guard let r = helper(["callrec-ls", dir], timeout: 20), r.b("ok") else { return [] }
-        return r.a("files").compactMap { f in
-            let p = f.s("path"); guard CallRecorder.isRecording(p) else { return nil }
+        return CallRecorder.group(r.a("files").compactMap { f in
+            let p = f.s("path"); guard CallRecorder.isAudio(p) else { return nil }
             return AudioFile(path: p, size: Int64(f.d("size")), mtime: f.d("mtime"))
-        }
+        })
     }
     private func walk(_ dir: String) -> [AudioFile] {
         var out: [AudioFile] = []
@@ -444,7 +534,7 @@ final class CallRecorder: ObservableObject {
                 if (a[.type] as? FileAttributeType) == .typeDirectory {
                     if CallRecorder.match(CallRecorder.skipDirs, n) { continue }
                     go(p, depth + 1)
-                } else if (a[.type] as? FileAttributeType) == .typeRegular, CallRecorder.isRecording(p) {
+                } else if (a[.type] as? FileAttributeType) == .typeRegular, CallRecorder.isAudio(p) {
                     let size = (a[.size] as? NSNumber)?.int64Value ?? 0
                     let mt = (a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
                     out.append(AudioFile(path: p, size: size, mtime: mt))
@@ -494,6 +584,58 @@ final class CallRecorder: ObservableObject {
         let ext = (name as NSString).pathExtension.lowercased()
         guard audioExts.contains(ext) else { return false }
         return !match(channelFile, (name as NSString).deletingPathExtension)
+    }
+    /// any audio file (the mixed recording or one of its channel files)
+    static func isAudio(_ path: String) -> Bool {
+        let name = (path as NSString).lastPathComponent
+        return !name.hasPrefix(".") && audioExts.contains((name as NSString).pathExtension.lowercased())
+    }
+    static func stem(_ path: String) -> String { ((path as NSString).lastPathComponent as NSString).deletingPathExtension }
+    /// me | other | combined | "" (callrec_scan.part_role)
+    static func partRole(_ name: String) -> String {
+        let st = stem(name)
+        let me = match(roleMe, st), other = match(roleOther, st)
+        if me && !other { return "me" }
+        if other && !me { return "other" }
+        return match(roleCombined, st) ? "combined" : ""
+    }
+    static func primaryRank(_ path: String) -> Int {
+        let st = stem(path)
+        if match(genericStem, st) { return st.lowercased().contains("mix") ? 0 : 1 }
+        if match(channelFile, st) || ["me", "other"].contains(partRole(path)) { return 4 }
+        return match(roleCombined, st) ? 3 : 2
+    }
+    /// v4.0.27 分声道 (callrec_scan.group_recordings): a folder holding a generic audio.mixed.* = one recording (all
+    /// its audio files); elsewhere files whose names differ only by a channel word form one recording. The primary is
+    /// the mixed / generic file, else a plain one, else the first channel file; the others are its parts.
+    static func group(_ list: [AudioFile]) -> [AudioFile] {
+        let fs = list.filter { isAudio($0.path) }.sorted { $0.path < $1.path }
+        var genericDirs = Set<String>()
+        for f in fs where match(genericStem, stem(f.path)) { genericDirs.insert((f.path as NSString).deletingLastPathComponent) }
+        var groups: [String: [AudioFile]] = [:]
+        for f in fs {
+            let d = (f.path as NSString).deletingLastPathComponent
+            var key = d + "/"
+            if !genericDirs.contains(d) {
+                let st = stem(f.path)
+                let stripped = channelWord.stringByReplacingMatches(in: st, range: NSRange(st.startIndex..., in: st), withTemplate: "")
+                key += (stripped.isEmpty ? st : stripped).lowercased()
+            }
+            groups[key, default: []].append(f)
+        }
+        var out: [AudioFile] = []
+        for (_, members) in groups {
+            let m = members.sorted { (primaryRank($0.path), $0.path) < (primaryRank($1.path), $1.path) }
+            var p = m[0]
+            p.parts = Array(m.dropFirst()).sorted { $0.path < $1.path }
+            out.append(p)
+        }
+        return out.sorted { $0.path < $1.path }
+    }
+    /// channels of an audio file (2 = a stereo / combined recording); 0 when it cannot be read
+    static func channelCount(_ path: String) -> Int {
+        guard let f = try? AVAudioFile(forReading: URL(fileURLWithPath: path)) else { return 0 }
+        return Int(f.fileFormat.channelCount)
     }
     static func match(_ re: NSRegularExpression, _ s: String) -> Bool {
         re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
@@ -733,14 +875,15 @@ final class CallRecorder: ObservableObject {
     /// the page's state to the server (web 通话记录 shows it): no file names, no numbers
     private func report() async {
         guard API.shared.configured else { return }
-        let (w, rec, probes, dir) = await MainActor.run { (self.watch, self.recent, self.probes, self.activeDir) }
+        let (w, rec, probes, dir, split) = await MainActor.run { (self.watch, self.recent, self.probes, self.activeDir, self.splitInfo) }
         let f = ISO8601DateFormatter()
         let body: JSON = [
             "device_id": DeviceBridge.shared.deviceId, "enabled": enabled, "keepalive": KeepAlive.shared.running,
             "app_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "",
             "dir": ["path": dir, "readable": probes.first { $0.path == dir }?.readable ?? false, "files": probes.first { $0.path == dir }?.files ?? 0],
             "dirs": probes.map { ["path": $0.path, "exists": $0.exists, "readable": $0.readable, "writable": $0.writable, "files": $0.files, "via": $0.via] as JSON },
-            "pending": files.count,
+            // 分声道: what the latest recording looked like, without its date / id
+            "pending": files.count, "split": split.components(separatedBy: "：").dropFirst().joined(separator: "："),
             // optionals become NSNull: JSONSerialization raises (crashes) on a Swift nil inside Any
             "watchdog": ["on": watchdogOn, "running": CallRecorder.j(w.running), "installed": CallRecorder.j(w.installed),
                          "processes": w.processes, "via": w.via, "checked_at": w.checkedAt.map { f.string(from: $0) } ?? "",

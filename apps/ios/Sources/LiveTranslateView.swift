@@ -108,6 +108,7 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
     private var pinger: Timer?
     private var observers: [NSObjectProtocol] = []
     private var stopping = false
+    private var lastServerError = ""
 
     override init() {
         super.init()
@@ -149,6 +150,7 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         persistPrefs()
         stopping = false
         error = ""
+        lastServerError = ""
         notice = ""
         connecting = true
         seconds = 0
@@ -163,9 +165,36 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
                     KeepAlive.shared.leaveCall()
                     return
                 }
-                self.beginSession()
+                Task { await self.checkStatusAndBegin() }
             }
         }
+    }
+
+    @MainActor
+    private func checkStatusAndBegin() async {
+        guard !stopping else { return }
+        do {
+            let st = try await API.shared.obj("GET", "/api/translate/status")
+            guard !stopping else { return }
+            if !st.b("enabled") {
+                connecting = false
+                error = st.s("message").isEmpty ? "实时翻译未配置 Gemini API Key" : st.s("message")
+                KeepAlive.shared.leaveCall()
+                return
+            }
+        } catch {
+            guard !stopping else { return }
+            let msg = error.localizedDescription
+            connecting = false
+            if msg.contains("404") || msg.contains("Not Found") {
+                self.error = "服务器尚未更新到支持实时翻译的版本（/api/translate/status 返回 404），请先更新服务器容器"
+            } else {
+                self.error = "无法连接翻译服务：\(msg)"
+            }
+            KeepAlive.shared.leaveCall()
+            return
+        }
+        beginSession()
     }
 
     private func beginSession() {
@@ -507,17 +536,22 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
                 var data: Data?
                 if case .string(let s) = msg { data = s.data(using: .utf8) }
                 if case .data(let d) = msg { data = d }
+                var endedNow = false
                 if let d = data, let obj = try? JSONSerialization.jsonObject(with: d) as? JSON {
+                    endedNow = (obj.s("type") == "ended")
                     self.handle(obj, from: t)
                 }
-                self.receive(t)
+                if !endedNow && !self.stopping { self.receive(t) }
             case .failure(let err):
                 self.linkLock.lock()
                 let isCurrent = (self.task === t)
                 self.linkLock.unlock()
                 guard isCurrent && !self.stopping else { return }
                 DispatchQueue.main.async {
-                    self.error = "翻译连接已断开：\(err.localizedDescription)"
+                    // Never overwrite a real server error (e.g. Gemini rejection) with POSIX "Socket is not connected"
+                    if self.error.isEmpty {
+                        self.error = self.lastServerError.isEmpty ? "翻译连接已断开：\(err.localizedDescription)" : self.lastServerError
+                    }
                     self.stop()
                 }
             }
@@ -573,10 +607,16 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
             let msg = m.s("message")
             DispatchQueue.main.async {
                 self.switching = false
-                if !msg.isEmpty { self.error = msg }
+                if !msg.isEmpty {
+                    self.lastServerError = msg
+                    self.error = msg
+                }
             }
         case "ended":
             DispatchQueue.main.async {
+                if self.error.isEmpty && !self.lastServerError.isEmpty {
+                    self.error = self.lastServerError
+                }
                 if !self.stopping { self.stop() }
             }
         default:

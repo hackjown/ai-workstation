@@ -58,20 +58,28 @@ class FakeUpstreamWS:
 
 def test_build_setup_variants():
     cfg = {"translate_model": "gemini-4-live-translate"}
-    # 1. Default instant voice replication: omits speechConfig, tools, proactivity
+    # 1. Default instant voice replication: translationConfig MUST be inside generationConfig; omits speechConfig, tools, proactivity
     s1 = LT.build_setup(cfg, "en", voice="original", echo_target=False)["setup"]
     assert s1["model"] == "models/gemini-4-live-translate"
-    assert s1["translationConfig"] == {"targetLanguageCode": "en", "echoTargetLanguage": False}
-    assert s1["generationConfig"] == {"responseModalities": ["AUDIO"]}
+    assert "translationConfig" not in s1
+    assert s1["generationConfig"] == {
+        "responseModalities": ["AUDIO"],
+        "translationConfig": {"targetLanguageCode": "en", "echoTargetLanguage": False},
+    }
     assert "speechConfig" not in s1["generationConfig"]
     assert "tools" not in s1 and "proactivity" not in s1 and "systemInstruction" not in s1
 
     # 2. Preset voice + glossary + style + echo_target
     s2 = LT.build_setup(cfg, "ja", voice="Puck", echo_target=True, glossary="Aiw, 球球", style="商务正式")["setup"]
-    assert s2["translationConfig"] == {"targetLanguageCode": "ja", "echoTargetLanguage": True}
+    assert s2["generationConfig"]["translationConfig"] == {"targetLanguageCode": "ja", "echoTargetLanguage": True}
     assert s2["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Puck"
     instr = s2["systemInstruction"]["parts"][0]["text"]
     assert "商务正式" in instr and "Aiw, 球球" in instr
+
+    # 3. Minimal fallback setup omits optional fields
+    s3 = LT.build_setup(cfg, "zh-CN", minimal=True)["setup"]
+    assert "realtimeInputConfig" not in s3 and "contextWindowCompression" not in s3 and "sessionResumption" not in s3
+    assert s3["generationConfig"]["translationConfig"]["targetLanguageCode"] == "zh-CN"
 
 
 def test_status_and_ws_translate_flow(tmp_path, monkeypatch):
@@ -185,11 +193,11 @@ def test_status_and_ws_translate_flow(tmp_path, monkeypatch):
 
         ws.send_json({"type": "stop"})
 
-    # Verify two upstream sockets were opened with the right setups
+    # Verify two upstream sockets were opened with the right setups (translationConfig inside generationConfig)
     assert len(opened) == 2
-    assert opened[0].sent[0]["setup"]["translationConfig"]["targetLanguageCode"] == "zh-CN"
+    assert opened[0].sent[0]["setup"]["generationConfig"]["translationConfig"]["targetLanguageCode"] == "zh-CN"
     assert "speechConfig" not in opened[0].sent[0]["setup"]["generationConfig"]
-    assert opened[1].sent[0]["setup"]["translationConfig"]["targetLanguageCode"] == "en"
+    assert opened[1].sent[0]["setup"]["generationConfig"]["translationConfig"]["targetLanguageCode"] == "en"
     assert opened[1].sent[0]["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Puck"
     assert "Aiw" in opened[1].sent[0]["setup"]["systemInstruction"]["parts"][0]["text"]
 

@@ -132,29 +132,34 @@ def build_system_instruction(glossary: str = "", style: str = "") -> str:
 
 
 def build_setup(cfg: dict, target_lang: str, voice: str = "original", echo_target: bool = False,
-                glossary: str = "", style: str = "", handle: str = "") -> dict:
-    """Build the BidiGenerateContent setup payload for gemini-4-live-translate.
+                glossary: str = "", style: str = "", handle: str = "", minimal: bool = False) -> dict:
+    """Build the BidiGenerateContent setup payload for gemini-4-live-translate (v1beta wire format).
+    - translationConfig MUST be nested inside generationConfig alongside responseModalities / speechConfig.
+    - inputAudioTranscription / outputAudioTranscription sit at the root of setup.
     - Omits speechConfig when voice is 'original' / '' to enable instant voice replication.
     - Omits tools and proactivity (unsupported on gemini-4-live-translate).
     """
     model = str(cfg.get("translate_model") or DEFAULT_TRANSLATE_MODEL).strip()
-    gen_cfg: dict[str, Any] = {"responseModalities": ["AUDIO"]}
+    gen_cfg: dict[str, Any] = {
+        "responseModalities": ["AUDIO"],
+        "translationConfig": {
+            "targetLanguageCode": norm_lang(target_lang),
+            "echoTargetLanguage": bool(echo_target),
+        },
+    }
     v = str(voice or "").strip()
     if v and v.lower() != "original":
         gen_cfg["speechConfig"] = {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": v}}}
     s: dict[str, Any] = {
         "model": model if model.startswith("models/") else "models/" + model,
         "generationConfig": gen_cfg,
-        "translationConfig": {
-            "targetLanguageCode": norm_lang(target_lang),
-            "echoTargetLanguage": bool(echo_target),
-        },
         "inputAudioTranscription": {},
         "outputAudioTranscription": {},
-        "realtimeInputConfig": OM.realtime_input_config(cfg),
-        "contextWindowCompression": {"slidingWindow": {}},
-        "sessionResumption": {"handle": handle} if handle else {},
     }
+    if not minimal:
+        s["realtimeInputConfig"] = OM.realtime_input_config(cfg)
+        s["contextWindowCompression"] = {"slidingWindow": {}}
+        s["sessionResumption"] = {"handle": handle} if handle else {}
     instr = build_system_instruction(glossary, style)
     if instr:
         s["systemInstruction"] = {"parts": [{"text": instr}]}
@@ -206,14 +211,28 @@ class LiveTranslateSession:
         self.dead = ""
         self.dead_evt = asyncio.Event()
         self._lock = asyncio.Lock()
+        self.minimal_setup = False
 
     def url(self) -> str:
         return OM.with_key(OM.gemini_url_for(self.cfg["gemini_url"]), self.cfg["gemini_key"])
 
     def setup(self, handle: str = "") -> dict:
-        return build_setup(self.cfg, self.target, self.voice, self.echo_target, self.glossary, self.style, handle=handle)
+        return build_setup(self.cfg, self.target, self.voice, self.echo_target, self.glossary, self.style,
+                           handle=handle, minimal=self.minimal_setup)
 
     async def _open(self, handle: str = ""):
+        try:
+            return await self._open_once(handle)
+        except RuntimeError as e:
+            # If Gemini / relay refuses optional setup fields (e.g. realtimeInputConfig / contextWindowCompression),
+            # retry once with minimal setup containing only model + generationConfig(translationConfig) + transcriptions.
+            if self.minimal_setup or not re.search(r"Unknown name|Invalid|unsupported|realtimeInputConfig|contextWindowCompression|sessionResumption", str(e), re.I):
+                raise
+            log.warning("translate setup rejected optional fields (%s), retrying with minimal setup", str(e)[:160])
+            self.minimal_setup = True
+            return await self._open_once("")
+
+    async def _open_once(self, handle: str = ""):
         t = float(self.cfg.get("gemini_timeout") or 8.0)
         hdr = {"x-goog-api-key": self.cfg["gemini_key"]} if self.cfg.get("gemini_key") else {}
         ws = await OM.ws_open(self.url(), hdr, t, self.cfg.get("proxy") or "")
@@ -620,6 +639,7 @@ def mount(app, store, secrets, chat, auth, ws_ok) -> None:
             ready = await sess.start()
             await send(ready)
         except Exception as e:  # noqa: BLE001
+            log.warning("translate connect failed: %s", str(e)[:200])
             await sess.close()
             await bye("connect_failed", f"实时翻译连接失败：{str(e)[:200]}", "connect_failed")
             return

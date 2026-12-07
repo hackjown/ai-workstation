@@ -92,6 +92,13 @@ struct RootView: View {
         case .callrec(let id):
             sheet = nil
             path = [.callrec(id)]
+        case .translate(let mode, let target):
+            sheet = nil; path = []
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                var info: [String: Any] = ["mode": mode]
+                if let target = target { info["target"] = target }
+                NotificationCenter.default.post(name: .aiwOpenTranslate, object: nil, userInfo: info)
+            }
         case .task(let id):
             sheet = nil
             Task { await openTask(id, takeover: false) }

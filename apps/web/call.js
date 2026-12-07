@@ -130,6 +130,11 @@ function openCallPicker() {
         <div class="tmodal-t">视频通话</div>
         <div class="tmodal-d">开启摄像头和声音实时交流，通话中可随时切回语音</div>
       </button>
+      <button type="button" class="tmodal-card" data-call="translate">
+        <div class="tmodal-ic">🌐</div>
+        <div class="tmodal-t">实时翻译（同声传译）</div>
+        <div class="tmodal-d">Gemini 4 Live 原声克隆同传 · 支持麦克风、标签页音频和面对面双语</div>
+      </button>
     </div>
   </div>`;
   const close = () => { bg.remove(); document.removeEventListener("keydown", onKey); };
@@ -138,6 +143,7 @@ function openCallPicker() {
   bg.querySelector(".tmodal-x").onclick = close;
   bg.querySelector('[data-call="voice"]').onclick = () => { close(); openCall(false); };
   bg.querySelector('[data-call="video"]').onclick = () => { close(); openCall(true); };
+  bg.querySelector('[data-call="translate"]').onclick = () => { close(); if (window.openLiveTranslate) window.openLiveTranslate(); };
   document.addEventListener("keydown", onKey);
   document.body.appendChild(bg);
 }

@@ -19,6 +19,7 @@ enum DeepTarget: Equatable {
     case bots(conv: String?, group: String?)
     case call(video: Bool)
     case callrec(String)
+    case translate(mode: String, target: String?)
 
     init?(_ url: URL) {
         guard url.scheme?.lowercased() == "aiw" else { return nil }
@@ -50,6 +51,10 @@ enum DeepTarget: Equatable {
         case "callrec":
             guard let id = parts.first, !id.isEmpty else { return nil }
             self = .callrec(id)
+        case "translate":
+            let m = (param("mode") ?? parts.first ?? "simultaneous").lowercased()
+            self = .translate(mode: (m == "f2f" || m == "face_to_face") ? "face_to_face" : "simultaneous",
+                              target: param("to") ?? param("target"))
         default:
             return nil
         }
@@ -86,6 +91,8 @@ extension Notification.Name {
     static let aiwShowChat = Notification.Name("aiwShowChat")
     /// v4.0.11: open voice or video call from deep link / Shortcuts / Home Screen Quick Action
     static let aiwOpenCall = Notification.Name("aiwOpenCall")
+    /// v4.0.29: open Gemini 4 Live Translate (aiw://translate[?mode=f2f&to=en])
+    static let aiwOpenTranslate = Notification.Name("aiwOpenTranslate")
 }
 
 /// A local notification (Hub, from /ws/events) carries the same path as the push: tapping it opens the item.

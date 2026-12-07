@@ -355,6 +355,9 @@ struct HomeChatView: View {
     @State private var preview: Preview?
     @State private var showCall = false   // v3.9.31 语音/视频通话 (CallView.swift)
     @State private var callVideo = false  // v4.0.11: false = 语音通话, true = 视频通话
+    @State private var showTranslate = false   // v4.0.29 Gemini 4 Live Translate (LiveTranslateView.swift)
+    @State private var translateMode = "simultaneous"
+    @State private var translateTarget: String? = nil
     @StateObject private var pin = BottomPin()
     @Environment(\.colorScheme) private var cs
     @State private var focused = false   // v3.9.17: IMEField (UITextView) takes a plain Bool binding
@@ -549,13 +552,17 @@ struct HomeChatView: View {
             }
             ToolbarItem(placement: .principal) { MateTitle(title: m.agent, status: liveStatus, threadId: nil, showMate: !m.staged) }
             ToolbarItemGroup(placement: .navigationBarTrailing) {
-                // v4.0.11: 通话弹窗菜单（语音通话 / 视频通话，通话中也可随时开关视频）
+                // v4.0.11 / v4.0.29: 通话弹窗菜单（语音通话 / 视频通话 / 实时翻译）
                 Menu {
                     Button { callVideo = false; showCall = true } label: {
                         Label("语音通话（聊天 / 操控 iPhone）", systemImage: "mic.fill")
                     }
                     Button { callVideo = true; showCall = true } label: {
                         Label("视频通话", systemImage: "video.fill")
+                    }
+                    Divider()
+                    Button { translateMode = "simultaneous"; translateTarget = nil; showTranslate = true } label: {
+                        Label("实时翻译（同声传译）", systemImage: "globe")
                     }
                 } label: {
                     Image(systemName: "phone").font(.system(size: 17))
@@ -604,6 +611,12 @@ struct HomeChatView: View {
             callVideo = (n.userInfo?["video"] as? Bool) ?? false
             showCall = true
         }
+        .onReceive(NotificationCenter.default.publisher(for: .aiwOpenTranslate)) { n in
+            voice.stop()
+            translateMode = (n.userInfo?["mode"] as? String) ?? "simultaneous"
+            translateTarget = n.userInfo?["target"] as? String
+            showTranslate = true
+        }
         .onChange(of: phase) { p in   // back in the foreground: what came in meanwhile, then the newest message
             if p != .active { voice.stop() }
             // v4.0.17: a call still running whose screen went away comes back on screen
@@ -626,6 +639,9 @@ struct HomeChatView: View {
                 .presentationDetents([.height(AttachSheet.height)]).presentationDragIndicator(.hidden)
         }
         .fullScreenCover(isPresented: $showCall) { CallView(video: callVideo) }
+        .fullScreenCover(isPresented: $showTranslate) {
+            LiveTranslateView(initialMode: translateMode, initialTarget: translateTarget)
+        }
         .fullScreenCover(item: $camera) { md in
             HomeCamera(mode: md) { u, img in camera = nil; Task { await gotCamera(u, img) } }.ignoresSafeArea()
         }

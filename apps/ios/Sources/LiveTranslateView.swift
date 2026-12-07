@@ -152,7 +152,7 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         notice = ""
         connecting = true
         seconds = 0
-        KeepAlive.shared.holdForCall = true
+        KeepAlive.shared.enterCall()
 
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] ok in
             DispatchQueue.main.async {
@@ -160,7 +160,7 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
                 guard ok else {
                     self.connecting = false
                     self.error = "没有麦克风权限，请在系统设置中允许 AIW 使用麦克风"
-                    KeepAlive.shared.holdForCall = false
+                    KeepAlive.shared.leaveCall()
                     return
                 }
                 self.beginSession()
@@ -172,7 +172,7 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         guard let wsURL = API.shared.wsURL("/ws/live-translate") else {
             connecting = false
             error = "未配置服务器地址"
-            KeepAlive.shared.holdForCall = false
+            KeepAlive.shared.leaveCall()
             return
         }
         do {
@@ -180,7 +180,7 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         } catch {
             connecting = false
             self.error = "音频启动失败：\(error.localizedDescription)"
-            KeepAlive.shared.holdForCall = false
+            KeepAlive.shared.leaveCall()
             return
         }
 
@@ -224,7 +224,7 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         linkLock.unlock()
         t?.cancel(with: .normalClosure, reason: nil)
         stopAudio()
-        KeepAlive.shared.holdForCall = false
+        KeepAlive.shared.leaveCall()
         DispatchQueue.main.async {
             self.commitLiveIfNeeded()
             self.running = false
@@ -399,7 +399,7 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         }
 
         let step = rsRate / 16000.0
-        var src = rsTail + mono
+        let src = rsTail + mono
         var out: [Int16] = []
         var pos = rsPos
         while pos + 1 < Double(src.count) {

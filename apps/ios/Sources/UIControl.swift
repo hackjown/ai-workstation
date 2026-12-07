@@ -1959,14 +1959,10 @@ final class KeepAlive {
     var inCall = false
     /// v4.0.25: true while KeepAlive completely exited audio for an external voice/video call and awaits .ended to restore
     private var suspendedByExternal = false
-    var running: Bool { player?.isPlaying == true || inCall || VoiceWake.shared.listening }
-
-    func yieldToWake() {
-        DispatchQueue.main.async {
-            self.player?.stop()
-            self.player = nil
-        }
-    }
+    var running: Bool { player?.isPlaying == true || inCall }
+    /// v4.0.28: the silent keep-alive is on (playing, or yielded to an external call and waiting to come back).
+    /// ExternalAudioGuard polls only while this is true or a 球球 call is live.
+    var active: Bool { player != nil || suspendedByExternal }
 
     /// v4.0.25: immediately exit audio when an external phone / WeChat voice/video call starts so we never block it
     func yieldForExternalCall() {
@@ -1981,6 +1977,7 @@ final class KeepAlive {
             if self.wanted && UIApplication.shared.applicationState != .active {
                 LocationKeepAlive.shared.begin("外部语音/通话让路（音频保活已退出）")
             }
+            ExternalAudioGuard.shared.updatePolling()
         }
     }
 
@@ -1989,40 +1986,59 @@ final class KeepAlive {
         DispatchQueue.main.async {
             self.suspendedByExternal = false
             if self.inCall { return }
-            guard !ExternalAudioGuard.shared.shouldYield(forMic: false) else { return }
+            guard !ExternalAudioGuard.shared.shouldYield() else { return }
             if self.wanted && UIApplication.shared.applicationState != .active {
                 AiwDiag.log("保活", "外部语音已结束（\(why)），重新启动后台保活")
                 self.start()
             } else {
                 LocationKeepAlive.shared.end("外部语音结束（\(why)）")
             }
+            ExternalAudioGuard.shared.updatePolling()
+        }
+    }
+
+    /// v4.0.28: called every second by ExternalAudioGuard. The silent loop is .playback + .mixWithOthers and never
+    /// records, so it only leaves for a real call / exclusive audio (VoiceAudioPolicy.silentLoopMustYield), and it comes
+    /// back by itself once the signs are gone for keepAliveSettle seconds - no longer only on an .ended that may never come.
+    func arbiterTick(_ s: AudioSignals, mustYield: Bool, clearSince: TimeInterval?) {
+        guard !inCall else { return }
+        if player != nil {
+            if mustYield {
+                AiwDiag.log("保活", "外部通话/独占音频（\(VoiceAudioPolicy.yieldReason(s))）→ 静音保活让路")
+                yieldForExternalCall()
+            }
+            return
+        }
+        guard suspendedByExternal, !s.foreground else { return }
+        if VoiceAudioPolicy.mayResume(clearSince: clearSince, now: s.now, settle: VoiceAudioPolicy.keepAliveSettle) {
+            resumeAfterExternalAudio("外部语音迹象已消失")
         }
     }
 
     func enterCall() {
-        VoiceWake.shared.pauseForCall()
         let go = {
             self.inCall = true
             // Stop the silent .playback loop so AVAudioEngine (.playAndRecord + voiceChat AEC) owns the audio session cleanly
             self.player?.stop()
             self.player = nil
+            ExternalAudioGuard.shared.updatePolling()   // v4.0.28: poll while the 球球 call is live
         }
         if Thread.isMainThread { go() } else { DispatchQueue.main.async(execute: go) }
     }
 
     func leaveCall() {
-        VoiceWake.shared.resumeAfterCall()
         DispatchQueue.main.async {
             self.inCall = false
             // v4.0.17: 全面控制电话 needs the keep-alive as much as 控制 iPhone 界面 (it used to stay off after a call)
-            if self.wanted && !VoiceWake.shared.shouldOwnAudio, UIApplication.shared.applicationState == .background {
+            if self.wanted, UIApplication.shared.applicationState == .background {
                 self.start()
             }
+            ExternalAudioGuard.shared.updatePolling()   // v4.0.28: no call, no keep-alive → the poll stops
         }
     }
 
-    /// v4.0.17: someone needs aiw alive in the background (控制 iPhone 界面, 全面控制电话, or 离线语音唤醒)
-    var wanted: Bool { DeviceBridge.shared.uiControlOn || DeviceBridge.shared.phoneControlOn || VoiceWake.shared.enabled }
+    /// v4.0.17: someone needs aiw alive in the background (控制 iPhone 界面 or 全面控制电话)
+    var wanted: Bool { DeviceBridge.shared.uiControlOn || DeviceBridge.shared.phoneControlOn }
 
     /// v4.0.17: an incoming call interrupts even a mixable session, and the silent loop stops with it - without this
     /// the app could be suspended while the phone rings, before the blacklist check ran. A background task gives the
@@ -2108,7 +2124,7 @@ final class KeepAlive {
         NotificationCenter.default.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self = self, !self.inCall, self.player != nil else { return }
             self.player = nil
-            if !ExternalAudioGuard.shared.shouldYield(forMic: false) { self.start() }
+            if !ExternalAudioGuard.shared.shouldYield() { self.start() }
         }
     }
 
@@ -2122,13 +2138,7 @@ final class KeepAlive {
                 return
             }
             // v4.0.25: NEVER call AVAudioSession.setActive(true) while a phone / WeChat voice/video call is active!
-            if ExternalAudioGuard.shared.shouldYield(forMic: false) { return }
-            if VoiceWake.shared.shouldOwnAudio {
-                if ExternalAudioGuard.shared.shouldYield(forMic: true) { return }
-                self.player?.stop(); self.player = nil
-                VoiceWake.shared.ensureListening()
-                return
-            }
+            if ExternalAudioGuard.shared.shouldYield() { return }
             guard self.player != nil || self.suspendedByExternal else { LocationKeepAlive.shared.end("保活已停止"); return }
             if self.player == nil {
                 self.suspendedByExternal = false
@@ -2210,16 +2220,14 @@ final class KeepAlive {
             }
             self.observe()
             guard !self.inCall else { return }
-            if ExternalAudioGuard.shared.shouldYield(forMic: false) {
+            if ExternalAudioGuard.shared.shouldYield() {
+                // waits as a yielded keep-alive: the poll brings the silent loop back once the external call is over
+                self.suspendedByExternal = true
+                ExternalAudioGuard.shared.updatePolling()
                 if UIApplication.shared.applicationState != .active { LocationKeepAlive.shared.begin("外部通话进行中，暂不启用音频保活") }
                 return
             }
-            if VoiceWake.shared.shouldOwnAudio {
-                if ExternalAudioGuard.shared.shouldYield(forMic: true) { return }
-                self.player?.stop(); self.player = nil
-                VoiceWake.shared.ensureListening()
-                return
-            }
+            defer { ExternalAudioGuard.shared.updatePolling() }
             guard self.player?.isPlaying != true else { return }
             do {
                 try AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
@@ -2243,9 +2251,10 @@ final class KeepAlive {
         LocationKeepAlive.shared.end("后台保活关闭")
         DispatchQueue.main.async {
             self.suspendedByExternal = false
+            defer { ExternalAudioGuard.shared.updatePolling() }   // v4.0.28: keep-alive off → poll stops (unless a call is live)
             guard self.player != nil else { self.endTask(); return }
             self.player?.stop(); self.player = nil
-            if !self.inCall && !VoiceWake.shared.listening {
+            if !self.inCall {
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }
             self.endTask()

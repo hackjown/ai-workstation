@@ -25,6 +25,13 @@ enum AiwDiag {
         return Array(f.suffix(n))
     }
     static func clear() { UserDefaults.standard.removeObject(forKey: key) }
+    /// v4.0.28: drop one area's lines (the removed offline voice wake's [唤醒] log)
+    static func removeArea(_ area: String) {
+        lock.lock(); defer { lock.unlock() }
+        guard let all = UserDefaults.standard.stringArray(forKey: key) else { return }
+        let kept = all.filter { !$0.contains("[\(area)]") }
+        if kept.count != all.count { UserDefaults.standard.set(kept, forKey: key) }
+    }
 }
 
 /// v4.0.22 background keep-alive fallback (idea from Poki's BackgroundKeeper; own code). The silent mixable audio loop
@@ -145,25 +152,36 @@ final class LocationKeepAlive: NSObject, CLLocationManagerDelegate {
     }
 }
 
-/// v4.0.25 外部通话/音频让路守卫：防止 Aiw 的后台音频保活（KeepAlive）、离线语音唤醒（VoiceWake）或后台通话
-/// 抢占微信语音/视频通话、系统电话、FaceTime 等应用的音频会话（导致微信提示「当前被其他应用占用，通话已暂停」）。
+/// v4.0.25 外部通话/音频让路守卫：防止 Aiw 的后台静音保活（KeepAlive）或球球通话抢占微信语音/视频通话、系统电话、
+/// FaceTime 等应用的音频会话（导致微信提示「当前被其他应用占用，通话已暂停」）。
 ///
-/// 判断依据（任一成立即让路，绝不调用 AVAudioSession.setActive(true)）：
-/// 1. CXCallObserver 存在未结束的系统/CallKit 通话；
-/// 2. AVAudioSession.secondaryAudioShouldBeSilencedHint == true（微信/QQ/腾讯会议等非 CallKit VoIP 正在通话）；
-/// 3. 后台收到系统音频打断（.began）且尚未结束（或其它 App 仍在播放/占用音频，isOtherAudioPlaying == true）。
-/// 让路期间保持 LocationKeepAlive 低功耗定位保活，不碰 AVAudioSession；等外部通话/打断真正结束后再恢复。
+/// v4.0.28：决策全部在 VoiceAudioPolicy（纯函数）。这里只采样信号并轮询（tick），因为：可混音会话在微信通话开始时
+/// 收不到打断，silenceSecondaryAudioHint 通知只发给前台 App，打断 .ended 也经常不来。
+/// - 采样：CXCallObserver、secondaryAudioShouldBeSilencedHint、isOtherAudioPlaying、未结束的打断（带时间，不再永久锁死）、
+///   巨魔前台 App（微信/QQ/会议/电话…）、Aiw 是否在前台。
+/// - 轮询只在「静音保活在跑/让路待恢复」或「球球语音通话进行中」时运行，其余时间计时器完全停止（updatePolling）；
+///   亮屏每 1 秒、锁屏每 3 秒。静音保活遇真实通话退出、迹象消失稳定后恢复；球球通话由 CallEngine.checkMic 用同一份信号。
+/// 让路期间保持 LocationKeepAlive 低功耗定位保活；绝不在外部迹象存在时调用 setActive(true)。
 final class ExternalAudioGuard: NSObject, CXCallObserverDelegate {
     static let shared = ExternalAudioGuard()
     private let callObserver = CXCallObserver()
-    private(set) var externalInterrupted = false
+    /// uptime of the last interruption .began that has not ended (nil = none); expires per VoiceAudioPolicy
+    private(set) var interruptedAt: TimeInterval?
+    var externalInterrupted: Bool { interruptedAt != nil }
     private(set) var lastBeganAt: Date = .distantPast
     /// Monotonic counter bumped on every interruption .began so delayed .ended resumes cancel if another .began arrives.
     private(set) var interruptionSeq: Int = 0
+    private var ticker: Timer?
+    private var tickerInterval: TimeInterval = 0
+    private var loopClearSince: TimeInterval?
+    private var lastFront: String?
+    private var lastFrontAt: TimeInterval = 0
+    private(set) var lastSignals = AudioSignals()
 
     private override init() {
         super.init()
         callObserver.setDelegate(self, queue: .main)
+        updatePolling()
     }
 
     /// True when a phone call, FaceTime, or CallKit VoIP call is active.
@@ -171,17 +189,47 @@ final class ExternalAudioGuard: NSObject, CXCallObserverDelegate {
         callObserver.calls.contains { !$0.hasEnded }
     }
 
-    /// True when an external app (WeChat voice/video, FaceTime, phone call, voice message, etc.) owns voice/audio
-    /// and Aiw MUST stay completely off AVAudioSession until the system explicitly notifies that the interruption ended.
-    func shouldYield(forMic: Bool) -> Bool {
-        if hasActiveSystemCall { return true }
-        if externalInterrupted { return true }
-        let ses = AVAudioSession.sharedInstance()
-        if ses.secondaryAudioShouldBeSilencedHint { return true }
-        if forMic && UIApplication.shared.applicationState != .active && ses.isOtherAudioPlaying {
-            return true
+    private var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    /// the frontmost app via TrollStore SpringBoardServices (cached ~1 s; nil without TrollStore)
+    private func frontBundle() -> String? {
+        let now = uptime
+        if now - lastFrontAt < 0.9 { return lastFront }
+        lastFrontAt = now
+        lastFront = nil
+        // SpringBoardServices C RPC only (cheap, thread-safe); no AX fallback in a 1 s poll
+        typealias Front = @convention(c) () -> Unmanaged<CFString>?
+        if UIControl.shared.available,
+           let f: Front = UIControl.sym("SBSCopyFrontmostApplicationDisplayIdentifier",
+                                        ["/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices"]),
+           let cf = f()?.takeRetainedValue() {
+            let b = cf as String
+            lastFront = b.isEmpty ? nil : b
         }
-        return false
+        return lastFront
+    }
+
+    /// v4.0.28: one snapshot of everything that says "someone else is using voice" (main thread)
+    func sample() -> AudioSignals {
+        let ses = AVAudioSession.sharedInstance()
+        let fg = UIApplication.shared.applicationState == .active
+        var s = AudioSignals()
+        s.systemCall = hasActiveSystemCall
+        s.silenceHint = ses.secondaryAudioShouldBeSilencedHint
+        s.otherAudioPlaying = ses.isOtherAudioPlaying
+        s.interruptedAt = interruptedAt
+        s.foreground = fg
+        s.voipAppFront = fg ? false : VoiceAudioPolicy.isVoipApp(frontBundle())
+        s.now = uptime
+        lastSignals = s
+        return s
+    }
+
+    /// True when an external app (WeChat voice/video, FaceTime, phone call, etc.) owns voice/audio and the silent
+    /// no-mic keep-alive loop must stay out of the way.
+    func shouldYield() -> Bool {
+        let s = Thread.isMainThread ? sample() : lastSignals
+        return VoiceAudioPolicy.silentLoopMustYield(s)
     }
 
     /// Safe to resume audio only when no active call/other audio is present and no new interruption began during the settle delay.
@@ -193,17 +241,19 @@ final class ExternalAudioGuard: NSObject, CXCallObserverDelegate {
         return true
     }
 
-    /// Called by KeepAlive / VoiceWake / CallEngine on AVAudioSession.interruptionNotification (.began) or silenceHint (.begin).
+    /// Called by KeepAlive / CallEngine on AVAudioSession.interruptionNotification (.began) or silenceHint (.begin).
     func noteInterruptionBegan(_ source: String) {
         interruptionSeq += 1
-        externalInterrupted = true
+        interruptedAt = uptime
         lastBeganAt = Date()
         AiwDiag.log("保活", "检测到外部语音/通话（\(source)），立即退出音频/麦克风让路")
+        updatePolling()
     }
 
-    /// Called ONLY on verified interruption (.ended), CallKit call end, silenceHint (.end), or safe foreground return.
+    /// Called on verified interruption (.ended), CallKit call end, silenceHint (.end), safe foreground return,
+    /// or by tick() once the latch expired (an .ended that never came).
     func noteInterruptionEnded() {
-        externalInterrupted = false
+        interruptedAt = nil
     }
 
     /// Release AVAudioSession cleanly so WeChat / Phone immediately regains exclusive mic & speaker.
@@ -211,11 +261,58 @@ final class ExternalAudioGuard: NSObject, CXCallObserverDelegate {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
+    // MARK: v4.0.28 poll — only while the silent keep-alive or a 球球 call is running
+
+    /// nil = nobody needs the poll (no silent keep-alive, no live 球球 call); else 1 s, or 3 s while the phone is locked
+    private var wantedPollInterval: TimeInterval? {
+        let callLive = CallEngine.current.map { !$0.ended } ?? false
+        let locked = PhoneLock.locked ?? !UIApplication.shared.isProtectedDataAvailable
+        return VoiceAudioPolicy.guardPollInterval(keepAliveActive: KeepAlive.shared.active, callLive: callLive, locked: locked)
+    }
+
+    /// (Re)start, retune or completely stop the poll timer. Called whenever keep-alive / call state changes.
+    func updatePolling() {
+        let go = {
+            guard let iv = self.wantedPollInterval else { self.stopTicker(); return }
+            if self.ticker != nil && self.tickerInterval == iv { return }
+            self.ticker?.invalidate()
+            let t = Timer(timeInterval: iv, repeats: true) { [weak self] _ in self?.tick() }
+            t.tolerance = iv * 0.2
+            RunLoop.main.add(t, forMode: .common)
+            self.ticker = t
+            self.tickerInterval = iv
+        }
+        if Thread.isMainThread { go() } else { DispatchQueue.main.async(execute: go) }
+    }
+
+    private func stopTicker() {
+        ticker?.invalidate()
+        ticker = nil
+        tickerInterval = 0
+        loopClearSince = nil
+    }
+
+    private func tick() {
+        // nothing to arbitrate (no keep-alive, no call): stop the timer entirely
+        guard let iv = wantedPollInterval else { stopTicker(); return }
+        if iv != tickerInterval { updatePolling() }   // locked ↔ unlocked: 1 s ↔ 3 s
+        let ka = KeepAlive.shared
+        var s = sample()
+        if interruptedAt != nil && VoiceAudioPolicy.interruptionLatchExpired(s) {
+            AiwDiag.log("保活", "打断一直没有结束通知，外部语音迹象已消失 → 解除让路")
+            noteInterruptionEnded()
+            s.interruptedAt = nil
+            lastSignals = s
+        }
+        let loopBlocked = VoiceAudioPolicy.silentLoopMustYield(s)
+        loopClearSince = VoiceAudioPolicy.nextClearSince(loopClearSince, blocked: loopBlocked, now: s.now)
+        ka.arbiterTick(s, mustYield: loopBlocked, clearSince: loopClearSince)
+    }
+
     func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
         if !call.hasEnded {
             noteInterruptionBegan("系统/VoIP 通话开始")
             KeepAlive.shared.yieldForExternalCall()
-            VoiceWake.shared.yieldForExternalCall()
             CallEngine.current?.yieldForSystemCall()
         } else if !hasActiveSystemCall {
             let seq = interruptionSeq
@@ -227,8 +324,6 @@ final class ExternalAudioGuard: NSObject, CXCallObserverDelegate {
                     cur.resumeAfterSystemCall()
                 } else if UIApplication.shared.applicationState != .active {
                     KeepAlive.shared.resumeAfterExternalAudio("系统通话结束")
-                } else {
-                    VoiceWake.shared.ensureListening()
                 }
             }
         }

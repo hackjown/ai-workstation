@@ -1,6 +1,7 @@
 import SwiftUI
 import AVFoundation
 import UIKit
+import UserNotifications
 import CoreImage
 
 // v3.9.31 视频通话 (omni realtime voice + video call, like 豆包) over /ws/omni-call (services/api/aiw_api/omni_call.py).
@@ -128,6 +129,7 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     @Published var thinking = false   // v4.0.17: the user finished a sentence / a tool runs, no answer yet (球球 思考)
     @Published var hearing = false    // v4.0.17: the user is talking (a partial user transcript)
     @Published var reconnecting = false
+    @Published var audioRecovering = false   // v4.0.28: the engine was stopped by an interruption and is being restarted (球球 shows 接通中)
     @Published var wechatChat = ""    // v4.0.19 微信陪聊模式: "陪聊中：张三" / "陪聊暂停：张三", "" when off
 
     /// v4.0.17: the call in progress (survives its CallView being torn down; cleared at finish)
@@ -143,6 +145,12 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     private var watchdogAt: TimeInterval = 0
     private var interruptedByExternal = false   // v4.0.25: yield audio to real external phone / WeChat VoIP calls
     private var interruptedAt: TimeInterval = 0
+    private var yieldClearSince: TimeInterval?    // v4.0.28: since when the external call's audio is gone (poll, not .ended)
+    private var recoverAttempts = 0               // v4.0.28: automatic restarts since the engine went down (backoff)
+    private var nextRecoverAt: TimeInterval = 0
+    private var downSince: TimeInterval = 0       // v4.0.28: when the engine went down (0 = running)
+    private var downNotified = false
+    private var locBeganAt: TimeInterval = -1000
     var isAudioRunning: Bool { engine.isRunning }
 
     let capture = AVCaptureSession()
@@ -274,6 +282,14 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         try engine.start()
         player.play()
         interruptedByExternal = false
+        yieldClearSince = nil
+        let wasDown = downSince > 0
+        recoverAttempts = 0; nextRecoverAt = 0; downSince = 0; downNotified = false
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if self.audioRecovering { self.audioRecovering = false }
+            if wasDown { UIImpactFeedbackGenerator(style: .light).impactOccurred() }   // 提示：语音已恢复
+        }
         LocationKeepAlive.shared.end("通话音频已恢复")
         micLock.lock()
         audioStartAt = ProcessInfo.processInfo.systemUptime
@@ -324,8 +340,9 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
             guard let self = self else { return }
             self.restartPending = false
             guard !self.ended else { return }
-            if self.interruptedByExternal || ExternalAudioGuard.shared.shouldYield(forMic: true)
-                || AVAudioSession.sharedInstance().secondaryAudioShouldBeSilencedHint {
+            // v4.0.28: only a real external call keeps the 球球 call down (another app playing audio, Siri, an app switch
+            // do not: the session is mixable and the user is in a voice-control call)
+            if !VoiceAudioPolicy.callMayRestart(ExternalAudioGuard.shared.sample(), yielded: self.interruptedByExternal) {
                 return
             }
             let now = ProcessInfo.processInfo.systemUptime
@@ -375,40 +392,33 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
                     LocationKeepAlive.shared.begin("通话音频临时中断")
                 }
                 self.interruptedAt = ProcessInfo.processInfo.systemUptime
-                let isRealExternalCall = ExternalAudioGuard.shared.hasActiveSystemCall
-                    || session.secondaryAudioShouldBeSilencedHint
-                    || session.isOtherAudioPlaying
-                if isRealExternalCall {
+                // AVAudioSession.InterruptionReason.appWasSuspended (= 1), by raw value: the case is deprecated on iOS 16+
+                let suspended = (n.userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt) == 1
+                // v4.0.28: decided by VoiceAudioPolicy - only a real call (CallKit / a call app in front took the audio)
+                // yields; an app switch, another app's video / music / voice message, Siri is a recoverable interruption:
+                // no deactivate, no global latch, the engine restarts with backoff (checkMic) instead of the call dying.
+                switch VoiceAudioPolicy.callOnInterruptionBegan(ExternalAudioGuard.shared.sample(), wasSuspended: suspended) {
+                case .stale:
+                    self.reportAudio("engine", why: "interruption began (app was suspended)")
+                    if !self.engine.isRunning { self.scheduleRestart("interruption (stale)") }
+                case .yieldExternal:
                     self.interruptedByExternal = true
+                    self.yieldClearSince = nil
+                    self.markDown()
                     ExternalAudioGuard.shared.noteInterruptionBegan("CallEngine")
                     if self.engine.isRunning { self.engine.stop() }
                     ExternalAudioGuard.shared.deactivateSession()
                     self.reportAudio("engine", why: "interruption began (yielded to external voice/call)")
-                } else {
-                    // Transient interruption when switching to WeChat (陪聊模式) or another app:
-                    // do NOT deactivateSession() immediately (that suspends iOS background audio);
-                    // re-check shortly in case a real WeChat voice/video call or voice playback just claimed audio.
-                    self.reportAudio("engine", why: "interruption began (checking external voice/call)")
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                        guard let self = self, !self.ended else { return }
-                        let ses = AVAudioSession.sharedInstance()
-                        if ExternalAudioGuard.shared.hasActiveSystemCall
-                            || ses.secondaryAudioShouldBeSilencedHint
-                            || ses.isOtherAudioPlaying {
-                            self.interruptedByExternal = true
-                            self.interruptedAt = ProcessInfo.processInfo.systemUptime
-                            ExternalAudioGuard.shared.noteInterruptionBegan("CallEngine")
-                            if self.engine.isRunning { self.engine.stop() }
-                            ExternalAudioGuard.shared.deactivateSession()
-                            self.reportAudio("engine", why: "yielded to external voice/call (delayed)")
-                        }
-                    }
+                case .recover:
+                    self.markDown()
+                    self.reportAudio("engine", why: "interruption began (recover)")
+                    self.scheduleRestart("interruption (recover)")
                 }
             } else {
-                let seq = ExternalAudioGuard.shared.interruptionSeq
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-                    guard let self = self, !self.ended,
-                          ExternalAudioGuard.shared.canResumeAfterSettle(expectedSeq: seq) else { return }
+                    guard let self = self, !self.ended else { return }
+                    let sig = ExternalAudioGuard.shared.sample()
+                    guard VoiceAudioPolicy.callMayRestart(sig, yielded: self.interruptedByExternal) else { return }
                     self.interruptedByExternal = false
                     ExternalAudioGuard.shared.noteInterruptionEnded()
                     self.scheduleRestart("interruption")
@@ -420,10 +430,19 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
                   let raw = n.userInfo?[AVAudioSessionSilenceSecondaryAudioHintTypeKey] as? UInt,
                   let type = AVAudioSession.SilenceSecondaryAudioHintType(rawValue: raw) else { return }
             if type == .begin {
+                // v4.0.28: our call session is mixable - another app's exclusive audio alone (a video, music) is no
+                // reason to drop the user's voice-control call; only a real call does
+                let sig = ExternalAudioGuard.shared.sample()
+                guard sig.systemCall || sig.voipAppFront else {
+                    self.reportAudio("engine", why: "secondary audio hint (kept, mixable)")
+                    return
+                }
                 KeepAlive.shared.holdBackground(30)
                 if UIApplication.shared.applicationState != .active {
                     LocationKeepAlive.shared.begin("外部音频占用，通话临时让路")
                 }
+                self.markDown()
+                self.yieldClearSince = nil
                 self.interruptedByExternal = true
                 self.interruptedAt = ProcessInfo.processInfo.systemUptime
                 ExternalAudioGuard.shared.noteInterruptionBegan("CallEngine(silenceHint)")
@@ -457,8 +476,13 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         // v4.0.17: back in front (or the media server restarted): a stopped engine starts again at once
         observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self = self, !self.ended else { return }
-            self.interruptedByExternal = false
-            if !self.engine.isRunning && !ExternalAudioGuard.shared.hasActiveSystemCall { self.scheduleRestart("foreground (engine stopped)") }
+            // v4.0.28: back in Aiw - but a WeChat call still running (minimized) keeps its audio
+            let sig = ExternalAudioGuard.shared.sample()
+            if !VoiceAudioPolicy.callYieldHolds(sig) { self.interruptedByExternal = false }
+            if !self.engine.isRunning && VoiceAudioPolicy.callMayRestart(sig, yielded: self.interruptedByExternal) {
+                self.recoverAttempts = 0; self.nextRecoverAt = 0
+                self.scheduleRestart("foreground (engine stopped)")
+            }
             if !self.linkUp && !self.reconnecting { self.reconnect("foreground") }
         })
         observers.append(nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: .main) { [weak self] _ in
@@ -481,6 +505,8 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
                 LocationKeepAlive.shared.begin("系统通话让路")
             }
             self.interruptedByExternal = true
+            self.yieldClearSince = nil
+            self.markDown()
             self.interruptedAt = ProcessInfo.processInfo.systemUptime
             if self.engine.isRunning { self.engine.stop() }
             ExternalAudioGuard.shared.deactivateSession()
@@ -508,18 +534,40 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         // v4.0.17 watchdog: an engine stopped by an interruption that never "ended" (another app took the audio while
         // aiw drove it, e.g. WeChat 陪聊模式) is restarted once no real external call holds exclusive audio
         if !engine.isRunning {
-            let ses = AVAudioSession.sharedInstance()
-            if interruptedByExternal || ExternalAudioGuard.shared.shouldYield(forMic: true)
-                || ses.secondaryAudioShouldBeSilencedHint {
-                // While yielded to a real external voice/video call or WeChat voice message playback,
-                // wait strictly for interruption .ended / silenceHint .end / CallKit end — never steal the mic back.
-                return
+            markDown()
+            // v4.0.28: keep the process alive while the engine is down in the background (no audio = iOS suspends us
+            // and the socket, then the server, drop the call): renew the background task + location fallback
+            if UIApplication.shared.applicationState != .active {
+                KeepAlive.shared.holdBackground(25)
+                if !LocationKeepAlive.shared.active && now - locBeganAt >= 30 {
+                    locBeganAt = now
+                    LocationKeepAlive.shared.begin("球球通话音频恢复中")
+                }
+                if !downNotified && now - downSince >= 10 { downNotified = true; notifyRecovering() }
             }
-            if now - watchdogAt >= 2 {
+            let sig = ExternalAudioGuard.shared.sample()
+            if interruptedByExternal {
+                // yielded to a real call: poll until its audio is gone for callSettle (an .ended may never come)
+                yieldClearSince = VoiceAudioPolicy.nextClearSince(yieldClearSince, blocked: VoiceAudioPolicy.callYieldHolds(sig), now: now)
+                guard VoiceAudioPolicy.mayResume(clearSince: yieldClearSince, now: now, settle: VoiceAudioPolicy.callSettle) else { return }
+                interruptedByExternal = false
+                yieldClearSince = nil
+                ExternalAudioGuard.shared.noteInterruptionEnded()
+                recoverAttempts = 0; nextRecoverAt = 0
+                AiwDiag.log("保活", "外部通话声音已结束，球球通话恢复")
+            }
+            guard VoiceAudioPolicy.callMayRestart(sig, yielded: interruptedByExternal) else { return }
+            if now >= nextRecoverAt {
+                nextRecoverAt = now + VoiceAudioPolicy.callRetryDelay(attempt: recoverAttempts)
+                recoverAttempts += 1
                 watchdogAt = now
                 scheduleRestart("watchdog (engine stopped)")
             }
             return
+        }
+        if downSince > 0 {   // v4.0.28: the interruption did not stop the (mixable) engine after all: nothing to recover
+            downSince = 0; downNotified = false; recoverAttempts = 0; nextRecoverAt = 0
+            if audioRecovering { audioRecovering = false }
         }
         micLock.lock()
         let started = audioStartAt, last = lastTapAt, taps = tapCount
@@ -538,6 +586,21 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
             vpOffReason = "\(what) \(Int(stallSeconds))s after the voice-processing restart"
             scheduleRestart(vpOffReason, voiceProcessing: false)
         }
+    }
+
+    /// v4.0.28: the engine is down (interrupted / yielded): 球球 shows 接通中 until it runs again
+    private func markDown() {
+        if downSince == 0 { downSince = ProcessInfo.processInfo.systemUptime; downNotified = false }
+        if !audioRecovering { audioRecovering = true }
+    }
+
+    /// v4.0.28: in the background for 10 s without call audio: one local notification (not on the call screen)
+    private func notifyRecovering() {
+        let c = UNMutableNotificationContent()
+        c.title = "球球语音被打断"
+        c.body = interruptedByExternal ? "正在让路给其他通话，结束后自动恢复；点此回到球球通话" : "正在自动恢复；点此回到球球通话"
+        c.userInfo = ["deep": cameraOn ? "video" : "call"]
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "aiw.call.recovering", content: c, trigger: nil))
     }
 
     func hangup() {
@@ -1050,7 +1113,7 @@ struct CallView: View {
     /// v4.0.17 the 球球's face (mate-map ids): 01 接通中, 31 听你说, 30 思考, 39 说话, 34 出错, 02 聆听
     private var mood: String {
         if !c.error.isEmpty { return "34" }
-        if c.mode.isEmpty || c.reconnecting { return "01" }
+        if c.mode.isEmpty || c.reconnecting || c.audioRecovering { return "01" }
         if c.talking { return "39" }
         if c.thinking { return "30" }
         if c.hearing { return "31" }

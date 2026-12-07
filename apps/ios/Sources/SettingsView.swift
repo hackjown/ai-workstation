@@ -8,7 +8,6 @@ struct SettingsView: View {
     @AppStorage("appearance") private var appearance = "system"
     @AppStorage("mate") private var mate = true
     @AppStorage(HighRefresh.key) private var force120 = false   // v4.0.20 (HighRefresh.swift)
-    @ObservedObject private var wake = VoiceWake.shared         // v4.0.23 本地离线语音唤醒
     // 3.8.9: 主模型思考 = the server's models.thinking ("on" | "off"), the same setting as the web 深度思考 select
     @State private var thinking = false
     @State private var chatEngine = ""
@@ -97,13 +96,9 @@ struct SettingsView: View {
                     NavigationLink { UsageView() } label: { Label("用量统计", systemImage: "chart.bar") }
                     NavigationLink { CheckinView() } label: { Label("自动签到", systemImage: "checkmark.seal") }
                 }
-                Section(footer: Text("支持「嘿 Siri，叫球球」锁屏自动解锁直进语音通话（省电高安全），也支持免 Siri 离线直接喊「球球」唤醒")) {
-                    NavigationLink { VoiceWakeSettingsView() } label: {
-                        HStack {
-                            Label("语音唤醒", systemImage: "waveform.circle")
-                            Spacer()
-                            Text(wake.stateText).font(.caption).foregroundColor(wake.listening ? .green : .secondary)
-                        }
+                Section(footer: Text("「嘿 Siri，叫球球」锁屏自动解锁直进语音通话（不常驻麦克风，省电高安全）")) {
+                    NavigationLink { SiriWakeSettingsView() } label: {
+                        Label("Siri 唤醒球球", systemImage: "waveform.circle")
                     }
                 }
                 Section(footer: Text("让 Agent 用这台手机的日历、提醒事项、通讯录、健康、定位、闹钟和快捷指令；写操作先确认（v3.9.27）")) {

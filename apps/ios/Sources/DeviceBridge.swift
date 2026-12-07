@@ -158,7 +158,7 @@ final class DeviceBridge: NSObject, ObservableObject {
     func enterBackground() {
         // v4.0.17: 全面控制电话 keeps aiw alive even when the device socket is not up (the blacklist runs on the phone);
         // the socket itself stays only while one of the two is on, as before
-        let keep = uiControlOn || phoneControlOn || VoiceWake.shared.enabled
+        let keep = uiControlOn || phoneControlOn
         if keep { KeepAlive.shared.start() }
         if !((uiControlOn || phoneControlOn) && alive) { stop() }
     }
@@ -294,7 +294,7 @@ final class DeviceBridge: NSObject, ObservableObject {
         case "ui_unlock":   // v4.0.22 自动解锁 (AutoUnlock.swift): no arguments; the passcode never leaves this phone
             try need("ui.control"); return await AutoUnlock.shared.attempt()
         case "ui_wake_call":   // v4.0.25 Siri 快捷指令锁屏唤醒: 可选自动解锁 + 拉起 Aiw 进入球球语音/视频通话
-            return await VoiceWake.shared.handleRemoteWakeCall(a)
+            return await SiriWake.shared.handleRemoteWakeCall(a)
         case "ui_open_app", "ui_tree", "ui_tap", "ui_type", "ui_swipe", "ui_key", "ui_screenshot", "ui_selftest", "ui_cache_scan", "ui_cache_clean",
              "ui_draw", "ui_drag", "ui_pinch":   // v4.0.23 画面模式 (CanvasGestures.swift)   // v4.0.7 / v4.0.9 / v4.0.11
             try need("ui.control"); return try await UIControl.shared.run(tool, a)

@@ -224,11 +224,112 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS call_records (id TEXT PRIMARY KEY, md5 TE
   status TEXT, error TEXT, attempts INTEGER DEFAULT 0, local_deleted_at REAL, created_at REAL, updated_at REAL)"""
 
 SUMMARY_SYSTEM = (
-    "你是通话记录助理。下面是一通电话（或微信/FaceTime 语音）的转写文字，可能有识别错误，说话人可能没有标注。"
-    "只根据转写内容，输出一个 JSON 对象，不要输出别的：\n"
-    '{"summary": "3~6 句话的中文摘要：谁、谈了什么、结论", "todos": ["待办事项，动词开头，含时间/对象，没有就空数组"], '
-    '"counterpart": "对方的称呼或名字（转写里能听出来才填，否则空字符串）", "topic": "一句话主题，不超过 20 字"}'
+    "你是通话记录助理。下面是一通电话（或微信/FaceTime 语音）的转写文字，可能有识别错误。\n"
+    "通话双方是「我」（机主）和「对方」（若输入里提供了「对方」，请直接使用该称呼/姓名，否则统一称为「对方」）。\n"
+    "严格要求：\n"
+    "1. summary、todos、topic 中严禁出现「A」「B」「说话人A」「说话人B」「来电者」「收件人」等字母或代号，必须直接用「我」和对方的姓名（或「对方」）。\n"
+    "2. todos 只列出「对方交代给我去办的事 / 提醒我做的事」（动词开头，尽量带时间或对象；没有交代给我的事就返回空数组 []）。\n"
+    "3. counterpart：若输入已提供「对方」，直接保持一致或留空；仅在输入未提供且转写里能明确听出唯一通话对象称呼时才填写（绝不要把对话里顺带提到的多个第三人拼成一串）。\n"
+    "4. me_speaker：如果转写里标的是「说话人A」「说话人B」且你能从语义判断哪位是「我」，填 \"A\" 或 \"B\"，否则填 \"\"。\n"
+    "只输出一个 JSON 对象，不要输出别的：\n"
+    '{"summary": "3~6 句话的中文摘要：谁、谈了什么、结论（用「我」和对方称呼，绝不出现 A/B）", '
+    '"todos": ["对方交代给我办的事，动词开头，含时间/对象，没有就空数组"], '
+    '"counterpart": "唯一对方的称呼或名字（未知则空字符串）", "topic": "一句话主题，不超过 20 字", "me_speaker": ""}'
 )
+
+
+def _clean_ab_labels(s: str, other_name: str = "对方", me_speaker: str = "A") -> str:
+    """Replace any leftover 说话人A / 说话人B or standalone speaker A / B in Chinese summary/todos with 我 / other_name."""
+    if not s:
+        return ""
+    other = (other_name or "").strip() or "对方"
+    me_let = "B" if str(me_speaker or "").strip().upper() == "B" else "A"
+    other_let = "A" if me_let == "B" else "B"
+    # 1. Explicit 说话人A / 说话人B / Speaker A / Speaker B (use ASCII boundary, since Unicode \b treats CJK as \w)
+    s = re.sub(rf"(?:说话人|发言人|Speaker)\s*{me_let}(?![A-Za-z0-9_])", "我", s, flags=re.I)
+    s = re.sub(rf"(?:说话人|发言人|Speaker)\s*{other_let}(?![A-Za-z0-9_])", other, s, flags=re.I)
+    # 2. Standalone uppercase A / B used as speaker labels in Chinese prose (avoid A4, B超, AB型, API, AI, A级)
+    # Match A or B when not part of an English word/number/medical term and adjacent to Chinese/punctuation/boundary
+    s = re.sub(rf"(?<![A-Za-z0-9_]){me_let}(?![A-Za-z0-9_超型级类座栋楼区号])", "我", s)
+    s = re.sub(rf"(?<![A-Za-z0-9_]){other_let}(?![A-Za-z0-9_超型级类座栋楼区号])", other, s)
+    return s
+
+
+def _is_good_llm_counterpart(val: str) -> bool:
+    """Only accept an LLM-inferred counterpart when it looks like a single person, not a list of mentioned people."""
+    v = (val or "").strip()
+    if not v or len(v) > 24:
+        return False
+    if v in ("未知", "未知对方", "对方", "我", "A", "B", "说话人A", "说话人B", "来电者", "收件人"):
+        return False
+    if "、" in v or "，" in v or "," in v or "…" in v or "..." in v:
+        return False
+    return True
+
+
+_LINE_TS_RE = re.compile(r"^(?:\[\d{1,2}:\d{2}(?::\d{2})?\]\s*)?")
+
+
+def parse_dialogue(transcript: str, counterpart: str = "", me_speaker: str = "A") -> list[dict]:
+    """Parse a call transcript into chat-bubble turns: [{role: 'me'|'other'|'unknown', speaker, text}]."""
+    raw = (transcript or "").strip()
+    if not raw:
+        return []
+    other = (counterpart or "").strip() or "对方"
+    me_let = "B" if str(me_speaker or "").strip().upper() == "B" else "A"
+    turns: list[dict] = []
+    for line in raw.splitlines():
+        ln = line.strip()
+        if not ln:
+            continue
+        ln_body = _LINE_TS_RE.sub("", ln)
+        m = re.match(r"^([^：:\n]{1,28})[：:]\s*(.*)$", ln_body)
+        role = ""
+        body = ln_body
+        if m:
+            lbl = m.group(1).strip()
+            rest = m.group(2).strip()
+            low = lbl.lower()
+            if lbl in ("我", "本机", "机主") or low in ("me", "self", "local", "mic"):
+                role, body = "me", rest
+            elif lbl in ("对方", "来电者", "对方（可能）") or (counterpart and lbl == counterpart) or low in ("other", "remote", "peer", "speaker"):
+                role, body = "other", rest
+            elif re.fullmatch(r"(?:说话人|发言人|speaker)?\s*a", low):
+                role, body = ("me" if me_let == "A" else "other"), rest
+            elif re.fullmatch(r"(?:说话人|发言人|speaker)?\s*b", low):
+                role, body = ("me" if me_let == "B" else "other"), rest
+            elif re.fullmatch(r"(?:说话人|发言人|speaker)?\s*[c-z0-9]", low):
+                role, body = "other", rest
+        if role:
+            if not body:
+                continue
+            speaker = "我" if role == "me" else other
+            if turns and turns[-1]["role"] == role:
+                turns[-1]["text"] += "\n" + body
+            else:
+                turns.append({"role": role, "speaker": speaker, "text": body})
+        else:
+            if turns and turns[-1]["role"] == "unknown":
+                turns[-1]["text"] += "\n" + ln
+            else:
+                turns.append({"role": "unknown", "speaker": "", "text": ln})
+    return turns
+
+
+def _swap_speaker_prose(s: str, other_label: str) -> str:
+    """Safely swap 「我」 and counterpart/「对方」 in Chinese summary/todos without breaking 「我们」."""
+    if not s:
+        return ""
+    other = (other_label or "").strip() or "对方"
+    # Protect 我们 first
+    out = s.replace("我们", "\x00WE\x00")
+    out = out.replace("我", "\x00ME\x00")
+    if other != "对方":
+        out = out.replace(other, "我")
+    out = out.replace("对方", "我")
+    out = out.replace("\x00ME\x00", other)
+    out = out.replace("\x00WE\x00", "我们")
+    return out
 
 
 class StepFail(RuntimeError):
@@ -1089,8 +1190,9 @@ async def summarize(llm, transcript: str, meta: dict) -> dict:
         raise StepFail("没有可用的摘要模型")
     m = llm() if callable(llm) and not hasattr(llm, "complete") else llm
     t = transcript if len(transcript) <= 24000 else transcript[:16000] + "\n……（中间省略）……\n" + transcript[-8000:]
-    user = json.dumps({"对方（可能）": meta.get("counterpart") or "", "App": meta.get("app") or "",
-                       "转写": t}, ensure_ascii=False)
+    known_cp = str(meta.get("counterpart") or "").strip()
+    user = json.dumps({"对方": known_cp or "未知", "App": meta.get("app") or "",
+                       "方向": meta.get("direction") or "", "转写": t}, ensure_ascii=False)
     try:
         raw = await asyncio.wait_for(m.complete(SUMMARY_SYSTEM, user, 1200), 180)
     except asyncio.TimeoutError:
@@ -1104,12 +1206,21 @@ async def summarize(llm, transcript: str, meta: dict) -> dict:
         j = json.loads(mm.group(0))
     except ValueError:
         raise StepFail("摘要模型返回的 JSON 无法解析")
-    summary = str(j.get("summary") or "").strip()
+    llm_cp = str(j.get("counterpart") or "").strip()[:60]
+    if not _is_good_llm_counterpart(llm_cp):
+        llm_cp = ""
+    me_speaker = str(j.get("me_speaker") or "").strip().upper()
+    if me_speaker not in ("A", "B"):
+        me_speaker = ""
+    other_label = known_cp or llm_cp or "对方"
+    summary = _clean_ab_labels(str(j.get("summary") or "").strip(), other_label, me_speaker or "A").strip()
     if not summary:
         raise StepFail("摘要为空")
-    todos = [str(x).strip()[:200] for x in (j.get("todos") or []) if str(x).strip()][:20]
-    return {"summary": summary[:4000], "todos": todos, "counterpart": str(j.get("counterpart") or "").strip()[:60],
-            "topic": str(j.get("topic") or "").strip()[:40]}
+    todos = [_clean_ab_labels(str(x).strip(), other_label, me_speaker or "A").strip()[:200]
+             for x in (j.get("todos") or []) if str(x).strip()][:20]
+    topic = _clean_ab_labels(str(j.get("topic") or "").strip(), other_label, me_speaker or "A").strip()[:40]
+    return {"summary": summary[:4000], "todos": todos, "counterpart": llm_cp,
+            "topic": topic, "me_speaker": me_speaker}
 
 
 # ------------------------------------------------------------------------------------------------ Google Drive
@@ -1438,9 +1549,10 @@ SPLIT_HINT = ("在巨魔录音机 › 设置 › 后处理与输出（旧版叫�
 class CallRec:
     def __init__(self, store, secrets=None, conns=None, llm=None,
                  transcriber: Optional[Callable[[str], Awaitable[str]]] = None, drive: Optional[Drive] = None,
-                 tmp_dir: Optional[str] = None):
+                 tmp_dir: Optional[str] = None, notifier=None):
         self.store, self.secrets, self.conns = store, secrets, conns
         self.llm = llm
+        self.notifier = notifier
         self.transcribe = transcriber or Transcriber(store, secrets)
         self.local: LocalTranscriber = getattr(self.transcribe, "local", None) or LocalTranscriber(store, None)
         self.drive = drive or Drive(store, conns, secrets)
@@ -1804,11 +1916,30 @@ class CallRec:
             try:
                 s = await summarize(self.llm, rec.get("transcript") or "", rec)
                 fix = {"summary": s["summary"], "todos": json.dumps(s["todos"], ensure_ascii=False), "summary_ok": 1}
+                # Only use LLM counterpart when TrollRecorder / CallHistory did not provide a name or phone number
                 if s.get("counterpart") and not rec.get("counterpart"):
                     fix["counterpart"] = s["counterpart"]
+                m = json.loads(rec.get("meta") or "{}") if (rec.get("meta") or "").startswith("{") else {}
+                meta_changed = False
                 if s.get("topic"):
-                    m = json.loads(rec.get("meta") or "{}") if (rec.get("meta") or "").startswith("{") else {}
                     m["topic"] = s["topic"]
+                    meta_changed = True
+                if s.get("me_speaker") in ("A", "B"):
+                    m["me_speaker"] = s["me_speaker"]
+                    meta_changed = True
+                # Notify user when the other party left action items (never auto-adds to iOS Reminders!)
+                if s["todos"] and self.notifier is not None and not m.get("todos_notified"):
+                    m["todos_notified"] = True
+                    meta_changed = True
+                    who = (fix.get("counterpart") or rec.get("counterpart") or "").strip() or "对方"
+                    lines = "\n".join(f"• {x}" for x in s["todos"][:6])
+                    if len(s["todos"]) > 6:
+                        lines += f"\n……共 {len(s['todos'])} 项"
+                    ntitle = f"通话提醒：{who} 交代了 {len(s['todos'])} 件事"
+                    nbody = f"{lines}\n点开可确认加入 iOS 提醒事项"
+                    with contextlib.suppress(Exception):
+                        await self.notifier.notify("callrec_todo", ntitle, nbody, deep=f"callrec/{rid}", level="timeSensitive")
+                if meta_changed:
                     fix["meta"] = json.dumps(m, ensure_ascii=False)[:2000]
                 self._upd(rid, **fix)
             except StepFail as e:
@@ -1903,6 +2034,9 @@ class CallRec:
         return {"id": r["id"], "recorded_at": r.get("recorded_at"), "duration": r.get("duration") or 0,
                 "counterpart": r.get("counterpart") or "", "app": r.get("app") or "", "direction": r.get("direction") or "",
                 "topic": meta.get("topic") or "", "summary": r.get("summary") or "", "todos": self._todos(r),
+                "reminders_added": [str(x) for x in (meta.get("reminders_added") or []) if str(x).strip()],
+                "speakers_swapped": bool(meta.get("speakers_swapped")),
+                "me_speaker": str(meta.get("me_speaker") or ""),
                 "status": r.get("status") or "", "error": r.get("error") or "", "snippet": snip,
                 "drive_ok": bool(r.get("drive_ok")), "drive_id": r.get("drive_file_id") or "",
                 "local_deleted": bool(r.get("local_deleted_at")),
@@ -1919,10 +2053,63 @@ class CallRec:
         r = self.get(rid)
         if not r:
             return None
-        return {**self.brief(r), "transcript": r.get("transcript") or "", "drive_id": r.get("drive_file_id") or "",
+        b = self.brief(r)
+        return {**b, "transcript": r.get("transcript") or "",
+                "dialogue": parse_dialogue(r.get("transcript") or "", r.get("counterpart") or "", b.get("me_speaker") or "A"),
+                "drive_id": r.get("drive_file_id") or "",
                 "drive_link": r.get("drive_link") or "", "drive_folder": r.get("drive_folder") or "",
                 "size": r.get("size"), "parts": self.parts_of(r),
                 "local_deleted_at": r.get("local_deleted_at"), "state": self.status(r)}
+
+    def swap_speakers(self, rid: str) -> Optional[dict]:
+        """Flip 「我」 <-> counterpart/「对方」 across transcript, summary, and todos, and persist."""
+        r = self.get(rid)
+        if not r:
+            return None
+        meta = {}
+        with contextlib.suppress(ValueError, TypeError):
+            meta = json.loads(r.get("meta") or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        other_label = (r.get("counterpart") or "").strip() or "对方"
+        turns = parse_dialogue(r.get("transcript") or "", r.get("counterpart") or "", str(meta.get("me_speaker") or "A"))
+        out_lines: list[str] = []
+        for t in turns:
+            if t["role"] == "me":
+                out_lines.append(f"{other_label}：{t['text']}")
+            elif t["role"] == "other":
+                out_lines.append(f"我：{t['text']}")
+            else:
+                out_lines.append(t["text"])
+        new_transcript = "\n".join(out_lines) if out_lines else (r.get("transcript") or "")
+        new_summary = _swap_speaker_prose(_clean_ab_labels(r.get("summary") or "", other_label, str(meta.get("me_speaker") or "A")), other_label)
+        new_todos = [_swap_speaker_prose(_clean_ab_labels(str(x), other_label, str(meta.get("me_speaker") or "A")), other_label)
+                     for x in self._todos(r)]
+        meta["speakers_swapped"] = not bool(meta.get("speakers_swapped"))
+        meta.pop("me_speaker", None)
+        self._upd(rid, transcript=new_transcript, summary=new_summary,
+                  todos=json.dumps(new_todos, ensure_ascii=False),
+                  meta=json.dumps(meta, ensure_ascii=False)[:2000])
+        return self.full(rid)
+
+    def mark_reminders_added(self, rid: str, items: list[str]) -> Optional[dict]:
+        """Record which action items the user explicitly confirmed & added to iOS Reminders."""
+        r = self.get(rid)
+        if not r:
+            return None
+        meta = {}
+        with contextlib.suppress(ValueError, TypeError):
+            meta = json.loads(r.get("meta") or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        cur = [str(x) for x in (meta.get("reminders_added") or []) if str(x).strip()]
+        for it in items or []:
+            s = str(it or "").strip()
+            if s and s not in cur:
+                cur.append(s)
+        meta["reminders_added"] = cur[:30]
+        self._upd(rid, meta=json.dumps(meta, ensure_ascii=False)[:2000])
+        return self.full(rid)
 
     def detach_drive_file(self, fid: str, also_record: bool = False) -> list[str]:
         """Clear references to a deleted Drive file from call_records (optionally removing the record itself)."""
@@ -2011,8 +2198,9 @@ class CallRec:
 
 # ------------------------------------------------------------------------------------------------ routes
 def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=None, drive=None, tmp_dir=None,
-          local=None) -> CallRec:
+          local=None, notifier=None) -> CallRec:
     conns = conns if conns is not None else getattr(app.state, "connections", None)
+    notifier = notifier if notifier is not None else getattr(app.state, "notifier", None)
     if llm is None and chat is not None:
         llm = lambda: main_llm(store, secrets)   # noqa: E731 - v4.0.25: summary + to-dos on the MAIN model
     # v4.0.27: 转写方式 = 云电脑本地（FunASR）or the omni model; tests hand in their own omni (transcriber) / local
@@ -2021,7 +2209,7 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
         local = LocalTranscriber(store, CloudChannel(cloud, sessions) if cloud is not None and sessions is not None else None)
     if local is not None:
         transcriber = AsrRouter(store, transcriber or Transcriber(store, secrets), local, secrets)
-    svc = CallRec(store, secrets, conns, llm, transcriber, drive, tmp_dir)
+    svc = CallRec(store, secrets, conns, llm, transcriber, drive, tmp_dir, notifier=notifier)
     app.state.callrec = svc
     with contextlib.suppress(Exception):
         if svc.drop_legacy_connection():
@@ -2268,6 +2456,19 @@ def mount(app, store, secrets, chat, auth, conns=None, llm=None, transcriber=Non
         r = _rec(rid)
         started = svc.start(rid)
         return {"started": started, **svc.status(svc.get(r["id"]))}
+
+    @app.post("/api/callrec/items/{rid}/swap_speakers", dependencies=[Depends(auth)])
+    async def cr_swap_speakers(rid: str):
+        _rec(rid)
+        return svc.swap_speakers(rid)
+
+    @app.post("/api/callrec/items/{rid}/reminders_added", dependencies=[Depends(auth)])
+    async def cr_reminders_added(rid: str, body: dict = Body(default={})):
+        _rec(rid)
+        raw = body.get("items") if isinstance(body, dict) else []
+        if isinstance(raw, str):
+            raw = [raw]
+        return svc.mark_reminders_added(rid, raw if isinstance(raw, list) else [])
 
     @app.delete("/api/callrec/items/{rid}", dependencies=[Depends(auth)])
     async def cr_del(rid: str, delete_drive: int = 0, trash: int = 0):

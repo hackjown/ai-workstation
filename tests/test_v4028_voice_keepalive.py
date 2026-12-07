@@ -321,9 +321,11 @@ def test_offline_voice_wake_is_gone_and_unreferenced():
     for p in SRC.glob("*.swift"):
         c = _code(p.read_text(encoding="utf-8"))
         assert "contextualStrings" not in c and "MFCC" not in c, p.name
-    # settings: only Siri wake, no offline wake / voiceprint UI
+    # settings: Siri wake moved into 设备能力 (DeviceCapsView in DeviceBridge.swift), no offline wake / voiceprint UI
     st = _read("SettingsView.swift")
-    assert "SiriWakeSettingsView()" in st and "离线直接喊" not in st and "声纹" not in st
+    db = _read("DeviceBridge.swift")
+    assert "SiriWakeSettingsView()" in db and "SiriWakeSettingsView()" not in st
+    assert "离线直接喊" not in st and "声纹" not in st and "离线直接喊" not in db and "声纹" not in db
     assert "声纹录制" not in SIRI and "Toggle(\"仅本人声纹唤醒\"" not in SIRI
     # old UserDefaults keys are purged at launch, Siri settings migrated first
     purge = _func(_code(SIRI), "static func purgeLegacyWakeSettings()")

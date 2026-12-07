@@ -699,6 +699,12 @@ struct DeviceCapsView: View {
                         .disabled(cap.0 == "alarm.write" && !bridge.alarmKitAvailable)
                 }
             }
+            Section(header: Text("语音唤醒").textCase(nil),
+                    footer: Text("「嘿 Siri，叫球球」锁屏自动解锁直进语音通话（不常驻麦克风，省电高安全）")) {
+                NavigationLink { SiriWakeSettingsView() } label: {
+                    Label("Siri 唤醒球球", systemImage: "waveform.circle")
+                }
+            }
             if UIControl.shared.available {   // v4.0.7
                 Section(header: Text("控制 iPhone 界面（巨魔）"), footer: Text("需要 iOS 14–17.0 + 巨魔（TrollStore）安装，不用电脑激活。打开后 Agent 能读其他 App 的控件、点击/输入/滑动、打开 App、截屏；操作时会占用前台。点击/输入/滑动/打开 App 前都会先弹确认卡（可在网页 设置 › 进阶 里改成本任务内确认一次）。用来自动操作微信等 App 有被风控/封号的风险，请自行判断。打开后 aiw 在后台保持连接（静音音频保活）；重启手机后打开一次 aiw 即恢复。")) {
                     let st = UIControl.shared

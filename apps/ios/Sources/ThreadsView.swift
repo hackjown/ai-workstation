@@ -35,6 +35,7 @@ struct RootView: View {
                     switch r {
                     case .task(let id, let take): TaskPage(threadId: id, takeover: take)
                     case .newTask: ChatView(threadId: nil)
+                    case .callrec(let id): CallRecordDetail(id: id)
                     }
                 }
         }
@@ -88,6 +89,9 @@ struct RootView: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                 NotificationCenter.default.post(name: .aiwOpenCall, object: nil, userInfo: ["video": video])
             }
+        case .callrec(let id):
+            sheet = nil
+            path = [.callrec(id)]
         case .task(let id):
             sheet = nil
             Task { await openTask(id, takeover: false) }

@@ -3,6 +3,8 @@ import UIKit
 import CallKit
 import CryptoKit
 import AVFoundation
+import Contacts
+import SQLite3
 
 /// v4.0.24 通话录音转文字 + 巨魔录音机守护.
 ///
@@ -436,7 +438,294 @@ final class CallRecorder: ObservableObject {
     }
 
     // ---------------------------------------------------------------- metadata (counterpart / app / time)
+    // Feature-based metadata reader for TrollRecorder (works across TR 1.x / 2.x / DCIM / Preferences layouts without hardcoding one schema)
     private struct Meta { let start: Double; let duration: Double; let json: String }
+    private static let genericMetaNames: Set<String> = [
+        "audio", "audio.mixed", "audio.mixed.m4a", "mixed", "merged", "recording", "record", "output",
+        "mic", "microphone", "speaker", "uplink", "downlink", "local", "remote", "channel1", "channel2",
+        "m4a", "aac", "wav", "caf", "mp3", "iphone", "ipad", "trollrecorder", "trapp", "wiki.qaq.trapp",
+        "unknown", "未知", "未知对方", "default", "none", "null", "nil", "true", "false"
+    ]
+    private static let phonePattern = try! NSRegularExpression(pattern: "^\\+?[0-9][0-9\\s\\-()]{4,24}$")
+    private static let uuidPattern = try! NSRegularExpression(pattern: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+    static func looksGenericName(_ s: String) -> Bool {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty || t.count > 100 { return true }
+        let low = t.lowercased()
+        if low.hasPrefix("/") || low.hasPrefix("file://") || low.hasPrefix("http://") || low.hasPrefix("https://") { return true }
+        if genericMetaNames.contains(low) { return true }
+        for ext in [".m4a", ".caf", ".wav", ".mp3", ".aac", ".json", ".plist"] { if low.hasSuffix(ext) { return true } }
+        if t.count == 36 && match(uuidPattern, t) { return true }
+        return false
+    }
+
+    static func looksLikePhone(_ s: String) -> Bool {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.count >= 5 && t.count <= 26 else { return false }
+        return match(phonePattern, t)
+    }
+
+    static func normalizeAppName(_ raw: String) -> String {
+        let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if low.isEmpty { return "" }
+        if low.contains("tencent.xin") || low.contains("wechat") || low.contains("微信") || low.contains("weixin") { return "微信" }
+        if low.contains("facetime") { return "FaceTime" }
+        if low.contains("mobilephone") || low.contains("incallservice") || low.contains("telephony") ||
+            low.contains("cellular") || low == "phone" || low == "call" || low.contains("电话") { return "电话" }
+        if low.contains("tencent.mqq") || low == "qq" { return "QQ" }
+        if low.contains("whatsapp") { return "WhatsApp" }
+        if low.contains("telegram") { return "Telegram" }
+        if low.contains("dingtalk") || low.contains("钉钉") { return "钉钉" }
+        if low.contains("feishu") || low.contains("lark") || low.contains("飞书") { return "飞书" }
+        return ""
+    }
+
+    static func normalizeDirection(_ keyLow: String, _ val: Any) -> String {
+        if let b = val as? Bool {
+            if keyLow.contains("outgoing") || keyLow.contains("originated") { return b ? "outgoing" : "incoming" }
+            if keyLow.contains("incoming") { return b ? "incoming" : "outgoing" }
+            return ""
+        }
+        if let n = val as? NSNumber {
+            let iv = n.intValue
+            if keyLow.contains("outgoing") || keyLow.contains("originated") { return iv != 0 ? "outgoing" : "incoming" }
+            if keyLow.contains("incoming") { return iv != 0 ? "incoming" : "outgoing" }
+            return ""
+        }
+        guard let s = val as? String else { return "" }
+        let low = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["out", "outgoing", "呼出", "去电", "dialed"].contains(low) { return "outgoing" }
+        if ["in", "incoming", "呼入", "来电", "received"].contains(low) { return "incoming" }
+        if keyLow.contains("outgoing") || keyLow.contains("originated") {
+            if ["1", "true", "yes"].contains(low) { return "outgoing" }
+            if ["0", "false", "no"].contains(low) { return "incoming" }
+        }
+        return ""
+    }
+
+    static func extractFeatures(from obj: Any, depth: Int = 0, into out: inout [String: String], nameScore: inout Int) {
+        guard depth <= 5 else { return }
+        if let arr = obj as? [Any] {
+            for it in arr { extractFeatures(from: it, depth: depth + 1, into: &out, nameScore: &nameScore) }
+            return
+        }
+        guard let dict = obj as? [String: Any] else { return }
+        for (rawKey, v) in dict {
+            let k = rawKey.lowercased()
+            if v is [String: Any] || v is [Any] {
+                extractFeatures(from: v, depth: depth + 1, into: &out, nameScore: &nameScore)
+                continue
+            }
+            if k.contains("direction") || k.contains("outgoing") || k.contains("incoming") || k.contains("originated") {
+                if (out["direction"] ?? "").isEmpty {
+                    let d = normalizeDirection(k, v)
+                    if !d.isEmpty { out["direction"] = d }
+                }
+            }
+            guard let rawStr = v as? String else { continue }
+            let sv = rawStr.trimmingCharacters(in: .whitespacesAndNewlines)
+            if sv.isEmpty || sv.count > 160 { continue }
+
+            // Embedded JSON inside string column
+            if sv.count > 2 && (sv.hasPrefix("{") || sv.hasPrefix("[")),
+               let jd = sv.data(using: .utf8),
+               let parsed = try? JSONSerialization.jsonObject(with: jd) {
+                extractFeatures(from: parsed, depth: depth + 1, into: &out, nameScore: &nameScore)
+                continue
+            }
+
+            if k.contains("bundle") || k.contains("app") || k.contains("provider") ||
+                k.contains("source") || k.contains("service") || k.contains("process") || k.contains("client") {
+                let ap = normalizeAppName(sv)
+                if !ap.isEmpty && (out["app"] ?? "").isEmpty { out["app"] = ap }
+            }
+
+            if k.contains("phone") || k.contains("number") || k.contains("handle") ||
+                k.contains("address") || k.contains("tel") || k.contains("mobile") ||
+                k.contains("remote_id") || k.contains("callerid") || k.contains("account") {
+                if looksLikePhone(sv) {
+                    if (out["number"] ?? "").isEmpty { out["number"] = sv }
+                } else if !looksGenericName(sv) && nameScore < 2 {
+                    out["name"] = sv; nameScore = 2
+                }
+            }
+
+            var score = 0
+            if k.contains("localizedcaller") || k.contains("callername") || k.contains("contactname") ||
+                k.contains("displayname") || k.contains("remark") || k.contains("nickname") ||
+                k.contains("peername") || k.contains("remotename") || k.contains("participantname") {
+                score = 4
+            } else if k.contains("caller") || k.contains("callee") || k.contains("contact") ||
+                k.contains("peer") || k.contains("remote") || k.contains("participant") ||
+                k.contains("counterpart") || k.contains("alias") || k.contains("who") {
+                score = 3
+            } else if k == "name" || k == "title" || k == "label" {
+                score = 1
+            }
+            if score > 0 && !looksGenericName(sv) {
+                if looksLikePhone(sv) {
+                    if (out["number"] ?? "").isEmpty { out["number"] = sv }
+                } else if score > nameScore {
+                    out["name"] = sv; nameScore = score
+                }
+            }
+        }
+    }
+
+    private static func toUnixTs(_ raw: Double) -> Double {
+        if raw <= 0 { return 0 }
+        if raw > 1e12 && raw < 5e12 { return raw / 1000.0 }      // Unix ms
+        if raw > 1.2e9 && raw < 4.5e9 { return raw }             // Unix s
+        if raw > 3e8 && raw < 2e9 { return raw + 978307200.0 }   // Apple CFAbsoluteTime (CoreData)
+        return 0
+    }
+
+    private static func readRowDict(_ stmt: OpaquePointer) -> [String: Any] {
+        var row: [String: Any] = [:]
+        let n = sqlite3_column_count(stmt)
+        for i in 0..<n {
+            guard let cn = sqlite3_column_name(stmt, i) else { continue }
+            let k = String(cString: cn)
+            switch sqlite3_column_type(stmt, i) {
+            case SQLITE_TEXT:
+                if let tv = sqlite3_column_text(stmt, i) { row[k] = String(cString: tv) }
+            case SQLITE_INTEGER:
+                row[k] = Int64(sqlite3_column_int64(stmt, i))
+            case SQLITE_FLOAT:
+                row[k] = sqlite3_column_double(stmt, i)
+            default:
+                break
+            }
+        }
+        return row
+    }
+
+    private func scanTRSqlite(_ dbPath: String, audioPath: String, folderId: String, startTs: Double,
+                              into out: inout [String: String], nameScore: inout Int) {
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db = db else {
+            if let db = db { sqlite3_close(db) }
+            return
+        }
+        defer { sqlite3_close(db) }
+
+        var tables: [String] = []
+        var tstmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", -1, &tstmt, nil) == SQLITE_OK, let ts = tstmt {
+            while sqlite3_step(ts) == SQLITE_ROW {
+                if let tn = sqlite3_column_text(ts, 0) { tables.append(String(cString: tn)) }
+            }
+            sqlite3_finalize(ts)
+        }
+
+        let fname = (audioPath as NSString).lastPathComponent
+        let genericFile = fname.lowercased().hasPrefix("audio.") || fname.lowercased() == "audio.m4a"
+        var needles: [String] = []
+        if folderId.count >= 4 && folderId != "Recordings" { needles.append(folderId) }
+        if !genericFile && fname.count >= 4 { needles.append(fname) }
+
+        for tbl in tables where !tbl.contains("\"") {
+            var locCols: [String] = []
+            var tsCols: [String] = []
+            var hasContactFeature = false
+            var pstmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "PRAGMA table_info(\"\(tbl)\")", -1, &pstmt, nil) == SQLITE_OK, let ps = pstmt {
+                while sqlite3_step(ps) == SQLITE_ROW {
+                    guard let cn = sqlite3_column_text(ps, 1) else { continue }
+                    let c = String(cString: cn)
+                    let cl = c.lowercased()
+                    if cl.contains("name") || cl.contains("caller") || cl.contains("callee") ||
+                        cl.contains("contact") || cl.contains("peer") || cl.contains("remote") ||
+                        cl.contains("participant") || cl.contains("phone") || cl.contains("number") ||
+                        cl.contains("handle") || cl.contains("address") || cl.contains("remark") ||
+                        cl.contains("nick") || cl.contains("title") || cl.contains("meta") ||
+                        cl.contains("info") || cl.contains("json") || cl.contains("extra") {
+                        hasContactFeature = true
+                    }
+                    if cl.contains("path") || cl.contains("file") || cl.contains("dir") ||
+                        cl.contains("folder") || cl.contains("url") || cl.contains("uuid") ||
+                        cl.contains("ident") || cl == "id" || cl.contains("record_id") ||
+                        cl.contains("recording_id") || cl.contains("key") {
+                        locCols.append(c)
+                    }
+                    if cl.contains("date") || cl.contains("time") || cl.contains("created") ||
+                        cl.contains("start") || cl.contains("recorded") || cl.contains("timestamp") ||
+                        cl.hasSuffix("_at") || cl == "ts" {
+                        tsCols.append(c)
+                    }
+                }
+                sqlite3_finalize(ps)
+            }
+            guard hasContactFeature else { continue }
+
+            var matched: [String: Any]?
+            for lc in locCols where !lc.contains("\"") && matched == nil {
+                for nd in needles {
+                    var qstmt: OpaquePointer?
+                    let sql = "SELECT * FROM \"\(tbl)\" WHERE CAST(\"\(lc)\" AS TEXT) LIKE ? LIMIT 1"
+                    if sqlite3_prepare_v2(db, sql, -1, &qstmt, nil) == SQLITE_OK, let qs = qstmt {
+                        let pat = "%\(nd)%"
+                        sqlite3_bind_text(qs, 1, pat, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                        if sqlite3_step(qs) == SQLITE_ROW { matched = CallRecorder.readRowDict(qs) }
+                        sqlite3_finalize(qs)
+                    }
+                    if matched != nil { break }
+                }
+            }
+            if matched == nil, startTs > 0, let tc = tsCols.first, !tc.contains("\"") {
+                var qstmt: OpaquePointer?
+                let sql = "SELECT * FROM \"\(tbl)\" ORDER BY \"\(tc)\" DESC LIMIT 200"
+                var bestDiff = 121.0
+                if sqlite3_prepare_v2(db, sql, -1, &qstmt, nil) == SQLITE_OK, let qs = qstmt {
+                    let tsSet = Set(tsCols)
+                    let colCount = sqlite3_column_count(qs)
+                    while sqlite3_step(qs) == SQLITE_ROW {
+                        var rowDiff = 999_999.0
+                        for i in 0..<colCount {
+                            guard let cn = sqlite3_column_name(qs, i) else { continue }
+                            let k = String(cString: cn)
+                            if !tsSet.contains(k) { continue }
+                            let u = CallRecorder.toUnixTs(sqlite3_column_double(qs, i))
+                            if u > 0 { rowDiff = min(rowDiff, abs(u - startTs)) }
+                        }
+                        if rowDiff < bestDiff {
+                            bestDiff = rowDiff
+                            matched = CallRecorder.readRowDict(qs)
+                        }
+                    }
+                    sqlite3_finalize(qs)
+                }
+            }
+            if let row = matched {
+                CallRecorder.extractFeatures(from: row, into: &out, nameScore: &nameScore)
+                if !(out["name"] ?? "").isEmpty { return }
+            }
+        }
+    }
+
+    /// Resolve a phone number to an iOS Contacts display name if Contacts permission is ALREADY granted (never prompts in background).
+    private static func resolveContactName(forPhone rawPhone: String) -> String {
+        guard CNContactStore.authorizationStatus(for: .contacts) == .authorized else { return "" }
+        let phone = rawPhone.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !phone.isEmpty else { return "" }
+        let store = CNContactStore()
+        let keys: [CNKeyDescriptor] = [
+            CNContactGivenNameKey as CNKeyDescriptor,
+            CNContactFamilyNameKey as CNKeyDescriptor,
+            CNContactNicknameKey as CNKeyDescriptor,
+            CNContactOrganizationNameKey as CNKeyDescriptor,
+            CNContactFormatter.descriptorForRequiredKeys(for: .fullName)
+        ]
+        let pred = CNContact.predicateForContacts(matching: CNPhoneNumber(stringValue: phone))
+        guard let list = try? store.unifiedContacts(matching: pred, keysToFetch: keys), let c = list.first else { return "" }
+        if !c.nickname.isEmpty { return c.nickname }
+        if let full = CNContactFormatter.string(from: c, style: .fullName)?.trimmingCharacters(in: .whitespacesAndNewlines), !full.isEmpty { return full }
+        let combined = (c.familyName + c.givenName).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !combined.isEmpty { return combined }
+        return c.organizationName
+    }
+
     private func metaFor(_ path: String, mtime: Double, readPath: String) -> Meta {
         var dur = 0.0
         let asset = AVURLAsset(url: URL(fileURLWithPath: readPath))
@@ -444,38 +733,105 @@ final class CallRecorder: ObservableObject {
         if d.isFinite && d > 0 { dur = d }
         let start = dur > 0 ? mtime - dur : mtime
         var m: [String: String] = [:]
-        // a TrollRecorder sidecar with the same name (.plist / .json), read only
-        let stem = (path as NSString).deletingPathExtension
-        for ext in ["plist", "json"] {
-            let p = stem + "." + ext
-            guard let data = FileManager.default.contents(atPath: p) else { continue }
-            var obj: Any?
-            if ext == "plist" { obj = try? PropertyListSerialization.propertyList(from: data, format: nil) }
-            else { obj = try? JSONSerialization.jsonObject(with: data) }
-            if let o = obj as? [String: Any] {
-                for (k, v) in o {
-                    let lk = k.lowercased()
-                    guard let sv = v as? String, !sv.isEmpty, sv.count < 120 else { continue }
-                    if lk.contains("name") || lk.contains("remark") || lk.contains("number") || lk.contains("address")
-                        || lk.contains("handle") { m["name"] = m["name"] ?? sv }
-                    if lk.contains("bundle") || lk == "app" || lk.contains("provider") { m["app"] = sv }
-                    if lk.contains("direction") { m["direction"] = sv }
+        var nameScore = 0
+        let fm = FileManager.default
+        let dir = (path as NSString).deletingLastPathComponent
+        let folderId = (dir as NSString).lastPathComponent
+
+        // 1. All .json / .plist sidecar files in the recording folder (handles metadata.json, info.plist, <stem>.json, etc.)
+        if let entries = try? fm.contentsOfDirectory(atPath: dir).sorted() {
+            for fn in entries where !fn.hasPrefix(".") {
+                let ext = (fn as NSString).pathExtension.lowercased()
+                guard ext == "json" || ext == "plist" else { continue }
+                let fp = (dir as NSString).appendingPathComponent(fn)
+                if let sz = (try? fm.attributesOfItem(atPath: fp)[.size] as? NSNumber)?.int64Value, sz > 512 * 1024 { continue }
+                guard let data = fm.contents(atPath: fp) else { continue }
+                let obj: Any? = ext == "plist"
+                    ? (try? PropertyListSerialization.propertyList(from: data, format: nil))
+                    : (try? JSONSerialization.jsonObject(with: data))
+                if let obj = obj { CallRecorder.extractFeatures(from: obj, into: &m, nameScore: &nameScore) }
+            }
+        }
+
+        // 2. Embedded AVURLAsset metadata tags (title / artist / comment may hold caller name or JSON)
+        if (m["name"] ?? "").isEmpty {
+            for item in asset.commonMetadata {
+                guard let sv = item.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !sv.isEmpty else { continue }
+                if sv.hasPrefix("{"), let jd = sv.data(using: .utf8), let parsed = try? JSONSerialization.jsonObject(with: jd) {
+                    CallRecorder.extractFeatures(from: parsed, into: &m, nameScore: &nameScore)
+                } else if !CallRecorder.looksGenericName(sv) {
+                    if CallRecorder.looksLikePhone(sv) {
+                        if (m["number"] ?? "").isEmpty { m["number"] = sv }
+                    } else if nameScore < 2 {
+                        m["name"] = sv; nameScore = 2
+                    }
                 }
             }
         }
-        // the system call history: a call that started within 90 s of the recording (phone / FaceTime / CallKit apps)
-        if m["name"] == nil {
-            let h = PhoneControl.shared.callHistory(limit: 30, filter: "all")
+
+        // 3. Feature-based read-only SQLite scan across TrollRecorder's ancestor / candidate / container directories
+        if (m["name"] ?? "").isEmpty {
+            var scanDirs: [String] = []
+            var cur = dir
+            for _ in 0..<4 where cur.count > 1 {
+                cur = (cur as NSString).deletingLastPathComponent
+                if !scanDirs.contains(cur) { scanDirs.append(cur) }
+            }
+            for c in CallRecorder.candidates + trContainerDirs() {
+                if !scanDirs.contains(c) { scanDirs.append(c) }
+            }
+            var seenDb = Set<String>()
+            for sd in scanDirs where (m["name"] ?? "").isEmpty {
+                guard let en = fm.enumerator(atPath: sd) else { continue }
+                while let rel = en.nextObject() as? String {
+                    if en.level > 2 { en.skipDescendants(); continue }
+                    let ext = (rel as NSString).pathExtension.lowercased()
+                    guard ["sqlite", "sqlite3", "db", "storedata"].contains(ext) else { continue }
+                    let dbp = (sd as NSString).appendingPathComponent(rel)
+                    let norm = CallRecorder.normPath(dbp)
+                    if seenDb.contains(norm) { continue }
+                    seenDb.insert(norm)
+                    scanTRSqlite(dbp, audioPath: path, folderId: folderId, startTs: start, into: &m, nameScore: &nameScore)
+                    if !(m["name"] ?? "").isEmpty { break }
+                }
+            }
+        }
+
+        // 4. Root-helper feature scan fallback (when TrollRecorder's sidecars / SQLite DB are root-only)
+        if (m["name"] ?? "").isEmpty || (m["app"] ?? "").isEmpty {
+            if let r = helper(["callrec-meta", path, String(format: "%.0f", start)], timeout: 12), r.b("ok") {
+                let hn = r.s("name"), hnum = r.s("number"), hap = r.s("app"), hdir = r.s("direction")
+                if !hn.isEmpty && (m["name"] ?? "").isEmpty { m["name"] = hn }
+                if !hnum.isEmpty && (m["number"] ?? "").isEmpty { m["number"] = hnum }
+                if !hap.isEmpty && (m["app"] ?? "").isEmpty { m["app"] = hap }
+                if !hdir.isEmpty && (m["direction"] ?? "").isEmpty { m["direction"] = hdir }
+            }
+        }
+
+        // 5. System call history fallback: a call that started within 120 s of the recording
+        if (m["name"] ?? "").isEmpty && (m["number"] ?? "").isEmpty {
+            let h = PhoneControl.shared.callHistory(limit: 50, filter: "all")
             for it in (h["items"] as? [JSON]) ?? [] {
                 let ts = it.d("timestamp")
-                guard ts > 0, abs(ts - start) < 90 else { continue }
+                guard ts > 0, abs(ts - start) < 120 else { continue }
                 let nm = it.s("name"), num = it.s("number")
-                if !nm.isEmpty { m["name"] = nm } else if !num.isEmpty { m["number"] = num }
-                m["direction"] = it.b("originated") ? "outgoing" : "incoming"
-                m["app"] = m["app"] ?? "phone"
+                if !nm.isEmpty && !CallRecorder.looksGenericName(nm) { m["name"] = nm }
+                if !num.isEmpty { m["number"] = num }
+                if (m["direction"] ?? "").isEmpty { m["direction"] = it.b("originated") ? "outgoing" : "incoming" }
+                if (m["app"] ?? "").isEmpty { m["app"] = "phone" }
                 break
             }
         }
+
+        // 6. If we only have a phone number (or name is a phone number), resolve via iOS Contacts when already authorized
+        if let num = m["number"], !num.isEmpty, ((m["name"] ?? "").isEmpty || CallRecorder.looksLikePhone(m["name"] ?? "")) {
+            let resolved = CallRecorder.resolveContactName(forPhone: num)
+            if !resolved.isEmpty { m["name"] = resolved }
+        }
+        // Always set counterpart preferring TrollRecorder/Contacts name, falling back to phone number
+        if let nm = m["name"], !nm.isEmpty { m["counterpart"] = nm }
+        else if let num = m["number"], !num.isEmpty { m["counterpart"] = num }
+
         let json = (try? JSONSerialization.data(withJSONObject: m)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         return Meta(start: start, duration: dur, json: json)
     }

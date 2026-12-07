@@ -481,6 +481,367 @@ static int cmdCallrecRm(NSArray<NSString *> *paths) {
     return 0;
 }
 
+static BOOL trLooksGenericName(NSString *s) {
+    NSString *t = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (t.length == 0 || t.length > 100) return YES;
+    NSString *low = t.lowercaseString;
+    if ([low hasPrefix:@"/"] || [low hasPrefix:@"file://"] || [low hasPrefix:@"http://"] || [low hasPrefix:@"https://"]) return YES;
+    NSSet *bad = [NSSet setWithArray:@[
+        @"audio", @"audio.mixed", @"audio.mixed.m4a", @"mixed", @"merged", @"recording", @"record", @"output",
+        @"mic", @"microphone", @"speaker", @"uplink", @"downlink", @"local", @"remote", @"channel1", @"channel2",
+        @"m4a", @"aac", @"wav", @"caf", @"mp3", @"iphone", @"ipad", @"trollrecorder", @"trapp", @"wiki.qaq.trapp",
+        @"unknown", @"未知", @"未知对方", @"default", @"none", @"null", @"nil", @"true", @"false"
+    ]];
+    if ([bad containsObject:low]) return YES;
+    if ([low hasSuffix:@".m4a"] || [low hasSuffix:@".caf"] || [low hasSuffix:@".wav"] || [low hasSuffix:@".mp3"] || [low hasSuffix:@".aac"] || [low hasSuffix:@".json"] || [low hasSuffix:@".plist"]) return YES;
+    // Skip UUID-like strings (8-4-4-4-12 hex)
+    if (t.length == 36 && [t rangeOfString:@"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" options:NSRegularExpressionSearch].location != NSNotFound) return YES;
+    return NO;
+}
+
+static BOOL trLooksLikePhone(NSString *s) {
+    NSString *t = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (t.length < 5 || t.length > 26) return NO;
+    return [t rangeOfString:@"^\\+?[0-9][0-9\\s\\-()]{4,24}$" options:NSRegularExpressionSearch].location != NSNotFound;
+}
+
+static NSString *trNormalizeApp(NSString *raw) {
+    NSString *low = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].lowercaseString;
+    if (low.length == 0) return @"";
+    if ([low containsString:@"tencent.xin"] || [low containsString:@"wechat"] || [low containsString:@"微信"] || [low containsString:@"weixin"]) return @"微信";
+    if ([low containsString:@"facetime"]) return @"FaceTime";
+    if ([low containsString:@"mobilephone"] || [low containsString:@"incallservice"] || [low containsString:@"telephony"] ||
+        [low containsString:@"cellular"] || [low isEqualToString:@"phone"] || [low isEqualToString:@"call"] || [low containsString:@"电话"]) return @"电话";
+    if ([low containsString:@"tencent.mqq"] || [low isEqualToString:@"qq"]) return @"QQ";
+    if ([low containsString:@"whatsapp"]) return @"WhatsApp";
+    if ([low containsString:@"telegram"]) return @"Telegram";
+    if ([low containsString:@"dingtalk"] || [low containsString:@"钉钉"]) return @"钉钉";
+    if ([low containsString:@"feishu"] || [low containsString:@"lark"] || [low containsString:@"飞书"]) return @"飞书";
+    return @"";
+}
+
+static NSString *trNormalizeDir(NSString *keyLow, id val) {
+    if ([val isKindOfClass:[NSNumber class]]) {
+        int n = [val intValue];
+        if ([keyLow containsString:@"outgoing"] || [keyLow containsString:@"originated"]) return n ? @"outgoing" : @"incoming";
+        if ([keyLow containsString:@"incoming"]) return n ? @"incoming" : @"outgoing";
+        return @"";
+    }
+    if (![val isKindOfClass:[NSString class]]) return @"";
+    NSString *low = [(NSString *)val stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].lowercaseString;
+    if ([low isEqualToString:@"out"] || [low isEqualToString:@"outgoing"] || [low isEqualToString:@"呼出"] || [low isEqualToString:@"去电"] || [low isEqualToString:@"dialed"]) return @"outgoing";
+    if ([low isEqualToString:@"in"] || [low isEqualToString:@"incoming"] || [low isEqualToString:@"呼入"] || [low isEqualToString:@"来电"] || [low isEqualToString:@"received"]) return @"incoming";
+    if ([keyLow containsString:@"outgoing"] || [keyLow containsString:@"originated"]) {
+        if ([low isEqualToString:@"1"] || [low isEqualToString:@"true"] || [low isEqualToString:@"yes"]) return @"outgoing";
+        if ([low isEqualToString:@"0"] || [low isEqualToString:@"false"] || [low isEqualToString:@"no"]) return @"incoming";
+    }
+    return @"";
+}
+
+static void trExtractFeatures(id obj, int depth, NSMutableDictionary<NSString *, NSString *> *out, int *nameScore) {
+    if (!obj || depth > 5) return;
+    if ([obj isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)obj) trExtractFeatures(item, depth + 1, out, nameScore);
+        return;
+    }
+    if (![obj isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *dict = (NSDictionary *)obj;
+    for (id rawKey in dict) {
+        if (![rawKey isKindOfClass:[NSString class]]) continue;
+        NSString *k = [(NSString *)rawKey lowercaseString];
+        id v = dict[rawKey];
+        if ([v isKindOfClass:[NSDictionary class]] || [v isKindOfClass:[NSArray class]]) {
+            trExtractFeatures(v, depth + 1, out, nameScore);
+            continue;
+        }
+        if ([k containsString:@"direction"] || [k containsString:@"outgoing"] || [k containsString:@"incoming"] || [k containsString:@"originated"]) {
+            if (!out[@"direction"].length) {
+                NSString *d = trNormalizeDir(k, v);
+                if (d.length) out[@"direction"] = d;
+            }
+        }
+        if (![v isKindOfClass:[NSString class]]) continue;
+        NSString *sv = [(NSString *)v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (sv.length == 0 || sv.length > 160) continue;
+
+        // App / bundle feature
+        if ([k containsString:@"bundle"] || [k containsString:@"app"] || [k containsString:@"provider"] ||
+            [k containsString:@"source"] || [k containsString:@"service"] || [k containsString:@"process"] || [k containsString:@"client"]) {
+            NSString *ap = trNormalizeApp(sv);
+            if (ap.length && !out[@"app"].length) out[@"app"] = ap;
+        }
+        // Phone / handle feature
+        if ([k containsString:@"phone"] || [k containsString:@"number"] || [k containsString:@"handle"] ||
+            [k containsString:@"address"] || [k containsString:@"tel"] || [k containsString:@"mobile"] ||
+            [k containsString:@"remote_id"] || [k containsString:@"callerid"] || [k containsString:@"account"]) {
+            if (trLooksLikePhone(sv)) {
+                if (!out[@"number"].length) out[@"number"] = sv;
+            } else if (!trLooksGenericName(sv) && *nameScore < 2) {
+                out[@"name"] = sv; *nameScore = 2;
+            }
+        }
+        // Contact / caller name feature (scored so dedicated contact/caller/remark keys beat generic name/title)
+        int score = 0;
+        if ([k containsString:@"localizedcaller"] || [k containsString:@"callername"] || [k containsString:@"contactname"] ||
+            [k containsString:@"displayname"] || [k containsString:@"remark"] || [k containsString:@"nickname"] ||
+            [k containsString:@"peername"] || [k containsString:@"remotename"] || [k containsString:@"participantname"]) {
+            score = 4;
+        } else if ([k containsString:@"caller"] || [k containsString:@"callee"] || [k containsString:@"contact"] ||
+                   [k containsString:@"peer"] || [k containsString:@"remote"] || [k containsString:@"participant"] ||
+                   [k containsString:@"counterpart"] || [k containsString:@"alias"] || [k containsString:@"who"]) {
+            score = 3;
+        } else if ([k isEqualToString:@"name"] || [k isEqualToString:@"title"] || [k isEqualToString:@"label"]) {
+            score = 1;
+        }
+        if (score > 0 && !trLooksGenericName(sv)) {
+            if (trLooksLikePhone(sv)) {
+                if (!out[@"number"].length) out[@"number"] = sv;
+            } else if (score > *nameScore) {
+                out[@"name"] = sv; *nameScore = score;
+            }
+        }
+    }
+}
+
+static double trToUnixTs(double raw) {
+    if (raw <= 0) return 0;
+    if (raw > 1e12 && raw < 5e12) return raw / 1000.0;        // Unix ms
+    if (raw > 1.2e9 && raw < 4.5e9) return raw;                // Unix s
+    if (raw > 3e8 && raw < 2e9) return raw + 978307200.0;      // Apple CFAbsoluteTime (CoreData)
+    return 0;
+}
+
+static void trScanSqliteForMeta(NSString *dbPath, NSString *audioPath, NSString *folderId, double startTs,
+                                NSMutableDictionary<NSString *, NSString *> *out, int *nameScore) {
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(dbPath.UTF8String, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return;
+    }
+    NSMutableArray<NSString *> *tables = [NSMutableArray array];
+    sqlite3_stmt *tstmt = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", -1, &tstmt, NULL) == SQLITE_OK) {
+        while (sqlite3_step(tstmt) == SQLITE_ROW) {
+            const unsigned char *tn = sqlite3_column_text(tstmt, 0);
+            if (tn) [tables addObject:[NSString stringWithUTF8String:(const char *)tn]];
+        }
+    }
+    if (tstmt) sqlite3_finalize(tstmt);
+
+    NSString *fname = audioPath.lastPathComponent ?: @"";
+    BOOL genericFile = ([fname.lowercaseString hasPrefix:@"audio."] || [fname.lowercaseString isEqualToString:@"audio.m4a"]);
+
+    for (NSString *tbl in tables) {
+        if ([tbl containsString:@"\""]) continue;
+        NSMutableArray<NSString *> *cols = [NSMutableArray array];
+        NSMutableArray<NSString *> *locCols = [NSMutableArray array];
+        NSMutableArray<NSString *> *tsCols = [NSMutableArray array];
+        BOOL hasContactFeature = NO;
+
+        NSString *pragma = [NSString stringWithFormat:@"PRAGMA table_info(\"%@\")", tbl];
+        sqlite3_stmt *pstmt = NULL;
+        if (sqlite3_prepare_v2(db, pragma.UTF8String, -1, &pstmt, NULL) == SQLITE_OK) {
+            while (sqlite3_step(pstmt) == SQLITE_ROW) {
+                const unsigned char *cn = sqlite3_column_text(pstmt, 1);
+                if (!cn) continue;
+                NSString *c = [NSString stringWithUTF8String:(const char *)cn];
+                NSString *cl = c.lowercaseString;
+                [cols addObject:c];
+                if ([cl containsString:@"name"] || [cl containsString:@"caller"] || [cl containsString:@"callee"] ||
+                    [cl containsString:@"contact"] || [cl containsString:@"peer"] || [cl containsString:@"remote"] ||
+                    [cl containsString:@"participant"] || [cl containsString:@"phone"] || [cl containsString:@"number"] ||
+                    [cl containsString:@"handle"] || [cl containsString:@"address"] || [cl containsString:@"remark"] ||
+                    [cl containsString:@"nick"] || [cl containsString:@"title"] || [cl containsString:@"meta"] ||
+                    [cl containsString:@"info"] || [cl containsString:@"json"] || [cl containsString:@"extra"]) {
+                    hasContactFeature = YES;
+                }
+                if ([cl containsString:@"path"] || [cl containsString:@"file"] || [cl containsString:@"dir"] ||
+                    [cl containsString:@"folder"] || [cl containsString:@"url"] || [cl containsString:@"uuid"] ||
+                    [cl containsString:@"ident"] || [cl isEqualToString:@"id"] || [cl containsString:@"record_id"] ||
+                    [cl containsString:@"recording_id"] || [cl containsString:@"key"]) {
+                    [locCols addObject:c];
+                }
+                if ([cl containsString:@"date"] || [cl containsString:@"time"] || [cl containsString:@"created"] ||
+                    [cl containsString:@"start"] || [cl containsString:@"recorded"] || [cl containsString:@"timestamp"] ||
+                    [cl hasSuffix:@"_at"] || [cl isEqualToString:@"ts"]) {
+                    [tsCols addObject:c];
+                }
+            }
+        }
+        if (pstmt) sqlite3_finalize(pstmt);
+        if (!hasContactFeature || cols.count == 0) continue;
+
+        NSMutableDictionary *matchedRow = nil;
+        // 1. Try direct locator match (folderId or non-generic filename)
+        NSMutableArray<NSString *> *needles = [NSMutableArray array];
+        if (folderId.length >= 4 && ![folderId isEqualToString:@"Recordings"]) [needles addObject:folderId];
+        if (!genericFile && fname.length >= 4) [needles addObject:fname];
+        for (NSString *lc in locCols) {
+            if (matchedRow || [lc containsString:@"\""]) break;
+            for (NSString *nd in needles) {
+                NSString *q = [NSString stringWithFormat:@"SELECT * FROM \"%@\" WHERE CAST(\"%@\" AS TEXT) LIKE ? LIMIT 1", tbl, lc];
+                sqlite3_stmt *s = NULL;
+                if (sqlite3_prepare_v2(db, q.UTF8String, -1, &s, NULL) == SQLITE_OK) {
+                    NSString *pat = [NSString stringWithFormat:@"%%%@%%", nd];
+                    sqlite3_bind_text(s, 1, pat.UTF8String, -1, SQLITE_TRANSIENT);
+                    if (sqlite3_step(s) == SQLITE_ROW) {
+                        matchedRow = [NSMutableDictionary dictionary];
+                        int n = sqlite3_column_count(s);
+                        for (int i = 0; i < n; i++) {
+                            const char *cname = sqlite3_column_name(s, i);
+                            if (!cname) continue;
+                            NSString *k = [NSString stringWithUTF8String:cname];
+                            int tp = sqlite3_column_type(s, i);
+                            if (tp == SQLITE_TEXT) {
+                                const unsigned char *tv = sqlite3_column_text(s, i);
+                                if (tv) matchedRow[k] = [NSString stringWithUTF8String:(const char *)tv];
+                            } else if (tp == SQLITE_INTEGER) {
+                                matchedRow[k] = @(sqlite3_column_int64(s, i));
+                            } else if (tp == SQLITE_FLOAT) {
+                                matchedRow[k] = @(sqlite3_column_double(s, i));
+                            }
+                        }
+                    }
+                }
+                if (s) sqlite3_finalize(s);
+                if (matchedRow) break;
+            }
+        }
+        // 2. Fallback: closest timestamp match within 120s
+        if (!matchedRow && startTs > 0 && tsCols.count > 0) {
+            NSString *tc = tsCols.firstObject;
+            if (![tc containsString:@"\""]) {
+                NSString *q = [NSString stringWithFormat:@"SELECT * FROM \"%@\" ORDER BY \"%@\" DESC LIMIT 200", tbl, tc];
+                sqlite3_stmt *s = NULL;
+                double bestDiff = 121.0;
+                if (sqlite3_prepare_v2(db, q.UTF8String, -1, &s, NULL) == SQLITE_OK) {
+                    int n = sqlite3_column_count(s);
+                    while (sqlite3_step(s) == SQLITE_ROW) {
+                        double rowDiff = 999999.0;
+                        for (int i = 0; i < n; i++) {
+                            const char *cname = sqlite3_column_name(s, i);
+                            if (!cname) continue;
+                            NSString *k = [NSString stringWithUTF8String:cname];
+                            if (![tsCols containsObject:k]) continue;
+                            double v = sqlite3_column_double(s, i);
+                            double u = trToUnixTs(v);
+                            if (u > 0) {
+                                double df = fabs(u - startTs);
+                                if (df < rowDiff) rowDiff = df;
+                            }
+                        }
+                        if (rowDiff < bestDiff) {
+                            bestDiff = rowDiff;
+                            matchedRow = [NSMutableDictionary dictionary];
+                            for (int i = 0; i < n; i++) {
+                                const char *cname = sqlite3_column_name(s, i);
+                                if (!cname) continue;
+                                NSString *k = [NSString stringWithUTF8String:cname];
+                                int tp = sqlite3_column_type(s, i);
+                                if (tp == SQLITE_TEXT) {
+                                    const unsigned char *tv = sqlite3_column_text(s, i);
+                                    if (tv) matchedRow[k] = [NSString stringWithUTF8String:(const char *)tv];
+                                } else if (tp == SQLITE_INTEGER) {
+                                    matchedRow[k] = @(sqlite3_column_int64(s, i));
+                                } else if (tp == SQLITE_FLOAT) {
+                                    matchedRow[k] = @(sqlite3_column_double(s, i));
+                                }
+                            }
+                        }
+                    }
+                }
+                if (s) sqlite3_finalize(s);
+            }
+        }
+        if (matchedRow) {
+            trExtractFeatures(matchedRow, 0, out, nameScore);
+            // Also parse any embedded JSON string columns (e.g. metadata / info / extra)
+            for (NSString *k in matchedRow) {
+                id v = matchedRow[k];
+                if ([v isKindOfClass:[NSString class]]) {
+                    NSString *sv = [(NSString *)v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    if (sv.length > 2 && ([sv hasPrefix:@"{"] || [sv hasPrefix:@"["])) {
+                        id parsed = [NSJSONSerialization JSONObjectWithData:[sv dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+                        if (parsed) trExtractFeatures(parsed, 0, out, nameScore);
+                    }
+                }
+            }
+            if (out[@"name"].length) { out[@"source"] = [@"sqlite:" stringByAppendingString:dbPath.lastPathComponent]; break; }
+        }
+    }
+    sqlite3_close(db);
+}
+
+static int cmdCallrecMeta(NSString *audioPath, double startTs) {
+    if (!underTR(audioPath)) { printJSON(@{@"ok": @NO, @"error": @"not a TrollRecorder path"}); return 1; }
+    NSMutableDictionary<NSString *, NSString *> *out = [NSMutableDictionary dictionary];
+    int nameScore = 0;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *dir = audioPath.stringByDeletingLastPathComponent;
+    NSString *folderId = dir.lastPathComponent ?: @"";
+
+    // 1. Scan all .json / .plist sidecars inside the recording's folder
+    NSArray<NSString *> *entries = [[fm contentsOfDirectoryAtPath:dir error:nil] sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)] ?: @[];
+    for (NSString *fn in entries) {
+        if ([fn hasPrefix:@"."]) continue;
+        NSString *ext = fn.pathExtension.lowercaseString;
+        if (![ext isEqualToString:@"json"] && ![ext isEqualToString:@"plist"]) continue;
+        NSString *fp = [dir stringByAppendingPathComponent:fn];
+        NSDictionary *attr = [fm attributesOfItemAtPath:fp error:nil];
+        if ([attr[NSFileSize] unsignedLongLongValue] > 512 * 1024) continue;
+        NSData *data = [NSData dataWithContentsOfFile:fp];
+        if (!data) continue;
+        id parsed = [ext isEqualToString:@"plist"]
+            ? [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:nil]
+            : [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (parsed) {
+            int before = nameScore;
+            trExtractFeatures(parsed, 0, out, &nameScore);
+            if (nameScore > before && !out[@"source"].length) out[@"source"] = [@"sidecar:" stringByAppendingString:fn];
+        }
+    }
+
+    // 2. Scan TrollRecorder SQLite DBs by table/column feature if contact name is still missing
+    if (!out[@"name"].length) {
+        NSMutableArray<NSString *> *scanDirs = [NSMutableArray array];
+        NSString *cur = dir;
+        for (int i = 0; i < 4 && cur.length > 1; i++) {
+            cur = cur.stringByDeletingLastPathComponent;
+            if (underTR(cur) && ![scanDirs containsObject:cur]) [scanDirs addObject:cur];
+        }
+        for (NSString *r in trRoots()) {
+            if ([fm fileExistsAtPath:r] && ![scanDirs containsObject:r]) [scanDirs addObject:r];
+        }
+        NSMutableSet<NSString *> *seenDb = [NSMutableSet set];
+        for (NSString *sd in scanDirs) {
+            if (out[@"name"].length) break;
+            NSDirectoryEnumerator *en = [fm enumeratorAtPath:sd];
+            NSString *rel;
+            while ((rel = [en nextObject])) {
+                if (en.level > 2) { [en skipDescendants]; continue; }
+                NSString *ext = rel.pathExtension.lowercaseString;
+                if (![@[@"sqlite", @"sqlite3", @"db", @"storedata"] containsObject:ext]) continue;
+                NSString *dbp = [sd stringByAppendingPathComponent:rel];
+                NSString *rp = realPath(dbp) ?: dbp;
+                if ([seenDb containsObject:rp]) continue;
+                [seenDb addObject:rp];
+                trScanSqliteForMeta(dbp, audioPath, folderId, startTs, out, &nameScore);
+                if (out[@"name"].length) break;
+            }
+        }
+    }
+
+    printJSON(@{
+        @"ok": @YES,
+        @"name": out[@"name"] ?: @"",
+        @"number": out[@"number"] ?: @"",
+        @"app": out[@"app"] ?: @"",
+        @"direction": out[@"direction"] ?: @"",
+        @"source": out[@"source"] ?: @""
+    });
+    return 0;
+}
+
 static int cmdCallrecProcs(void) {
     int n = proc_listallpids(NULL, 0);
     if (n <= 0) { printJSON(@{@"ok": @NO, @"error": @"proc_listallpids failed"}); return 1; }
@@ -543,6 +904,10 @@ int main(int argc, const char *argv[]) {
         }
         if ([cmd isEqualToString:@"callrec-procs"]) {
             return cmdCallrecProcs();
+        }
+        if ([cmd isEqualToString:@"callrec-meta"] && argc >= 3) {
+            double ts = (argc >= 4) ? atof(argv[3]) : 0;
+            return cmdCallrecMeta([NSString stringWithUTF8String:argv[2]], ts);
         }
         printJSON(@{@"ok": @NO, @"error": [NSString stringWithFormat:@"unknown command: %@", cmd]});
         return 1;

@@ -18,6 +18,7 @@ import UniformTypeIdentifiers
 enum Route: Hashable {
     case task(String, takeover: Bool)   // a task's thread
     case newTask                       // a blank task view (files shared from other apps land here)
+    case callrec(String)               // a call recording detail page (aiw://callrec/<id>)
 }
 
 final class HomeChat: ObservableObject {

@@ -1,9 +1,10 @@
 import SwiftUI
 import AVFoundation
+import EventKit
 
-/// v4.0.24 设置 › 📱 手机自动化 / 例程 › 通话录音转文字 + 通话记录 (CallRecorder.swift does the work).
+/// v4.0.24 设置 › 通话录音转文字 + 通话记录 + 云盘录音文件 (CallRecorder.swift does the work).
 
-/// the two rows in 设置 › 📱 手机自动化 / 例程
+/// Standalone section in 设置 (top-level SettingsView)
 struct CallRecorderEntrySection: View {
     @ObservedObject var cr = CallRecorder.shared
     var body: some View {
@@ -364,14 +365,35 @@ struct CallRecordsView: View {
 struct CallRecordRow: View {
     let it: JSON
     var body: some View {
+        let todos = (it["todos"] as? [String]) ?? []
+        let added = Set((it["reminders_added"] as? [String]) ?? [])
+        let pendingTodos = todos.filter { !added.contains($0) }.count
         VStack(alignment: .leading, spacing: 3) {
-            HStack {
+            HStack(spacing: 5) {
                 Text(it.s("counterpart").isEmpty ? "未知对方" : it.s("counterpart")).font(.headline).lineLimit(1)
-                if !it.s("app").isEmpty { Text(it.s("app")).font(.caption2).padding(.horizontal, 5).background(Color.secondary.opacity(0.15)).cornerRadius(4) }
+                if !it.s("app").isEmpty {
+                    Text(it.s("app")).font(.caption2).padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.secondary.opacity(0.15)).cornerRadius(4)
+                }
+                if !it.s("direction").isEmpty {
+                    Text(it.s("direction")).font(.caption2).foregroundColor(.secondary)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.secondary.opacity(0.10)).cornerRadius(4)
+                }
                 Spacer()
                 Text(CallRecordRow.when(it.d("recorded_at"))).font(.caption).foregroundColor(.secondary)
             }
-            Text("时长 \(CallRecordRow.dur(it.d("duration")))\(it.s("topic").isEmpty ? "" : " · " + it.s("topic"))").font(.caption).foregroundColor(.secondary)
+            HStack(spacing: 6) {
+                Text("时长 \(CallRecordRow.dur(it.d("duration")))\(it.s("topic").isEmpty ? "" : " · " + it.s("topic"))")
+                    .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                if pendingTodos > 0 {
+                    Spacer()
+                    Text("交代 \(pendingTodos) 件事")
+                        .font(.caption2.weight(.medium)).foregroundColor(.orange)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.14)).cornerRadius(5)
+                }
+            }
             if !it.s("summary").isEmpty { Text(it.s("summary")).font(.subheadline).lineLimit(3) }
             else { Text(it.s("error").isEmpty ? "处理中…" : it.s("error")).font(.caption).foregroundColor(.orange).lineLimit(2) }
             if !it.s("snippet").isEmpty { Text(it.s("snippet")).font(.caption).foregroundColor(.secondary).lineLimit(2) }
@@ -652,6 +674,113 @@ struct DriveRecordingsView: View {
     }
 }
 
+struct CallDialogueTurn: Identifiable {
+    let id: Int
+    let role: String      // "me" | "other" | "unknown"
+    let speaker: String
+    let text: String
+}
+
+/// Parses server dialogue array (or falls back to local transcript parsing for older servers).
+private func callDialogueTurns(from r: JSON) -> [CallDialogueTurn] {
+    let otherName = r.s("counterpart").isEmpty ? "对方" : r.s("counterpart")
+    let rawDialogue = r.a("dialogue")
+    if !rawDialogue.isEmpty {
+        return rawDialogue.enumerated().compactMap { idx, item in
+            let txt = item.s("text").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !txt.isEmpty else { return nil }
+            let role = item.s("role")
+            let spk = item.s("speaker").isEmpty ? (role == "me" ? "我" : (role == "other" ? otherName : "")) : item.s("speaker")
+            return CallDialogueTurn(id: idx, role: role, speaker: spk, text: txt)
+        }
+    }
+    let transcript = r.s("transcript")
+    guard !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+    let meLet = r.s("me_speaker").uppercased() == "B" ? "B" : "A"
+    var turns: [CallDialogueTurn] = []
+    for rawLine in transcript.components(separatedBy: .newlines) {
+        let ln = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ln.isEmpty else { continue }
+        let stripped = ln.replacingOccurrences(of: #"^\[\d{1,2}:\d{2}(?::\d{2})?\]\s*"#, with: "", options: .regularExpression)
+        var role = "unknown"
+        var body = stripped
+        if let sepRange = stripped.range(of: #"[：:]"#, options: .regularExpression) {
+            let lbl = String(stripped[..<sepRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            let rest = String(stripped[sepRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+            let low = lbl.lowercased()
+            if lbl.count <= 24 {
+                if ["我", "本机", "机主", "me", "self", "local", "mic"].contains(low) || ["我", "本机", "机主"].contains(lbl) {
+                    role = "me"; body = rest
+                } else if ["对方", "来电者", "other", "remote", "peer", "speaker"].contains(low) || lbl == otherName {
+                    role = "other"; body = rest
+                } else if low == "说话人a" || low == "说话人 a" || low == "a" || low == "speaker a" {
+                    role = (meLet == "A") ? "me" : "other"; body = rest
+                } else if low == "说话人b" || low == "说话人 b" || low == "b" || low == "speaker b" {
+                    role = (meLet == "B") ? "me" : "other"; body = rest
+                }
+            }
+        }
+        guard !body.isEmpty else { continue }
+        let spk = role == "me" ? "我" : (role == "other" ? otherName : "")
+        if let last = turns.last, last.role == role {
+            turns[turns.count - 1] = CallDialogueTurn(id: last.id, role: role, speaker: spk, text: last.text + "\n" + body)
+        } else {
+            turns.append(CallDialogueTurn(id: turns.count, role: role, speaker: spk, text: body))
+        }
+    }
+    return turns
+}
+
+private struct CallBubbleRow: View {
+    let turn: CallDialogueTurn
+    private let meBlue = Color(red: 0.14, green: 0.49, blue: 0.96)
+    private let otherOrange = Color(red: 0.91, green: 0.46, blue: 0.12)
+
+    var body: some View {
+        if turn.role == "me" {
+            HStack(alignment: .top, spacing: 8) {
+                Spacer(minLength: 36)
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text(turn.speaker.isEmpty ? "我" : turn.speaker)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(meBlue)
+                    Text(turn.text)
+                        .font(.subheadline)
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(meBlue)
+                        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                        .textSelection(.enabled)
+                }
+            }
+        } else if turn.role == "other" {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(turn.speaker.isEmpty ? "对方" : turn.speaker)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(otherOrange)
+                    Text(turn.text)
+                        .font(.subheadline)
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(otherOrange)
+                        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                        .textSelection(.enabled)
+                }
+                Spacer(minLength: 36)
+            }
+        } else {
+            Text(turn.text)
+                .font(.subheadline)
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.secondary.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .textSelection(.enabled)
+        }
+    }
+}
+
 struct CallRecordDetail: View {
     @EnvironmentObject var api: API
     @Environment(\.dismiss) private var dismiss
@@ -660,9 +789,33 @@ struct CallRecordDetail: View {
     @State private var r: JSON = [:]
     @State private var err = ""
     @State private var busy = false
+    @State private var swapping = false
+    @State private var addingReminder = false
+    @State private var reminderMsg = ""
+    @State private var addedLocal: Set<String> = []
     @State private var confirmDeleteDrive = false
     @State private var confirmDeleteAll = false
+
+    private var otherDisplayName: String {
+        let cp = r.s("counterpart").trimmingCharacters(in: .whitespacesAndNewlines)
+        return cp.isEmpty ? "对方" : cp
+    }
+
+    private var todosList: [String] {
+        (r["todos"] as? [String]) ?? []
+    }
+
+    private var addedSet: Set<String> {
+        let srv = (r["reminders_added"] as? [String]) ?? []
+        return addedLocal.union(srv)
+    }
+
     var body: some View {
+        let todos = todosList
+        let added = addedSet
+        let unadded = todos.filter { !added.contains($0) }
+        let turns = callDialogueTurns(from: r)
+
         List {
             if !err.isEmpty { Text(err).foregroundColor(.orange) }
             Section {
@@ -675,13 +828,100 @@ struct CallRecordDetail: View {
                 }
                 if r.b("local_deleted") { Text("手机上的录音已在核对后删除").font(.caption).foregroundColor(.secondary) }
             }
-            let todos = (r["todos"] as? [String]) ?? []
+
             if !todos.isEmpty {
-                Section(header: Text("待办").textCase(nil)) { ForEach(todos, id: \.self) { Text("☐ " + $0) } }
+                Section(header: HStack {
+                    Text("对方交代给你的事（\(todos.count)）").textCase(nil)
+                    Spacer()
+                    if !unadded.isEmpty {
+                        Button {
+                            Task { await addRemindersToIOS(unadded) }
+                        } label: {
+                            Label("全部加入", systemImage: "checklist.checked")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .disabled(addingReminder)
+                    }
+                }, footer: Text("仅在你点「加入提醒事项」或「全部加入」同意后才会写入 iOS 提醒事项，不会自动添加。")) {
+                    ForEach(todos, id: \.self) { item in
+                        let isAdded = added.contains(item)
+                        HStack(alignment: .center, spacing: 10) {
+                            Image(systemName: isAdded ? "checkmark.circle.fill" : "circle")
+                                .foregroundColor(isAdded ? .green : .orange)
+                            Text(item)
+                                .font(.subheadline)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                            if isAdded {
+                                Text("已加入")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundColor(.green)
+                                    .padding(.horizontal, 8).padding(.vertical, 4)
+                                    .background(Color.green.opacity(0.12))
+                                    .cornerRadius(6)
+                            } else {
+                                Button("加入提醒事项") {
+                                    Task { await addRemindersToIOS([item]) }
+                                }
+                                .font(.caption.weight(.semibold))
+                                .buttonStyle(.borderedProminent)
+                                .tint(.orange)
+                                .disabled(addingReminder)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    if !reminderMsg.isEmpty {
+                        Text(reminderMsg)
+                            .font(.caption)
+                            .foregroundColor(reminderMsg.hasPrefix("已加入") ? .green : .orange)
+                    }
+                }
             }
-            Section(header: Text("全文").textCase(nil)) {
-                Text(r.s("transcript").isEmpty ? "（还没有转写）" : r.s("transcript")).textSelection(.enabled).font(.body)
+
+            Section(header: HStack {
+                Text("通话内容").textCase(nil)
+                Spacer()
+                if !turns.isEmpty {
+                    Button {
+                        Task { await swapSpeakers() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if swapping { ProgressView().controlSize(.mini) }
+                            Image(systemName: "arrow.left.arrow.right")
+                            Text("交换归属")
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
+                    .disabled(swapping)
+                }
+            }) {
+                if turns.isEmpty {
+                    Text("（还没有转写）").foregroundColor(.secondary)
+                } else {
+                    HStack(spacing: 12) {
+                        HStack(spacing: 4) {
+                            Circle().fill(Color(red: 0.91, green: 0.46, blue: 0.12)).frame(width: 8, height: 8)
+                            Text(otherDisplayName).font(.caption).foregroundColor(.secondary)
+                        }
+                        HStack(spacing: 4) {
+                            Circle().fill(Color(red: 0.14, green: 0.49, blue: 0.96)).frame(width: 8, height: 8)
+                            Text("我").font(.caption).foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Text("说反了可点右上角交换").font(.caption2).foregroundColor(.secondary)
+                    }
+                    .listRowSeparator(.hidden)
+                    VStack(spacing: 10) {
+                        ForEach(turns) { turn in
+                            CallBubbleRow(turn: turn)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .listRowSeparator(.hidden)
+                }
             }
+
             Section(header: Text("管理").textCase(nil)) {
                 if !r.s("drive_id").isEmpty {
                     Button("仅删除 Google 云盘录音", role: .destructive) { confirmDeleteDrive = true }
@@ -694,7 +934,7 @@ struct CallRecordDetail: View {
                 }
             }
         }
-        .navigationTitle("通话详情").navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(r.s("counterpart").isEmpty ? "通话详情" : r.s("counterpart")).navigationBarTitleDisplayMode(.inline)
         .task {
             do { r = try await api.obj("GET", "/api/callrec/items/\(id)") } catch { err = error.localizedDescription }
         }
@@ -710,6 +950,57 @@ struct CallRecordDetail: View {
             Button("删除", role: .destructive) { Task { await deleteRecordAndDrive() } }
         } message: {
             Text(r.s("drive_id").isEmpty ? "确定删除这条通话记录？" : "确定同时删除这条通话记录以及 Google 云盘上的录音文件？")
+        }
+    }
+
+    private func swapSpeakers() async {
+        swapping = true
+        defer { swapping = false }
+        do {
+            r = try await api.obj("POST", "/api/callrec/items/\(id)/swap_speakers", JSON())
+            err = ""
+        } catch {
+            err = "交换归属失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// Explicitly triggered ONLY when the user taps「加入提醒事项」or「全部加入」.
+    private func addRemindersToIOS(_ items: [String]) async {
+        guard !items.isEmpty else { return }
+        addingReminder = true
+        reminderMsg = ""
+        defer { addingReminder = false }
+        let store = DeviceBridge.shared.events
+        do {
+            let granted: Bool
+            if #available(iOS 17.0, *) {
+                granted = try await store.requestFullAccessToReminders()
+            } else {
+                granted = try await store.requestAccess(to: .reminder)
+            }
+            guard granted else {
+                reminderMsg = "没有提醒事项权限，请在 iPhone 设置 › 隐私与安全性 › 提醒事项 中允许 AIW"
+                return
+            }
+            let cal = store.defaultCalendarForNewReminders()
+            let whenText = CallRecordRow.when(r.d("recorded_at"))
+            let noteText = "来自通话记录（\(otherDisplayName)\(whenText.isEmpty ? "" : "，\(whenText)")）"
+            var okItems: [String] = []
+            for title in items {
+                let rem = EKReminder(eventStore: store)
+                rem.title = title
+                rem.notes = noteText
+                rem.calendar = cal
+                try store.save(rem, commit: true)
+                okItems.append(title)
+            }
+            addedLocal.formUnion(okItems)
+            if let updated = try? await api.obj("POST", "/api/callrec/items/\(id)/reminders_added", ["items": okItems]) {
+                r = updated
+            }
+            reminderMsg = okItems.count == 1 ? "已加入 iOS 提醒事项" : "已将 \(okItems.count) 项全部加入 iOS 提醒事项"
+        } catch {
+            reminderMsg = "加入提醒事项失败：\(error.localizedDescription)"
         }
     }
 

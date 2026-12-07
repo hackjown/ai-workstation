@@ -477,16 +477,83 @@ def test_ios_wiring():
     for k in ("通话录音转文字", "Google 云端硬盘", "立即处理一次", "录音目录", "最近处理", "巨魔录音机进程", "设置 › 连接器"):
         assert k in view, k
     assert "/api/callrec/google" not in view and "OAuth 客户端" not in view and "转写模型名" not in view
-    assert "CallRecorderEntrySection" in (IOS / "PhoneEntries.swift").read_text()
+    # CallRecorder promoted to top-level SettingsView; Siri wake moved into DeviceCapsView
+    assert "CallRecorderEntrySection()" in (IOS / "SettingsView.swift").read_text()
+    assert "CallRecorderEntrySection" not in (IOS / "PhoneEntries.swift").read_text()
+    assert "SiriWakeSettingsView()" in (IOS / "DeviceBridge.swift").read_text()
+    assert "SiriWakeSettingsView()" not in (IOS / "SettingsView.swift").read_text()
+    # Feature-based TrollRecorder metadata reader + chat bubbles + swap + explicit Reminders approval + deep link
+    assert "extractFeatures(" in cr and "scanTRSqlite(" in cr and "callrec-meta" in cr and "CNContactStore" in cr
+    for k in ("对方交代给你的事", "加入提醒事项", "全部加入", "交换归属", "/swap_speakers", "/reminders_added", "EKReminder"):
+        assert k in view, k
+    assert 'case "callrec":' in (IOS / "DeepLink.swift").read_text()
+    assert "case .callrec(let id):" in (IOS / "ThreadsView.swift").read_text()
     assert "CallRecorder.shared.boot()" in (IOS / "AiwApp.swift").read_text()
     helper = (ROOT / "apps/ios/Helper/aiwhelper.m").read_text()
-    assert "callrec-rm" in helper and "callrec-procs" in helper and "wiki.qaq.trapp" in helper
+    assert "callrec-rm" in helper and "callrec-procs" in helper and "callrec-meta" in helper and "wiki.qaq.trapp" in helper
 
 
 def test_web_wiring():
     html = (ROOT / "apps/web/index.html").read_text()
     assert '<script src="callrec.js"></script>' in html
     js = (ROOT / "apps/web/callrec.js").read_text()
-    for k in ("/api/callrec/items", "通话记录", "搜索", "设置 › 连接器"):
+    for k in ("/api/callrec/items", "通话记录", "搜索", "设置 › 连接器", "交换归属", "对方交代给你的事"):
         assert k in js, k
     assert "/api/callrec/google" not in js and "重定向" not in js
+
+
+def test_no_ab_in_summary_bubbles_swap_and_action_item_notify(env):
+    """Summary never leaks A/B; dialogue renders 我/counterpart bubbles; swap_speakers flips cleanly;
+    non-empty todos triggers a notification with deep link callrec/<id>, and reminders_added records user consent."""
+    assert CR._clean_ab_labels("说话人A让B明天带A4纸去做B超，并把API文档给A。", "黄艳", "A") == "我让黄艳明天带A4纸去做B超，并把API文档给我。"
+    assert CR._clean_ab_labels("A和B商量晚饭，B说让A去买菜。", "大姐", "B") == "大姐和我商量晚饭，我说让大姐去买菜。"
+    assert not CR._is_good_llm_counterpart("幺哥、韩姐、圣姐")
+    assert CR._is_good_llm_counterpart("高站长")
+
+    class _Notifier:
+        def __init__(self):
+            self.sent = []
+        async def notify(self, kind, title, body="", **kw):
+            self.sent.append((kind, title, body, kw))
+            return {"ok": True}
+
+    notifier = _Notifier()
+    env["svc"].notifier = notifier
+    env["asr"].text = "说话人A：晚上记得买点水果。\n说话人B：好的，我下班就去买。"
+    env["llm"].text = json.dumps({
+        "summary": "说话人A提醒B晚上买水果，B答应下班就去买，我们明天一起吃。",
+        "todos": ["下班顺路买水果给A"],
+        "counterpart": "幺哥、韩姐、圣姐",
+        "topic": "A提醒B买水果",
+        "me_speaker": "B",
+    }, ensure_ascii=False)
+    c = env["c"]
+
+    meta = json.dumps({"name": "黄艳", "app": "com.tencent.xin", "direction": "outgoing"}, ensure_ascii=False)
+    r = upload(c, AUDIO, name="audio.mixed.m4a", meta=meta).json()
+    wait(env)
+    rid = r["id"]
+    full = c.get(f"/api/callrec/items/{rid}").json()
+    # TrollRecorder counterpart wins; LLM multi-person list ignored
+    assert full["counterpart"] == "黄艳" and full["app"] == "微信" and full["direction"] == "呼出"
+    # No A/B anywhere in summary, todos, or topic
+    assert "说话人A" not in full["summary"] and "A" not in full["summary"] and "B" not in full["summary"]
+    assert "黄艳" in full["summary"] and "我" in full["summary"]
+    assert full["todos"] == ["下班顺路买水果给黄艳"]
+    # Dialogue bubbles respect me_speaker="B" -> first turn is 黄艳 (other), second is 我 (me)
+    assert [t["role"] for t in full["dialogue"]] == ["other", "me"]
+    assert [t["speaker"] for t in full["dialogue"]] == ["黄艳", "我"]
+    # Notification fired for action items with deep link to callrec/<rid>
+    assert len(notifier.sent) == 1
+    kind, title, body, kw = notifier.sent[0]
+    assert kind == "callrec_todo" and "黄艳" in title and "下班顺路买水果给黄艳" in body and kw["deep"] == f"callrec/{rid}"
+
+    # 1-tap swap speakers flips roles & prose without breaking 「我们」
+    sw = c.post(f"/api/callrec/items/{rid}/swap_speakers").json()
+    assert [t["role"] for t in sw["dialogue"]] == ["me", "other"]
+    assert [t["speaker"] for t in sw["dialogue"]] == ["我", "黄艳"]
+    assert "我们" in sw["summary"]
+
+    # Explicit user approval marks reminder added
+    rem = c.post(f"/api/callrec/items/{rid}/reminders_added", json={"items": sw["todos"]}).json()
+    assert rem["reminders_added"] == sw["todos"]

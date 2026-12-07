@@ -96,12 +96,8 @@ struct SettingsView: View {
                     NavigationLink { UsageView() } label: { Label("用量统计", systemImage: "chart.bar") }
                     NavigationLink { CheckinView() } label: { Label("自动签到", systemImage: "checkmark.seal") }
                 }
-                Section(footer: Text("「嘿 Siri，叫球球」锁屏自动解锁直进语音通话（不常驻麦克风，省电高安全）")) {
-                    NavigationLink { SiriWakeSettingsView() } label: {
-                        Label("Siri 唤醒球球", systemImage: "waveform.circle")
-                    }
-                }
-                Section(footer: Text("让 Agent 用这台手机的日历、提醒事项、通讯录、健康、定位、闹钟和快捷指令；写操作先确认（v3.9.27）")) {
+                CallRecorderEntrySection()
+                Section(footer: Text("让 Agent 用这台手机的日历、提醒事项、通讯录、健康、定位、闹钟、快捷指令和 Siri 唤醒球球；写操作先确认（v3.9.27）")) {
                     NavigationLink { DeviceCapsView() } label: { Label("设备能力", systemImage: "iphone.gen3.radiowaves.left.and.right") }
                 }
                 Section(footer: Text("定时在 iPhone 上按步骤操作 App（如每天签到）、录制操作、自动解锁与后台保活，以及全部例程（v4.0.23）")) {

@@ -18,6 +18,7 @@ enum DeepTarget: Equatable {
     case chat(message: String?)
     case bots(conv: String?, group: String?)
     case call(video: Bool)
+    case callrec(String)
 
     init?(_ url: URL) {
         guard url.scheme?.lowercased() == "aiw" else { return nil }
@@ -46,6 +47,9 @@ enum DeepTarget: Equatable {
             self = .call(video: false)
         case "video":
             self = .call(video: true)
+        case "callrec":
+            guard let id = parts.first, !id.isEmpty else { return nil }
+            self = .callrec(id)
         default:
             return nil
         }

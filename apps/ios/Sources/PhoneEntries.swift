@@ -11,7 +11,6 @@ struct PhoneAutomationSettingsView: View {
     var body: some View {
         Form {
             PhoneAutomationSection()   // 手机自动化 list, 新建, 录制操作, 自动解锁与后台保活
-            CallRecorderEntrySection()   // v4.0.24 通话录音转文字 + 通话记录 (CallRecorderView.swift)
             Section(footer: Text("例程（按时间自动交给 Agent 的任务，电脑或「我的 iPhone」上都可以）也在对话页右上角「＋」› 例程。")) {
                 Button { showRoutines = true } label: { Label("全部例程", systemImage: "arrow.triangle.2.circlepath") }
             }

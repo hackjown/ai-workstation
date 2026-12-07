@@ -3,6 +3,9 @@
 #import <sqlite3.h>
 #import <unistd.h>
 #import <limits.h>
+#import <dlfcn.h>
+#import <signal.h>
+#import <objc/message.h>
 
 // TrollStore root helper for safe iPhone system & app cache scanning and cleaning.
 // Only ever touches allowlisted cache/tmp directories (App Library/Caches, App tmp,
@@ -842,6 +845,154 @@ static int cmdCallrecMeta(NSString *audioPath, double startTs) {
     return 0;
 }
 
+static pid_t findAiwPid(void) {
+    int n = proc_listallpids(NULL, 0);
+    if (n <= 0) return 0;
+    int cap = n + 64;
+    int *pids = calloc(cap, sizeof(int));
+    if (!pids) return 0;
+    int got = proc_listallpids(pids, cap * (int)sizeof(int));
+    pid_t found = 0;
+    for (int i = 0; i < got; i++) {
+        if (pids[i] <= 0) continue;
+        char path[4096] = {0};
+        if (proc_pidpath(pids[i], path, sizeof(path)) > 0) {
+            NSString *p = [NSString stringWithUTF8String:path];
+            if ([p hasSuffix:@"/AIW.app/AIW"]) {
+                found = pids[i];
+                break;
+            }
+        }
+    }
+    free(pids);
+    return found;
+}
+
+static NSString *helperFrontBundle(void) {
+    void *h = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_LAZY);
+    if (!h) return nil;
+    typedef CFStringRef (*FrontFn)(void);
+    FrontFn fn = (FrontFn)dlsym(h, "SBSCopyFrontmostApplicationDisplayIdentifier");
+    if (!fn) return nil;
+    CFStringRef cf = fn();
+    if (!cf) return nil;
+    NSString *s = (__bridge_transfer NSString *)cf;
+    return s.length ? s : nil;
+}
+
+static BOOL relaunchAiwBackground(NSString *bundleId) {
+    BOOL launched = NO;
+    @try {
+        dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_NOW);
+        Class cls = NSClassFromString(@"FBSSystemService");
+        SEL sharedSel = NSSelectorFromString(@"sharedService");
+        SEL openSel = NSSelectorFromString(@"openApplication:options:withResult:");
+        if (cls && [cls respondsToSelector:sharedSel]) {
+            id svc = ((id (*)(id, SEL))objc_msgSend)(cls, sharedSel);
+            if (svc && [svc respondsToSelector:openSel]) {
+                NSDictionary *opts = @{@"__ActivateSuspended": @YES, @"__UnlockDevice": @NO};
+                ((void (*)(id, SEL, NSString *, NSDictionary *, id))objc_msgSend)(svc, openSel, bundleId, opts, nil);
+                launched = YES;
+            }
+        }
+    } @catch (NSException *e) {
+        (void)e;
+    }
+    if (!launched) {
+        void *h = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_NOW);
+        if (h) {
+            typedef int (*SbsLaunchFn)(CFStringRef, uint8_t);
+            SbsLaunchFn fn = (SbsLaunchFn)dlsym(h, "SBSLaunchApplicationWithIdentifier");
+            if (fn && fn((__bridge CFStringRef)bundleId, 1) == 0) {
+                launched = YES;
+            }
+        }
+    }
+    return launched;
+}
+
+static const char *kWatchPidFile = "/tmp/aiw-keepalive-watch.pid";
+static const char *kWatchWantFile = "/tmp/aiw-keepalive-want";
+static const char *kWatchHbFile = "/tmp/aiw-keepalive-hb";
+
+static int cmdKeepaliveStop(void) {
+    unlink(kWatchWantFile);
+    NSString *oldStr = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:kWatchPidFile]
+                                                 encoding:NSUTF8StringEncoding error:nil];
+    pid_t oldPid = (pid_t)[oldStr intValue];
+    if (oldPid > 1 && oldPid != getpid()) {
+        kill(oldPid, SIGTERM);
+    }
+    unlink(kWatchPidFile);
+    printJSON(@{@"ok": @YES});
+    return 0;
+}
+
+// v4.0.29: Lightweight detached watchdog for TrollStore Aiw keep-alive.
+// If iOS suspends or Jetsam-kills Aiw while it yielded to a WeChat voice/video call or phone call,
+// this helper silently revives Aiw in the background (__ActivateSuspended) once the call UI is gone.
+static int cmdKeepaliveWatch(pid_t targetPid, NSString *bundleId) {
+    if (![bundleId isEqualToString:@"com.hackjown.aiworkstation"]) {
+        printJSON(@{@"ok": @NO, @"error": @"only com.hackjown.aiworkstation allowed"});
+        return 1;
+    }
+    // Single-instance guard: terminate any previous watcher
+    NSString *oldStr = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:kWatchPidFile]
+                                                 encoding:NSUTF8StringEncoding error:nil];
+    pid_t oldPid = (pid_t)[oldStr intValue];
+    if (oldPid > 1 && oldPid != getpid()) {
+        kill(oldPid, SIGTERM);
+    }
+    [[NSString stringWithFormat:@"%d\n", getpid()] writeToFile:[NSString stringWithUTF8String:kWatchPidFile]
+                                                    atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    chmod(kWatchPidFile, 0666);
+
+    time_t lastLaunch = 0;
+    int backoff = 20;
+    for (;;) {
+        sleep(5);
+        // Stop automatically if user disabled keep-alive
+        if (access(kWatchWantFile, F_OK) != 0) break;
+
+        @autoreleasepool {
+            pid_t cur = (targetPid > 1 && kill(targetPid, 0) == 0) ? targetPid : findAiwPid();
+            BOOL dead = (cur <= 0);
+            BOOL frozen = NO;
+            if (!dead) {
+                targetPid = cur;
+                struct stat st;
+                if (stat(kWatchHbFile, &st) == 0) {
+                    time_t age = time(NULL) - st.st_mtime;
+                    // Heartbeat stale > 50s while not in foreground -> iOS suspended Aiw
+                    if (age >= 50) {
+                        NSString *front = helperFrontBundle();
+                        if (![front isEqualToString:bundleId]) frozen = YES;
+                    }
+                }
+            }
+            if (!dead && !frozen) {
+                backoff = 20;
+                continue;
+            }
+            // Do not relaunch while system phone call screen is active
+            NSString *front = helperFrontBundle();
+            if ([front isEqualToString:@"com.apple.InCallService"]) continue;
+
+            time_t now = time(NULL);
+            if (now - lastLaunch < backoff) continue;
+            lastLaunch = now;
+            if (relaunchAiwBackground(bundleId)) {
+                // Touch heartbeat so we give freshly launched Aiw time to boot and take over
+                FILE *fp = fopen(kWatchHbFile, "w");
+                if (fp) { fprintf(fp, "%ld\n", (long)now); fclose(fp); chmod(kWatchHbFile, 0666); }
+                backoff = (backoff < 120) ? backoff * 2 : 120;
+            }
+        }
+    }
+    unlink(kWatchPidFile);
+    return 0;
+}
+
 static int cmdCallrecProcs(void) {
     int n = proc_listallpids(NULL, 0);
     if (n <= 0) { printJSON(@{@"ok": @NO, @"error": @"proc_listallpids failed"}); return 1; }
@@ -908,6 +1059,13 @@ int main(int argc, const char *argv[]) {
         if ([cmd isEqualToString:@"callrec-meta"] && argc >= 3) {
             double ts = (argc >= 4) ? atof(argv[3]) : 0;
             return cmdCallrecMeta([NSString stringWithUTF8String:argv[2]], ts);
+        }
+        if ([cmd isEqualToString:@"keepalive-watch"] && argc >= 4) {
+            pid_t pid = (pid_t)atoi(argv[2]);
+            return cmdKeepaliveWatch(pid, [NSString stringWithUTF8String:argv[3]]);
+        }
+        if ([cmd isEqualToString:@"keepalive-stop"]) {
+            return cmdKeepaliveStop();
         }
         printJSON(@{@"ok": @NO, @"error": [NSString stringWithFormat:@"unknown command: %@", cmd]});
         return 1;

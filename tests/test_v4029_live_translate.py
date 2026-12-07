@@ -193,6 +193,12 @@ def test_status_and_ws_translate_flow(tmp_path, monkeypatch):
 
         ws.send_json({"type": "stop"})
 
+    # Verify /api/translate/logs captures the session timeline and counters
+    logs = c.get("/api/translate/logs").json()
+    assert logs["sessions"] and logs["sessions"][0]["counts"].get("audio_in", 0) >= 1
+    assert any("setupComplete" in ev for ev in logs["sessions"][0]["events"])
+    assert "docker logs" in logs["log_hint"]
+
     # Verify two upstream sockets were opened with the right setups (translationConfig inside generationConfig, zh-CN -> zh-Hans)
     assert len(opened) == 2
     assert opened[0].sent[0]["setup"]["generationConfig"]["translationConfig"]["targetLanguageCode"] == "zh-Hans"
@@ -212,11 +218,18 @@ def test_ios_web_server_wiring():
     assert "_live_tr.mount(" in main
 
     ios_tr = (IOS / "LiveTranslateView.swift").read_text()
-    for k in ("/ws/live-translate", "原声克隆", "面对面双屏", "翻转对方屏", "rotationEffect", "术语表与风格", "set_target"):
+    for k in ("/ws/live-translate", "/api/translate/logs", "AVAudioEngineConfigurationChange", "TranslateLogsSheet",
+              "原声克隆", "面对面双屏", "翻转对方屏", "rotationEffect", "术语表与风格", "set_target"):
         assert k in ios_tr, k
     assert "实时翻译（同声传译）" in (IOS / "HomeChat.swift").read_text()
     assert 'case "translate":' in (IOS / "DeepLink.swift").read_text()
     assert "case .translate(" in (IOS / "ThreadsView.swift").read_text()
+    # Root helper background auto-relaunch watchdog after WeChat/phone call exit
+    helper = (ROOT / "apps/ios/Helper/aiwhelper.m").read_text()
+    assert "keepalive-watch" in helper and "keepalive-stop" in helper and "__ActivateSuspended" in helper
+    assert "armHelperWatchdog" in (IOS / "UIControl.swift").read_text()
+    assert "AIWSpawnHelperDetached" in (IOS / "ObjCTry.m").read_text()
+    assert "KeepAlive.shared.start()" in (IOS / "DesktopView.swift").read_text()
 
     js_tr = (WEB / "translate.js").read_text()
     for k in ("/ws/live-translate", "getDisplayMedia", "原声克隆", "标签页/屏幕音频", "面对面双语", "set_target"):

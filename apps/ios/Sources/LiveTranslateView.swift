@@ -86,6 +86,9 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
     @Published var liveSource = ""
     @Published var liveTranslation = ""
     @Published var liveSide = "a"
+    @Published var micLevel: Float = 0
+    @Published var chunksSent: Int = 0
+    @Published var vpOn: Bool = true
 
     static let voiceOptions: [(String, String)] = [
         ("original", "原声克隆（推荐）"),
@@ -116,9 +119,15 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
     private var pendingBufs = 0
     private var clock: Timer?
     private var pinger: Timer?
+    private var micCheckTimer: Timer?
     private var observers: [NSObjectProtocol] = []
     private var stopping = false
     private var lastServerError = ""
+    private var tapGen = 0
+    private var tapCount = 0
+    private var audioStartedAt: TimeInterval = 0
+    private var micStage = 0   // 0=normal with VP, 1=restarted with VP, 2=fallback without VP
+    private var restartWork: DispatchWorkItem?
 
     override init() {
         super.init()
@@ -160,12 +169,17 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         persistPrefs()
         stopping = false
         muted = false
-        micLock.lock(); isMuted = false; micLock.unlock()
+        micLock.lock(); isMuted = false; tapCount = 0; micLock.unlock()
+        chunksSent = 0
+        micLevel = 0
+        micStage = 0
+        vpOn = true
         error = ""
         lastServerError = ""
         notice = ""
         connecting = true
         seconds = 0
+        AiwDiag.log("翻译", "开始启动 mode=\(mode) target=\(effectiveTarget) voice=\(voiceMode)")
         KeepAlive.shared.enterCall()
 
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] ok in
@@ -251,12 +265,18 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         pinger = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             self?.send(["type": "ping"])
         }
+        micCheckTimer?.invalidate()
+        micCheckTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            self?.checkMicHealth()
+        }
     }
 
     func stop() {
         stopping = true
+        restartWork?.cancel(); restartWork = nil
         clock?.invalidate(); clock = nil
         pinger?.invalidate(); pinger = nil
+        micCheckTimer?.invalidate(); micCheckTimer = nil
         for o in observers { NotificationCenter.default.removeObserver(o) }
         observers.removeAll()
         send(["type": "stop"])
@@ -264,7 +284,7 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         let t = task; task = nil; linkUp = false
         linkLock.unlock()
         t?.cancel(with: .normalClosure, reason: nil)
-        stopAudio()
+        stopAudio(deactivateSession: true)
         KeepAlive.shared.leaveCall()
         DispatchQueue.main.async {
             self.commitLiveIfNeeded()
@@ -272,6 +292,7 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
             self.connecting = false
             self.switching = false
             self.talking = false
+            self.micLevel = 0
         }
     }
 
@@ -366,9 +387,9 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Audio Engine (16kHz PCM16 in, 24kHz PCM16 out, system AEC + EchoGate)
-    private func setupAudio() throws {
-        stopAudio()
+    // MARK: - Audio Engine (16kHz PCM16 in, 24kHz PCM16 out, system AEC + EchoGate + config-change auto-recovery)
+    private func setupAudio(voiceProcessing: Bool = true) throws {
+        stopAudio(deactivateSession: false)
         let s = AVAudioSession.sharedInstance()
         try s.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP])
         try s.setPreferredSampleRate(16000)
@@ -377,7 +398,15 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         refreshAudioRoute()
 
         let input = engine.inputNode
-        try? input.setVoiceProcessingEnabled(true)
+        var vpEnabled = false
+        if voiceProcessing {
+            do { try input.setVoiceProcessingEnabled(true); vpEnabled = true }
+            catch { AiwDiag.log("翻译", "开启回声消除(VP)失败，降级关闭：\(error.localizedDescription)") }
+        } else {
+            try? input.setVoiceProcessingEnabled(false)
+        }
+        DispatchQueue.main.async { self.vpOn = vpEnabled }
+
         if !engine.attachedNodes.contains(player) { engine.attach(player) }
         engine.connect(player, to: engine.mainMixerNode, format: outFormat)
 
@@ -387,68 +416,156 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         rsTail = []
         acc.removeAll(keepingCapacity: true)
 
+        micLock.lock()
+        tapGen += 1
+        let gen = tapGen
+        tapCount = 0
+        audioStartedAt = ProcessInfo.processInfo.systemUptime
+        micLock.unlock()
+
         input.removeTap(onBus: 0)
-        input.installTap(onBus: 0, bufferSize: 1024, format: hwFmt) { [weak self] buf, _ in
-            self?.onMicBuffer(buf)
+        // Passing nil format lets AVAudioEngine pick the active hardware format even after VP reconfiguration
+        input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buf, _ in
+            self?.onMicBuffer(buf, gen: gen)
         }
         engine.prepare()
         try engine.start()
         player.play()
+        AiwDiag.log("翻译", "音频引擎已启动 vp=\(vpEnabled) rate=\(Int(hwFmt.sampleRate)) ch=\(hwFmt.channelCount)")
 
-        let nc = NotificationCenter.default
-        observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.refreshAudioRoute()
-        })
-        observers.append(nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
-            guard let self = self,
-                  let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                  let kind = AVAudioSession.InterruptionType(rawValue: raw) else { return }
-            if kind == .began {
-                self.engine.pause()
-            } else if kind == .ended && self.running && !self.stopping {
-                try? AVAudioSession.sharedInstance().setActive(true)
-                try? self.engine.start()
-                self.player.play()
-            }
-        })
+        if observers.isEmpty {
+            let nc = NotificationCenter.default
+            observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                guard let self = self, !self.stopping else { return }
+                self.refreshAudioRoute()
+                if (self.running || self.connecting) && !self.engine.isRunning {
+                    self.scheduleAudioRestart("routeChange", voiceProcessing: self.vpOn)
+                }
+            })
+            // Critical on iOS: setVoiceProcessingEnabled(true) often triggers AVAudioEngineConfigurationChange right after start()
+            // and stops AVAudioEngine silently unless we observe and restart it!
+            observers.append(nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+                guard let self = self, !self.stopping, (self.running || self.connecting) else { return }
+                self.scheduleAudioRestart("configChange", voiceProcessing: self.vpOn)
+            })
+            observers.append(nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
+                guard let self = self,
+                      let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      let kind = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+                if kind == .began {
+                    self.engine.pause()
+                    AiwDiag.log("翻译", "音频被打断，暂停采集")
+                } else if kind == .ended && (self.running || self.connecting) && !self.stopping {
+                    self.scheduleAudioRestart("interruptionEnded", voiceProcessing: self.vpOn)
+                }
+            })
+        }
     }
 
-    private func stopAudio() {
+    private func scheduleAudioRestart(_ why: String, voiceProcessing: Bool) {
+        restartWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.stopping, (self.running || self.connecting) else { return }
+            if why == "configChange" && self.engine.isRunning {
+                // Already running after our own start — check if taps are arriving; no restart needed
+                return
+            }
+            AiwDiag.log("翻译", "自动重启音频引擎（\(why)，vp=\(voiceProcessing)）")
+            do {
+                try self.setupAudio(voiceProcessing: voiceProcessing)
+            } catch {
+                AiwDiag.log("翻译", "重启音频引擎失败：\(error.localizedDescription)")
+            }
+        }
+        restartWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: w)
+    }
+
+    private func checkMicHealth() {
+        guard running && !stopping && !muted else { return }
+        micLock.lock()
+        let taps = tapCount
+        let elapsed = ProcessInfo.processInfo.systemUptime - audioStartedAt
+        micLock.unlock()
+        if !engine.isRunning {
+            scheduleAudioRestart("engineStopped", voiceProcessing: vpOn)
+            return
+        }
+        guard taps == 0 && elapsed >= 3.5 else { return }
+        if micStage == 0 {
+            micStage = 1
+            AiwDiag.log("翻译", "3.5 秒未收到麦克风回调，重启音频引擎（保持 AEC）")
+            scheduleAudioRestart("noTap_stage1", voiceProcessing: true)
+        } else if micStage == 1 {
+            micStage = 2
+            AiwDiag.log("翻译", "仍未收到麦克风回调，关闭 AEC 重试")
+            scheduleAudioRestart("noTap_stage2_noVP", voiceProcessing: false)
+        }
+    }
+
+    private func stopAudio(deactivateSession: Bool) {
         stopPlayback()
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if deactivateSession {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
-    private func onMicBuffer(_ buf: AVAudioPCMBuffer) {
+    private func extractMono(_ buf: AVAudioPCMBuffer, frames: Int, chans: Int) -> [Float] {
+        let inter = buf.format.isInterleaved
+        let stride = inter ? chans : 1
+        var fallback = [Float](repeating: 0, count: frames)
+        for c in 0..<chans {
+            var ch = [Float](repeating: 0, count: frames)
+            if let f = buf.floatChannelData {
+                let p = inter ? f[0] + c : f[c]
+                for i in 0..<frames { ch[i] = p[i * stride] }
+            } else if let q = buf.int16ChannelData {
+                let p = inter ? q[0] + c : q[c]
+                for i in 0..<frames { ch[i] = Float(p[i * stride]) / 32768.0 }
+            } else if let q = buf.int32ChannelData {
+                let p = inter ? q[0] + c : q[c]
+                for i in 0..<frames { ch[i] = Float(p[i * stride]) / 2147483648.0 }
+            } else {
+                return fallback
+            }
+            if ch.contains(where: { $0 != 0 }) { return ch }
+            if c == 0 { fallback = ch }
+        }
+        return fallback
+    }
+
+    private func onMicBuffer(_ buf: AVAudioPCMBuffer, gen: Int) {
         let frames = Int(buf.frameLength)
-        guard frames > 0 else { return }
+        let chans = Int(buf.format.channelCount)
+        let rate = buf.format.sampleRate
+        guard frames > 0, chans > 0, rate > 0 else { return }
+
         micLock.lock()
+        guard gen == tapGen else { micLock.unlock(); return }
+        tapCount += 1
         let mutedNow = isMuted
         micLock.unlock()
         if mutedNow { return }
 
-        var mono = [Float](repeating: 0, count: frames)
-        if let ch = buf.floatChannelData {
-            let p = ch[0]
-            for i in 0..<frames { mono[i] = p[i] }
-        } else if let ch = buf.int16ChannelData {
-            let p = ch[0]
-            for i in 0..<frames { mono[i] = Float(p[i]) / 32768.0 }
-        } else {
-            return
+        let mono = extractMono(buf, frames: frames, chans: chans)
+        if abs(rate - rsRate) > 1 {
+            rsRate = rate; rsPos = 0; rsTail = []
         }
 
-        let step = rsRate / 16000.0
+        let step = rate / 16000.0
         let src = rsTail + mono
         var out: [Int16] = []
+        out.reserveCapacity(Int(Double(src.count) / step) + 1)
         var pos = rsPos
         while pos + 1 < Double(src.count) {
             let idx = Int(pos)
             let frac = Float(pos - Double(idx))
-            let v = src[idx] + (src[idx + 1] - src[idx]) * frac
+            var v = src[idx] + (src[idx + 1] - src[idx]) * frac
+            if v.isNaN { v = 0 }
             let clamped = max(-1.0, min(1.0, v))
-            out.append(Int16(clamped * 32767.0))
+            out.append(Int16(clamped < 0 ? clamped * 32768.0 : clamped * 32767.0))
             pos += step
         }
         let consumed = min(src.count, Int(pos))
@@ -462,6 +579,7 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
             let slice = acc.prefix(chunkBytes)
             acc.removeFirst(chunkBytes)
             let samples: [Int16] = slice.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+            let rms = EchoGate.rms(samples)
             let now = Date().timeIntervalSince1970
             micLock.lock()
             let playing = now < playEndAt + 0.3
@@ -470,6 +588,10 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
             for c in chunks {
                 let data = c.withUnsafeBytes { Data($0) }
                 send(["type": "audio", "data": data.base64EncodedString()])
+                DispatchQueue.main.async {
+                    self.chunksSent += 1
+                    self.micLevel = min(1.0, rms * 6.0)
+                }
             }
         }
     }
@@ -615,8 +737,18 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 self.notice = cnt > 0 ? "已保存 \(cnt) 条双语记录到小秘聊天" : "没有可保存的翻译内容"
             }
+        case "diag_warn":
+            let code = m.s("code")
+            let msg = m.s("message")
+            AiwDiag.log("翻译", "服务器警告(\(code))：\(msg)")
+            if code == "no_mic" {
+                DispatchQueue.main.async {
+                    self.scheduleAudioRestart("server_no_mic", voiceProcessing: self.micStage < 1)
+                }
+            }
         case "error":
             let msg = m.s("message")
+            AiwDiag.log("翻译", "服务器错误：\(msg)")
             DispatchQueue.main.async {
                 self.switching = false
                 if !msg.isEmpty {
@@ -652,6 +784,7 @@ struct LiveTranslateView: View {
     @StateObject private var eng = LiveTranslateEngine()
     @State private var flipTop = false
     @State private var showGlossary = false
+    @State private var showLogs = false
 
     init(initialMode: String = "simultaneous", initialTarget: String? = nil) {
         _eng = StateObject(wrappedValue: {
@@ -731,6 +864,8 @@ struct LiveTranslateView: View {
                     if eng.running {
                         Text(clockText).font(.caption.monospacedDigit()).foregroundColor(.secondary)
                     }
+                    Button { showLogs = true } label: { Image(systemName: "doc.text.magnifyingglass") }
+                        .accessibilityLabel("排查日志")
                     Button { showGlossary = true } label: { Image(systemName: "character.book.closed") }
                         .accessibilityLabel("术语表与风格")
                     Button { eng.saveToChat() } label: { Image(systemName: "square.and.arrow.down") }
@@ -740,6 +875,9 @@ struct LiveTranslateView: View {
             }
             .sheet(isPresented: $showGlossary) {
                 GlossarySheet(eng: eng)
+            }
+            .sheet(isPresented: $showLogs) {
+                TranslateLogsSheet(eng: eng)
             }
             .onDisappear {
                 eng.stop()
@@ -822,6 +960,34 @@ struct LiveTranslateView: View {
             }
 
             Divider()
+
+            if eng.running {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(eng.chunksSent > 0 ? Color.green : Color.orange)
+                        .frame(width: 7, height: 7)
+                    GeometryReader { g in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.secondary.opacity(0.18))
+                            Capsule().fill(amber)
+                                .frame(width: max(4, g.size.width * CGFloat(eng.micLevel)))
+                        }
+                    }
+                    .frame(width: 48, height: 6)
+                    Text(eng.chunksSent > 0
+                         ? "收音中 · 已发 \(eng.chunksSent) 包 · \(eng.vpOn ? "AEC开" : "AEC关")"
+                         : "正在初始化麦克风…")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(eng.chunksSent > 0 ? .secondary : .orange)
+                    Spacer()
+                    Button("日志") { showLogs = true }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(amber)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 5)
+                .background(Color(.secondarySystemBackground))
+            }
 
             // Scrolling bilingual stream
             ScrollViewReader { proxy in
@@ -1150,6 +1316,107 @@ private struct GlossarySheet: View {
                     }
                 }
             }
+        }
+    }
+}
+
+private struct TranslateLogsSheet: View {
+    @ObservedObject var eng: LiveTranslateEngine
+    @Environment(\.dismiss) private var dismiss
+    @State private var localLines: [String] = []
+    @State private var serverSessions: [JSON] = []
+    @State private var serverErr = ""
+    @State private var copied = false
+
+    private func reload() async {
+        localLines = AiwDiag.lines("翻译", last: 80)
+        do {
+            let r = try await API.shared.obj("GET", "/api/translate/logs")
+            serverSessions = r.a("sessions")
+            serverErr = ""
+        } catch {
+            serverErr = "读取服务器翻译日志失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func combinedText() -> String {
+        var out: [String] = [
+            "=== iPhone 状态 ===",
+            "mode=\(eng.mode) target=\(eng.effectiveTarget) voice=\(eng.voiceMode) running=\(eng.running) chunksSent=\(eng.chunksSent) vpOn=\(eng.vpOn) hp=\(eng.headphones)",
+            "",
+            "=== iPhone 翻译日志 ===",
+        ]
+        out.append(contentsOf: localLines.isEmpty ? ["（暂无）"] : localLines)
+        out.append("")
+        out.append("=== 服务器最近翻译会话 ===")
+        for s in serverSessions.prefix(5) {
+            out.append("[\(s.s("id"))] mode=\(s.s("mode")) target=\(s.s("target")) voice=\(s.s("voice")) counts=\(s.o("counts")) err=\(s.s("last_error"))")
+            for ev in (s["events"] as? [String]) ?? [] {
+                out.append("  " + ev)
+            }
+        }
+        return out.joined(separator: "\n")
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section(header: Text("本机实时状态").textCase(nil)) {
+                    Text("模式：\(eng.mode) · 目标：\(eng.effectiveTarget) · 音色：\(eng.voiceMode)")
+                        .font(.caption.monospaced())
+                    Text("已发音频包：\(eng.chunksSent) · 回声消除(AEC)：\(eng.vpOn ? "开" : "关") · 耳机：\(eng.headphones ? "是" : "否")")
+                        .font(.caption.monospaced())
+                    Button(copied ? "已复制全部日志" : "一键复制全部日志") {
+                        UIPasteboard.general.string = combinedText()
+                        copied = true
+                    }
+                }
+                Section(header: Text("iPhone 本机翻译日志").textCase(nil)) {
+                    if localLines.isEmpty {
+                        Text("暂无本机日志").foregroundColor(.secondary).font(.caption)
+                    } else {
+                        ForEach(Array(localLines.reversed().enumerated()), id: \.offset) { _, ln in
+                            Text(ln).font(.caption2.monospaced()).textSelection(.enabled)
+                        }
+                    }
+                }
+                Section(header: Text("服务器实时翻译日志（/api/translate/logs）").textCase(nil),
+                        footer: Text("也可在服务器终端执行：docker logs aiw-api 2>&1 | grep aiw.translate")) {
+                    if !serverErr.isEmpty {
+                        Text(serverErr).font(.caption).foregroundColor(.orange)
+                    }
+                    if serverSessions.isEmpty && serverErr.isEmpty {
+                        Text("服务器暂无翻译会话记录").foregroundColor(.secondary).font(.caption)
+                    }
+                    ForEach(Array(serverSessions.prefix(5).enumerated()), id: \.offset) { _, s in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("[\(s.s("id"))] \(s.s("mode")) → \(s.s("target")) (\(s.s("voice")))")
+                                .font(.caption.bold())
+                            let c = s.o("counts")
+                            Text("收音包 \(Int(c.d("audio_in"))) · 上游消息 \(Int(c.d("up_msgs"))) · 译文音频 \(Int(c.d("audio_out"))) · 轮次 \(Int(c.d("turns")))")
+                                .font(.caption2.monospaced()).foregroundColor(.secondary)
+                            if !s.s("last_error").isEmpty {
+                                Text("错误：\(s.s("last_error"))").font(.caption2).foregroundColor(.red)
+                            }
+                            ForEach(Array((((s["events"] as? [String]) ?? []).suffix(25)).enumerated()), id: \.offset) { _, ev in
+                                Text(ev).font(.caption2.monospaced()).foregroundColor(.secondary).textSelection(.enabled)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+            .navigationTitle("翻译排查日志")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("刷新") { Task { await reload() } }
+                }
+            }
+            .task { await reload() }
         }
     }
 }

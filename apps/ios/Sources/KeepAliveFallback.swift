@@ -60,7 +60,7 @@ final class LocationKeepAlive: NSObject, CLLocationManagerDelegate {
         let m = CLLocationManager()
         m.delegate = self
         m.desiredAccuracy = kCLLocationAccuracyThreeKilometers
-        m.distanceFilter = 1000
+        m.distanceFilter = kCLDistanceFilterNone
         m.pausesLocationUpdatesAutomatically = false
         m.activityType = .other
         mgr = m
@@ -119,8 +119,8 @@ final class LocationKeepAlive: NSObject, CLLocationManagerDelegate {
             self.active = true; self.reason = why; self.since = Date()
             AiwDiag.log("保活", "音频保活中断（\(why)）→ 临时开启定位保活（低精度）\(st == .authorizedWhenInUse ? "；仅使用期间授权，后台可能无效" : "")")
             self.watchdog?.invalidate()
-            // the interruption-ended notification does not always come: retry the audio loop every 30 s
-            self.watchdog = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in KeepAlive.shared.tryResumeAudio("定时重试") }
+            // the interruption-ended notification does not always come: retry the audio loop every 8 s
+            self.watchdog = Timer.scheduledTimer(withTimeInterval: 8, repeats: true) { _ in KeepAlive.shared.tryResumeAudio("定时重试") }
         }
     }
 
@@ -297,6 +297,7 @@ final class ExternalAudioGuard: NSObject, CXCallObserverDelegate {
         guard let iv = wantedPollInterval else { stopTicker(); return }
         if iv != tickerInterval { updatePolling() }   // locked ↔ unlocked: 1 s ↔ 3 s
         let ka = KeepAlive.shared
+        ka.touchHeartbeatIfNeeded()
         var s = sample()
         if interruptedAt != nil && VoiceAudioPolicy.interruptionLatchExpired(s) {
             AiwDiag.log("保活", "打断一直没有结束通知，外部语音迹象已消失 → 解除让路")

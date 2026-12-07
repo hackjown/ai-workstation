@@ -315,6 +315,17 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     /// 3.8: the notification delegate is set before launch finishes, so a tap that cold-launches Aiw reaches it.
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = NotifyDelegate.shared
+        // v4.0.29: when silently revived in the background by aiwhelper keepalive-watch after a WeChat/phone call exit,
+        // SwiftUI's WindowGroup.onAppear / scenePhase transition may not run yet — bootstrap DeviceBridge + KeepAlive here!
+        if API.shared.configured {
+            _ = ExternalAudioGuard.shared
+            CallRecorder.shared.boot()
+            DeviceBridge.shared.start()
+            if application.applicationState == .background && KeepAlive.shared.wanted {
+                AiwDiag.log("保活", "后台自动拉起成功，正在恢复保活与设备桥")
+                KeepAlive.shared.start()
+            }
+        }
         return true
     }
     func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession, options: UIScene.ConnectionOptions) -> UISceneConfiguration {

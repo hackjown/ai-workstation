@@ -15,4 +15,9 @@ int AIWSpawnHelper(NSString *helperPath,
                    NSString * _Nullable * _Nullable outStdout,
                    NSString * _Nullable * _Nullable outStderr);
 
+/// Spawns a bundled TrollStore root helper detached (does not wait; stdout/stderr redirected to /dev/null).
+/// Returns spawned child pid (>0) on success, or <=0 on error.
+int AIWSpawnHelperDetached(NSString *helperPath,
+                           NSArray<NSString *> *args);
+
 NS_ASSUME_NONNULL_END

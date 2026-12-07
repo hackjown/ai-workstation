@@ -38,6 +38,8 @@ import logging
 import os
 import re
 import time
+from collections import deque
+import itertools
 from typing import Any, Awaitable, Callable, Optional
 
 from fastapi import Depends, WebSocket, WebSocketDisconnect
@@ -48,6 +50,60 @@ log = logging.getLogger("aiw.translate")
 
 DEFAULT_TRANSLATE_MODEL = "gemini-4-live-translate"
 MAX_MSG = 512 * 1024
+SESSIONS: deque = deque(maxlen=20)
+_SEQ = itertools.count(1)
+
+
+def setup_logging() -> None:
+    """Ensure aiw.translate INFO logs appear in `docker logs aiw-api`."""
+    lg = logging.getLogger("aiw.translate")
+    if getattr(lg, "_aiw_handler", False):
+        return
+    h = logging.StreamHandler()
+    h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s aiw.translate %(message)s"))
+    lg.addHandler(h)
+    lg.setLevel(logging.INFO)
+    lg.propagate = False
+    lg._aiw_handler = True   # type: ignore[attr-defined]
+
+
+class TranslateDiag:
+    """Per-session diagnostic timeline (exposed at GET /api/translate/logs and docker logs)."""
+
+    def __init__(self, mode: str, target: str, voice: str, model: str):
+        self.id = f"tr{next(_SEQ)}"
+        self.started_at = time.time()
+        self.ended_at = 0.0
+        self.mode, self.target, self.voice, self.model = mode, target, voice, model
+        self.n: dict[str, int] = {}
+        self.events: deque = deque(maxlen=80)
+        self.last_error = ""
+        SESSIONS.append(self)
+
+    def ev(self, text: str, warn: bool = False):
+        dt = time.time() - self.started_at
+        line = f"+{dt:.1f}s {text}"
+        self.events.append(line)
+        (log.warning if warn else log.info)("[%s] %s", self.id, text)
+
+    def bump(self, k: str, by: int = 1) -> int:
+        v = self.n.get(k, 0) + by
+        self.n[k] = v
+        return v
+
+    def public(self) -> dict:
+        return {
+            "id": self.id,
+            "started_at": self.started_at,
+            "ended_at": self.ended_at,
+            "mode": self.mode,
+            "target": self.target,
+            "voice": self.voice,
+            "model": self.model,
+            "counts": dict(self.n),
+            "last_error": self.last_error,
+            "events": list(self.events),
+        }
 
 LANGUAGES: list[dict[str, str]] = [
     {"code": "zh-Hans", "name": "中文（简体）", "native": "简体中文"},
@@ -172,7 +228,8 @@ def build_setup(cfg: dict, target_lang: str, voice: str = "original", echo_targe
         "outputAudioTranscription": {},
     }
     if not minimal:
-        s["realtimeInputConfig"] = OM.realtime_input_config(cfg)
+        # Note: Do NOT override realtimeInputConfig with START_SENSITIVITY_LOW here — let gemini-4-live-translate
+        # use its built-in simultaneous-translation VAD so quieter/distant speech is detected accurately.
         s["contextWindowCompression"] = {"slidingWindow": {}}
         s["sessionResumption"] = {"handle": handle} if handle else {}
     instr = build_system_instruction(glossary, style)
@@ -227,6 +284,7 @@ class LiveTranslateSession:
         self.dead_evt = asyncio.Event()
         self._lock = asyncio.Lock()
         self.minimal_setup = False
+        self.diag = TranslateDiag(self.mode, self.target, self.voice, self.model)
 
     def url(self) -> str:
         return OM.with_key(OM.gemini_url_for(self.cfg["gemini_url"]), self.cfg["gemini_key"])
@@ -240,28 +298,32 @@ class LiveTranslateSession:
             return await self._open_once(handle)
         except RuntimeError as e:
             msg = str(e)
-            # If Gemini rejects a Chinese regional/script code, try alternate BCP-47 form once (zh-Hans -> zh -> cmn-CN)
+            self.diag.last_error = msg[:200]
+            # If Gemini rejects a Chinese regional/script code, try alternate BCP-47 form once (zh-Hans -> zh -> zh-CN)
             if re.search(r"language|targetLanguage|target_language|locale|code", msg, re.I):
                 alt = {"zh-Hans": "zh", "zh": "zh-CN", "zh-Hant": "zh-TW", "yue": "zh-HK"}.get(self.target)
                 if alt:
-                    log.warning("translate target %s rejected (%s), retrying with %s", self.target, msg[:120], alt)
+                    self.diag.ev(f"target {self.target} rejected ({msg[:120]}), retrying with {alt}", warn=True)
                     self.target = alt
+                    self.diag.target = alt
                     return await self._open_once("")
-            # If Gemini / relay refuses optional setup fields (e.g. realtimeInputConfig / contextWindowCompression),
+            # If Gemini / relay refuses optional setup fields (e.g. contextWindowCompression / sessionResumption),
             # retry once with minimal setup containing only model + generationConfig(translationConfig) + transcriptions.
             if self.minimal_setup or not re.search(r"Unknown name|Invalid|unsupported|realtimeInputConfig|contextWindowCompression|sessionResumption", msg, re.I):
                 raise
-            log.warning("translate setup rejected optional fields (%s), retrying with minimal setup", msg[:160])
+            self.diag.ev(f"setup rejected optional fields ({msg[:140]}), retrying minimal", warn=True)
             self.minimal_setup = True
             return await self._open_once("")
 
     async def _open_once(self, handle: str = ""):
         t = float(self.cfg.get("gemini_timeout") or 8.0)
         hdr = {"x-goog-api-key": self.cfg["gemini_key"]} if self.cfg.get("gemini_key") else {}
+        self.diag.ev(f"opening upstream model={self.model} target={self.target} voice={self.voice} mode={self.mode} minimal={self.minimal_setup}")
         ws = await OM.ws_open(self.url(), hdr, t, self.cfg.get("proxy") or "")
         self.opened.add(ws)
         try:
             await ws.send(json.dumps(self.setup(handle), ensure_ascii=False))
+            self.diag.ev("setup sent, waiting setupComplete")
             end = time.time() + t
             while True:
                 try:
@@ -277,6 +339,7 @@ class LiveTranslateSession:
                 if not isinstance(ev, dict):
                     continue
                 if "setupComplete" in ev:
+                    self.diag.ev("setupComplete received")
                     return ws, bool(handle)
                 if "error" in ev:
                     raise RuntimeError(str(ev["error"])[:200])
@@ -367,6 +430,11 @@ class LiveTranslateSession:
         if self.closed or not b64:
             return
         self.last_audio_in = time.time()
+        n = self.diag.bump("audio_in")
+        if n == 1:
+            self.diag.ev("first audio_in chunk from client")
+        elif n % 100 == 0:
+            self.diag.ev(f"audio_in={n} up_msgs={self.diag.n.get('up_msgs', 0)} out_audio={self.diag.n.get('audio_out', 0)}")
         if self.ws is None or self.switching:
             self.pending.append(b64)
             if len(self.pending) > self.PENDING_MAX:
@@ -475,28 +543,44 @@ class LiveTranslateSession:
         sc = ev.get("serverContent")
         if not isinstance(sc, dict):
             return
+        m = self.diag.bump("up_msgs")
+        if m == 1:
+            self.diag.ev(f"first serverContent keys={sorted(sc.keys())}")
         it = sc.get("inputTranscription") or sc.get("interimInputTranscription")
         if isinstance(it, dict) and it.get("text"):
+            self.diag.bump("source_chunks")
             self.heard += str(it["text"])
             await self.emit({"type": "source", "text": self.heard.strip(), "final": False, "side": self.side})
         if sc.get("interrupted"):
+            self.diag.bump("interrupts")
             await self.emit({"type": "speech_started"})
             await self._end_said(cut=True)
         mt = sc.get("modelTurn")
         if isinstance(mt, dict):
             for part in mt.get("parts") or []:
-                d = part.get("inlineData") if isinstance(part, dict) else None
+                if not isinstance(part, dict):
+                    continue
+                d = part.get("inlineData")
                 if isinstance(d, dict) and d.get("data") and str(d.get("mimeType") or "audio/pcm").startswith("audio"):
                     await self._end_heard()
                     if self.audio_out:
+                        self.diag.bump("audio_out")
                         await self.emit({"type": "audio", "data": d["data"], "side": self.side})
+                elif part.get("text") and not part.get("thought") and not sc.get("outputTranscription"):
+                    await self._end_heard()
+                    self.diag.bump("translation_chunks")
+                    self.said += str(part["text"])
+                    await self.emit({"type": "translation", "text": self.said.strip(), "final": False,
+                                     "side": self.side, "target": self.target})
         ot = sc.get("outputTranscription")
         if isinstance(ot, dict) and ot.get("text"):
             await self._end_heard()
+            self.diag.bump("translation_chunks")
             self.said += str(ot["text"])
             await self.emit({"type": "translation", "text": self.said.strip(), "final": False,
                              "side": self.side, "target": self.target})
         if sc.get("turnComplete"):
+            self.diag.bump("turns")
             await self._finalize_turn()
             await self.emit({"type": "turn_complete", "side": self.side})
 
@@ -580,6 +664,8 @@ class LiveTranslateSession:
             await self._close_ws(ws)
         self.ws = None
         self.flush_usage()
+        self.diag.ended_at = time.time()
+        self.diag.ev(f"closed counts={self.diag.n}")
 
 
 def format_saved_transcript(items: list[dict], mode: str, target: str) -> str:
@@ -602,9 +688,19 @@ def format_saved_transcript(items: list[dict], mode: str, target: str) -> str:
 
 
 def mount(app, store, secrets, chat, auth, ws_ok) -> None:
+    setup_logging()
+
     @app.get("/api/translate/status", dependencies=[Depends(auth)])
     async def translate_status():
         return public_status(translate_config(store, secrets))
+
+    @app.get("/api/translate/logs", dependencies=[Depends(auth)])
+    async def translate_logs():
+        """Recent live-translate session timelines & counters for troubleshooting."""
+        return {
+            "sessions": [s.public() for s in reversed(SESSIONS)],
+            "log_hint": "docker logs aiw-api 2>&1 | grep 'aiw.translate'",
+        }
 
     @app.websocket("/ws/live-translate")
     async def ws_translate(ws: WebSocket):
@@ -671,6 +767,9 @@ def mount(app, store, secrets, chat, auth, ws_ok) -> None:
         reason = "stop"
         recv: Optional[asyncio.Task] = None
         dead_wait = asyncio.ensure_future(sess.dead_evt.wait())
+        ready_at = time.time()
+        no_mic_warned = False
+        client_muted = False
         try:
             while True:
                 left = deadline - time.time()
@@ -681,16 +780,21 @@ def mount(app, store, secrets, chat, auth, ws_ok) -> None:
                 if sess.dead:
                     reason = "upstream_closed"
                     break
+                if not no_mic_warned and not client_muted and sess.diag.n.get("audio_in", 0) == 0 and time.time() - ready_at >= 5.0:
+                    no_mic_warned = True
+                    sess.diag.ev("no audio_in received 5s after ready (mic stalled?)", warn=True)
+                    await send({"type": "diag_warn", "code": "no_mic", "message": "服务器 5 秒未收到麦克风音频，正在自动重启麦克风"})
                 if recv is None:
                     recv = asyncio.ensure_future(ws.receive_text())
-                done, _ = await asyncio.wait({recv, dead_wait}, timeout=min(15.0, max(0.1, left)),
+                wait_s = min(5.0 if not no_mic_warned else 15.0, max(0.1, left))
+                done, _ = await asyncio.wait({recv, dead_wait}, timeout=wait_s,
                                              return_when=asyncio.FIRST_COMPLETED)
                 if recv not in done:
                     if sess.dead:
                         reason = "upstream_closed"
                         break
                     # Flush stream end after brief pause in speech
-                    if sess.stream_open and sess.last_audio_in > 0 and time.time() - sess.last_audio_in > 1.5:
+                    if sess.stream_open and sess.last_audio_in > 0 and time.time() - sess.last_audio_in > 2.5:
                         await sess.send_audio_end()
                     continue
                 t_recv, recv = recv, None
@@ -722,11 +826,13 @@ def mount(app, store, secrets, chat, auth, ws_ok) -> None:
                             audio_out=msg.get("audio_out"),
                         )
                     except Exception as e:  # noqa: BLE001
+                        sess.diag.ev(f"switch_target failed: {str(e)[:160]}", warn=True)
                         await send({"type": "error", "message": f"切换翻译语言失败：{str(e)[:160]}", "code": "switch_failed"})
                 elif mt == "audio_out":
                     sess.audio_out = bool(msg.get("enabled", True))
                 elif mt == "mute":
-                    if msg.get("muted"):
+                    client_muted = bool(msg.get("muted"))
+                    if client_muted:
                         await sess.send_audio_end()
                 elif mt == "save":
                     items = msg.get("items") if isinstance(msg.get("items"), list) else sess.turns

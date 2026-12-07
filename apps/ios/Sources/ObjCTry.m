@@ -143,3 +143,41 @@ int AIWSpawnHelper(NSString *helperPath,
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     return -1;
 }
+
+int AIWSpawnHelperDetached(NSString *helperPath,
+                           NSArray<NSString *> *args) {
+    if (!helperPath.length || access(helperPath.fileSystemRepresentation, F_OK) != 0) {
+        return -1;
+    }
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+    persona_np_fn setPersona = (persona_np_fn)dlsym(RTLD_DEFAULT, "posix_spawnattr_set_persona_np");
+    persona_uid_fn setUid = (persona_uid_fn)dlsym(RTLD_DEFAULT, "posix_spawnattr_set_persona_uid_np");
+    persona_gid_fn setGid = (persona_gid_fn)dlsym(RTLD_DEFAULT, "posix_spawnattr_set_persona_gid_np");
+    if (setPersona) setPersona(&attr, 99, 1);
+    if (setUid) setUid(&attr, 0);
+    if (setGid) setGid(&attr, 0);
+
+    NSUInteger argc = 1 + args.count;
+    char **argv = (char **)calloc(argc + 1, sizeof(char *));
+    argv[0] = strdup(helperPath.fileSystemRepresentation);
+    for (NSUInteger i = 0; i < args.count; i++) {
+        argv[i + 1] = strdup([args[i] UTF8String] ?: "");
+    }
+    argv[argc] = NULL;
+
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, argv[0], &actions, &attr, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
+    for (NSUInteger i = 0; i < argc; i++) free(argv[i]);
+    free(argv);
+    return (rc == 0) ? (int)pid : -rc;
+}

@@ -1964,6 +1964,49 @@ final class KeepAlive {
     /// ExternalAudioGuard polls only while this is true or a 球球 call is live.
     var active: Bool { player != nil || suspendedByExternal }
 
+    /// v4.0.29: detached TrollStore root helper watchdog so if iOS suspends or Jetsam-kills Aiw during a WeChat/phone
+    /// call (after audio yielded), aiwhelper silently revives Aiw in the background once the call ends.
+    private static let watchWantPath = "/tmp/aiw-keepalive-want"
+    private static let watchHbPath = "/tmp/aiw-keepalive-hb"
+    private var lastHbAt: TimeInterval = 0
+    private var helperArmed = false
+
+    func touchHeartbeatIfNeeded() {
+        guard wanted else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastHbAt >= 8 else { return }
+        lastHbAt = now
+        let stamp = "\(Int(Date().timeIntervalSince1970))\n"
+        try? stamp.write(toFile: Self.watchHbPath, atomically: true, encoding: .utf8)
+    }
+
+    func armHelperWatchdog() {
+        guard wanted, UIControl.shared.available else { return }
+        try? "\(getpid())\n".write(toFile: Self.watchWantPath, atomically: true, encoding: .utf8)
+        lastHbAt = 0
+        touchHeartbeatIfNeeded()
+        guard !helperArmed else { return }
+        let path = Bundle.main.bundleURL.appendingPathComponent("aiwhelper").path
+        guard FileManager.default.fileExists(atPath: path) else { return }
+        let bid = Bundle.main.bundleIdentifier ?? "com.hackjown.aiworkstation"
+        let pid = AIWSpawnHelperDetached(path, ["keepalive-watch", "\(getpid())", bid])
+        if pid > 0 {
+            helperArmed = true
+            AiwDiag.log("保活", "已启用后台自拉起守护（aiwhelper pid=\(pid)）")
+        }
+    }
+
+    func disarmHelperWatchdog() {
+        helperArmed = false
+        try? FileManager.default.removeItem(atPath: Self.watchWantPath)
+        let path = Bundle.main.bundleURL.appendingPathComponent("aiwhelper").path
+        guard FileManager.default.fileExists(atPath: path) else { return }
+        DispatchQueue.global(qos: .utility).async {
+            var out: NSString?, err: NSString?
+            _ = AIWSpawnHelper(path, ["keepalive-stop"], 5, &out, &err)
+        }
+    }
+
     /// v4.0.25: immediately exit audio when an external phone / WeChat voice/video call starts so we never block it
     func yieldForExternalCall() {
         DispatchQueue.main.async {
@@ -1973,6 +2016,9 @@ final class KeepAlive {
             self.suspendedByExternal = true
             if !self.inCall {
                 ExternalAudioGuard.shared.deactivateSession()
+            }
+            if self.wanted {
+                self.armHelperWatchdog()
             }
             if self.wanted && UIApplication.shared.applicationState != .active {
                 LocationKeepAlive.shared.begin("外部语音/通话让路（音频保活已退出）")
@@ -2076,18 +2122,20 @@ final class KeepAlive {
                   let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             if type == .began {
-                // v4.0.25: completely exit audio/mic ownership on ANY external voice/call; NEVER poll setActive(true)
-                // during the call — stay alive via holdBackground(30) + LocationKeepAlive until .ended arrives.
+                // v4.0.25/v4.0.29: completely exit audio/mic ownership on ANY external voice/call; set suspendedByExternal
+                // BEFORE noteInterruptionBegan/updatePolling so the poll timer never stops, and arm root watchdog!
                 self.holdBackground(30)
-                ExternalAudioGuard.shared.noteInterruptionBegan("KeepAlive")
                 self.player?.stop()
                 self.player = nil
                 self.suspendedByExternal = true
+                ExternalAudioGuard.shared.noteInterruptionBegan("KeepAlive")
                 ExternalAudioGuard.shared.deactivateSession()
+                if self.wanted { self.armHelperWatchdog() }
                 if UIApplication.shared.applicationState != .active {
                     LocationKeepAlive.shared.begin("用户使用语音/通话，音频保活已退出")
                     DeviceBridge.shared.pingOrReconnect()
                 }
+                ExternalAudioGuard.shared.updatePolling()
                 return
             }
             // Interruption ended: wait 2.5s to ensure the external voice/video call truly ended (not a mid-call route switch)
@@ -2104,14 +2152,16 @@ final class KeepAlive {
                   let type = AVAudioSession.SilenceSecondaryAudioHintType(rawValue: raw) else { return }
             if type == .begin {
                 self.holdBackground(30)
-                ExternalAudioGuard.shared.noteInterruptionBegan("KeepAlive(silenceHint)")
                 self.player?.stop()
                 self.player = nil
                 self.suspendedByExternal = true
+                ExternalAudioGuard.shared.noteInterruptionBegan("KeepAlive(silenceHint)")
                 ExternalAudioGuard.shared.deactivateSession()
+                if self.wanted { self.armHelperWatchdog() }
                 if UIApplication.shared.applicationState != .active {
                     LocationKeepAlive.shared.begin("外部语音占用，音频保活已退出")
                 }
+                ExternalAudioGuard.shared.updatePolling()
             } else {
                 let seq = ExternalAudioGuard.shared.interruptionSeq
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
@@ -2219,6 +2269,7 @@ final class KeepAlive {
                 self.bgTask = UIApplication.shared.beginBackgroundTask(withName: "aiw.ui.control") { [weak self] in self?.endTask() }
             }
             self.observe()
+            if self.wanted { self.armHelperWatchdog() }
             guard !self.inCall else { return }
             if ExternalAudioGuard.shared.shouldYield() {
                 // waits as a yielded keep-alive: the poll brings the silent loop back once the external call is over
@@ -2250,6 +2301,7 @@ final class KeepAlive {
         releaseScreenAwake()
         LocationKeepAlive.shared.end("后台保活关闭")
         DispatchQueue.main.async {
+            if !self.wanted { self.disarmHelperWatchdog() }
             self.suspendedByExternal = false
             defer { ExternalAudioGuard.shared.updatePolling() }   // v4.0.28: keep-alive off → poll stops (unless a call is live)
             guard self.player != nil else { self.endTask(); return }

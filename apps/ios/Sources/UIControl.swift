@@ -1999,6 +1999,24 @@ final class KeepAlive {
         }
     }
 
+    /// v4.0.28: called every second by ExternalAudioGuard. The silent loop is .playback + .mixWithOthers and never
+    /// records, so it only leaves for a real call / exclusive audio (VoiceAudioPolicy.silentLoopMustYield), and it comes
+    /// back by itself once the signs are gone for keepAliveSettle seconds - no longer only on an .ended that may never come.
+    func arbiterTick(_ s: AudioSignals, mustYield: Bool, clearSince: TimeInterval?) {
+        guard !inCall else { return }
+        if player != nil {
+            if mustYield {
+                AiwDiag.log("保活", "外部通话/独占音频（\(VoiceWake.yieldReason(s))）→ 静音保活让路")
+                yieldForExternalCall()
+            }
+            return
+        }
+        guard suspendedByExternal, !s.foreground else { return }
+        if VoiceAudioPolicy.mayResume(clearSince: clearSince, now: s.now, settle: VoiceAudioPolicy.keepAliveSettle) {
+            resumeAfterExternalAudio("外部语音迹象已消失")
+        }
+    }
+
     func enterCall() {
         VoiceWake.shared.pauseForCall()
         let go = {

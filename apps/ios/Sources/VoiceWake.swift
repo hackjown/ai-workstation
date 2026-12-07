@@ -453,6 +453,13 @@ final class VoiceWake: NSObject, ObservableObject {
     private var lastTriggerDate: Date = .distantPast
     private var lastRejectDate: Date = .distantPast
     private var lastLevelPush: Date = .distantPast
+    // v4.0.28 mic-taken detection (audioQueue): uptime of the last tap callback and the start of a run of pure-zero input
+    private var lastTapUptime: TimeInterval = 0
+    private var zeroSince: TimeInterval?
+    // v4.0.28 arbiter state (main): how often another app took the mic, cooldown before trying again, listening since
+    private var micStrikes = 0
+    private var micCooldownUntil: TimeInterval = 0
+    private var listeningSince: TimeInterval = 0
 
     var phrases: [String] { WakeMatcher.parsePhrases(phrasesText) }
     var voiceprintActive: Bool { voiceprintOnly && hasVoiceprint }
@@ -475,6 +482,7 @@ final class VoiceWake: NSObject, ObservableObject {
     /// True when VoiceWake should own AVAudioSession (.playAndRecord) instead of KeepAlive's silent .playback loop.
     var shouldOwnAudio: Bool {
         enabled && !enrolling && !pausedForCall && !pausedForSpeech && !waitingForCharger && !interrupted
+            && ProcessInfo.processInfo.systemUptime >= micCooldownUntil
             && hasPermissions && !ExternalAudioGuard.shared.shouldYield(forMic: true)
     }
 
@@ -742,6 +750,73 @@ final class VoiceWake: NSObject, ObservableObject {
         }
     }
 
+    /// v4.0.28: called every second by ExternalAudioGuard. The idle wake recorder is the lowest priority audio on the
+    /// phone: on ANY sign of someone else's voice (WeChat call / 按住说话, phone, FaceTime, a VoIP app in front, other
+    /// audio while Aiw is in the background, or our input going pure-zero / silent = the mic was taken) it releases the
+    /// microphone at once, and only comes back after the signs are gone for VoiceAudioPolicy.wakeSettle seconds (with an
+    /// exponential cooldown when the mic was taken from under us, since that is invisible otherwise).
+    func arbiterTick(_ s: AudioSignals, mustYield: Bool, clearSince: TimeInterval?) {
+        guard enabled, !enrolling, !pausedForCall, !pausedForSpeech else { return }
+        if listening {
+            if mustYield {
+                yieldMic(reason: Self.yieldReason(s))
+                return
+            }
+            let (sinceTap, zeroRun) = audioQueue.sync { () -> (TimeInterval, TimeInterval) in
+                let tapAgo = self.lastTapUptime > 0 ? s.now - self.lastTapUptime : 0
+                let z = self.zeroSince.map { s.now - $0 } ?? 0
+                return (tapAgo, z)
+            }
+            if VoiceAudioPolicy.micLooksTaken(engineRunning: engine?.isRunning == true, sinceLastTap: sinceTap, zeroRun: zeroRun) {
+                micStrikes += 1
+                let wait = VoiceAudioPolicy.wakeBackoff(strikes: micStrikes)
+                micCooldownUntil = s.now + wait
+                yieldMic(reason: "麦克风被其他 App 占用（\(sinceTap >= 2 ? "无回调" : "输入全零")），\(Int(wait)) 秒后再试")
+                return
+            }
+            if micStrikes > 0 && listeningSince > 0 && s.now - listeningSince > 120 { micStrikes = 0 }
+            return
+        }
+        // released: come back only when nothing external is left (and the cooldown passed)
+        guard interrupted else { return }   // only what we (or an interruption) released; other stops have their own paths
+        guard !waitingForCharger, hasPermissions else { return }
+        guard VoiceAudioPolicy.mayResume(clearSince: clearSince, now: s.now, settle: VoiceAudioPolicy.wakeSettle,
+                                         cooldownUntil: micCooldownUntil) else { return }
+        guard CallEngine.current == nil || CallEngine.current?.ended == true else { return }
+        interrupted = false
+        if shouldOwnAudio {
+            AiwDiag.log("唤醒", "外部语音已结束（稳定 \(Int(VoiceAudioPolicy.wakeSettle)) 秒），恢复监听")
+            startEngine()
+        } else {
+            refreshState()
+        }
+    }
+
+    static func yieldReason(_ s: AudioSignals) -> String {
+        if s.systemCall { return "系统/CallKit 通话" }
+        if s.voipAppFront { return "前台是通话类 App（微信/QQ/会议/电话）" }
+        if s.silenceHint { return "其他 App 独占音频" }
+        if s.interruptedAt != nil { return "音频被打断" }
+        if s.otherAudioPlaying { return "其他 App 正在出声" }
+        return "外部语音"
+    }
+
+    /// v4.0.28: stop recording now and give the audio back; the background keep-alive falls back to the no-mic silent
+    /// loop (or location while even that must yield)
+    private func yieldMic(reason: String) {
+        interrupted = true
+        stopEngine(reason: "让出麦克风：\(reason)", deactivate: true)
+        if UIApplication.shared.applicationState != .active {
+            KeepAlive.shared.holdBackground(30)
+            if KeepAlive.shared.wanted && !ExternalAudioGuard.shared.shouldYield(forMic: false) {
+                KeepAlive.shared.start()   // silent .playback + .mixWithOthers, no microphone
+            } else {
+                LocationKeepAlive.shared.begin("语音唤醒让出麦克风（\(reason)）")
+            }
+        }
+        refreshState()
+    }
+
     func pauseForCall() {
         DispatchQueue.main.async {
             self.pausedForCall = true
@@ -976,6 +1051,8 @@ final class VoiceWake: NSObject, ObservableObject {
             self.windowPCM.removeAll()
             self.loudFrames = 0
             self.windowActive = false
+            self.lastTapUptime = ProcessInfo.processInfo.systemUptime   // the 2 s no-callback clock starts now
+            self.zeroSince = nil
         }
 
         input.removeTap(onBus: 0)
@@ -996,6 +1073,7 @@ final class VoiceWake: NSObject, ObservableObject {
 
         engine = eng
         listening = true
+        listeningSince = ProcessInfo.processInfo.systemUptime
         error = ""
         interrupted = false
         LocationKeepAlive.shared.end("语音唤醒监听中")
@@ -1015,6 +1093,8 @@ final class VoiceWake: NSObject, ObservableObject {
             self.ringSeconds = 0
             self.windowPCM.removeAll()
             self.loudFrames = 0
+            self.lastTapUptime = 0
+            self.zeroSince = nil
         }
         if let eng = engine {
             eng.inputNode.removeTap(onBus: 0)
@@ -1064,9 +1144,14 @@ final class VoiceWake: NSObject, ObservableObject {
         guard let copy = Self.copyBuffer(buf) else { return }
         let rms = Self.rms(copy)
         let dur = Double(copy.frameLength) / max(1.0, copy.format.sampleRate)
+        let pureZero = Self.isPureZero(copy)
+        let up = ProcessInfo.processInfo.systemUptime
 
         audioQueue.async { [weak self] in
             guard let self = self else { return }
+            // v4.0.28: a running engine that delivers only exact zeros has lost the microphone to another app
+            self.lastTapUptime = up
+            if pureZero { if self.zeroSince == nil { self.zeroSince = up } } else { self.zeroSince = nil }
             let now = Date()
             if now.timeIntervalSince(self.lastLevelPush) >= 0.12 {
                 self.lastLevelPush = now
@@ -1414,6 +1499,22 @@ final class VoiceWake: NSObject, ObservableObject {
             count += 1
         }
         return count > 0 ? sqrt(sum / Float(count)) : 0
+    }
+
+    /// v4.0.28: every sample exactly 0 (a real microphone always has some noise floor)
+    private static func isPureZero(_ buf: AVAudioPCMBuffer) -> Bool {
+        let n = Int(buf.frameLength)
+        guard n > 0 else { return false }
+        if let ch = buf.floatChannelData?[0] {
+            var peak: Float = 0
+            vDSP_maxmgv(ch, 1, &peak, vDSP_Length(n))
+            return peak == 0
+        }
+        if let ch = buf.int16ChannelData?[0] {
+            for i in 0..<n where ch[i] != 0 { return false }
+            return true
+        }
+        return false
     }
 
     private static func copyBuffer(_ src: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {

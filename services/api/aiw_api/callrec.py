@@ -84,6 +84,7 @@ import shutil
 import tempfile
 import time
 import uuid
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import quote
@@ -229,13 +230,292 @@ SUMMARY_SYSTEM = (
     "严格要求：\n"
     "1. summary、todos、topic 中严禁出现「A」「B」「说话人A」「说话人B」「来电者」「收件人」等字母或代号，必须直接用「我」和对方的姓名（或「对方」）。\n"
     "2. todos 只列出「对方交代给我去办的事 / 提醒我做的事」（动词开头，尽量带时间或对象；没有交代给我的事就返回空数组 []）。\n"
-    "3. counterpart：若输入已提供「对方」，直接保持一致或留空；仅在输入未提供且转写里能明确听出唯一通话对象称呼时才填写（绝不要把对话里顺带提到的多个第三人拼成一串）。\n"
-    "4. me_speaker：如果转写里标的是「说话人A」「说话人B」且你能从语义判断哪位是「我」，填 \"A\" 或 \"B\"，否则填 \"\"。\n"
+    "3. todo_dues：对 todos 里每一条，如果通话中明确或隐含提到了截止/办理时间（结合输入中的「通话时间」换算），填对应本地时间 \"YYYY-MM-DD HH:MM\"（如「明天上午10点」-> 具体日期 10:00，「周五前」-> 该周五 09:00，「今晚7点」-> 当天 19:00）；未提到具体时间则 due 填 \"\"。\n"
+    "4. counterpart：若输入已提供「对方」，直接保持一致或留空；仅在输入未提供且转写里能明确听出唯一通话对象称呼时才填写（绝不要把对话里顺带提到的多个第三人拼成一串，也不要填「电话」「微信」等应用名）。\n"
+    "5. me_speaker：如果转写里标的是「说话人A」「说话人B」且你能从语义判断哪位是「我」，填 \"A\" 或 \"B\"，否则填 \"\"。\n"
     "只输出一个 JSON 对象，不要输出别的：\n"
     '{"summary": "3~6 句话的中文摘要：谁、谈了什么、结论（用「我」和对方称呼，绝不出现 A/B）", '
     '"todos": ["对方交代给我办的事，动词开头，含时间/对象，没有就空数组"], '
+    '"todo_dues": [{"text": "与todos中一致的条目", "due": "YYYY-MM-DD HH:MM 或空字符串", "label": "简短中文时间如 明天 10:00 或空字符串"}], '
     '"counterpart": "唯一对方的称呼或名字（未知则空字符串）", "topic": "一句话主题，不超过 20 字", "me_speaker": ""}'
 )
+
+_GENERIC_COUNTERPARTS = {
+    "未知", "未知对方", "对方", "我", "a", "b", "说话人a", "说话人b", "来电者", "收件人",
+    "电话", "手机", "通话", "语音通话", "视频通话", "网络电话", "微信", "微信语音", "微信视频",
+    "facetime", "phone", "call", "mobilephone", "incallservice", "telephony", "cellular",
+    "wechat", "weixin", "qq", "去电", "来电", "呼出", "呼入", "outgoing", "incoming", "unknown", "none", "null",
+}
+
+
+def _is_generic_counterpart(val: str) -> bool:
+    v = (val or "").strip().lower()
+    if not v:
+        return True
+    if v in _GENERIC_COUNTERPARTS:
+        return True
+    if v.startswith(("com.apple.", "com.tencent.", "wiki.qaq.")):
+        return True
+    return False
+
+
+_CN_WEEKDAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+_CN_NUM = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+
+def _cn_to_int(s: str) -> Optional[int]:
+    s = (s or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    if s == "十":
+        return 10
+    if "十" in s:
+        a, b = s.split("十", 1)
+        tens = _CN_NUM.get(a, 1) if a else 1
+        ones = _CN_NUM.get(b, 0) if b else 0
+        return tens * 10 + ones
+    if len(s) == 1 and s in _CN_NUM:
+        return _CN_NUM[s]
+    return None
+
+
+def _format_due_label(dt: datetime, ref: datetime) -> str:
+    d_diff = (dt.date() - ref.date()).days
+    hm = dt.strftime("%H:%M")
+    if d_diff == 0:
+        return f"今天 {hm}"
+    if d_diff == 1:
+        return f"明天 {hm}"
+    if d_diff == 2:
+        return f"后天 {hm}"
+    if 0 < d_diff <= 6:
+        return f"{_CN_WEEKDAYS[dt.weekday()]} {hm}"
+    return dt.strftime("%m月%d日 %H:%M")
+
+
+def parse_iso_due(raw: str) -> Optional[float]:
+    """Parse 'YYYY-MM-DD HH:MM' / ISO-8601 string into local Unix timestamp."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    s = s.replace("T", " ").replace("/", "-")
+    # Strip trailing timezone Z or +08:00 if present and parse cleanly
+    try:
+        dt = datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+        return dt.timestamp()
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(s[:19], fmt)
+            if fmt == "%Y-%m-%d":
+                dt = dt.replace(hour=9, minute=0, second=0, microsecond=0)
+            return dt.timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def parse_chinese_due(text: str, ref_ts: float) -> Optional[dict]:
+    """Deterministically extract a Chinese reminder time from a todo string relative to `ref_ts`."""
+    s = (text or "").strip()
+    if not s:
+        return None
+    ref = datetime.fromtimestamp(ref_ts if ref_ts > 0 else _now())
+
+    # 1. Relative durations: 半小时后 / 2小时后 / 30分钟后
+    if re.search(r"半(?:个)?小时(?:后|以后|之内|内)", s):
+        dt = ref + timedelta(minutes=30)
+        return {"due_at": dt.timestamp(), "due_label": _format_due_label(dt, ref), "due_source": "extracted"}
+    m_rel_h = re.search(r"(\d+|[一二两三四五六七八九十]+)\s*(?:个)?小时(?:后|以后|之内|内)", s)
+    if m_rel_h:
+        n = _cn_to_int(m_rel_h.group(1))
+        if n and 1 <= n <= 72:
+            dt = ref + timedelta(hours=n)
+            return {"due_at": dt.timestamp(), "due_label": _format_due_label(dt, ref), "due_source": "extracted"}
+    m_rel_m = re.search(r"(\d+|[一二两三四五六七八九十]+)\s*分钟(?:后|以后|之内|内)", s)
+    if m_rel_m:
+        n = _cn_to_int(m_rel_m.group(1))
+        if n and 1 <= n <= 180:
+            dt = ref + timedelta(minutes=n)
+            return {"due_at": dt.timestamp(), "due_label": _format_due_label(dt, ref), "due_source": "extracted"}
+
+    # 2. Extract date anchor (day_offset or explicit month/day)
+    target_date = None
+    has_day = False
+    period_hint = ""
+
+    m_ymd = re.search(r"(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]", s)
+    if m_ymd:
+        yr = int(m_ymd.group(1)) if m_ymd.group(1) else ref.year
+        mo, dy = int(m_ymd.group(2)), int(m_ymd.group(3))
+        try:
+            cand = datetime(yr, mo, dy).date()
+            if not m_ymd.group(1) and cand < ref.date() - timedelta(days=1):
+                cand = datetime(yr + 1, mo, dy).date()
+            target_date = cand
+            has_day = True
+        except ValueError:
+            pass
+
+    if not has_day:
+        if "大后天" in s:
+            target_date, has_day = ref.date() + timedelta(days=3), True
+        elif "后天" in s:
+            target_date, has_day = ref.date() + timedelta(days=2), True
+        elif any(k in s for k in ("明天", "明早", "明晚", "明日")):
+            target_date, has_day = ref.date() + timedelta(days=1), True
+            if "明早" in s:
+                period_hint = "早上"
+            elif "明晚" in s:
+                period_hint = "晚上"
+        elif any(k in s for k in ("今天", "今晚", "今早", "今日", "今下午")):
+            target_date, has_day = ref.date(), True
+            if "今早" in s:
+                period_hint = "早上"
+            elif "今晚" in s:
+                period_hint = "晚上"
+            elif "今下午" in s:
+                period_hint = "下午"
+
+    if not has_day:
+        m_wk = re.search(r"(下下|下|本|这)?(?:周|星期|礼拜)([一二三四五六日天末])", s)
+        if m_wk:
+            prefix, wch = m_wk.group(1) or "", m_wk.group(2)
+            wmap = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6, "末": 5}
+            wd = wmap[wch]
+            cur_wd = ref.weekday()
+            if prefix == "下":
+                days = (7 - cur_wd) + wd
+            elif prefix == "下下":
+                days = (14 - cur_wd) + wd
+            elif prefix in ("本", "这"):
+                days = wd - cur_wd
+                if days < 0:
+                    days += 7
+            else:
+                days = (wd - cur_wd) % 7
+                if days == 0 and ref.hour >= 18:
+                    days = 7
+            target_date, has_day = ref.date() + timedelta(days=days), True
+
+    # 3. Extract time of day
+    hour: Optional[int] = None
+    minute: int = 0
+    has_clock = False
+    m_per = re.search(r"(凌晨|早上|早晨|清晨|上午|中午|下午|傍晚|晚上|夜里|今晚|明晚|今早|明早)", s)
+    if m_per:
+        period_hint = m_per.group(1)
+
+    m_hm = re.search(r"(?<!\d)(\d{1,2}):(\d{2})(?!\d)", s)
+    if m_hm:
+        h, mn = int(m_hm.group(1)), int(m_hm.group(2))
+        if 0 <= h <= 23 and 0 <= mn <= 59:
+            hour, minute, has_clock = h, mn, True
+    if not has_clock:
+        m_cn_t = re.search(r"(\d{1,2}|[一二两三四五六七八九十]+)\s*[点时](?:(半)|(\d{1,2}|[一二两三四五六七八九十]+)分?)?", s)
+        if m_cn_t:
+            h = _cn_to_int(m_cn_t.group(1))
+            if h is not None and 0 <= h <= 23:
+                hour = h
+                if m_cn_t.group(2) == "半":
+                    minute = 30
+                elif m_cn_t.group(3):
+                    mn = _cn_to_int(m_cn_t.group(3))
+                    if mn is not None and 0 <= mn <= 59:
+                        minute = mn
+                has_clock = True
+
+    if not has_day and not has_clock and not period_hint:
+        return None
+
+    if has_clock and hour is not None:
+        if period_hint in ("下午", "傍晚", "晚上", "夜里", "今晚", "明晚") and 1 <= hour <= 11:
+            hour += 12
+        elif period_hint == "中午" and 1 <= hour <= 3:
+            hour += 12
+    else:
+        # Period-only or day-only default clock
+        if period_hint in ("晚上", "今晚", "明晚", "夜里"):
+            hour, minute = 20, 0
+        elif period_hint == "傍晚":
+            hour, minute = 17, 30
+        elif period_hint == "下午":
+            hour, minute = 14, 0
+        elif period_hint == "中午":
+            hour, minute = 12, 0
+        else:
+            hour, minute = 9, 0
+
+    d = target_date if target_date is not None else ref.date()
+    dt = datetime(d.year, d.month, d.day, hour, minute, 0)
+    # If only clock/period was given (no explicit date) and it already passed today, move to tomorrow
+    if not has_day and dt <= ref + timedelta(minutes=2):
+        dt += timedelta(days=1)
+    # If "今天" with no clock and 09:00 already passed, remind 1h after ref (capped at 21:00)
+    if has_day and not has_clock and not period_hint and d == ref.date() and dt <= ref:
+        cand = ref + timedelta(hours=1)
+        dt = cand.replace(second=0, microsecond=0) if cand.hour < 21 else datetime(d.year, d.month, d.day, 21, 0, 0)
+    # If explicit clock has "前" (e.g. "下午5点前"), remind 1 hour earlier when still in the future
+    if has_clock and re.search(r"(?:\d{1,2}:\d{2}|[点时](?:半|\d{1,2}分?)?)\s*(?:前|之前|以前)", s):
+        earlier = dt - timedelta(hours=1)
+        if earlier > ref + timedelta(minutes=5):
+            dt = earlier
+    return {"due_at": dt.timestamp(), "due_label": _format_due_label(dt, ref), "due_source": "extracted"}
+
+
+def fallback_due_ts(now_ts: Optional[float] = None) -> dict:
+    """Smart fallback reminder time when a todo has no explicit time (or its time already passed):
+    - Daytime (07:00 - 20:30): 1 hour later (rounded up to 5-min boundary)
+    - Late night (20:30 - 07:00): next 09:00 (avoids waking user at night)
+    """
+    now = datetime.fromtimestamp(now_ts if now_ts is not None else _now())
+    mins_today = now.hour * 60 + now.minute
+    if 7 * 60 <= mins_today < 20 * 60 + 30:
+        dt = now + timedelta(hours=1)
+        rem = dt.minute % 5
+        if rem:
+            dt += timedelta(minutes=5 - rem)
+        dt = dt.replace(second=0, microsecond=0)
+        return {"due_at": dt.timestamp(), "due_label": f"1小时后 ({dt.strftime('%H:%M')})", "due_source": "fallback"}
+    if mins_today < 7 * 60:
+        dt = now.replace(hour=9, minute=0, second=0, microsecond=0)
+        return {"due_at": dt.timestamp(), "due_label": "今早 09:00", "due_source": "fallback"}
+    tom = now.date() + timedelta(days=1)
+    dt = datetime(tom.year, tom.month, tom.day, 9, 0, 0)
+    return {"due_at": dt.timestamp(), "due_label": "明早 09:00", "due_source": "fallback"}
+
+
+def build_todo_items(todos: list[str], stored_dues: Optional[dict], recorded_at: float,
+                     now_ts: Optional[float] = None) -> list[dict]:
+    """Enrich string todos with smart-extracted due timestamps + automatic daytime/nighttime fallback."""
+    now_v = now_ts if now_ts is not None else _now()
+    ref_v = recorded_at if recorded_at and recorded_at > 0 else now_v
+    ref_dt = datetime.fromtimestamp(now_v)
+    dues = stored_dues if isinstance(stored_dues, dict) else {}
+    out: list[dict] = []
+    for raw in todos or []:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        info = dues.get(text) if isinstance(dues.get(text), dict) else None
+        due_at = float(info.get("due_at") or 0) if info else 0.0
+        due_label = str(info.get("due_label") or "").strip() if info else ""
+        if due_at <= 0:
+            parsed = parse_chinese_due(text, ref_v)
+            if parsed:
+                due_at = float(parsed["due_at"])
+                due_label = parsed["due_label"]
+        if due_at > now_v - 300:
+            if not due_label:
+                due_label = _format_due_label(datetime.fromtimestamp(due_at), ref_dt)
+            out.append({"text": text, "due_at": due_at, "due_source": "extracted", "due_label": due_label})
+        else:
+            fb = fallback_due_ts(now_v)
+            out.append({"text": text, **fb})
+    return out
 
 
 def _clean_ab_labels(s: str, other_name: str = "对方", me_speaker: str = "A") -> str:
@@ -260,7 +540,7 @@ def _is_good_llm_counterpart(val: str) -> bool:
     v = (val or "").strip()
     if not v or len(v) > 24:
         return False
-    if v in ("未知", "未知对方", "对方", "我", "A", "B", "说话人A", "说话人B", "来电者", "收件人"):
+    if _is_generic_counterpart(v):
         return False
     if "、" in v or "，" in v or "," in v or "…" in v or "..." in v:
         return False
@@ -366,7 +646,7 @@ def guess_meta(name: str, meta: Optional[dict] = None) -> dict:
     out = {"counterpart": "", "app": "", "direction": ""}
     for k in ("counterpart", "name", "contact", "remark", "display_name", "number", "address", "handle"):
         v = str(meta.get(k) or "").strip()
-        if v:
+        if v and not _is_generic_counterpart(v):
             out["counterpart"] = v[:80]
             break
     app = str(meta.get("app") or meta.get("bundle_id") or meta.get("provider") or "").lower()
@@ -1191,10 +1471,15 @@ async def summarize(llm, transcript: str, meta: dict) -> dict:
     m = llm() if callable(llm) and not hasattr(llm, "complete") else llm
     t = transcript if len(transcript) <= 24000 else transcript[:16000] + "\n……（中间省略）……\n" + transcript[-8000:]
     known_cp = str(meta.get("counterpart") or "").strip()
+    if _is_generic_counterpart(known_cp):
+        known_cp = ""
+    rec_ts = float(meta.get("recorded_at") or 0) or _now()
+    rec_dt = datetime.fromtimestamp(rec_ts)
+    rec_str = f"{rec_dt.strftime('%Y-%m-%d %H:%M')}（{_CN_WEEKDAYS[rec_dt.weekday()]}）"
     user = json.dumps({"对方": known_cp or "未知", "App": meta.get("app") or "",
-                       "方向": meta.get("direction") or "", "转写": t}, ensure_ascii=False)
+                       "方向": meta.get("direction") or "", "通话时间": rec_str, "转写": t}, ensure_ascii=False)
     try:
-        raw = await asyncio.wait_for(m.complete(SUMMARY_SYSTEM, user, 1200), 180)
+        raw = await asyncio.wait_for(m.complete(SUMMARY_SYSTEM, user, 1400), 180)
     except asyncio.TimeoutError:
         raise StepFail("摘要模型超时")
     except Exception as e:  # noqa: BLE001
@@ -1216,10 +1501,44 @@ async def summarize(llm, transcript: str, meta: dict) -> dict:
     summary = _clean_ab_labels(str(j.get("summary") or "").strip(), other_label, me_speaker or "A").strip()
     if not summary:
         raise StepFail("摘要为空")
-    todos = [_clean_ab_labels(str(x).strip(), other_label, me_speaker or "A").strip()[:200]
-             for x in (j.get("todos") or []) if str(x).strip()][:20]
+
+    todos: list[str] = []
+    todo_dues: dict[str, dict] = {}
+    for x in (j.get("todos") or []):
+        if isinstance(x, dict):
+            txt = _clean_ab_labels(str(x.get("text") or x.get("title") or "").strip(), other_label, me_speaker or "A").strip()[:200]
+            if not txt:
+                continue
+            todos.append(txt)
+            ts = parse_iso_due(str(x.get("due") or ""))
+            if ts:
+                lbl = str(x.get("due_label") or x.get("label") or "").strip() or _format_due_label(datetime.fromtimestamp(ts), rec_dt)
+                todo_dues[txt] = {"due_at": ts, "due_label": lbl, "due_source": "extracted"}
+        else:
+            txt = _clean_ab_labels(str(x).strip(), other_label, me_speaker or "A").strip()[:200]
+            if txt:
+                todos.append(txt)
+    todos = todos[:20]
+
+    for d in (j.get("todo_dues") or []):
+        if not isinstance(d, dict):
+            continue
+        txt = _clean_ab_labels(str(d.get("text") or "").strip(), other_label, me_speaker or "A").strip()[:200]
+        due_raw = str(d.get("due") or "").strip()
+        ts = parse_iso_due(due_raw)
+        if txt and ts:
+            lbl = str(d.get("label") or d.get("due_label") or "").strip() or _format_due_label(datetime.fromtimestamp(ts), rec_dt)
+            todo_dues[txt] = {"due_at": ts, "due_label": lbl, "due_source": "extracted"}
+
+    # Deterministic Chinese time parser fills any remaining explicit times missed by LLM
+    for txt in todos:
+        if txt not in todo_dues:
+            parsed = parse_chinese_due(txt, rec_ts)
+            if parsed:
+                todo_dues[txt] = parsed
+
     topic = _clean_ab_labels(str(j.get("topic") or "").strip(), other_label, me_speaker or "A").strip()[:40]
-    return {"summary": summary[:4000], "todos": todos, "counterpart": llm_cp,
+    return {"summary": summary[:4000], "todos": todos, "todo_dues": todo_dues, "counterpart": llm_cp,
             "topic": topic, "me_speaker": me_speaker}
 
 
@@ -1916,8 +2235,9 @@ class CallRec:
             try:
                 s = await summarize(self.llm, rec.get("transcript") or "", rec)
                 fix = {"summary": s["summary"], "todos": json.dumps(s["todos"], ensure_ascii=False), "summary_ok": 1}
-                # Only use LLM counterpart when TrollRecorder / CallHistory did not provide a name or phone number
-                if s.get("counterpart") and not rec.get("counterpart"):
+                # Only use LLM counterpart when TrollRecorder / CallHistory did not provide a real name or phone number
+                cur_cp = str(rec.get("counterpart") or "").strip()
+                if s.get("counterpart") and (not cur_cp or _is_generic_counterpart(cur_cp)):
                     fix["counterpart"] = s["counterpart"]
                 m = json.loads(rec.get("meta") or "{}") if (rec.get("meta") or "").startswith("{") else {}
                 meta_changed = False
@@ -1927,12 +2247,19 @@ class CallRec:
                 if s.get("me_speaker") in ("A", "B"):
                     m["me_speaker"] = s["me_speaker"]
                     meta_changed = True
+                if s.get("todo_dues"):
+                    m["todo_dues"] = s["todo_dues"]
+                    meta_changed = True
                 # Notify user when the other party left action items (never auto-adds to iOS Reminders!)
                 if s["todos"] and self.notifier is not None and not m.get("todos_notified"):
                     m["todos_notified"] = True
                     meta_changed = True
                     who = (fix.get("counterpart") or rec.get("counterpart") or "").strip() or "对方"
-                    lines = "\n".join(f"• {x}" for x in s["todos"][:6])
+                    t_dues = s.get("todo_dues") or {}
+                    lines = "\n".join(
+                        f"• {x}" + (f"（{t_dues[x]['due_label']}）" if x in t_dues and t_dues[x].get("due_label") else "")
+                        for x in s["todos"][:6]
+                    )
                     if len(s["todos"]) > 6:
                         lines += f"\n……共 {len(s['todos'])} 项"
                     ntitle = f"通话提醒：{who} 交代了 {len(s['todos'])} 件事"
@@ -1940,7 +2267,7 @@ class CallRec:
                     with contextlib.suppress(Exception):
                         await self.notifier.notify("callrec_todo", ntitle, nbody, deep=f"callrec/{rid}", level="timeSensitive")
                 if meta_changed:
-                    fix["meta"] = json.dumps(m, ensure_ascii=False)[:2000]
+                    fix["meta"] = json.dumps(m, ensure_ascii=False)[:4000]
                 self._upd(rid, **fix)
             except StepFail as e:
                 errs.append(f"摘要失败：{e}")
@@ -2031,9 +2358,15 @@ class CallRec:
         meta = {}
         with contextlib.suppress(ValueError):
             meta = json.loads(r.get("meta") or "{}")
+        todos_list = self._todos(r)
+        todo_items = build_todo_items(todos_list, meta.get("todo_dues"), float(r.get("recorded_at") or 0))
+        cp = r.get("counterpart") or ""
+        if _is_generic_counterpart(cp):
+            cp = ""
         return {"id": r["id"], "recorded_at": r.get("recorded_at"), "duration": r.get("duration") or 0,
-                "counterpart": r.get("counterpart") or "", "app": r.get("app") or "", "direction": r.get("direction") or "",
-                "topic": meta.get("topic") or "", "summary": r.get("summary") or "", "todos": self._todos(r),
+                "counterpart": cp, "app": r.get("app") or "", "direction": r.get("direction") or "",
+                "topic": meta.get("topic") or "", "summary": r.get("summary") or "", "todos": todos_list,
+                "todo_items": todo_items,
                 "reminders_added": [str(x) for x in (meta.get("reminders_added") or []) if str(x).strip()],
                 "speakers_swapped": bool(meta.get("speakers_swapped")),
                 "me_speaker": str(meta.get("me_speaker") or ""),
@@ -2083,13 +2416,21 @@ class CallRec:
                 out_lines.append(t["text"])
         new_transcript = "\n".join(out_lines) if out_lines else (r.get("transcript") or "")
         new_summary = _swap_speaker_prose(_clean_ab_labels(r.get("summary") or "", other_label, str(meta.get("me_speaker") or "A")), other_label)
+        old_todos = self._todos(r)
+        old_dues = meta.get("todo_dues") if isinstance(meta.get("todo_dues"), dict) else {}
         new_todos = [_swap_speaker_prose(_clean_ab_labels(str(x), other_label, str(meta.get("me_speaker") or "A")), other_label)
-                     for x in self._todos(r)]
+                     for x in old_todos]
+        if old_dues:
+            new_dues = {}
+            for old_t, new_t in zip(old_todos, new_todos):
+                if str(old_t) in old_dues:
+                    new_dues[new_t] = old_dues[str(old_t)]
+            meta["todo_dues"] = new_dues
         meta["speakers_swapped"] = not bool(meta.get("speakers_swapped"))
         meta.pop("me_speaker", None)
         self._upd(rid, transcript=new_transcript, summary=new_summary,
                   todos=json.dumps(new_todos, ensure_ascii=False),
-                  meta=json.dumps(meta, ensure_ascii=False)[:2000])
+                  meta=json.dumps(meta, ensure_ascii=False)[:4000])
         return self.full(rid)
 
     def mark_reminders_added(self, rid: str, items: list[str]) -> Optional[dict]:
@@ -2108,7 +2449,7 @@ class CallRec:
             if s and s not in cur:
                 cur.append(s)
         meta["reminders_added"] = cur[:30]
-        self._upd(rid, meta=json.dumps(meta, ensure_ascii=False)[:2000])
+        self._upd(rid, meta=json.dumps(meta, ensure_ascii=False)[:4000])
         return self.full(rid)
 
     def detach_drive_file(self, fid: str, also_record: bool = False) -> list[str]:

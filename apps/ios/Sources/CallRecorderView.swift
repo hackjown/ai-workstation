@@ -781,6 +781,48 @@ private struct CallBubbleRow: View {
     }
 }
 
+private struct CallTodoItem: Identifiable {
+    let text: String
+    let dueAt: Date
+    let dueSource: String   // "extracted" | "fallback"
+    let dueLabel: String
+    var id: String { text }
+}
+
+private func callRecFallbackDue(now: Date = Date()) -> (Date, String) {
+    let cal = Calendar.current
+    let comps = cal.dateComponents([.hour, .minute], from: now)
+    let mins = (comps.hour ?? 9) * 60 + (comps.minute ?? 0)
+    if mins >= 7 * 60 && mins < 20 * 60 + 30 {
+        var dt = now.addingTimeInterval(3600)
+        let m = cal.component(.minute, from: dt)
+        let rem = m % 5
+        if rem != 0 { dt = dt.addingTimeInterval(Double((5 - rem) * 60)) }
+        let c = cal.dateComponents([.year, .month, .day, .hour, .minute], from: dt)
+        let clean = cal.date(from: c) ?? dt
+        let f = DateFormatter(); f.dateFormat = "HH:mm"
+        return (clean, "1小时后 (\(f.string(from: clean)))")
+    }
+    if mins < 7 * 60 {
+        let dt = cal.date(bySettingHour: 9, minute: 0, second: 0, of: now) ?? now.addingTimeInterval(3600)
+        return (dt, "今早 09:00")
+    }
+    let tom = cal.date(byAdding: .day, value: 1, to: now) ?? now.addingTimeInterval(43200)
+    let dt = cal.date(bySettingHour: 9, minute: 0, second: 0, of: tom) ?? tom
+    return (dt, "明早 09:00")
+}
+
+private func formatReminderWhen(_ d: Date) -> String {
+    let cal = Calendar.current
+    let f = DateFormatter(); f.locale = Locale(identifier: "zh_CN")
+    f.dateFormat = "HH:mm"
+    let hm = f.string(from: d)
+    if cal.isDateInToday(d) { return "今天 \(hm)" }
+    if cal.isDateInTomorrow(d) { return "明天 \(hm)" }
+    f.dateFormat = "M月d日 HH:mm"
+    return f.string(from: d)
+}
+
 struct CallRecordDetail: View {
     @EnvironmentObject var api: API
     @Environment(\.dismiss) private var dismiss
@@ -793,6 +835,8 @@ struct CallRecordDetail: View {
     @State private var addingReminder = false
     @State private var reminderMsg = ""
     @State private var addedLocal: Set<String> = []
+    @State private var customDue: [String: Date] = [:]
+    @State private var editingDueFor: String? = nil
     @State private var confirmDeleteDrive = false
     @State private var confirmDeleteAll = false
 
@@ -801,8 +845,31 @@ struct CallRecordDetail: View {
         return cp.isEmpty ? "对方" : cp
     }
 
-    private var todosList: [String] {
-        (r["todos"] as? [String]) ?? []
+    private var todoItems: [CallTodoItem] {
+        let now = Date()
+        let rawItems = r.a("todo_items")
+        if !rawItems.isEmpty {
+            return rawItems.compactMap { it -> CallTodoItem? in
+                let txt = it.s("text").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !txt.isEmpty else { return nil }
+                let ts = it.d("due_at")
+                let src = it.s("due_source")
+                let lbl = it.s("due_label")
+                if ts > now.timeIntervalSince1970 - 300 {
+                    let d = Date(timeIntervalSince1970: ts)
+                    return CallTodoItem(text: txt, dueAt: d, dueSource: src.isEmpty ? "extracted" : src,
+                                        dueLabel: lbl.isEmpty ? formatReminderWhen(d) : lbl)
+                }
+                let fb = callRecFallbackDue(now: now)
+                return CallTodoItem(text: txt, dueAt: fb.0, dueSource: "fallback", dueLabel: fb.1)
+            }
+        }
+        let plain = (r["todos"] as? [String]) ?? []
+        let fb = callRecFallbackDue(now: now)
+        return plain.compactMap { raw in
+            let txt = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return txt.isEmpty ? nil : CallTodoItem(text: txt, dueAt: fb.0, dueSource: "fallback", dueLabel: fb.1)
+        }
     }
 
     private var addedSet: Set<String> {
@@ -810,10 +877,16 @@ struct CallRecordDetail: View {
         return addedLocal.union(srv)
     }
 
+    private func effectiveDue(for item: CallTodoItem) -> Date {
+        if let custom = customDue[item.text] { return custom }
+        if item.dueAt.timeIntervalSinceNow > -300 { return item.dueAt }
+        return callRecFallbackDue().0
+    }
+
     var body: some View {
-        let todos = todosList
+        let items = todoItems
         let added = addedSet
-        let unadded = todos.filter { !added.contains($0) }
+        let unadded = items.filter { !added.contains($0.text) }
         let turns = callDialogueTurns(from: r)
 
         List {
@@ -829,9 +902,9 @@ struct CallRecordDetail: View {
                 if r.b("local_deleted") { Text("手机上的录音已在核对后删除").font(.caption).foregroundColor(.secondary) }
             }
 
-            if !todos.isEmpty {
+            if !items.isEmpty {
                 Section(header: HStack {
-                    Text("对方交代给你的事（\(todos.count)）").textCase(nil)
+                    Text("对方交代给你的事（\(items.count)）").textCase(nil)
                     Spacer()
                     if !unadded.isEmpty {
                         Button {
@@ -842,31 +915,89 @@ struct CallRecordDetail: View {
                         }
                         .disabled(addingReminder)
                     }
-                }, footer: Text("仅在你点「加入提醒事项」或「全部加入」同意后才会写入 iOS 提醒事项，不会自动添加。")) {
-                    ForEach(todos, id: \.self) { item in
-                        let isAdded = added.contains(item)
-                        HStack(alignment: .center, spacing: 10) {
-                            Image(systemName: isAdded ? "checkmark.circle.fill" : "circle")
-                                .foregroundColor(isAdded ? .green : .orange)
-                            Text(item)
-                                .font(.subheadline)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
-                            if isAdded {
-                                Text("已加入")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundColor(.green)
-                                    .padding(.horizontal, 8).padding(.vertical, 4)
-                                    .background(Color.green.opacity(0.12))
-                                    .cornerRadius(6)
-                            } else {
-                                Button("加入提醒事项") {
-                                    Task { await addRemindersToIOS([item]) }
+                }, footer: Text("通话中提到时间会智能提取，未提到则默认 1 小时后（晚间默认明早 9:00）；点时间标签可调整。仅在你点「加入提醒事项」或「全部加入」后才会写入 iOS 提醒事项。")) {
+                    ForEach(items) { item in
+                        let isAdded = added.contains(item.text)
+                        let hasCustom = customDue[item.text] != nil
+                        let due = effectiveDue(for: item)
+                        let tagPrefix = hasCustom ? "已调时间" : (item.dueSource == "extracted" ? "智能提醒" : "默认提醒")
+                        let tagText = hasCustom ? formatReminderWhen(due) : item.dueLabel
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: isAdded ? "checkmark.circle.fill" : "circle")
+                                    .foregroundColor(isAdded ? .green : .orange)
+                                    .padding(.top, 2)
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(item.text)
+                                        .font(.subheadline)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .textSelection(.enabled)
+                                    if !isAdded {
+                                        Button {
+                                            withAnimation(.easeInOut(duration: 0.18)) {
+                                                editingDueFor = (editingDueFor == item.text) ? nil : item.text
+                                            }
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "bell.badge")
+                                                Text("\(tagPrefix)：\(tagText)")
+                                                Image(systemName: editingDueFor == item.text ? "chevron.up" : "chevron.down")
+                                                    .font(.system(size: 9, weight: .bold))
+                                            }
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundColor(item.dueSource == "extracted" || hasCustom ? amber : .secondary)
+                                            .padding(.horizontal, 8).padding(.vertical, 3)
+                                            .background((item.dueSource == "extracted" || hasCustom ? amber : Color.secondary).opacity(0.13))
+                                            .clipShape(Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
                                 }
-                                .font(.caption.weight(.semibold))
-                                .buttonStyle(.borderedProminent)
-                                .tint(.orange)
-                                .disabled(addingReminder)
+                                if isAdded {
+                                    Text("已加入")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundColor(.green)
+                                        .padding(.horizontal, 8).padding(.vertical, 4)
+                                        .background(Color.green.opacity(0.12))
+                                        .cornerRadius(6)
+                                } else {
+                                    Button("加入提醒事项") {
+                                        Task { await addRemindersToIOS([item]) }
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.orange)
+                                    .disabled(addingReminder)
+                                }
+                            }
+                            if editingDueFor == item.text && !isAdded {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(spacing: 6) {
+                                        Button("1小时后") {
+                                            customDue[item.text] = Date().addingTimeInterval(3600)
+                                        }
+                                        Button("2小时后") {
+                                            customDue[item.text] = Date().addingTimeInterval(7200)
+                                        }
+                                        Button("明早9:00") {
+                                            let cal = Calendar.current
+                                            let tom = cal.date(byAdding: .day, value: 1, to: Date()) ?? Date()
+                                            customDue[item.text] = cal.date(bySettingHour: 9, minute: 0, second: 0, of: tom) ?? tom
+                                        }
+                                        Spacer()
+                                    }
+                                    .font(.caption2.weight(.medium))
+                                    .buttonStyle(.bordered)
+                                    .tint(amber)
+                                    DatePicker("提醒时间", selection: Binding(
+                                        get: { effectiveDue(for: item) },
+                                        set: { customDue[item.text] = $0 }
+                                    ), displayedComponents: [.date, .hourAndMinute])
+                                    .datePickerStyle(.compact)
+                                    .font(.caption)
+                                }
+                                .padding(.leading, 26)
+                                .padding(.top, 2)
                             }
                         }
                         .padding(.vertical, 2)
@@ -874,7 +1005,7 @@ struct CallRecordDetail: View {
                     if !reminderMsg.isEmpty {
                         Text(reminderMsg)
                             .font(.caption)
-                            .foregroundColor(reminderMsg.hasPrefix("已加入") ? .green : .orange)
+                            .foregroundColor(reminderMsg.hasPrefix("已") ? .green : .orange)
                     }
                 }
             }
@@ -965,7 +1096,7 @@ struct CallRecordDetail: View {
     }
 
     /// Explicitly triggered ONLY when the user taps「加入提醒事项」or「全部加入」.
-    private func addRemindersToIOS(_ items: [String]) async {
+    private func addRemindersToIOS(_ items: [CallTodoItem]) async {
         guard !items.isEmpty else { return }
         addingReminder = true
         reminderMsg = ""
@@ -985,20 +1116,29 @@ struct CallRecordDetail: View {
             let cal = store.defaultCalendarForNewReminders()
             let whenText = CallRecordRow.when(r.d("recorded_at"))
             let noteText = "来自通话记录（\(otherDisplayName)\(whenText.isEmpty ? "" : "，\(whenText)")）"
+            let calGreg = Calendar.current
             var okItems: [String] = []
-            for title in items {
+            var firstWhen = ""
+            for item in items {
+                let due = effectiveDue(for: item)
                 let rem = EKReminder(eventStore: store)
-                rem.title = title
+                rem.title = item.text
                 rem.notes = noteText
                 rem.calendar = cal
+                rem.dueDateComponents = calGreg.dateComponents([.year, .month, .day, .hour, .minute], from: due)
+                rem.addAlarm(EKAlarm(absoluteDate: due))
                 try store.save(rem, commit: true)
-                okItems.append(title)
+                okItems.append(item.text)
+                if firstWhen.isEmpty { firstWhen = formatReminderWhen(due) }
             }
             addedLocal.formUnion(okItems)
+            editingDueFor = nil
             if let updated = try? await api.obj("POST", "/api/callrec/items/\(id)/reminders_added", ["items": okItems]) {
                 r = updated
             }
-            reminderMsg = okItems.count == 1 ? "已加入 iOS 提醒事项" : "已将 \(okItems.count) 项全部加入 iOS 提醒事项"
+            reminderMsg = okItems.count == 1
+                ? "已加入 iOS 提醒事项（\(firstWhen) 提醒）"
+                : "已将 \(okItems.count) 项全部加入 iOS 提醒事项（已设提醒时间）"
         } catch {
             reminderMsg = "加入提醒事项失败：\(error.localizedDescription)"
         }

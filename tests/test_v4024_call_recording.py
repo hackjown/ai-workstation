@@ -557,3 +557,64 @@ def test_no_ab_in_summary_bubbles_swap_and_action_item_notify(env):
     # Explicit user approval marks reminder added
     rem = c.post(f"/api/callrec/items/{rid}/reminders_added", json={"items": sw["todos"]}).json()
     assert rem["reminders_added"] == sw["todos"]
+
+
+def test_smart_todo_due_extraction_fallback_and_outgoing_contact(env):
+    """Smart reminder time extraction (LLM + Chinese parser) + daytime/nighttime fallback,
+    plus rejecting generic app names like '电话' so outgoing calls always show contact name or phone number."""
+    from datetime import datetime
+
+    # 1. Generic app name '电话' must NEVER win over phone number
+    gm = CR.guess_meta("audio.mixed.m4a", {"name": "电话", "number": "13800138000", "app": "phone", "direction": "outgoing"})
+    assert gm["counterpart"] == "13800138000" and gm["app"] == "电话" and gm["direction"] == "呼出"
+    assert not CR._is_good_llm_counterpart("电话")
+    assert not CR._is_good_llm_counterpart("微信")
+
+    # 2. Deterministic Chinese due parser (anchor: Tue 2026-12-08 14:10)
+    ref_day = datetime(2026, 12, 8, 14, 10, 0).timestamp()
+    p1 = CR.parse_chinese_due("明天上午10点给张总回电话", ref_day)
+    assert p1 is not None and datetime.fromtimestamp(p1["due_at"]).strftime("%Y-%m-%d %H:%M") == "2026-12-09 10:00"
+    p2 = CR.parse_chinese_due("今晚7点半取快递", ref_day)
+    assert p2 is not None and datetime.fromtimestamp(p2["due_at"]).strftime("%Y-%m-%d %H:%M") == "2026-12-08 19:30"
+    p3 = CR.parse_chinese_due("半小时后发合同", ref_day)
+    assert p3 is not None and datetime.fromtimestamp(p3["due_at"]).strftime("%Y-%m-%d %H:%M") == "2026-12-08 14:40"
+    p4 = CR.parse_chinese_due("周五前把第二版方案发给张总", ref_day)
+    assert p4 is not None and datetime.fromtimestamp(p4["due_at"]).strftime("%Y-%m-%d %H:%M") == "2026-12-11 09:00"
+    assert CR.parse_chinese_due("买点水果", ref_day) is None
+
+    # 3. Smart fallback: daytime -> +1h rounded to 5m; late night -> next 09:00
+    fb_day = CR.fallback_due_ts(datetime(2026, 12, 8, 14, 12, 0).timestamp())
+    assert fb_day["due_source"] == "fallback" and datetime.fromtimestamp(fb_day["due_at"]).strftime("%H:%M") == "15:15"
+    fb_night = CR.fallback_due_ts(datetime(2026, 12, 8, 21, 20, 0).timestamp())
+    assert fb_night["due_source"] == "fallback" and datetime.fromtimestamp(fb_night["due_at"]).strftime("%Y-%m-%d %H:%M") == "2026-12-09 09:00"
+
+    # 4. End-to-end API returns todo_items with extracted + fallback times
+    future_ts = time.time() + 7200
+    future_str = datetime.fromtimestamp(future_ts).strftime("%Y-%m-%d %H:%M")
+    env["llm"].text = json.dumps({
+        "summary": "大姐让我两小时后发照片，并顺便帮她看下快递。",
+        "todos": ["发照片给大姐", "帮大姐看下快递"],
+        "todo_dues": [{"text": "发照片给大姐", "due": future_str, "label": "2小时后"}],
+        "counterpart": "大姐",
+        "topic": "发照片与看快递",
+    }, ensure_ascii=False)
+    meta = json.dumps({"name": "电话", "number": "13911112222", "app": "电话", "direction": "outgoing"}, ensure_ascii=False)
+    r = upload(env["c"], b"RIFF" + os.urandom(3500), name="audio.mixed.m4a", meta=meta, recorded_at=time.time()).json()
+    wait(env)
+    full = env["c"].get(f"/api/callrec/items/{r['id']}").json()
+    # Outgoing phone number kept (not '电话')
+    assert full["counterpart"] == "13911112222"
+    items = full["todo_items"]
+    assert len(items) == 2
+    assert items[0]["text"] == "发照片给大姐" and items[0]["due_source"] == "extracted" and items[0]["due_label"] == "2小时后"
+    assert items[1]["text"] == "帮大姐看下快递" and items[1]["due_source"] == "fallback" and items[1]["due_at"] > time.time()
+
+    # 5. iOS / helper wiring checks for EKAlarm + outgoing contact / AddressBook / ZHANDLE
+    view = (IOS / "CallRecorderView.swift").read_text()
+    assert "EKAlarm(absoluteDate:" in view and "dueDateComponents" in view and "todo_items" in view
+    cr = (IOS / "CallRecorder.swift").read_text()
+    assert '"电话"' in cr and "callrec-contact" in cr
+    pc = (IOS / "PhoneControl.swift").read_text()
+    assert "REMOTEPARTICIPANTHANDLES" in pc and "ZSERVICE_PROVIDER" in pc
+    helper = (ROOT / "apps/ios/Helper/aiwhelper.m").read_text()
+    assert "abResolveContactName" in helper and "callrec-contact" in helper and "REMOTEPARTICIPANTHANDLES" in helper

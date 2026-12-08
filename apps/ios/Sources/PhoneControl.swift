@@ -1026,7 +1026,59 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
         case "outgoing": whereClause = "ZORIGINATED = 1"
         default: whereClause = "1=1"
         }
-        let sql = "SELECT COALESCE(ZADDRESS,''), COALESCE(ZDATE,0), COALESCE(ZDURATION,0), COALESCE(ZANSWERED,0), COALESCE(ZORIGINATED,0), COALESCE(ZNAME,''), COALESCE(ZLOCATION,''), COALESCE(ZISO_COUNTRY_CODE,'') FROM ZCALLRECORD WHERE \(whereClause) ORDER BY ZDATE DESC LIMIT \(cap)"
+        var hasSvcProvider = false
+        var pStmt: OpaquePointer?
+        if sqlite3_prepare_v2(handle, "PRAGMA table_info(ZCALLRECORD)", -1, &pStmt, nil) == SQLITE_OK, let ps = pStmt {
+            while sqlite3_step(ps) == SQLITE_ROW {
+                if let cn = sqlite3_column_text(ps, 1),
+                   String(cString: cn).uppercased() == "ZSERVICE_PROVIDER" {
+                    hasSvcProvider = true
+                }
+            }
+            sqlite3_finalize(ps)
+        }
+        // Load ZHANDLE fallback map (iOS 15-17 stores some outgoing/CallKit/FaceTime numbers in ZHANDLE instead of ZADDRESS)
+        var remoteHandles: [Int64: String] = [:]
+        var jStmt: OpaquePointer?
+        var joinTbl = ""
+        if sqlite3_prepare_v2(handle, "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%REMOTEPARTICIPANTHANDLES%'", -1, &jStmt, nil) == SQLITE_OK, let js = jStmt {
+            if sqlite3_step(js) == SQLITE_ROW, let tn = sqlite3_column_text(js, 0) {
+                joinTbl = String(cString: tn)
+            }
+            sqlite3_finalize(js)
+        }
+        if !joinTbl.isEmpty && !joinTbl.contains("\"") {
+            var callCol = "", handleCol = ""
+            var jpStmt: OpaquePointer?
+            if sqlite3_prepare_v2(handle, "PRAGMA table_info(\"\(joinTbl)\")", -1, &jpStmt, nil) == SQLITE_OK, let jps = jpStmt {
+                while sqlite3_step(jps) == SQLITE_ROW {
+                    if let cn = sqlite3_column_text(jps, 1) {
+                        let c = String(cString: cn)
+                        let cu = c.uppercased()
+                        if cu.contains("CALL") && callCol.isEmpty { callCol = c }
+                        else if cu.contains("HANDLE") && handleCol.isEmpty { handleCol = c }
+                    }
+                }
+                sqlite3_finalize(jps)
+            }
+            if !callCol.isEmpty && !handleCol.isEmpty {
+                let hSql = "SELECT j.\"\(callCol)\", COALESCE(h.ZVALUE,'') FROM \"\(joinTbl)\" j JOIN ZHANDLE h ON h.Z_PK = j.\"\(handleCol)\" WHERE COALESCE(h.ZVALUE,'') != '' ORDER BY j.\"\(callCol)\" DESC LIMIT 600"
+                var hStmt: OpaquePointer?
+                if sqlite3_prepare_v2(handle, hSql, -1, &hStmt, nil) == SQLITE_OK, let hs = hStmt {
+                    while sqlite3_step(hs) == SQLITE_ROW {
+                        let pk = sqlite3_column_int64(hs, 0)
+                        if remoteHandles[pk] == nil, let pv = sqlite3_column_text(hs, 1) {
+                            let sv = String(cString: pv).trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !sv.isEmpty { remoteHandles[pk] = sv }
+                        }
+                    }
+                    sqlite3_finalize(hs)
+                }
+            }
+        }
+
+        let svcExpr = hasSvcProvider ? "COALESCE(ZSERVICE_PROVIDER,'')" : "''"
+        let sql = "SELECT Z_PK, ZADDRESS, COALESCE(ZDATE,0), COALESCE(ZDURATION,0), COALESCE(ZANSWERED,0), COALESCE(ZORIGINATED,0), COALESCE(ZNAME,''), COALESCE(ZLOCATION,''), COALESCE(ZISO_COUNTRY_CODE,''), \(svcExpr) FROM ZCALLRECORD WHERE \(whereClause) ORDER BY ZDATE DESC LIMIT \(cap)"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let st = stmt else {
             let msg = sqlite3_errmsg(handle).map { String(cString: $0) } ?? "查询失败"
@@ -1036,28 +1088,45 @@ final class PhoneControl: NSObject, ObservableObject, CXCallObserverDelegate, AV
         let iso = ISO8601DateFormatter()
         var items: [[String: Any]] = []
         func colStr(_ idx: Int32) -> String {
-            guard let p = sqlite3_column_text(st, idx) else { return "" }
-            return String(cString: p)
+            let tp = sqlite3_column_type(st, idx)
+            if tp == SQLITE_TEXT, let p = sqlite3_column_text(st, idx) {
+                return String(cString: p).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if tp == SQLITE_BLOB, let b = sqlite3_column_blob(st, idx) {
+                let sz = Int(sqlite3_column_bytes(st, idx))
+                if sz > 0 && sz <= 256, let s = String(bytes: Data(bytes: b, count: sz), encoding: .utf8) {
+                    return s.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+            return ""
         }
         while sqlite3_step(st) == SQLITE_ROW {
-            let coreDate = sqlite3_column_double(st, 1)
-            let dur = Int(sqlite3_column_double(st, 2))
-            let answered = sqlite3_column_int(st, 3) != 0
-            let originated = sqlite3_column_int(st, 4) != 0
+            let pk = sqlite3_column_int64(st, 0)
+            var addr = colStr(1)
+            if addr.isEmpty { addr = remoteHandles[pk] ?? "" }
+            let coreDate = sqlite3_column_double(st, 2)
+            let dur = Int(sqlite3_column_double(st, 3))
+            let answered = sqlite3_column_int(st, 4) != 0
+            let originated = sqlite3_column_int(st, 5) != 0
             let unixTs = coreDate > 0 ? coreDate + 978307200.0 : 0
             let timeStr = unixTs > 0 ? iso.string(from: Date(timeIntervalSince1970: unixTs)) : ""
             let kind = originated ? "outgoing" : (answered ? "incoming" : "missed")
+            let rawName = colStr(6)
+            let nm = CallRecorder.looksGenericName(rawName) ? "" : rawName
+            let svc = colStr(9)
             items.append([
-                "number": colStr(0),
+                "number": addr,
                 "time": timeStr,
                 "timestamp": unixTs,
                 "duration": dur,
                 "answered": answered,
                 "originated": originated,
                 "kind": kind,
-                "name": colStr(5),
-                "location": colStr(6),
-                "country": colStr(7),
+                "name": nm,
+                "app": CallRecorder.normalizeAppName(svc),
+                "service": svc,
+                "location": colStr(7),
+                "country": colStr(8),
             ])
         }
         return ["ok": true, "count": items.count, "items": items]

@@ -3,8 +3,9 @@ import AVFoundation
 import UIKit
 
 /// v4.0.29 Gemini 4 Live Translate (gemini-4-live-translate) over /ws/live-translate:
-///  - 同声传译（听译模式）：自动检测源语言 -> 实时流式双语字幕 + 原声克隆/预置音色语音同传（支持仅字幕模式 & 耳机无回声同传）
-///  - 面对面双屏模式：上下分屏（蓝=我 / 橙=对方），支持上方 180° 倒置给对面看，一键切换发言方，支持术语表与保存到小秘聊天。
+///  - 同声传译（支持自动双向互译，如 中文 ⇄ 英语：说中文译英文、说英文译中文；也支持「任意外语 → 目标语」单向听译）
+///  - 面对面双屏模式：上下分屏（蓝=我 / 橙=对方），支持上方 180° 倒置给对面看，默认双向自动识别，也可点击锁定单方
+///  - 实时流式双语字幕 + 原声克隆/预置音色语音同传 + 术语表与保存到小秘聊天。
 
 struct LiveTranslateLang: Identifiable, Hashable {
     let code: String
@@ -36,6 +37,7 @@ struct LiveTranslateLang: Identifiable, Hashable {
 
     static func migrate(_ code: String) -> String {
         switch code.lowercased() {
+        case "auto": return "auto"
         case "zh-cn", "zh": return "zh-Hans"
         case "zh-tw", "zh-hk": return "zh-Hant"
         case "yue-hk": return "yue"
@@ -44,16 +46,20 @@ struct LiveTranslateLang: Identifiable, Hashable {
     }
 
     static func label(_ code: String) -> String {
-        all.first(where: { $0.code.lowercased() == code.lowercased() })?.name ?? code
+        if code.lowercased() == "auto" { return "任意外语" }
+        return all.first(where: { $0.code.lowercased() == code.lowercased() })?.name ?? code
     }
+
     static func nativeLabel(_ code: String) -> String {
-        all.first(where: { $0.code.lowercased() == code.lowercased() })?.native ?? code
+        if code.lowercased() == "auto" { return "Auto" }
+        return all.first(where: { $0.code.lowercased() == code.lowercased() })?.native ?? code
     }
 }
 
 struct TranslateTurn: Identifiable, Equatable {
     let id = UUID()
-    let side: String      // "a" (me / simultaneous) | "b" (peer)
+    let side: String      // "a" | "b"
+    let srcLang: String
     let target: String
     var source: String
     var translation: String
@@ -61,10 +67,16 @@ struct TranslateTurn: Identifiable, Equatable {
 
 final class LiveTranslateEngine: NSObject, ObservableObject {
     @Published var mode: String = "simultaneous"   // "simultaneous" | "face_to_face"
-    @Published var targetLang: String = LiveTranslateLang.migrate(UserDefaults.standard.string(forKey: "aiw.tr.target") ?? "zh-Hans")
+    // Language pair for simultaneous mode:
+    //   langA == "auto" -> single-direction: any language -> langB
+    //   langA != "auto" && langA != langB -> automatic bidirectional: langA ⇄ langB
+    @Published var langA: String = LiveTranslateLang.migrate(UserDefaults.standard.string(forKey: "aiw.tr.langA") ?? "zh-Hans")
+    @Published var langB: String = LiveTranslateLang.migrate(UserDefaults.standard.string(forKey: "aiw.tr.langB") ?? "en")
+    // Face-to-face pair
     @Published var myLang: String = LiveTranslateLang.migrate(UserDefaults.standard.string(forKey: "aiw.tr.myLang") ?? "zh-Hans")
     @Published var peerLang: String = LiveTranslateLang.migrate(UserDefaults.standard.string(forKey: "aiw.tr.peerLang") ?? "en")
-    @Published var activeSide: String = "a"        // face_to_face: "a" = I speak myLang -> peerLang; "b" = peer speaks peerLang -> myLang
+    @Published var f2fAuto: Bool = true            // face-to-face hands-free auto-bidirectional (default ON)
+    @Published var activeSide: String = "a"        // manual side when f2fAuto == false
     @Published var voiceMode: String = UserDefaults.standard.string(forKey: "aiw.tr.voice") ?? "original"
     @Published var audioOut: Bool = true
     @Published var echoTarget: Bool = false
@@ -86,6 +98,8 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
     @Published var liveSource = ""
     @Published var liveTranslation = ""
     @Published var liveSide = "a"
+    @Published var liveSrcLang = ""
+    @Published var liveTargetLang = ""
     @Published var micLevel: Float = 0
     @Published var chunksSent: Int = 0
     @Published var vpOn: Bool = true
@@ -125,6 +139,9 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
     private var lastServerError = ""
     private var tapGen = 0
     private var tapCount = 0
+    private var sentCount = 0
+    private var peakRms: Float = 0
+    private var lastMeterUI: TimeInterval = 0
     private var audioStartedAt: TimeInterval = 0
     private var micStage = 0   // 0=normal with VP, 1=restarted with VP, 2=fallback without VP
     private var restartWork: DispatchWorkItem?
@@ -134,16 +151,32 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         refreshAudioRoute()
     }
 
+    var isAutoBidir: Bool {
+        if mode == "face_to_face" {
+            return f2fAuto && myLang.lowercased() != peerLang.lowercased()
+        }
+        return langA != "auto" && langA.lowercased() != langB.lowercased()
+    }
+
+    var effectiveLangA: String {
+        mode == "face_to_face" ? myLang : langA
+    }
+
+    var effectiveLangB: String {
+        mode == "face_to_face" ? peerLang : langB
+    }
+
     var effectiveTarget: String {
         if mode == "face_to_face" {
             return activeSide == "a" ? peerLang : myLang
         }
-        return targetLang
+        return langB
     }
 
     func persistPrefs() {
         let d = UserDefaults.standard
-        d.set(targetLang, forKey: "aiw.tr.target")
+        d.set(langA, forKey: "aiw.tr.langA")
+        d.set(langB, forKey: "aiw.tr.langB")
         d.set(myLang, forKey: "aiw.tr.myLang")
         d.set(peerLang, forKey: "aiw.tr.peerLang")
         d.set(voiceMode, forKey: "aiw.tr.voice")
@@ -169,7 +202,13 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         persistPrefs()
         stopping = false
         muted = false
-        micLock.lock(); isMuted = false; tapCount = 0; micLock.unlock()
+        micLock.lock()
+        isMuted = false
+        tapCount = 0
+        sentCount = 0
+        peakRms = 0
+        lastMeterUI = 0
+        micLock.unlock()
         chunksSent = 0
         micLevel = 0
         micStage = 0
@@ -179,7 +218,7 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         notice = ""
         connecting = true
         seconds = 0
-        AiwDiag.log("翻译", "开始启动 mode=\(mode) target=\(effectiveTarget) voice=\(voiceMode)")
+        AiwDiag.log("翻译", "开始启动 mode=\(mode) bidir=\(isAutoBidir) \(effectiveLangA)<->\(effectiveLangB) voice=\(voiceMode)")
         KeepAlive.shared.enterCall()
 
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] ok in
@@ -247,6 +286,9 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
             "type": "start",
             "mode": mode,
             "target": effectiveTarget,
+            "lang_a": effectiveLangA,
+            "lang_b": effectiveLangB,
+            "auto_bidir": isAutoBidir,
             "side": mode == "face_to_face" ? activeSide : "a",
             "voice": voiceMode,
             "echo_target": echoTarget,
@@ -314,6 +356,18 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         send(["type": "audio_out", "enabled": audioOut])
     }
 
+    func swapSimLanguages() {
+        if langA == "auto" {
+            // Switch from 1-way auto -> zh-Hans ⇄ target (or zh-Hans ⇄ en)
+            langA = (langB == "zh-Hans") ? "en" : "zh-Hans"
+        } else {
+            let tmp = langA
+            langA = langB
+            langB = tmp
+        }
+        applySettings()
+    }
+
     func applySettings() {
         persistPrefs()
         guard running else { return }
@@ -323,6 +377,9 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         send([
             "type": "set_target",
             "target": effectiveTarget,
+            "lang_a": effectiveLangA,
+            "lang_b": effectiveLangB,
+            "auto_bidir": isAutoBidir,
             "side": mode == "face_to_face" ? activeSide : "a",
             "voice": voiceMode,
             "echo_target": echoTarget,
@@ -334,8 +391,9 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
 
     func switchFaceSide(_ side: String) {
         let s = side == "b" ? "b" : "a"
-        let changed = (activeSide != s) || mode != "face_to_face"
+        let changed = f2fAuto || (activeSide != s) || mode != "face_to_face"
         mode = "face_to_face"
+        f2fAuto = false
         activeSide = s
         if !running && !connecting {
             start()
@@ -345,6 +403,16 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         if changed && running {
             applySettings()
         }
+    }
+
+    func toggleFaceAuto() {
+        f2fAuto.toggle()
+        if !running && !connecting && f2fAuto {
+            start()
+            return
+        }
+        if muted && f2fAuto { setMuted(false) }
+        if running { applySettings() }
     }
 
     func swapFaceLanguages() {
@@ -361,6 +429,8 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         turns = []
         liveSource = ""
         liveTranslation = ""
+        liveSrcLang = ""
+        liveTargetLang = ""
         notice = ""
     }
 
@@ -368,15 +438,21 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         commitLiveIfNeeded()
         guard !turns.isEmpty else { notice = "还没有可保存的翻译内容"; return }
         let payload: [[String: Any]] = turns.map {
-            ["side": $0.side, "target": $0.target, "source": $0.source, "translation": $0.translation]
+            ["side": $0.side, "src_lang": $0.srcLang, "target": $0.target, "source": $0.source, "translation": $0.translation]
         }
         if running {
             send(["type": "save", "items": payload])
         } else {
-            // Save directly via chat send if translation already stopped
             let title = mode == "face_to_face" ? "🌐 面对面实时翻译记录" : "🌐 实时同声传译记录"
             let lines = turns.map { it -> String in
-                let who = mode == "face_to_face" ? (it.side == "a" ? "【我】" : "【对方】") : ""
+                let who: String
+                if mode == "face_to_face" {
+                    who = it.side == "a" ? "【我】" : "【对方】"
+                } else if !it.srcLang.isEmpty && !it.target.isEmpty {
+                    who = "【\(LiveTranslateLang.label(it.srcLang))→\(LiveTranslateLang.label(it.target))】"
+                } else {
+                    who = ""
+                }
                 var p: [String] = []
                 if !it.source.isEmpty { p.append("\(who)原文：\(it.source)") }
                 if !it.translation.isEmpty { p.append("\(who)译文：\(it.translation)") }
@@ -424,7 +500,6 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         micLock.unlock()
 
         input.removeTap(onBus: 0)
-        // Passing nil format lets AVAudioEngine pick the active hardware format even after VP reconfiguration
         input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buf, _ in
             self?.onMicBuffer(buf, gen: gen)
         }
@@ -442,8 +517,6 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
                     self.scheduleAudioRestart("routeChange", voiceProcessing: self.vpOn)
                 }
             })
-            // Critical on iOS: setVoiceProcessingEnabled(true) often triggers AVAudioEngineConfigurationChange right after start()
-            // and stops AVAudioEngine silently unless we observe and restart it!
             observers.append(nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
                 guard let self = self, !self.stopping, (self.running || self.connecting) else { return }
                 self.scheduleAudioRestart("configChange", voiceProcessing: self.vpOn)
@@ -467,7 +540,6 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         let w = DispatchWorkItem { [weak self] in
             guard let self = self, !self.stopping, (self.running || self.connecting) else { return }
             if why == "configChange" && self.engine.isRunning {
-                // Already running after our own start — check if taps are arriving; no restart needed
                 return
             }
             AiwDiag.log("翻译", "自动重启音频引擎（\(why)，vp=\(voiceProcessing)）")
@@ -588,9 +660,24 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
             for c in chunks {
                 let data = c.withUnsafeBytes { Data($0) }
                 send(["type": "audio", "data": data.base64EncodedString()])
-                DispatchQueue.main.async {
-                    self.chunksSent += 1
-                    self.micLevel = min(1.0, rms * 6.0)
+                // Throttle UI meter publishes to 4 Hz so SwiftUI never thrashes during live streaming captions
+                let up = ProcessInfo.processInfo.systemUptime
+                micLock.lock()
+                sentCount += 1
+                if rms > peakRms { peakRms = rms }
+                let shouldUI = (sentCount == 1) || (up - lastMeterUI >= 0.25)
+                let cnt = sentCount
+                let lvl = min(1.0, peakRms * 6.0)
+                if shouldUI {
+                    lastMeterUI = up
+                    peakRms = 0
+                }
+                micLock.unlock()
+                if shouldUI {
+                    DispatchQueue.main.async {
+                        self.chunksSent = cnt
+                        self.micLevel = lvl
+                    }
                 }
             }
         }
@@ -682,7 +769,6 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
                 self.linkLock.unlock()
                 guard isCurrent && !self.stopping else { return }
                 DispatchQueue.main.async {
-                    // Never overwrite a real server error (e.g. Gemini rejection) with POSIX "Socket is not connected"
                     if self.error.isEmpty {
                         self.error = self.lastServerError.isEmpty ? "翻译连接已断开：\(err.localizedDescription)" : self.lastServerError
                     }
@@ -719,19 +805,35 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         case "source":
             let txt = m.s("text")
             let side = m.s("side").isEmpty ? activeSide : m.s("side")
+            let srcL = m.s("src_lang")
+            let tgtL = m.s("target")
             DispatchQueue.main.async {
                 self.liveSide = side
-                self.liveSource = txt
+                if !srcL.isEmpty { self.liveSrcLang = srcL }
+                if !tgtL.isEmpty { self.liveTargetLang = tgtL }
+                if !txt.isEmpty { self.liveSource = txt }
             }
         case "translation":
             let txt = m.s("text")
             let side = m.s("side").isEmpty ? activeSide : m.s("side")
+            let srcL = m.s("src_lang")
+            let tgtL = m.s("target")
             DispatchQueue.main.async {
                 self.liveSide = side
-                self.liveTranslation = txt
+                if !srcL.isEmpty { self.liveSrcLang = srcL }
+                if !tgtL.isEmpty { self.liveTargetLang = tgtL }
+                if !txt.isEmpty { self.liveTranslation = txt }
             }
         case "turn_complete":
-            DispatchQueue.main.async { self.commitLiveIfNeeded() }
+            let side = m.s("side")
+            let srcL = m.s("src_lang")
+            let tgtL = m.s("target")
+            DispatchQueue.main.async {
+                if !side.isEmpty { self.liveSide = side }
+                if !srcL.isEmpty { self.liveSrcLang = srcL }
+                if !tgtL.isEmpty { self.liveTargetLang = tgtL }
+                self.commitLiveIfNeeded()
+            }
         case "saved":
             let cnt = Int(m.d("count"))
             DispatchQueue.main.async {
@@ -772,25 +874,39 @@ final class LiveTranslateEngine: NSObject, ObservableObject {
         let src = liveSource.trimmingCharacters(in: .whitespacesAndNewlines)
         let tr = liveTranslation.trimmingCharacters(in: .whitespacesAndNewlines)
         if !src.isEmpty || !tr.isEmpty {
-            turns.append(TranslateTurn(side: liveSide, target: effectiveTarget, source: src, translation: tr))
+            let tgt = liveTargetLang.isEmpty ? effectiveTarget : liveTargetLang
+            let srcL = liveSrcLang.isEmpty ? (isAutoBidir ? (liveSide == "a" ? effectiveLangA : effectiveLangB) : "") : liveSrcLang
+            turns.append(TranslateTurn(side: liveSide, srcLang: srcL, target: tgt, source: src, translation: tr))
         }
         liveSource = ""
         liveTranslation = ""
+        liveSrcLang = ""
+        liveTargetLang = ""
     }
 }
 
 struct LiveTranslateView: View {
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var eng = LiveTranslateEngine()
+    @Environment(\.colorScheme) private var cs
+    @StateObject private var eng: LiveTranslateEngine
     @State private var flipTop = false
     @State private var showGlossary = false
     @State private var showLogs = false
+
+    private let myBlue = Color(red: 0.14, green: 0.49, blue: 0.96)
+    private let peerOrange = Color(red: 0.91, green: 0.46, blue: 0.12)
 
     init(initialMode: String = "simultaneous", initialTarget: String? = nil) {
         _eng = StateObject(wrappedValue: {
             let e = LiveTranslateEngine()
             if initialMode == "face_to_face" || initialMode == "f2f" { e.mode = "face_to_face" }
-            if let t = initialTarget, !t.isEmpty { e.targetLang = t }
+            if let t = initialTarget, !t.isEmpty {
+                let norm = LiveTranslateLang.migrate(t)
+                e.langB = norm
+                if e.langA.lowercased() == norm.lowercased() {
+                    e.langA = (norm == "zh-Hans") ? "en" : "zh-Hans"
+                }
+            }
             return e
         }())
     }
@@ -800,104 +916,124 @@ struct LiveTranslateView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                // Top mode segmented control + status strip
-                VStack(spacing: 8) {
-                    Picker("模式", selection: Binding(get: { eng.mode }, set: { newMode in
-                        eng.mode = newMode
-                        if newMode == "simultaneous" && eng.muted { eng.setMuted(false) }
-                        if eng.running { eng.applySettings() }
-                    })) {
-                        Text("同声传译（听译）").tag("simultaneous")
-                        Text("面对面双屏").tag("face_to_face")
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(.horizontal)
+        SheetChrome("实时翻译", close: { eng.stop(); dismiss() }, trailing: {
+            HStack(spacing: 12) {
+                if eng.running {
+                    Text(clockText)
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundColor(.secondary)
+                }
+                Button { showLogs = true } label: {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(.primary)
+                }
+                .accessibilityLabel("排查日志")
 
-                    if eng.headphones {
-                        HStack(spacing: 6) {
-                            Image(systemName: "airpodspro")
-                            Text("耳机同传中 · 无回声低延迟")
+                Button { showGlossary = true } label: {
+                    Image(systemName: "character.book.closed")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(.primary)
+                }
+                .accessibilityLabel("术语表与风格")
+
+                Button { eng.saveToChat() } label: {
+                    Image(systemName: "square.and.arrow.down")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor((eng.turns.isEmpty && eng.liveTranslation.isEmpty) ? .secondary : amber)
+                }
+                .disabled(eng.turns.isEmpty && eng.liveTranslation.isEmpty)
+                .accessibilityLabel("保存到聊天")
+            }
+        }) {
+            ZStack {
+                Color(.systemGroupedBackground).ignoresSafeArea()
+
+                VStack(spacing: 0) {
+                    // Unified top control panel (matches Aiw grouped card surface)
+                    VStack(spacing: 8) {
+                        Picker("模式", selection: Binding(get: { eng.mode }, set: { newMode in
+                            eng.mode = newMode
+                            if newMode == "simultaneous" && eng.muted { eng.setMuted(false) }
+                            if eng.running { eng.applySettings() }
+                        })) {
+                            Text("同声传译（听译）").tag("simultaneous")
+                            Text("面对面双屏").tag("face_to_face")
                         }
-                        .font(.caption.weight(.medium))
-                        .foregroundColor(.green)
-                        .padding(.horizontal, 10).padding(.vertical, 4)
-                        .background(Color.green.opacity(0.12))
-                        .clipShape(Capsule())
-                    }
-                    if !eng.error.isEmpty {
-                        Text(eng.error)
-                            .font(.caption)
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 12).padding(.vertical, 6)
-                            .frame(maxWidth: .infinity)
-                            .background(Color.red.opacity(0.85))
-                            .cornerRadius(8)
-                            .padding(.horizontal)
-                    }
-                    if !eng.notice.isEmpty {
-                        Text(eng.notice)
-                            .font(.caption)
-                            .foregroundColor(.green)
-                            .padding(.horizontal)
-                    }
-                }
-                .padding(.top, 6)
-                .padding(.bottom, 8)
+                        .pickerStyle(.segmented)
+                        .padding(.horizontal, 16)
 
-                if eng.mode == "simultaneous" {
-                    simultaneousBody
-                } else {
-                    faceToFaceBody
-                }
-            }
-            .navigationTitle("实时翻译")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button { eng.stop(); dismiss() } label: {
-                        Image(systemName: "xmark").font(.system(size: 16, weight: .semibold))
+                        if eng.headphones {
+                            Chip(text: "耳机同传中 · 无回声低延迟", color: okGreen, dot: true)
+                        }
+                        if !eng.error.isEmpty {
+                            HStack(spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle.fill").font(.caption)
+                                Text(eng.error).font(.caption).fixedSize(horizontal: false, vertical: true)
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.red.opacity(0.88))
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .padding(.horizontal, 16)
+                        }
+                        if !eng.notice.isEmpty {
+                            Chip(text: eng.notice, color: okGreen)
+                        }
+                    }
+                    .padding(.top, 8)
+                    .padding(.bottom, 8)
+                    .frame(maxWidth: .infinity)
+                    .background(Color(.secondarySystemGroupedBackground))
+
+                    if eng.mode == "simultaneous" {
+                        simultaneousBody
+                    } else {
+                        faceToFaceBody
                     }
                 }
-                ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    if eng.running {
-                        Text(clockText).font(.caption.monospacedDigit()).foregroundColor(.secondary)
-                    }
-                    Button { showLogs = true } label: { Image(systemName: "doc.text.magnifyingglass") }
-                        .accessibilityLabel("排查日志")
-                    Button { showGlossary = true } label: { Image(systemName: "character.book.closed") }
-                        .accessibilityLabel("术语表与风格")
-                    Button { eng.saveToChat() } label: { Image(systemName: "square.and.arrow.down") }
-                        .disabled(eng.turns.isEmpty && eng.liveTranslation.isEmpty)
-                        .accessibilityLabel("保存到聊天")
-                }
             }
-            .sheet(isPresented: $showGlossary) {
-                GlossarySheet(eng: eng)
-            }
-            .sheet(isPresented: $showLogs) {
-                TranslateLogsSheet(eng: eng)
-            }
-            .onDisappear {
-                eng.stop()
-            }
+        }
+        .sheet(isPresented: $showGlossary) {
+            GlossarySheet(eng: eng)
+        }
+        .sheet(isPresented: $showLogs) {
+            TranslateLogsSheet(eng: eng)
+        }
+        .onDisappear {
+            eng.stop()
         }
     }
 
-    // MARK: - Mode 1: Simultaneous Translation (同声传译 / 听译)
+    // MARK: - Mode 1: Simultaneous Translation (支持自动双向互译：如 中文 ⇄ 英语)
     private var simultaneousBody: some View {
         VStack(spacing: 0) {
-            // Controls row: Target language, Voice mode, Audio/Caption toggle
-            ScrollView(.horizontal, showsIndicators: false) {
+            // Language pair + voice/caption controls on unified grouped header
+            VStack(spacing: 8) {
+                // Bidirectional language pair picker bar
                 HStack(spacing: 8) {
                     Menu {
+                        Button {
+                            eng.langA = "auto"
+                            eng.applySettings()
+                        } label: {
+                            if eng.langA == "auto" {
+                                Label("任意外语（单向）", systemImage: "checkmark")
+                            } else {
+                                Text("任意外语（单向）")
+                            }
+                        }
+                        Divider()
                         ForEach(LiveTranslateLang.all) { lang in
                             Button {
-                                eng.targetLang = lang.code
+                                eng.langA = lang.code
+                                if eng.langA.lowercased() == eng.langB.lowercased() {
+                                    eng.langB = (lang.code == "zh-Hans") ? "en" : "zh-Hans"
+                                }
                                 eng.applySettings()
                             } label: {
-                                if eng.targetLang == lang.code {
+                                if eng.langA == lang.code {
                                     Label("\(lang.name)（\(lang.native)）", systemImage: "checkmark")
                                 } else {
                                     Text("\(lang.name)（\(lang.native)）")
@@ -906,232 +1042,395 @@ struct LiveTranslateView: View {
                         }
                     } label: {
                         HStack(spacing: 4) {
-                            Text("自动 → \(LiveTranslateLang.label(eng.targetLang))")
+                            Text(LiveTranslateLang.label(eng.langA))
+                                .lineLimit(1)
                             Image(systemName: "chevron.down").font(.caption2)
                         }
                         .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 12).padding(.vertical, 7)
-                        .background(amber.opacity(0.16))
-                        .foregroundColor(amber)
-                        .clipShape(Capsule())
+                        .foregroundColor(hStrong(cs))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(hAmber.opacity(cs == .dark ? 0.16 : 0.14))
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
 
+                    Button {
+                        eng.swapSimLanguages()
+                    } label: {
+                        Image(systemName: eng.isAutoBidir ? "arrow.left.arrow.right" : "arrow.right")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(hStrong(cs))
+                            .frame(width: 32, height: 32)
+                            .background(hBubbleFill(cs))
+                            .overlay(Circle().stroke(hAmber.opacity(0.45), lineWidth: 1))
+                            .clipShape(Circle())
+                    }
+                    .accessibilityLabel("交换语言")
+
                     Menu {
-                        ForEach(LiveTranslateEngine.voiceOptions, id: \.0) { opt in
+                        ForEach(LiveTranslateLang.all) { lang in
                             Button {
-                                eng.voiceMode = opt.0
+                                eng.langB = lang.code
+                                if eng.langA != "auto" && eng.langA.lowercased() == eng.langB.lowercased() {
+                                    eng.langA = (lang.code == "zh-Hans") ? "en" : "zh-Hans"
+                                }
                                 eng.applySettings()
                             } label: {
-                                if eng.voiceMode == opt.0 {
-                                    Label(opt.1, systemImage: "checkmark")
+                                if eng.langB == lang.code {
+                                    Label("\(lang.name)（\(lang.native)）", systemImage: "checkmark")
                                 } else {
-                                    Text(opt.1)
+                                    Text("\(lang.name)（\(lang.native)）")
                                 }
                             }
                         }
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: eng.voiceMode == "original" ? "waveform.badge.magnifyingglass" : "speaker.wave.2")
-                            Text(eng.voiceMode == "original" ? "原声克隆" : eng.voiceMode)
+                            Text(LiveTranslateLang.label(eng.langB))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down").font(.caption2)
                         }
-                        .font(.caption.weight(.medium))
-                        .padding(.horizontal, 10).padding(.vertical, 7)
-                        .background(Color.secondary.opacity(0.14))
-                        .foregroundColor(.primary)
-                        .clipShape(Capsule())
-                    }
-
-                    Button {
-                        eng.toggleAudioOut()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: eng.audioOut ? "speaker.wave.2.fill" : "captions.bubble.fill")
-                            Text(eng.audioOut ? "语音+字幕" : "仅字幕")
-                        }
-                        .font(.caption.weight(.medium))
-                        .padding(.horizontal, 10).padding(.vertical, 7)
-                        .background(eng.audioOut ? Color.blue.opacity(0.14) : Color.secondary.opacity(0.14))
-                        .foregroundColor(eng.audioOut ? .blue : .secondary)
-                        .clipShape(Capsule())
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(hStrong(cs))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(hAmber.opacity(cs == .dark ? 0.16 : 0.14))
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                 }
-                .padding(.horizontal)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 16)
+
+                // Secondary option pills: auto-bidir hint + voice + audio/caption
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        Chip(
+                            text: eng.isAutoBidir
+                                ? "自动双向 · 识别说话语言"
+                                : "单向 · 任意外语 → \(LiveTranslateLang.label(eng.langB))",
+                            color: eng.isAutoBidir ? okGreen : amber,
+                            dot: eng.running
+                        )
+
+                        Menu {
+                            ForEach(LiveTranslateEngine.voiceOptions, id: \.0) { opt in
+                                Button {
+                                    eng.voiceMode = opt.0
+                                    eng.applySettings()
+                                } label: {
+                                    if eng.voiceMode == opt.0 {
+                                        Label(opt.1, systemImage: "checkmark")
+                                    } else {
+                                        Text(opt.1)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: eng.voiceMode == "original" ? "waveform.badge.magnifyingglass" : "speaker.wave.2")
+                                Text(eng.voiceMode == "original" ? "原声克隆" : eng.voiceMode)
+                            }
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 9).padding(.vertical, 4)
+                            .background(Color(.tertiarySystemFill))
+                            .foregroundColor(.primary)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+
+                        Button {
+                            eng.toggleAudioOut()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: eng.audioOut ? "speaker.wave.2.fill" : "captions.bubble.fill")
+                                Text(eng.audioOut ? "语音+字幕" : "仅字幕")
+                            }
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 9).padding(.vertical, 4)
+                            .background(eng.audioOut ? myBlue.opacity(0.14) : Color(.tertiarySystemFill))
+                            .foregroundColor(eng.audioOut ? myBlue : .secondary)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
             }
+            .padding(.bottom, 10)
+            .frame(maxWidth: .infinity)
+            .background(Color(.secondarySystemGroupedBackground))
 
             Divider()
 
+            // Live mic activity strip (throttled to 4Hz in engine so it never stalls streaming UI)
             if eng.running {
                 HStack(spacing: 8) {
                     Circle()
-                        .fill(eng.chunksSent > 0 ? Color.green : Color.orange)
+                        .fill(eng.chunksSent > 0 ? okGreen : hAmber)
                         .frame(width: 7, height: 7)
-                    GeometryReader { g in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(Color.secondary.opacity(0.18))
-                            Capsule().fill(amber)
-                                .frame(width: max(4, g.size.width * CGFloat(eng.micLevel)))
-                        }
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.secondary.opacity(0.18))
+                        Capsule().fill(hAmber)
+                            .frame(width: max(4, 52 * CGFloat(eng.micLevel)))
                     }
-                    .frame(width: 48, height: 6)
+                    .frame(width: 52, height: 6)
                     Text(eng.chunksSent > 0
-                         ? "收音中 · 已发 \(eng.chunksSent) 包 · \(eng.vpOn ? "AEC开" : "AEC关")"
+                         ? (eng.talking ? "正在播报译文…" : "实时聆听中 · \(eng.vpOn ? "AEC" : "直采")")
                          : "正在初始化麦克风…")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundColor(eng.chunksSent > 0 ? .secondary : .orange)
+                        .font(.caption2.weight(.medium))
+                        .foregroundColor(eng.chunksSent > 0 ? .secondary : hAmber)
                     Spacer()
+                    Text("\(eng.chunksSent) 包")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(.secondary)
                     Button("日志") { showLogs = true }
                         .font(.caption2.weight(.semibold))
                         .foregroundColor(amber)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 5)
-                .background(Color(.secondarySystemBackground))
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity)
+                .background(Color(.secondarySystemGroupedBackground).opacity(0.75))
+                Divider()
             }
 
-            // Scrolling bilingual stream
+            // Scrolling bilingual stream (regular VStack ensures instant word-by-word live updates)
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 12) {
                         if eng.turns.isEmpty && eng.liveSource.isEmpty && eng.liveTranslation.isEmpty {
-                            VStack(spacing: 10) {
+                            VStack(spacing: 12) {
                                 Image(systemName: "globe")
-                                    .font(.system(size: 42))
-                                    .foregroundColor(amber.opacity(0.7))
+                                    .font(.system(size: 40, weight: .light))
+                                    .foregroundColor(hAmber)
+                                    .frame(width: 72, height: 72)
+                                    .background(hAmber.opacity(cs == .dark ? 0.14 : 0.12))
+                                    .clipShape(Circle())
                                 Text(eng.running
-                                     ? "正在聆听，请说非\(LiveTranslateLang.label(eng.targetLang))或播放外语声音…"
+                                     ? (eng.isAutoBidir
+                                        ? "正在聆听 · 说\(LiveTranslateLang.label(eng.langA))自动译\(LiveTranslateLang.label(eng.langB))，说\(LiveTranslateLang.label(eng.langB))自动译\(LiveTranslateLang.label(eng.langA))"
+                                        : "正在聆听 · 请说非\(LiveTranslateLang.label(eng.langB))或播放外语声音…")
                                      : "点击下方按钮开始 Gemini 4 Live 实时同传")
-                                    .font(.subheadline)
-                                    .foregroundColor(.secondary)
-                                Text(eng.running
-                                     ? "当前目标语言为「\(LiveTranslateLang.label(eng.targetLang))」（说目标语言本身时默认不复述；想测中译英可点上方切到「英语」）"
-                                     : "默认启用原声克隆（保留说话人音色与语速），首句延迟 < 2 秒")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundColor(.primary)
+                                    .multilineTextAlignment(.center)
+                                Text(eng.isAutoBidir
+                                     ? "已启用双向自动识别与原声克隆，边说边实时显示双语字幕"
+                                     : "默认启用原声克隆（保留说话人音色与语速），边说边实时显示字幕")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                                     .multilineTextAlignment(.center)
                             }
                             .frame(maxWidth: .infinity)
-                            .padding(.top, 70)
+                            .padding(.horizontal, 24)
+                            .padding(.top, 72)
                         }
 
                         ForEach(eng.turns) { t in
-                            bilingualCard(source: t.source, translation: t.translation, live: false)
+                            bilingualCard(
+                                source: t.source,
+                                translation: t.translation,
+                                side: t.side,
+                                srcLang: t.srcLang,
+                                targetLang: t.target,
+                                live: false
+                            )
                         }
 
                         if !eng.liveSource.isEmpty || !eng.liveTranslation.isEmpty {
-                            bilingualCard(source: eng.liveSource, translation: eng.liveTranslation, live: true)
-                                .id("live-bottom")
+                            bilingualCard(
+                                source: eng.liveSource,
+                                translation: eng.liveTranslation,
+                                side: eng.liveSide,
+                                srcLang: eng.liveSrcLang,
+                                targetLang: eng.liveTargetLang.isEmpty ? eng.effectiveTarget : eng.liveTargetLang,
+                                live: true
+                            )
+                            .id("live-bottom")
                         } else {
                             Color.clear.frame(height: 1).id("live-bottom")
                         }
                     }
-                    .padding()
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
                 }
-                .onChange(of: eng.turns.count) { _ in withAnimation { proxy.scrollTo("live-bottom", anchor: .bottom) } }
-                .onChange(of: eng.liveTranslation) { _ in proxy.scrollTo("live-bottom", anchor: .bottom) }
+                .background(Color(.systemGroupedBackground))
+                .onChange(of: eng.turns.count) { _ in
+                    withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("live-bottom", anchor: .bottom) }
+                }
+                .onChange(of: eng.liveSource) { _ in
+                    proxy.scrollTo("live-bottom", anchor: .bottom)
+                }
+                .onChange(of: eng.liveTranslation) { _ in
+                    proxy.scrollTo("live-bottom", anchor: .bottom)
+                }
             }
 
             Divider()
 
-            // Bottom transport bar
-            HStack(spacing: 20) {
+            // Full-width edge-to-edge bottom transport bar (zero white side margins)
+            HStack(spacing: 0) {
                 Button {
                     eng.clearHistory()
                 } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: "trash").font(.title3)
+                    VStack(spacing: 4) {
+                        Image(systemName: "trash").font(.system(size: 18, weight: .medium))
                         Text("清空").font(.caption2)
                     }
-                    .foregroundColor(.secondary)
-                    .frame(width: 56)
+                    .foregroundColor((eng.turns.isEmpty && eng.liveTranslation.isEmpty) ? .secondary.opacity(0.45) : .secondary)
+                    .frame(width: 68, height: 48)
                 }
                 .disabled(eng.turns.isEmpty && eng.liveTranslation.isEmpty)
+
+                Spacer(minLength: 8)
 
                 Button {
                     if eng.running || eng.connecting { eng.stop() } else { eng.start() }
                 } label: {
                     HStack(spacing: 8) {
                         if eng.connecting || eng.switching {
-                            ProgressView().tint(.white)
+                            ProgressView().tint(eng.running ? .white : hInk)
                         } else {
                             Image(systemName: eng.running ? "stop.fill" : "mic.fill")
                         }
                         Text(eng.connecting ? "连接中…" : eng.switching ? "切换语言…" : eng.running ? "停止翻译" : "开始同声传译")
-                            .font(.headline)
+                            .font(.headline.weight(.semibold))
                     }
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 28).padding(.vertical, 14)
-                    .background(eng.running ? Color.red : amber)
-                    .clipShape(Capsule())
+                    .foregroundColor(eng.running ? .white : hInk)
+                    .padding(.horizontal, 28).padding(.vertical, 13)
+                    .background(
+                        Group {
+                            if eng.running {
+                                Capsule().fill(Color.red)
+                            } else {
+                                Capsule().fill(LinearGradient(colors: [hAmber2, hAmber], startPoint: .topLeading, endPoint: .bottomTrailing))
+                            }
+                        }
+                    )
+                    .shadow(color: (eng.running ? Color.red : hAmber).opacity(0.28), radius: 8, y: 3)
                 }
+
+                Spacer(minLength: 8)
 
                 Button {
                     eng.toggleMute()
                 } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: eng.muted ? "mic.slash.fill" : "mic.fill").font(.title3)
+                    VStack(spacing: 4) {
+                        Image(systemName: eng.muted ? "mic.slash.fill" : "mic.fill").font(.system(size: 18, weight: .medium))
                         Text(eng.muted ? "已静音" : "静音").font(.caption2)
                     }
-                    .foregroundColor(eng.muted ? .orange : .secondary)
-                    .frame(width: 56)
+                    .foregroundColor(eng.muted ? .orange : (eng.running ? .primary : .secondary.opacity(0.45)))
+                    .frame(width: 68, height: 48)
                 }
                 .disabled(!eng.running)
             }
-            .padding(.vertical, 14)
-            .background(Color(.systemGroupedBackground))
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 12)
+            .frame(maxWidth: .infinity)
+            .background(Color(.secondarySystemGroupedBackground).ignoresSafeArea(edges: .bottom))
         }
     }
 
-    private func bilingualCard(source: String, translation: String, live: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func directionChipText(srcLang: String, targetLang: String) -> String {
+        if !srcLang.isEmpty && !targetLang.isEmpty {
+            return "\(LiveTranslateLang.label(srcLang)) → \(LiveTranslateLang.label(targetLang))"
+        }
+        if !targetLang.isEmpty {
+            return "→ \(LiveTranslateLang.label(targetLang))"
+        }
+        return ""
+    }
+
+    private func bilingualCard(source: String, translation: String, side: String,
+                               srcLang: String, targetLang: String, live: Bool) -> some View {
+        let badge = directionChipText(srcLang: srcLang, targetLang: targetLang)
+        let chipColor: Color = (side == "b") ? myBlue : amber
+        return VStack(alignment: .leading, spacing: 8) {
+            if live || !badge.isEmpty {
+                HStack(spacing: 6) {
+                    if !badge.isEmpty {
+                        Chip(text: badge, color: chipColor, dot: live)
+                    }
+                    if live {
+                        Text("实时翻译中")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(hStrong(cs))
+                    }
+                    Spacer()
+                }
+            }
             if !source.isEmpty {
                 Text(source)
                     .font(.subheadline)
                     .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
             if !translation.isEmpty {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    if live {
-                        Circle().fill(amber).frame(width: 7, height: 7)
-                    }
-                    Text(translation)
-                        .font(.title3.weight(.semibold))
-                        .foregroundColor(.primary)
-                        .textSelection(.enabled)
+                Text(translation)
+                    .font(.title3.weight(.semibold))
+                    .foregroundColor(hBubbleText(cs))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            } else if live {
+                HStack(spacing: 8) {
+                    BouncingDots()
+                    Text("正在翻译…")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
+                .padding(.top, 2)
             }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(live ? amber.opacity(0.08) : Color(.secondarySystemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(hBubbleFill(cs))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(
+                    live ? hAmber.opacity(cs == .dark ? 0.72 : 0.88)
+                         : Color.primary.opacity(cs == .dark ? 0.10 : 0.06),
+                    lineWidth: live ? 1.5 : 1
+                )
+        )
     }
 
-    // MARK: - Mode 2: Face-to-Face Split Screen (面对面双屏，支持上方 180° 翻转)
+    // MARK: - Mode 2: Face-to-Face Split Screen (面对面双屏，支持自动双向 + 上方 180° 翻转)
     private var faceToFaceBody: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: 10) {
             // Top half: Peer's side (orange), optionally rotated 180° for the person across the table
             facePane(
                 side: "b",
                 langCode: eng.peerLang,
                 targetCode: eng.myLang,
-                accent: Color(red: 0.91, green: 0.46, blue: 0.12),
+                accent: peerOrange,
                 titlePrefix: "对方",
                 onPickLang: { code in eng.peerLang = code; eng.applySettings() }
             )
             .rotationEffect(.degrees(flipTop ? 180 : 0))
 
             // Center control strip
-            HStack(spacing: 12) {
+            HStack(spacing: 8) {
+                Button {
+                    eng.toggleFaceAuto()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: eng.f2fAuto ? "waveform.circle.fill" : "hand.tap")
+                        Text(eng.f2fAuto ? "自动双向" : "手动切换")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(eng.f2fAuto ? okGreen.opacity(0.16) : Color(.tertiarySystemFill))
+                    .foregroundColor(eng.f2fAuto ? okGreen : .primary)
+                    .clipShape(Capsule())
+                }
+
                 Button {
                     flipTop.toggle()
                 } label: {
-                    Label(flipTop ? "已翻转 180°" : "翻转对方屏", systemImage: "arrow.up.arrow.down.circle")
+                    Label(flipTop ? "已翻转" : "翻转对方屏", systemImage: "arrow.up.arrow.down.circle")
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 10).padding(.vertical, 6)
-                        .background(flipTop ? amber.opacity(0.2) : Color.secondary.opacity(0.14))
-                        .foregroundColor(flipTop ? amber : .primary)
+                        .background(flipTop ? hAmber.opacity(0.20) : Color(.tertiarySystemFill))
+                        .foregroundColor(flipTop ? hStrong(cs) : .primary)
                         .clipShape(Capsule())
                 }
 
@@ -1145,18 +1444,19 @@ struct LiveTranslateView: View {
                     }
                     .font(.caption.weight(.semibold))
                     .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(Color.secondary.opacity(0.14))
+                    .background(Color(.tertiarySystemFill))
+                    .foregroundColor(.primary)
                     .clipShape(Capsule())
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 Button {
                     eng.toggleAudioOut()
                 } label: {
                     Image(systemName: eng.audioOut ? "speaker.wave.2.fill" : "speaker.slash.fill")
                         .font(.subheadline)
-                        .foregroundColor(eng.audioOut ? .blue : .secondary)
+                        .foregroundColor(eng.audioOut ? myBlue : .secondary)
                 }
 
                 if eng.running {
@@ -1172,37 +1472,44 @@ struct LiveTranslateView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(Color(.systemGroupedBackground))
+            .frame(maxWidth: .infinity)
+            .background(Color(.secondarySystemGroupedBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
             // Bottom half: My side (blue)
             facePane(
                 side: "a",
                 langCode: eng.myLang,
                 targetCode: eng.peerLang,
-                accent: Color(red: 0.14, green: 0.49, blue: 0.96),
+                accent: myBlue,
                 titlePrefix: "我",
                 onPickLang: { code in eng.myLang = code; eng.applySettings() }
             )
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.systemGroupedBackground).ignoresSafeArea(edges: .bottom))
     }
 
     private func facePane(side: String, langCode: String, targetCode: String, accent: Color,
                           titlePrefix: String, onPickLang: @escaping (String) -> Void) -> some View {
-        let isSpeaking = eng.running && !eng.muted && eng.activeSide == side
-        // What this person reads: translations produced by the OTHER side (into langCode) + their own spoken text
+        let isAutoActive = eng.running && !eng.muted && eng.f2fAuto
+        let isManualActive = eng.running && !eng.muted && !eng.f2fAuto && eng.activeSide == side
+        let isListening = isAutoActive || isManualActive
         let otherSide = side == "a" ? "b" : "a"
-        let latestForMe: (String, String) = {
+        let latestForMe: (String, String, Bool) = {
             if eng.liveSide == otherSide && (!eng.liveTranslation.isEmpty || !eng.liveSource.isEmpty) {
-                return (eng.liveTranslation, eng.liveSource)
+                return (eng.liveTranslation, eng.liveSource, true)
             }
-            if eng.liveSide == side && !eng.liveSource.isEmpty {
-                return (eng.liveSource, eng.liveTranslation)
+            if eng.liveSide == side && (!eng.liveSource.isEmpty || !eng.liveTranslation.isEmpty) {
+                return (eng.liveSource, eng.liveTranslation, true)
             }
             if let last = eng.turns.last {
-                if last.side == otherSide { return (last.translation, last.source) }
-                return (last.source, last.translation)
+                if last.side == otherSide { return (last.translation, last.source, false) }
+                return (last.source, last.translation, false)
             }
-            return ("", "")
+            return ("", "", false)
         }()
 
         return VStack(spacing: 8) {
@@ -1214,7 +1521,7 @@ struct LiveTranslateView: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 5) {
                         Circle().fill(accent).frame(width: 8, height: 8)
                         Text("\(titlePrefix) · \(LiveTranslateLang.nativeLabel(langCode))")
                         Image(systemName: "chevron.down").font(.caption2)
@@ -1223,27 +1530,27 @@ struct LiveTranslateView: View {
                     .foregroundColor(accent)
                 }
                 Spacer()
-                if isSpeaking {
-                    Text(eng.switching ? "切换中…" : "正在聆听…")
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(accent)
+                if isListening {
+                    Chip(text: eng.switching ? "切换中…" : (eng.f2fAuto ? "自动识别中" : "正在聆听…"), color: accent, dot: true)
                 }
             }
             .padding(.horizontal, 14)
-            .padding(.top, 10)
+            .padding(.top, 12)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
                     if latestForMe.0.isEmpty && latestForMe.1.isEmpty {
-                        Text("点击下方按钮说\(LiveTranslateLang.label(langCode))，自动实时译成\(LiveTranslateLang.label(targetCode))")
+                        Text(eng.f2fAuto
+                             ? "开启后双方直接说\(LiveTranslateLang.label(langCode))或\(LiveTranslateLang.label(targetCode))，自动识别并互译"
+                             : "点击下方按钮说\(LiveTranslateLang.label(langCode))，自动实时译成\(LiveTranslateLang.label(targetCode))")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
-                            .padding(.top, 16)
+                            .padding(.top, 14)
                     } else {
                         if !latestForMe.0.isEmpty {
                             Text(latestForMe.0)
                                 .font(.title2.weight(.bold))
-                                .foregroundColor(.primary)
+                                .foregroundColor(hBubbleText(cs))
                                 .textSelection(.enabled)
                         }
                         if !latestForMe.1.isEmpty {
@@ -1259,30 +1566,47 @@ struct LiveTranslateView: View {
             }
 
             Button {
-                if isSpeaking {
-                    eng.setMuted(true)
+                if eng.f2fAuto {
+                    if eng.running || eng.connecting {
+                        eng.toggleMute()
+                    } else {
+                        eng.start()
+                    }
                 } else {
-                    eng.switchFaceSide(side)
+                    if isManualActive {
+                        eng.setMuted(true)
+                    } else {
+                        eng.switchFaceSide(side)
+                    }
                 }
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: isSpeaking ? "waveform" : "mic.fill")
-                    Text(isSpeaking
-                         ? "正在说\(LiveTranslateLang.label(langCode))（点此暂停）"
-                         : "说\(LiveTranslateLang.label(langCode)) → 译\(LiveTranslateLang.label(targetCode))")
-                        .font(.subheadline.weight(.semibold))
+                    Image(systemName: isListening ? "waveform" : "mic.fill")
+                    Text(
+                        eng.f2fAuto
+                        ? (isListening ? "双向聆听中（点此暂停）" : (eng.running ? "已静音（点此继续）" : "开始面对面自动互译"))
+                        : (isManualActive
+                           ? "正在说\(LiveTranslateLang.label(langCode))（点此暂停）"
+                           : "说\(LiveTranslateLang.label(langCode)) → 译\(LiveTranslateLang.label(targetCode))")
+                    )
+                    .font(.subheadline.weight(.semibold))
                 }
                 .foregroundColor(.white)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 12)
-                .background(isSpeaking ? accent : accent.opacity(0.85))
+                .background(isListening ? accent : accent.opacity(0.86))
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .padding(.horizontal, 14)
             .padding(.bottom, 12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(accent.opacity(isSpeaking ? 0.10 : 0.04))
+        .background(hBubbleFill(cs))
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(accent.opacity(isListening ? 0.65 : 0.22), lineWidth: isListening ? 1.5 : 1)
+        )
     }
 }
 
@@ -1302,8 +1626,10 @@ private struct GlossarySheet: View {
                         .frame(minHeight: 110)
                 }
                 Section(header: Text("高级选项").textCase(nil),
-                        footer: Text("默认关闭：如果对方说的本身就是目标语言，不重复播报。")) {
+                        footer: Text("仅在单向听译（「任意外语 → 目标语」）时生效；双向互译模式会自动跳过目标语回声。")) {
                     Toggle("源语言与目标语言相同时仍复述", isOn: $eng.echoTarget)
+                        .tint(amber)
+                        .disabled(eng.isAutoBidir)
                 }
             }
             .navigationTitle("术语表与风格")
@@ -1342,7 +1668,7 @@ private struct TranslateLogsSheet: View {
     private func combinedText() -> String {
         var out: [String] = [
             "=== iPhone 状态 ===",
-            "mode=\(eng.mode) target=\(eng.effectiveTarget) voice=\(eng.voiceMode) running=\(eng.running) chunksSent=\(eng.chunksSent) vpOn=\(eng.vpOn) hp=\(eng.headphones)",
+            "mode=\(eng.mode) bidir=\(eng.isAutoBidir) pair=\(eng.effectiveLangA)<->\(eng.effectiveLangB) voice=\(eng.voiceMode) running=\(eng.running) chunksSent=\(eng.chunksSent) vpOn=\(eng.vpOn) hp=\(eng.headphones)",
             "",
             "=== iPhone 翻译日志 ===",
         ]
@@ -1362,7 +1688,7 @@ private struct TranslateLogsSheet: View {
         NavigationStack {
             List {
                 Section(header: Text("本机实时状态").textCase(nil)) {
-                    Text("模式：\(eng.mode) · 目标：\(eng.effectiveTarget) · 音色：\(eng.voiceMode)")
+                    Text("模式：\(eng.mode) · 语言：\(eng.effectiveLangA) ⇄ \(eng.effectiveLangB) · 双向：\(eng.isAutoBidir ? "开" : "关")")
                         .font(.caption.monospaced())
                     Text("已发音频包：\(eng.chunksSent) · 回声消除(AEC)：\(eng.vpOn ? "开" : "关") · 耳机：\(eng.headphones ? "是" : "否")")
                         .font(.caption.monospaced())
@@ -1390,10 +1716,10 @@ private struct TranslateLogsSheet: View {
                     }
                     ForEach(Array(serverSessions.prefix(5).enumerated()), id: \.offset) { _, s in
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("[\(s.s("id"))] \(s.s("mode")) → \(s.s("target")) (\(s.s("voice")))")
+                            Text("[\(s.s("id"))] \(s.s("mode")) · \(s.s("target")) (\(s.s("voice")))")
                                 .font(.caption.bold())
                             let c = s.o("counts")
-                            Text("收音包 \(Int(c.d("audio_in"))) · 上游消息 \(Int(c.d("up_msgs"))) · 译文音频 \(Int(c.d("audio_out"))) · 轮次 \(Int(c.d("turns")))")
+                            Text("收音包 \(Int(c.d("audio_in"))) · 上游消息 \(Int(c.d("up_msgs"))) · 译文片 \(Int(c.d("translation_chunks"))) · 自动断句 \(Int(c.d("auto_flush"))) · 轮次 \(Int(c.d("turns")))")
                                 .font(.caption2.monospaced()).foregroundColor(.secondary)
                             if !s.s("last_error").isEmpty {
                                 Text("错误：\(s.s("last_error"))").font(.caption2).foregroundColor(.red)

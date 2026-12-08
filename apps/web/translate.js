@@ -7,6 +7,7 @@
 
   const MIGRATE_LANG = (c) => {
     const k = String(c || "").toLowerCase();
+    if (k === "auto") return "auto";
     if (k === "zh-cn" || k === "zh") return "zh-Hans";
     if (k === "zh-tw" || k === "zh-hk") return "zh-Hant";
     if (k === "yue-hk") return "yue";
@@ -18,9 +19,11 @@
     sources: new Set(), nextPlay: 0, running: false, connecting: false, switching: false,
     mode: "simultaneous",          // "simultaneous" | "face_to_face"
     inputKind: "mic",              // "mic" | "tab"
-    target: MIGRATE_LANG(localStorage.getItem("aiw_tr_target") || "zh-Hans"),
+    langA: MIGRATE_LANG(localStorage.getItem("aiw_tr_langA") || "zh-Hans"),
+    langB: MIGRATE_LANG(localStorage.getItem("aiw_tr_langB") || "en"),
     myLang: MIGRATE_LANG(localStorage.getItem("aiw_tr_my") || "zh-Hans"),
     peerLang: MIGRATE_LANG(localStorage.getItem("aiw_tr_peer") || "en"),
+    f2fAuto: true,
     activeSide: "a",
     voice: localStorage.getItem("aiw_tr_voice") || "original",
     audioOut: true,
@@ -33,6 +36,8 @@
     liveSource: "",
     liveTranslation: "",
     liveSide: "a",
+    liveSrcLang: "",
+    liveTargetLang: "",
     seconds: 0,
     clockT: null,
     pingT: null,
@@ -46,16 +51,33 @@
   };
 
   function langName(code) {
+    if (String(code || "").toLowerCase() === "auto") return "任意外语";
     const f = STATE.languages.find((l) => l.code.toLowerCase() === String(code || "").toLowerCase());
     return f ? f.name : code;
   }
 
+  function isAutoBidir() {
+    if (STATE.mode === "face_to_face") {
+      return STATE.f2fAuto && STATE.myLang.toLowerCase() !== STATE.peerLang.toLowerCase();
+    }
+    return STATE.langA !== "auto" && STATE.langA.toLowerCase() !== STATE.langB.toLowerCase();
+  }
+
+  function effectiveLangA() {
+    return STATE.mode === "face_to_face" ? STATE.myLang : STATE.langA;
+  }
+
+  function effectiveLangB() {
+    return STATE.mode === "face_to_face" ? STATE.peerLang : STATE.langB;
+  }
+
   function effectiveTarget() {
-    return STATE.mode === "face_to_face" ? (STATE.activeSide === "a" ? STATE.peerLang : STATE.myLang) : STATE.target;
+    return STATE.mode === "face_to_face" ? (STATE.activeSide === "a" ? STATE.peerLang : STATE.myLang) : STATE.langB;
   }
 
   function persist() {
-    localStorage.setItem("aiw_tr_target", STATE.target);
+    localStorage.setItem("aiw_tr_langA", STATE.langA);
+    localStorage.setItem("aiw_tr_langB", STATE.langB);
     localStorage.setItem("aiw_tr_my", STATE.myLang);
     localStorage.setItem("aiw_tr_peer", STATE.peerLang);
     localStorage.setItem("aiw_tr_voice", STATE.voice);
@@ -129,10 +151,14 @@
     const s = STATE.liveSource.trim();
     const t = STATE.liveTranslation.trim();
     if (s || t) {
-      STATE.turns.push({ side: STATE.liveSide, target: effectiveTarget(), source: s, translation: t });
+      const tgt = STATE.liveTargetLang || effectiveTarget();
+      const srcL = STATE.liveSrcLang || (isAutoBidir() ? (STATE.liveSide === "a" ? effectiveLangA() : effectiveLangB()) : "");
+      STATE.turns.push({ side: STATE.liveSide, src_lang: srcL, target: tgt, source: s, translation: t });
     }
     STATE.liveSource = "";
     STATE.liveTranslation = "";
+    STATE.liveSrcLang = "";
+    STATE.liveTargetLang = "";
   }
 
   function pushAudioFloat(samples, inRate) {
@@ -266,6 +292,9 @@
         type: "start",
         mode: STATE.mode,
         target: effectiveTarget(),
+        lang_a: effectiveLangA(),
+        lang_b: effectiveLangB(),
+        auto_bidir: isAutoBidir(),
         side: STATE.mode === "face_to_face" ? STATE.activeSide : "a",
         voice: STATE.voice,
         audio_out: STATE.audioOut,
@@ -298,13 +327,20 @@
         stopPlayback();
       } else if (m.type === "source") {
         STATE.liveSide = m.side || STATE.activeSide;
-        STATE.liveSource = m.text || "";
+        if (m.src_lang) STATE.liveSrcLang = m.src_lang;
+        if (m.target) STATE.liveTargetLang = m.target;
+        if (m.text) STATE.liveSource = m.text;
         renderStream();
       } else if (m.type === "translation") {
         STATE.liveSide = m.side || STATE.activeSide;
-        STATE.liveTranslation = m.text || "";
+        if (m.src_lang) STATE.liveSrcLang = m.src_lang;
+        if (m.target) STATE.liveTargetLang = m.target;
+        if (m.text) STATE.liveTranslation = m.text;
         renderStream();
       } else if (m.type === "turn_complete") {
+        if (m.side) STATE.liveSide = m.side;
+        if (m.src_lang) STATE.liveSrcLang = m.src_lang;
+        if (m.target) STATE.liveTargetLang = m.target;
         commitLive();
         renderStream();
       } else if (m.type === "saved") {
@@ -354,6 +390,9 @@
     sendWS({
       type: "set_target",
       target: effectiveTarget(),
+      lang_a: effectiveLangA(),
+      lang_b: effectiveLangB(),
+      auto_bidir: isAutoBidir(),
       side: STATE.mode === "face_to_face" ? STATE.activeSide : "a",
       voice: STATE.voice,
       audio_out: STATE.audioOut,
@@ -394,37 +433,59 @@
       f2fBar.hidden = STATE.mode !== "face_to_face";
       simBar.hidden = STATE.mode === "face_to_face";
     }
+    const simHint = document.getElementById("trSimHint");
+    if (simHint) {
+      simHint.textContent = isAutoBidir()
+        ? `自动双向：说${langName(STATE.langA)}译${langName(STATE.langB)}，说${langName(STATE.langB)}译${langName(STATE.langA)}`
+        : `单向听译：任意外语 → ${langName(STATE.langB)}`;
+    }
     const btnA = document.getElementById("trSideA");
     const btnB = document.getElementById("trSideB");
+    const btnAuto = document.getElementById("trF2fAuto");
+    if (btnAuto) {
+      btnAuto.textContent = STATE.f2fAuto ? "✨ 自动双向" : "手动切换";
+      btnAuto.classList.toggle("primary", STATE.f2fAuto);
+    }
     if (btnA && btnB) {
       btnA.textContent = `我说话（${langName(STATE.myLang)} → ${langName(STATE.peerLang)}）`;
       btnB.textContent = `对方说话（${langName(STATE.peerLang)} → ${langName(STATE.myLang)}）`;
-      btnA.classList.toggle("primary", STATE.activeSide === "a");
-      btnB.classList.toggle("primary", STATE.activeSide === "b");
+      btnA.classList.toggle("primary", !STATE.f2fAuto && STATE.activeSide === "a");
+      btnB.classList.toggle("primary", !STATE.f2fAuto && STATE.activeSide === "b");
     }
+  }
+
+  function dirChip(side, srcLang, target) {
+    if (STATE.mode === "face_to_face") {
+      return side === "a"
+        ? `<span class="chip" style="background:rgba(36,126,245,.15);color:#247ef5">我</span>`
+        : `<span class="chip" style="background:rgba(232,117,31,.15);color:#e8751f">对方</span>`;
+    }
+    if (srcLang && target) {
+      const style = side === "b"
+        ? "background:rgba(36,126,245,.15);color:#247ef5"
+        : "background:rgba(240,160,48,.18);color:#c87618";
+      return `<span class="chip" style="${style}">${esc(langName(srcLang))} → ${esc(langName(target))}</span>`;
+    }
+    return "";
   }
 
   function renderStream() {
     const box = document.getElementById("trStream");
     if (!box) return;
     const rows = STATE.turns.map((t) => {
-      const tag = STATE.mode === "face_to_face"
-        ? (t.side === "a" ? `<span class="chip" style="background:rgba(36,126,245,.15);color:#247ef5">我</span>`
-          : `<span class="chip" style="background:rgba(232,117,31,.15);color:#e8751f">对方</span>`)
-        : "";
+      const tag = dirChip(t.side, t.src_lang, t.target);
       return `<div style="padding:10px 12px;border-radius:12px;background:var(--surface-2,rgba(128,128,128,.08));margin-bottom:8px">
-        ${t.source ? `<div class="muted small">${tag} ${esc(t.source)}</div>` : ""}
+        ${tag ? `<div style="margin-bottom:4px">${tag}</div>` : ""}
+        ${t.source ? `<div class="muted small">${esc(t.source)}</div>` : ""}
         ${t.translation ? `<div style="font-size:16px;font-weight:600;margin-top:4px;line-height:1.45">${esc(t.translation)}</div>` : ""}
       </div>`;
     });
     if (STATE.liveSource || STATE.liveTranslation) {
-      const tag = STATE.mode === "face_to_face"
-        ? (STATE.liveSide === "a" ? `<span class="chip" style="background:rgba(36,126,245,.15);color:#247ef5">我</span>`
-          : `<span class="chip" style="background:rgba(232,117,31,.15);color:#e8751f">对方</span>`)
-        : "";
-      rows.push(`<div style="padding:10px 12px;border-radius:12px;background:rgba(232,117,31,.10);border:1px solid rgba(232,117,31,.25);margin-bottom:8px">
-        ${STATE.liveSource ? `<div class="muted small">${tag} ${esc(STATE.liveSource)}</div>` : ""}
-        ${STATE.liveTranslation ? `<div style="font-size:16px;font-weight:600;margin-top:4px;line-height:1.45">● ${esc(STATE.liveTranslation)}</div>` : ""}
+      const tag = dirChip(STATE.liveSide, STATE.liveSrcLang, STATE.liveTargetLang || effectiveTarget());
+      rows.push(`<div style="padding:10px 12px;border-radius:12px;background:rgba(240,160,48,.10);border:1px solid rgba(240,160,48,.45);margin-bottom:8px">
+        <div style="margin-bottom:4px;display:flex;align-items:center;gap:6px">${tag}<span class="small" style="color:#c87618;font-weight:600">● 实时翻译中</span></div>
+        ${STATE.liveSource ? `<div class="muted small">${esc(STATE.liveSource)}</div>` : ""}
+        ${STATE.liveTranslation ? `<div style="font-size:16px;font-weight:600;margin-top:4px;line-height:1.45">${esc(STATE.liveTranslation)}</div>` : `<div class="muted small" style="margin-top:4px">正在翻译…</div>`}
       </div>`);
     }
     box.innerHTML = rows.join("") || `<div class="empty" style="padding:40px 12px">
@@ -483,15 +544,18 @@
         </div>
 
         <div id="trSimBar" class="row gap wrap" style="align-items:center">
-          <span class="small muted">自动检测 → 目标语言：</span>
-          <select id="trTargetSel">${langOpts(STATE.target)}</select>
+          <select id="trLangA"><option value="auto" ${STATE.langA === "auto" ? "selected" : ""}>任意外语（单向）</option>${langOpts(STATE.langA)}</select>
+          <button type="button" class="btn sm" id="trSwapSim">⇄</button>
+          <select id="trLangB">${langOpts(STATE.langB)}</select>
+          <span id="trSimHint" class="small muted"></span>
         </div>
 
         <div id="trF2fBar" class="row gap wrap" style="align-items:center" hidden>
           <select id="trMyLang">${langOpts(STATE.myLang)}</select>
           <button type="button" class="btn sm" id="trSwapLang">⇄</button>
           <select id="trPeerLang">${langOpts(STATE.peerLang)}</select>
-          <button type="button" class="btn sm primary" id="trSideA"></button>
+          <button type="button" class="btn sm primary" id="trF2fAuto">✨ 自动双向</button>
+          <button type="button" class="btn sm" id="trSideA"></button>
           <button type="button" class="btn sm" id="trSideB"></button>
         </div>
 
@@ -548,7 +612,32 @@
       sendWS({ type: "audio_out", enabled: STATE.audioOut });
       renderControls();
     };
-    wrap.querySelector("#trTargetSel").onchange = (e) => { STATE.target = e.target.value; applySettings(); };
+    wrap.querySelector("#trLangA").onchange = (e) => {
+      STATE.langA = e.target.value;
+      if (STATE.langA !== "auto" && STATE.langA === STATE.langB) {
+        STATE.langB = STATE.langA === "zh-Hans" ? "en" : "zh-Hans";
+        wrap.querySelector("#trLangB").value = STATE.langB;
+      }
+      renderControls(); applySettings();
+    };
+    wrap.querySelector("#trLangB").onchange = (e) => {
+      STATE.langB = e.target.value;
+      if (STATE.langA !== "auto" && STATE.langA === STATE.langB) {
+        STATE.langA = STATE.langB === "zh-Hans" ? "en" : "zh-Hans";
+        wrap.querySelector("#trLangA").value = STATE.langA;
+      }
+      renderControls(); applySettings();
+    };
+    wrap.querySelector("#trSwapSim").onclick = () => {
+      if (STATE.langA === "auto") {
+        STATE.langA = STATE.langB === "zh-Hans" ? "en" : "zh-Hans";
+      } else {
+        const t = STATE.langA; STATE.langA = STATE.langB; STATE.langB = t;
+      }
+      wrap.querySelector("#trLangA").value = STATE.langA;
+      wrap.querySelector("#trLangB").value = STATE.langB;
+      renderControls(); applySettings();
+    };
     wrap.querySelector("#trMyLang").onchange = (e) => { STATE.myLang = e.target.value; renderControls(); applySettings(); };
     wrap.querySelector("#trPeerLang").onchange = (e) => { STATE.peerLang = e.target.value; renderControls(); applySettings(); };
     wrap.querySelector("#trSwapLang").onclick = () => {
@@ -557,12 +646,16 @@
       wrap.querySelector("#trPeerLang").value = STATE.peerLang;
       renderControls(); applySettings();
     };
+    wrap.querySelector("#trF2fAuto").onclick = () => {
+      STATE.f2fAuto = !STATE.f2fAuto; renderControls();
+      if (STATE.running) applySettings(); else if (STATE.f2fAuto) startSession();
+    };
     wrap.querySelector("#trSideA").onclick = () => {
-      STATE.activeSide = "a"; renderControls();
+      STATE.f2fAuto = false; STATE.activeSide = "a"; renderControls();
       if (STATE.running) applySettings(); else startSession();
     };
     wrap.querySelector("#trSideB").onclick = () => {
-      STATE.activeSide = "b"; renderControls();
+      STATE.f2fAuto = false; STATE.activeSide = "b"; renderControls();
       if (STATE.running) applySettings(); else startSession();
     };
     wrap.querySelector("#trApplyGloss").onclick = () => {

@@ -213,14 +213,141 @@ def test_status_and_ws_translate_flow(tmp_path, monkeypatch):
     assert any(u["model"] == "gemini-4-live-translate" and u["role"] == "translate" and u["input"] == 120 and u["output"] == 45 for u in recorded_usage)
 
 
+def test_auto_bidirectional_zh_en_no_crosstalk(tmp_path, monkeypatch):
+    """Selecting zh-Hans <-> en opens 2 streams and auto-detects Chinese->English and English->Chinese hands-free."""
+    assert LT.detect_side_for_text("今天天气不错", "zh-Hans", "en") == "a"
+    assert LT.detect_side_for_text("Hello everyone", "zh-Hans", "en") == "b"
+    assert LT.detect_side_for_text("我们用 Aiw 测试", "zh-Hans", "en") == "a"
+    assert LT.detect_side_for_text("こんにちは", "zh-Hans", "ja") == "b"
+    assert LT.detect_side_for_text("Bonjour tout le monde", "en", "fr") is None
+
+    store = Store(str(tmp_path / "aiw.db"))
+    secrets = SecretBox(store, str(tmp_path))
+    secrets.put("omni_gemini_key", "test-gem-key")
+    app = FastAPI()
+    LT.mount(app, store, secrets, None, lambda: None, lambda _ws: True)
+    c = TestClient(app)
+
+    opened: list[FakeUpstreamWS] = []
+    audio_a = base64.b64encode(b"\x10\x20" * 160).decode()
+    audio_b = base64.b64encode(b"\x30\x40" * 160).decode()
+
+    async def fake_ws_open(url, headers, timeout, proxy):
+        ws = FakeUpstreamWS([])
+        opened.append(ws)
+        return ws
+
+    monkeypatch.setattr(OM, "ws_open", fake_ws_open)
+
+    with c.websocket_connect("/ws/live-translate") as ws:
+        ws.send_json({
+            "type": "start", "mode": "simultaneous",
+            "lang_a": "zh-Hans", "lang_b": "en", "auto_bidir": True, "audio_out": True,
+        })
+        ready = ws.receive_json()
+        assert ready["type"] == "ready" and ready["auto_bidir"] is True
+        assert ready["lang_a"] == "zh-Hans" and ready["lang_b"] == "en"
+        assert len(opened) == 2
+
+        targets = [u.sent[0]["setup"]["generationConfig"]["translationConfig"]["targetLanguageCode"] for u in opened]
+        assert set(targets) == {"en", "zh-Hans"}
+        for u in opened:
+            assert u.sent[0]["setup"]["generationConfig"]["translationConfig"]["echoTargetLanguage"] is False
+
+        ws_a = next(u for u in opened if u.sent[0]["setup"]["generationConfig"]["translationConfig"]["targetLanguageCode"] == "en")
+        ws_b = next(u for u in opened if u.sent[0]["setup"]["generationConfig"]["translationConfig"]["targetLanguageCode"] == "zh-Hans")
+
+        # Turn 1: User speaks Chinese -> Stream A translates to English; Stream B stray echo is suppressed
+        ws_a.inbox.put_nowait(json.dumps({"serverContent": {"inputTranscription": {"text": "今天天气真好"}}}))
+        ws_b.inbox.put_nowait(json.dumps({"serverContent": {
+            "inputTranscription": {"text": "今天天气真好"},
+            "modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": audio_b}}]},
+            "outputTranscription": {"text": "今天天气真好"},
+            "turnComplete": True,
+        }}))
+        ws_a.inbox.put_nowait(json.dumps({"serverContent": {
+            "modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": audio_a}}]},
+            "outputTranscription": {"text": "The weather is really nice today."},
+            "turnComplete": True,
+        }}))
+
+        t1_evs = []
+        for _ in range(12):
+            ev = ws.receive_json()
+            t1_evs.append(ev)
+            if ev["type"] == "turn_complete":
+                break
+        assert any(e["type"] == "translation" and "weather" in e["text"] and e["side"] == "a" and e["target"] == "en" for e in t1_evs)
+        assert any(e["type"] == "audio" and e["data"] == audio_a and e["side"] == "a" for e in t1_evs)
+        assert not any(e["type"] == "audio" and e["data"] == audio_b for e in t1_evs)
+
+        # Turn 2: Speaker switches to English -> Stream B translates to Chinese automatically without set_target!
+        ws_b.inbox.put_nowait(json.dumps({"serverContent": {
+            "inputTranscription": {"text": "How are you doing?"},
+            "modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": audio_b}}]},
+            "outputTranscription": {"text": "你最近怎么样？"},
+            "turnComplete": True,
+        }}))
+
+        t2_evs = []
+        for _ in range(12):
+            ev = ws.receive_json()
+            t2_evs.append(ev)
+            if ev["type"] == "turn_complete":
+                break
+        assert any(e["type"] == "translation" and "你最近怎么样" in e["text"] and e["side"] == "b" and e["target"] == "zh-Hans" for e in t2_evs)
+        assert any(e["type"] == "audio" and e["data"] == audio_b and e["side"] == "b" for e in t2_evs)
+
+        ws.send_json({"type": "stop"})
+
+
+def test_silence_auto_flush_streams_live(monkeypatch):
+    """Speech followed by >=1s of quiet automatically sends audioStreamEnd without waiting for Stop."""
+    import struct
+    now = [100.0]
+    monkeypatch.setattr(LT.time, "time", lambda: now[0])
+
+    fake_ws = FakeUpstreamWS([])
+    async def fake_ws_open(url, headers, timeout, proxy):
+        return fake_ws
+    monkeypatch.setattr(OM, "ws_open", fake_ws_open)
+
+    loud_b64 = base64.b64encode(struct.pack("<640h", *([4000] * 640))).decode()
+    quiet_b64 = base64.b64encode(struct.pack("<640h", *([20] * 640))).decode()
+    assert LT.pcm16_rms(loud_b64) > 0.1
+    assert LT.pcm16_rms(quiet_b64) < 0.002
+
+    async def _run():
+        emitted = []
+        async def emit(ev): emitted.append(ev)
+        sess = LT.LiveTranslateSession({"gemini_key": "k"}, emit, target="en")
+        await sess.start()
+        # 1. Speak
+        await sess.send_audio(loud_b64)
+        now[0] += 0.2
+        await sess.send_audio(loud_b64)
+        # 2. Pause 1.2s -> should auto-send audioStreamEnd
+        now[0] += 0.1
+        await sess.send_audio(quiet_b64)
+        now[0] += 1.15
+        await sess.send_audio(quiet_b64)
+        await sess.close()
+        return fake_ws.sent
+
+    sent = asyncio.run(_run())
+    assert any(m.get("realtimeInput", {}).get("audioStreamEnd") is True for m in sent)
+
+
 def test_ios_web_server_wiring():
     main = (ROOT / "services/api/aiw_api/main.py").read_text()
     assert "_live_tr.mount(" in main
 
     ios_tr = (IOS / "LiveTranslateView.swift").read_text()
     for k in ("/ws/live-translate", "/api/translate/logs", "AVAudioEngineConfigurationChange", "TranslateLogsSheet",
+              "SheetChrome", "hBubbleFill", "systemGroupedBackground", "auto_bidir", "lastMeterUI",
               "原声克隆", "面对面双屏", "翻转对方屏", "rotationEffect", "术语表与风格", "set_target"):
         assert k in ios_tr, k
+    assert "LazyVStack" not in ios_tr
     assert "实时翻译（同声传译）" in (IOS / "HomeChat.swift").read_text()
     assert 'case "translate":' in (IOS / "DeepLink.swift").read_text()
     assert "case .translate(" in (IOS / "ThreadsView.swift").read_text()
@@ -232,7 +359,7 @@ def test_ios_web_server_wiring():
     assert "KeepAlive.shared.start()" in (IOS / "DesktopView.swift").read_text()
 
     js_tr = (WEB / "translate.js").read_text()
-    for k in ("/ws/live-translate", "getDisplayMedia", "原声克隆", "标签页/屏幕音频", "面对面双语", "set_target"):
+    for k in ("/ws/live-translate", "getDisplayMedia", "原声克隆", "标签页/屏幕音频", "面对面双语", "set_target", "auto_bidir"):
         assert k in js_tr, k
     assert "openLiveTranslate" in (WEB / "call.js").read_text()
     assert '<script src="translate.js"></script>' in (WEB / "index.html").read_text()

@@ -4,11 +4,69 @@ Stores credentials inside `SecretBox` (AES-256-GCM at rest), never exposing raw 
 """
 from __future__ import annotations
 
+import email.utils
 import time
 import uuid
-from typing import Any
+from typing import Any, Iterable, Optional
 
 CLOUD_BOTS = ("cue", "muse")
+
+
+def merge_cookie_header(existing: str, set_cookies: Iterable[str] | dict[str, str]) -> tuple[str, bool]:
+    """Merge HTTP Set-Cookie header lines (or {name: value} pairs) into an existing `Cookie` header string.
+    Returns (merged_cookie_header, changed). Preserves untouched cookies and drops deleted (Max-Age=0/expired) ones.
+    """
+    jar: dict[str, str] = {}
+    for part in (existing or "").split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if k:
+            jar[k] = v
+
+    before = dict(jar)
+    if isinstance(set_cookies, dict):
+        for k, v in set_cookies.items():
+            ks, vs = str(k or "").strip(), str(v or "").strip()
+            if ks and vs:
+                jar[ks] = vs
+    else:
+        for line in set_cookies or []:
+            raw = str(line or "").strip()
+            if not raw:
+                continue
+            segs = [s.strip() for s in raw.split(";") if s.strip()]
+            if not segs or "=" not in segs[0]:
+                continue
+            name, val = segs[0].split("=", 1)
+            name, val = name.strip(), val.strip()
+            if not name:
+                continue
+            deleted = False
+            for attr in segs[1:]:
+                low = attr.lower()
+                if low.startswith("max-age="):
+                    try:
+                        if int(low.split("=", 1)[1].strip()) <= 0:
+                            deleted = True
+                    except ValueError:
+                        pass
+                elif low.startswith("expires="):
+                    try:
+                        dt = email.utils.parsedate_to_datetime(attr.split("=", 1)[1].strip())
+                        if dt is not None and dt.timestamp() <= time.time():
+                            deleted = True
+                    except Exception:  # noqa: BLE001
+                        pass
+            if deleted or val.lower() == "deleted":
+                jar.pop(name, None)
+            elif val:
+                jar[name] = val
+
+    merged = "; ".join(f"{k}={v}" for k, v in jar.items())
+    return merged, (jar != before)
 
 
 def _secret_key(bot: str) -> str:
@@ -87,6 +145,9 @@ class CloudAuthStore:
         d = self.load(bot)
         if bot == "muse":
             has_cookie = bool(d.get("cookie_header"))
+            src = d.get("source") or ""
+            # Default auto_refresh ON when cookies were read from a browser; respect explicit boolean if saved
+            auto_ref = d["auto_refresh"] if isinstance(d.get("auto_refresh"), bool) else (src not in ("", "manual"))
             return {
                 "bot": "muse",
                 "configured": has_cookie,
@@ -95,7 +156,11 @@ class CloudAuthStore:
                 "node_id": d.get("node_id") or "",
                 "proxy_url": d.get("proxy_url") or "",
                 "viewer_id": d.get("viewer_id") or "",
-                "source": d.get("source") or "",
+                "source": src,
+                "auto_refresh": auto_ref,
+                "cookie_refreshed_at": d.get("cookie_refreshed_at") or 0,
+                "last_keepalive_at": d.get("last_keepalive_at") or 0,
+                "auth_expired_at": d.get("auth_expired_at") or 0,
                 "updated_at": d.get("updated_at") or 0,
             }
         has_key = bool(d.get("api_key"))

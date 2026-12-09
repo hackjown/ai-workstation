@@ -564,6 +564,7 @@ class Bots:
         self.queues: dict[str, list] = {}
         self.runners: dict[str, asyncio.Task] = {}
         self._watchers: dict[str, asyncio.Task] = {}
+        self._last_cloud_tick = 0.0
         self.listeners: list = []
         self._models: dict = {}
         self._ready: dict = {}                            # v3.9.83: bot -> what the computer said about its CLI
@@ -765,42 +766,114 @@ class Bots:
         return c
 
     async def sync_cloud(self, cid: str, min_interval_s: float = 6.0) -> int:
-        """Pull asynchronous follow-up replies (e.g. Cue background subtask completions) into bot_messages."""
+        """Pull new cloud messages (Cue background subtask completions, scheduled reports, or external web/app messages)."""
         if self.busy(cid):
             return 0
         c = self.conv(cid)
-        if not c or not c.get("session"):
+        if not c:
+            return 0
+        if not c.get("session") and (c.get("bot") != "cue" or c.get("grp")):
             return 0
         eng = self.engines.get(c["bot"])
         if not eng or not hasattr(eng, "sync_messages"):
             return 0
+        recent_rows = self.store._x(
+            "SELECT role, text, data FROM bot_messages WHERE conv=? ORDER BY seq DESC LIMIT 20",
+            (cid,),
+        )
+        existing_count = len(recent_rows)
+        seen_ev_ids: set[str] = set()
+        recent_pairs: set[tuple[str, str]] = set()
+        for idx, rr in enumerate(recent_rows):
+            try:
+                rd = json.loads(rr.get("data") or "{}")
+                if isinstance(rd, dict) and rd.get("cue_event_id"):
+                    seen_ev_ids.add(str(rd["cue_event_id"]))
+            except (ValueError, TypeError):
+                pass
+            if idx < 6:
+                recent_pairs.add((str(rr.get("role") or ""), str(rr.get("text") or "").strip()))
         try:
-            items = await eng.sync_messages(c, min_interval_s=min_interval_s)
+            try:
+                items = await eng.sync_messages(c, min_interval_s=min_interval_s, existing_count=existing_count)
+            except TypeError:
+                items = await eng.sync_messages(c, min_interval_s=min_interval_s)
         except Exception as e:  # noqa: BLE001
-            log.debug("cloud sync %s: %s", cid, e)
+            log.warning("cloud sync %s (%s): %r", cid, c.get("bot"), e)
             return 0
+        resolved_sid = str(c.get("_resolved_session") or "").strip()
+        if resolved_sid and not c.get("session"):
+            self.set_conv(cid, session=resolved_sid)
         added = 0
         for it in items or []:
+            ev_id = str(it.get("id") or "").strip()
+            if ev_id and ev_id in seen_ev_ids:
+                continue
+            role = "user" if it.get("role") == "user" else "bot"
             txt = str(it.get("text") or "").strip()
             raw_media = it.get("media") or []
             if not txt and not raw_media:
+                continue
+            if txt and not raw_media and (role, txt) in recent_pairs:
+                if ev_id:
+                    seen_ev_ids.add(ev_id)
                 continue
             saved_media = await self.save_media(cid, raw_media) if raw_media else []
             if saved_media:
                 txt = media_text(txt, saved_media)
             msg_data: dict[str, Any] = {
                 "status": "failed" if it.get("error") else "done",
-                "cue_event_id": it.get("id") or "",
-                "proactive": True,
+                "cue_event_id": ev_id,
+                "proactive": role == "bot",
+                "synced": True,
                 "ended": _now(),
             }
             if saved_media:
                 msg_data["media"] = saved_media
-            self.add(cid, "bot", txt, msg_data)
+            self.add(cid, role, txt, msg_data)
+            if ev_id:
+                seen_ev_ids.add(ev_id)
+            recent_pairs.add((role, txt))
             added += 1
-            if not c.get("takeover"):
+            if role == "bot" and not c.get("takeover"):
                 await self._notify(cid, txt)
         return added
+
+    async def cloud_tick(self, now: Optional[float] = None) -> None:
+        """Periodic background tick (called by Scheduler):
+        1. Syncs active Cue conversations every ~60s (survives restarts & >30m idle).
+        2. Runs Muse Cookie keepalive every 6h to capture Set-Cookie renewals & auto-refresh on expiry.
+        """
+        now_ts = now if now is not None else _now()
+        # 1. Muse periodic cookie keepalive (internally throttled to 6h)
+        muse_eng = self.engines.get("muse")
+        if muse_eng and hasattr(muse_eng, "keepalive_if_due"):
+            try:
+                await muse_eng.keepalive_if_due(now_ts, notifier=self.notifier)
+            except Exception as e:  # noqa: BLE001
+                log.warning("muse keepalive tick failed: %r", e)
+
+        # 2. Cue background message sync every ~60s
+        if now_ts - self._last_cloud_tick < 55.0:
+            return
+        self._last_cloud_tick = now_ts
+        cue_auth = self.auth_store.load("cue")
+        cue_eng = self.engines.get("cue")
+        if not cue_eng or not getattr(cue_eng, "_effective_mode", None) or cue_eng._effective_mode(cue_auth) != "openapi":
+            return
+        try:
+            cutoff = now_ts - 14 * 86400
+            rows = self.store._x(
+                "SELECT id FROM bot_convs WHERE bot='cue' AND (COALESCE(grp,'')='' OR COALESCE(session,'')!='' OR updated_at>=?) "
+                "ORDER BY updated_at DESC LIMIT 10",
+                (cutoff,),
+            )
+            for row in rows:
+                cid = str(row.get("id") or "")
+                if cid and not self.busy(cid):
+                    await self.sync_cloud(cid, min_interval_s=50.0)
+        except Exception as e:  # noqa: BLE001
+            log.warning("cue background sync tick failed: %r", e)
 
     def _start_followup_watch(self, cid: str, duration_s: float = 1800.0, interval_s: float = 15.0) -> None:
         """Watch an idle Cue conversation in the background for up to 30m to catch delayed subtask replies."""
@@ -1712,6 +1785,7 @@ class CloudAuthIn(BaseModel):
     mode: Optional[str] = None
     agent_id: Optional[str] = None
     experimental_native: Optional[bool] = None
+    auto_refresh: Optional[bool] = None
     verify: bool = False
 
 class CloudBrowserIn(BaseModel):
@@ -1797,7 +1871,10 @@ def mount(app, bots: Bots, auth, chat=None) -> None:
             raise HTTPException(400, "只有云端引擎（muse / cue）支持凭据设置")
         patch = {k: v for k, v in body.model_dump().items() if k != "verify" and v is not None}
         if patch:
-            patch["source"] = "manual"
+            if patch.get("cookie_header") or patch.get("api_key") or patch.get("access_token"):
+                patch["source"] = "manual"
+                patch["auth_expired_at"] = 0
+                patch["cookie_refreshed_at"] = _now()
             bots.auth_store.save(bot, patch)
         out = {"ok": True, "auth": bots.auth_store.public_view(bot)}
         if body.verify:
@@ -1823,7 +1900,12 @@ def mount(app, bots: Bots, auth, chat=None) -> None:
         if not res.get("ok") or not res.get("creds"):
             site = "muse.ai" if bot == "muse" else "cue.im"
             raise HTTPException(404, f"未在本机或连接电脑的浏览器里找到 {site} 的登录 Cookie；请先在 Chrome / Arc / Edge / BrowserOS 登录 {site} 后重试。")
-        patch = {**res["creds"], "source": res.get("source") or "browser"}
+        patch = {**res["creds"], "source": res.get("source") or "browser",
+                 "cookie_refreshed_at": _now(), "auth_expired_at": 0}
+        if bot == "muse":
+            cur_muse = bots.auth_store.load("muse")
+            if not isinstance(cur_muse.get("auto_refresh"), bool):
+                patch["auto_refresh"] = True
         if bot == "cue":
             patch["experimental_native"] = True
             if not bots.auth_store.load("cue").get("api_key"):

@@ -355,6 +355,7 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
                                                          or (settings.machines[0].id if settings.machines else "ai-linux-001")),
                                 secrets=secrets)
     scheduler.bots = app.state.bots
+    scheduler.extra_ticks.append(app.state.bots.cloud_tick)
     _bots.mount(app, app.state.bots, auth, chat)
     from . import bot_groups as _groups   # v3.9.61 引擎群聊 (worktree per engine, 管家 merges) + 派活 from the chat
     app.state.bot_groups = _groups.Groups(app.state.bots, chat)

@@ -25,7 +25,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from .cloud_auth import CloudAuthStore
+from .cloud_auth import CloudAuthStore, merge_cookie_header
 
 log = logging.getLogger("aiw.muse")
 
@@ -424,12 +424,44 @@ class MuseAuthError(RuntimeError):
 
 
 class MuseControlPlane:
-    def __init__(self, cookie_header: str, proxy_url: str = "", transport: Any = None) -> None:
+    def __init__(
+        self,
+        cookie_header: str,
+        proxy_url: str = "",
+        transport: Any = None,
+        on_cookie_update: Optional[Callable[[str], None]] = None,
+    ) -> None:
         self.cookie_header = cookie_header
         self.proxy_url = proxy_url
         self.transport = transport
+        self.on_cookie_update = on_cookie_update
         self._lease: Optional[dict[str, str]] = None
         self._wake_retry = 0
+
+    def _absorb_cookies(self, r: httpx.Response) -> bool:
+        """Capture any rotated/renewed Set-Cookie headers from muse.ai and persist via callback."""
+        set_list: list[str] = []
+        try:
+            set_list = list(r.headers.get_list("set-cookie"))
+        except Exception:  # noqa: BLE001
+            pass
+        changed = False
+        if set_list:
+            merged, ch = merge_cookie_header(self.cookie_header, set_list)
+            if ch and merged:
+                self.cookie_header = merged
+                changed = True
+        elif r.cookies:
+            merged, ch = merge_cookie_header(self.cookie_header, dict(r.cookies))
+            if ch and merged:
+                self.cookie_header = merged
+                changed = True
+        if changed and self.on_cookie_update is not None:
+            try:
+                self.on_cookie_update(self.cookie_header)
+            except Exception as e:  # noqa: BLE001
+                log.warning("muse persist cookie update failed: %r", e)
+        return changed
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -461,6 +493,7 @@ class MuseControlPlane:
             try:
                 async with httpx.AsyncClient(**kw) as client:
                     r = await client.post(MUSE_ORIGIN + path, headers=self._headers(), json=body)
+                self._absorb_cookies(r)
                 try:
                     data = r.json()
                 except Exception:  # noqa: BLE001
@@ -489,9 +522,34 @@ class MuseControlPlane:
                     raise
         raise last_err or RuntimeError(f"{path}: failed")
 
+    async def touch_session(self) -> bool:
+        """Best-effort GET https://muse.ai/ to capture any sliding-window Set-Cookie renewals."""
+        kw: dict[str, Any] = {"timeout": 15.0, "follow_redirects": False}
+        if self.transport is not None:
+            kw["transport"] = self.transport
+        elif self.proxy_url:
+            kw["proxy"] = self.proxy_url
+        hdrs = {
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.8",
+            "User-Agent": MUSE_UA,
+            "Cookie": self.cookie_header,
+        }
+        try:
+            async with httpx.AsyncClient(**kw) as client:
+                r = await client.get(MUSE_ORIGIN + "/", headers=hdrs)
+            return self._absorb_cookies(r)
+        except Exception:  # noqa: BLE001
+            return False
+
     async def auth_check(self) -> dict[str, Any]:
         d = await self._post("/api/auth/check", {})
         return {"ok": d.get("ok") is True, "viewer_id": str(d.get("viewer_id") or "")}
+
+    async def keepalive(self) -> dict[str, Any]:
+        """Touch web root (sliding Set-Cookie) + verify session via /api/auth/check."""
+        await self.touch_session()
+        return await self.auth_check()
 
     async def wake(self) -> None:
         try:
@@ -822,9 +880,126 @@ class MuseEngine:
         self.ws_retry_budget_s = 15.0
         self._warm_at = 0.0
         self._warm_task: Optional[asyncio.Task] = None
+        self._keepalive_lock = asyncio.Lock()
+        self._last_keepalive_mono = 0.0
+        self._last_expire_notify = 0.0
+
+    def _persist_cookie(self, new_cookie: str) -> None:
+        if not new_cookie:
+            return
+        self.auth_store.save("muse", {
+            "cookie_header": new_cookie,
+            "cookie_refreshed_at": time.time(),
+            "auth_expired_at": 0,
+        })
+        log.info("muse cookie rotated/renewed via Set-Cookie and persisted")
+
+    def _make_cp(self, auth: dict[str, Any], persist: bool = True) -> MuseControlPlane:
+        return MuseControlPlane(
+            str(auth.get("cookie_header") or ""),
+            str(auth.get("proxy_url") or ""),
+            self.transport,
+            on_cookie_update=self._persist_cookie if persist else None,
+        )
+
+    @staticmethod
+    def _auto_refresh_allowed(auth: dict[str, Any]) -> bool:
+        if not auth or not auth.get("cookie_header"):
+            return False
+        if isinstance(auth.get("auto_refresh"), bool):
+            return bool(auth["auto_refresh"])
+        return str(auth.get("source") or "") not in ("", "manual")
+
+    async def try_refresh_from_browser(self, auth: dict[str, Any], mid: str = "") -> Optional[dict[str, Any]]:
+        """When an already-configured Muse Cookie expires (401/403) and auto_refresh is enabled,
+        silently re-read muse.ai cookies from the connected browser and verify before saving."""
+        if not self._auto_refresh_allowed(auth):
+            return None
+        from .browser_cookies import read_browser_cookies
+        target_mid = (mid or "").strip() or (self.default_machine() if callable(self.default_machine) else "")
+        try:
+            res = await read_browser_cookies("muse", shell=self.shell, machine_id=target_mid)
+        except Exception as e:  # noqa: BLE001
+            log.info("muse auto browser cookie read failed: %r", e)
+            return None
+        creds = res.get("creds") if isinstance(res, dict) else None
+        new_cookie = str((creds or {}).get("cookie_header") or "").strip()
+        if not res.get("ok") or not new_cookie:
+            return None
+        if new_cookie == str(auth.get("cookie_header") or "").strip():
+            return None
+        cp = MuseControlPlane(new_cookie, str(auth.get("proxy_url") or ""), self.transport)
+        try:
+            chk = await cp.auth_check()
+        except Exception as e:  # noqa: BLE001
+            log.info("muse auto-refreshed cookie verify failed: %r", e)
+            return None
+        if not chk.get("ok"):
+            return None
+        patch: dict[str, Any] = {
+            **creds,
+            "cookie_header": cp.cookie_header or new_cookie,
+            "source": str(res.get("source") or auth.get("source") or "browser"),
+            "cookie_refreshed_at": time.time(),
+            "last_keepalive_at": time.time(),
+            "auth_expired_at": 0,
+        }
+        if chk.get("viewer_id"):
+            patch["viewer_id"] = chk["viewer_id"]
+        saved = self.auth_store.save("muse", patch)
+        log.info("muse cookie auto-refreshed from %s", patch["source"])
+        return saved
+
+    async def keepalive_if_due(self, now: Optional[float] = None, notifier: Any = None,
+                               interval_s: float = 6 * 3600.0) -> dict[str, Any]:
+        """Periodic silent session keepalive: captures sliding Set-Cookie renewals and falls back to browser on expiry."""
+        now_ts = now if now is not None else time.time()
+        auth = self.auth_store.load("muse")
+        if not auth.get("cookie_header"):
+            return {"skipped": True, "reason": "unconfigured"}
+        last_ka = float(auth.get("last_keepalive_at") or 0)
+        if last_ka and (now_ts - last_ka) < interval_s:
+            return {"skipped": True, "reason": "not_due"}
+        if self._last_keepalive_mono and (time.monotonic() - self._last_keepalive_mono) < min(interval_s, 300.0):
+            return {"skipped": True, "reason": "throttled"}
+        if self._keepalive_lock.locked():
+            return {"skipped": True, "reason": "busy"}
+
+        async with self._keepalive_lock:
+            self._last_keepalive_mono = time.monotonic()
+            cp = self._make_cp(auth, persist=True)
+            try:
+                res = await cp.keepalive()
+                if res.get("ok"):
+                    patch: dict[str, Any] = {"last_keepalive_at": now_ts, "auth_expired_at": 0}
+                    if res.get("viewer_id"):
+                        patch["viewer_id"] = res["viewer_id"]
+                    self.auth_store.save("muse", patch)
+                    return {"ok": True, "refreshed": cp.cookie_header != auth.get("cookie_header")}
+                raise MuseAuthError("Muse auth/check 返回未登录")
+            except MuseAuthError as e:
+                refreshed = await self.try_refresh_from_browser(auth)
+                if refreshed is not None:
+                    return {"ok": True, "reloaded_from_browser": True}
+                self.auth_store.save("muse", {"last_keepalive_at": now_ts, "auth_expired_at": now_ts})
+                if notifier is not None and (now_ts - self._last_expire_notify) >= 24 * 3600.0:
+                    self._last_expire_notify = now_ts
+                    try:
+                        await notifier.notify(
+                            "muse_auth_expired",
+                            "Meta Muse 登录已过期",
+                            "Muse Cookie 已失效且未能从浏览器自动续期，请在电脑浏览器重新登录 muse.ai 后在「引擎 › Muse › 凭据」刷新。",
+                            deep="bots",
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                return {"ok": False, "auth_error": True, "error": str(e)}
+            except Exception as e:  # noqa: BLE001
+                log.info("muse keepalive network/transient error: %r", e)
+                return {"ok": False, "error": str(e)}
 
     async def _ensure_auth(self, mid: str = "") -> dict[str, Any]:
-        """Load saved Muse Cookie only. Never auto-read browser cookies without explicit user action."""
+        """Load saved Muse Cookie only. Never auto-read browser cookies when unconfigured."""
         return self.auth_store.load("muse")
 
     async def verify(self, auth_override: Optional[dict[str, Any]] = None) -> dict[str, Any]:
@@ -832,7 +1007,7 @@ class MuseEngine:
         cookie = str(auth.get("cookie_header") or "").strip()
         if not cookie:
             return {"ok": False, "error": "尚未配置 Muse Cookie：请先在浏览器登录 muse.ai 后点「从浏览器读取」，或手动粘贴 Cookie。"}
-        cp = MuseControlPlane(cookie, str(auth.get("proxy_url") or ""), self.transport)
+        cp = self._make_cp(auth, persist=(auth_override is None))
         try:
             res = await cp.auth_check()
         except MuseAuthError as e:
@@ -841,8 +1016,11 @@ class MuseEngine:
             return {"ok": False, "error": str(e)}
         if not res.get("ok"):
             return {"ok": False, "auth_error": True, "error": "Muse auth/check 返回未登录"}
-        if auth_override is None and res.get("viewer_id"):
-            self.auth_store.save("muse", {"viewer_id": res["viewer_id"]})
+        if auth_override is None:
+            patch: dict[str, Any] = {"last_keepalive_at": time.time(), "auth_expired_at": 0}
+            if res.get("viewer_id"):
+                patch["viewer_id"] = res["viewer_id"]
+            self.auth_store.save("muse", patch)
         return {"ok": True, "viewer_id": res.get("viewer_id") or ""}
 
     async def models(self, mid: str = "") -> dict[str, Any]:
@@ -934,7 +1112,7 @@ class MuseEngine:
             cookie = str(auth.get("cookie_header") or "").strip()
             if not cookie:
                 return False
-            cp = MuseControlPlane(cookie, str(auth.get("proxy_url") or ""), self.transport)
+            cp = self._make_cp(auth, persist=True)
             await cp.wake()
             await cp.lease_vm()
             log.info("muse prewarm: VM woken / leased")
@@ -1032,9 +1210,18 @@ class MuseEngine:
 
     async def _run_turn(self, job: _MuseJob, auth: dict[str, Any], prompt: str) -> None:
         try:
-            cp = MuseControlPlane(str(auth.get("cookie_header") or ""), str(auth.get("proxy_url") or ""), self.transport)
+            cp = self._make_cp(auth, persist=True)
             node_id = str(auth.get("node_id") or uuid.uuid4())
-            ws, nt = await self._open_noise(cp)
+            try:
+                ws, nt = await self._open_noise(cp)
+            except MuseAuthError:
+                refreshed = await self.try_refresh_from_browser(auth)
+                if refreshed is None:
+                    raise
+                auth = refreshed
+                node_id = str(auth.get("node_id") or node_id)
+                cp = self._make_cp(auth, persist=True)
+                ws, nt = await self._open_noise(cp)
 
             async with _closing(ws):
 

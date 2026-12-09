@@ -26,7 +26,7 @@ from urllib.parse import urlencode, urlparse
 
 import httpx
 
-from .cloud_auth import CloudAuthStore
+from .cloud_auth import CloudAuthStore, merge_cookie_header
 
 log = logging.getLogger("aiw.cue")
 
@@ -273,6 +273,7 @@ class CueEngine:
         self.poll_backoff = poll_backoff  # customizable in unit tests
         self._jobs: dict[str, _CueJob] = {}
         self._last_sync: dict[str, float] = {}
+        self._last_desc_check: dict[str, float] = {}
         self._sync_locks: dict[str, asyncio.Lock] = {}
 
     def _sync_key(self, conv_id: str) -> str:
@@ -418,6 +419,14 @@ class CueEngine:
                 r = await client.get(url, headers=headers)
             else:
                 r = await client.post(url, headers=headers, json=body if body is not None else {})
+        try:
+            set_list = list(r.headers.get_list("set-cookie"))
+            if set_list and auth.get("cookie_header"):
+                merged, ch = merge_cookie_header(str(auth.get("cookie_header") or ""), set_list)
+                if ch and merged:
+                    self.auth_store.save("cue", {"cookie_header": merged})
+        except Exception:  # noqa: BLE001
+            pass
         try:
             data = r.json()
         except Exception:  # noqa: BLE001
@@ -792,9 +801,9 @@ class CueEngine:
                     continue
                 if etype == "assistant_message":
                     am = ev.get("assistant_message") if isinstance(ev.get("assistant_message"), dict) else {}
-                    ac = am.get("content")
-                    if isinstance(ac, str) and ac.strip():
-                        assistant_reply = ac.strip()
+                    ac = _read_assistant_text(am)
+                    if ac:
+                        assistant_reply = ac
                     if sink is not None:
                         _collect_media(am, sink)
                 elif etype == "error_message":
@@ -823,17 +832,69 @@ class CueEngine:
             params.pop("start_event_id", None)
             params["cursor"] = nxt
 
-    async def sync_messages(self, conv: dict[str, Any], min_interval_s: float = 6.0) -> list[dict[str, Any]]:
-        """Pull asynchronous follow-up messages (e.g. Cue background subtask reports) after a turn has ended."""
+    def _parse_sync_events(self, events: list[Any], last_id: str, seen: set[str]) -> tuple[list[dict[str, Any]], list[str], str]:
+        """Parse chronological OpenAPI task.listMessages events into sync entries (assistant + external user + error)."""
+        entries: list[dict[str, Any]] = []
+        new_seen: list[str] = []
+        newest_id = last_id
+        for ev in events or []:
+            if not isinstance(ev, dict):
+                continue
+            ev_id = str(ev.get("id") or "").strip()
+            if not ev_id or ev_id == last_id or ev_id in seen:
+                continue
+            newest_id = ev_id
+            new_seen.append(ev_id)
+            seen.add(ev_id)
+            etype = ev.get("type")
+            if etype == "assistant_message":
+                am = ev.get("assistant_message") if isinstance(ev.get("assistant_message"), dict) else {}
+                txt = _read_assistant_text(am)
+                media_items: list[dict[str, Any]] = []
+                _collect_media(am, media_items)
+                if txt or media_items:
+                    if media_items and not txt and entries and entries[-1].get("role", "bot") == "bot" and not entries[-1].get("error"):
+                        entries[-1].setdefault("media", []).extend(media_items)
+                    else:
+                        entry: dict[str, Any] = {"id": ev_id, "role": "bot", "text": txt}
+                        if media_items:
+                            entry["media"] = media_items
+                        entries.append(entry)
+            elif etype == "user_message":
+                um = ev.get("user_message") if isinstance(ev.get("user_message"), dict) else {}
+                txt = _read_assistant_text(um)
+                if txt:
+                    entries.append({"id": ev_id, "role": "user", "text": txt})
+            elif etype == "error_message":
+                reason = _extract_error_reason(ev)
+                if reason:
+                    entries.append({"id": ev_id, "role": "bot", "text": f"（Cue 后台任务出错：{reason}）", "error": True})
+        return entries, new_seen, newest_id
+
+    async def sync_messages(
+        self,
+        conv: dict[str, Any],
+        min_interval_s: float = 6.0,
+        existing_count: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        """Pull new messages (Cue background subtask reports, scheduled runs, or messages sent from Cue web/app)."""
         cid = str(conv.get("id") or "").strip()
-        task_id = str(conv.get("session") or "").strip()
-        if not cid or not task_id:
+        if not cid:
             return []
         now = time.monotonic()
         if min_interval_s > 0 and (now - self._last_sync.get(cid, 0.0)) < min_interval_s:
             return []
         auth = self.auth_store.load("cue")
         if self._effective_mode(auth) != "openapi":
+            return []
+
+        task_id = str(conv.get("session") or "").strip()
+        # Allow default DM Cue conversations to sync even before the first message is sent from AIW
+        if not task_id and not conv.get("grp"):
+            agent_id = str(conv.get("model") or auth.get("agent_id") or IM_AGENT).strip() or IM_AGENT
+            if agent_id == IM_AGENT:
+                task_id = IM_TASK
+        if not task_id:
             return []
 
         lock = self._sync_locks.setdefault(cid, asyncio.Lock())
@@ -847,20 +908,34 @@ class CueEngine:
 
             client = _http_client(str(auth.get("proxy_url") or ""), 15.0, self.transport)
             try:
+                if not task_id and not conv.get("grp"):
+                    return []
+                conv["_resolved_session"] = task_id
+
                 if not last_id:
-                    # First-time watermark bootstrap for existing conversations: grab latest event id so we don't replay old history
-                    ok, _, data, _ = await self._openapi_req(
-                        auth, f"task.listMessages?{urlencode({'task_id': task_id, 'order': 'desc', 'limit': '5'})}",
+                    # First-time watermark bootstrap:
+                    # - If AIW conversation is empty (brand-new DM), pull recent messages so Cue history appears immediately.
+                    # - If AIW conversation already has messages, anchor watermark at latest event to avoid replaying old history.
+                    ok, st_code, data, _ = await self._openapi_req(
+                        auth, f"task.listMessages?{urlencode({'task_id': task_id, 'order': 'desc', 'limit': '20'})}",
                         client=client,
                     )
                     if not ok:
+                        log.warning("cue sync bootstrap %s failed: HTTP %s", cid, st_code)
                         return []
-                    msgs = [m for m in (data.get("messages") or []) if isinstance(m, dict)]
-                    if not msgs:
+                    msgs_desc = [m for m in (data.get("messages") or []) if isinstance(m, dict)]
+                    if not msgs_desc:
                         return []
-                    newest_id = str(msgs[0].get("id") or "").strip()
+                    newest_id = str(msgs_desc[0].get("id") or "").strip()
+                    all_ids = [str(m.get("id") or "").strip() for m in msgs_desc if m.get("id")]
+                    if existing_count == 0:
+                        chron = list(reversed(msgs_desc))
+                        entries, _, _ = self._parse_sync_events(chron, "", set())
+                        if newest_id:
+                            self._save_sync(cid, newest_id, list(reversed(all_ids)))
+                        return entries[-10:]
                     if newest_id:
-                        self._save_sync(cid, newest_id, [str(m.get("id") or "") for m in msgs])
+                        self._save_sync(cid, newest_id, list(reversed(all_ids)))
                     return []
 
                 params: dict[str, str] = {"task_id": task_id, "order": "asc", "limit": "50", "start_event_id": last_id}
@@ -868,45 +943,62 @@ class CueEngine:
                 new_seen: list[str] = []
                 newest_id = last_id
                 seen_cursors: set[str] = set()
+                asc_failed = False
+                asc_auth_err = False
                 while True:
-                    ok, _, data, _ = await self._openapi_req(
+                    ok, st_code, data, _ = await self._openapi_req(
                         auth, f"task.listMessages?{urlencode(params)}", client=client
                     )
                     if not ok:
+                        asc_failed = True
+                        asc_auth_err = st_code in (401, 403)
+                        log.warning("cue sync %s asc failed: HTTP %s %s", cid, st_code, _extract_error_reason(data))
                         break
-                    for ev in data.get("messages") or []:
-                        if not isinstance(ev, dict):
-                            continue
-                        ev_id = str(ev.get("id") or "").strip()
-                        if not ev_id or ev_id == last_id or ev_id in seen:
-                            continue
-                        newest_id = ev_id
-                        new_seen.append(ev_id)
-                        seen.add(ev_id)
-                        if ev.get("type") == "assistant_message":
-                            am = ev.get("assistant_message") if isinstance(ev.get("assistant_message"), dict) else {}
-                            ac = am.get("content")
-                            txt = ac.strip() if isinstance(ac, str) and ac.strip() else ""
-                            media_items: list[dict[str, Any]] = []
-                            _collect_media(am, media_items)
-                            if txt or media_items:
-                                if media_items and not txt and new_replies and not new_replies[-1].get("error"):
-                                    new_replies[-1].setdefault("media", []).extend(media_items)
-                                else:
-                                    entry: dict[str, Any] = {"id": ev_id, "text": txt}
-                                    if media_items:
-                                        entry["media"] = media_items
-                                    new_replies.append(entry)
-                        elif ev.get("type") == "error_message":
-                            reason = _extract_error_reason(ev)
-                            if reason:
-                                new_replies.append({"id": ev_id, "text": f"（Cue 后台任务出错：{reason}）", "error": True})
+                    batch_entries, batch_seen, batch_newest = self._parse_sync_events(
+                        data.get("messages") or [], last_id, seen
+                    )
+                    new_replies.extend(batch_entries)
+                    new_seen.extend(batch_seen)
+                    if batch_newest:
+                        newest_id = batch_newest
                     nxt = str(data.get("next_cursor") or "").strip()
                     if not nxt or nxt in seen_cursors:
                         break
                     seen_cursors.add(nxt)
                     params.pop("start_event_id", None)
                     params["cursor"] = nxt
+
+                # Fallback / safety cross-check via order=desc when start_event_id failed (non-auth) or returned 0 events:
+                # prevents getting permanently stuck when last_id was an ephemeral status_update or invalid cursor.
+                need_desc = (asc_failed and not asc_auth_err) or (
+                    not asc_failed and not new_replies and (time.monotonic() - self._last_desc_check.get(cid, 0.0)) >= 30.0
+                )
+                if need_desc:
+                    self._last_desc_check[cid] = time.monotonic()
+                    ok_d, st_d, data_d, _ = await self._openapi_req(
+                        auth, f"task.listMessages?{urlencode({'task_id': task_id, 'order': 'desc', 'limit': '20'})}",
+                        client=client,
+                    )
+                    if ok_d:
+                        msgs_desc = [m for m in (data_d.get("messages") or []) if isinstance(m, dict)]
+                        fresh_desc: list[dict[str, Any]] = []
+                        for ev in msgs_desc:
+                            eid = str(ev.get("id") or "").strip()
+                            if not eid:
+                                continue
+                            if eid == last_id or eid in seen:
+                                break
+                            fresh_desc.append(ev)
+                        if fresh_desc:
+                            chron = list(reversed(fresh_desc))
+                            batch_entries, batch_seen, batch_newest = self._parse_sync_events(chron, last_id, seen)
+                            new_replies.extend(batch_entries)
+                            new_seen.extend(batch_seen)
+                            if batch_newest:
+                                newest_id = batch_newest
+                    elif st_d:
+                        log.warning("cue sync %s desc fallback failed: HTTP %s", cid, st_d)
+
                 if newest_id != last_id or new_seen:
                     self._save_sync(cid, newest_id, new_seen)
                 return new_replies

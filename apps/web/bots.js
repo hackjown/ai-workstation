@@ -964,10 +964,13 @@ async function btCloudAuth(bot) {
   let info = {};
   try { info = await api("GET", `/api/bots/engines/${bot}/auth`); } catch (e) { toast("读取凭据状态失败：" + e.message); return; }
   const isCue = bot === "cue";
+  const expiredNote = (!isCue && info.auth_expired_at) ? ` · <span style="color:var(--bad)">已过期，请重新读取</span>` : "";
+  const refNote = (!isCue && info.last_keepalive_at) ? ` · 上次续期：${esc(new Date(info.last_keepalive_at * 1000).toLocaleString())}` : "";
   const statusLine = info.configured
-    ? `<b>已配置</b>${info.handle ? " · " + esc(info.handle) : info.viewer_id ? " · " + esc(info.viewer_id) : ""}${info.source ? " · 来源：" + esc(info.source) : ""}`
+    ? `<b>已配置</b>${info.handle ? " · " + esc(info.handle) : info.viewer_id ? " · " + esc(info.viewer_id) : ""}${info.source ? " · 来源：" + esc(info.source) : ""}${refNote}${expiredNote}`
     : `<span class="muted">尚未配置</span>`;
   const expOn = !!info.experimental_native;
+  const autoRefOn = info.auto_refresh !== false;
   modal(`<form class="callnote bt-form" onsubmit="btCloudAuthSave(event, '${esc(bot)}')">
       <h3>${esc(eng.title)} 凭据设置</h3>
       <div class="small" id="btAuthStatus">状态：${statusLine}</div>
@@ -988,7 +991,8 @@ async function btCloudAuth(bot) {
         <div class="row gap" style="margin:6px 0">
           <button type="button" class="btn sm primary" onclick="btCloudAuthBrowser('${esc(bot)}')">手动从浏览器读取 muse.ai Cookie</button>
         </div>
-        <small class="muted">先在 Chrome / Arc / Edge / BrowserOS 登录 muse.ai，再点击上方按钮读取（不会后台自动读取）。</small>
+        <small class="muted">系统会自动保存 muse.ai 返回的 Set-Cookie 并每 6 小时静默保活续期。</small>
+        <label class="bt-chk" style="margin:6px 0"><input type="checkbox" name="auto_refresh" ${autoRefOn ? "checked" : ""} />Cookie 过期时自动从已连接电脑的浏览器重新读取</label>
         <label>手动粘贴 Muse Cookie（可选）<textarea name="cookie_header" rows="3" placeholder="${info.has_cookie ? esc(info.cookie_preview) + "（留空保持不变）" : "从 muse.ai 请求头复制 Cookie"}"></textarea></label>
         <label>代理地址（可选）<input name="proxy_url" value="${esc(info.proxy_url || "")}" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" /></label>
       `}
@@ -1022,6 +1026,8 @@ async function btCloudAuthSave(ev, bot) {
     const expOn = !!(f.experimental_native && f.experimental_native.checked);
     body.experimental_native = expOn;
     body.mode = expOn ? "native" : "openapi";
+  } else if (bot === "muse" && f.auto_refresh) {
+    body.auto_refresh = !!f.auto_refresh.checked;
   }
   if (f.api_key && f.api_key.value.trim()) body.api_key = f.api_key.value.trim();
   if (f.cookie_header && f.cookie_header.value.trim()) body.cookie_header = f.cookie_header.value.trim();

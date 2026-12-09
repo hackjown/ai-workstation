@@ -883,3 +883,131 @@ async def test_main_chat_local_tools_and_engine_takeover(tmp_path):
     chat.llm_factory = lambda role: _FallbackLLM()
     fb = await chat.reply("在吗")
     assert "API 模型已接手回复" in fb["text"]
+
+
+@pytest.mark.asyncio
+async def test_muse_cookie_set_cookie_rotation_keepalive_and_browser_fallback(tmp_path, monkeypatch):
+    from aiw_api.cloud_auth import merge_cookie_header
+    from aiw_api import browser_cookies as BC
+
+    # 1. merge_cookie_header rotates updated cookie, keeps others, drops Max-Age=0
+    merged, ch = merge_cookie_header(
+        "c_user=1; xs=old_xs; dropme=1",
+        ["xs=new_xs; Path=/; HttpOnly", "dropme=deleted; Max-Age=0; Path=/"],
+    )
+    assert ch is True and "c_user=1" in merged and "xs=new_xs" in merged and "dropme=" not in merged
+
+    store = Store(str(tmp_path / "aiw.db"))
+    auth_store = CloudAuthStore(store, SecretBox(store, str(tmp_path)))
+    auth_store.save("muse", {"cookie_header": "c_user=1; xs=v1", "source": "browser:Chrome", "auto_refresh": True})
+
+    state = {"phase": "rotate"}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        ck = req.headers.get("cookie", "")
+        if state["phase"] == "rotate":
+            if req.method == "GET" and req.url.path == "/":
+                return httpx.Response(200, text="ok", headers=[("Set-Cookie", "xs=v2; Path=/; HttpOnly")])
+            if req.url.path == "/api/auth/check":
+                assert "xs=v2" in ck
+                return httpx.Response(200, json={"ok": True, "viewer_id": "v-keep"},
+                                      headers=[("Set-Cookie", "datr=d99; Path=/")])
+        elif state["phase"] == "expired":
+            if req.url.path == "/api/auth/check":
+                if "xs=v3_browser" in ck:
+                    return httpx.Response(200, json={"ok": True, "viewer_id": "v-keep"})
+                return httpx.Response(401, json={"error": "session expired"})
+            return httpx.Response(200, text="login")
+        return httpx.Response(404)
+
+    eng = MuseEngine(auth_store, transport=httpx.MockTransport(handler))
+    res1 = await eng.keepalive_if_due(now=1_800_000_000.0, interval_s=3600.0)
+    assert res1.get("ok") is True and res1.get("refreshed") is True
+    saved = auth_store.load("muse")
+    assert "xs=v2" in saved["cookie_header"] and "datr=d99" in saved["cookie_header"] and saved.get("last_keepalive_at")
+
+    # 2. Expired cookie -> auto-refreshes silently from connected browser when auto_refresh=True
+    state["phase"] = "expired"
+    eng._last_keepalive_mono = 0.0
+
+    async def fake_read_browser(bot, shell=None, machine_id=""):
+        return {"ok": True, "source": "browser:Chrome", "creds": {"cookie_header": "c_user=1; xs=v3_browser"}}
+
+    monkeypatch.setattr(BC, "read_browser_cookies", fake_read_browser)
+    res2 = await eng.keepalive_if_due(now=1_800_030_000.0, interval_s=3600.0)
+    assert res2.get("ok") is True and res2.get("reloaded_from_browser") is True
+    assert "xs=v3_browser" in auth_store.load("muse")["cookie_header"]
+
+    # 3. Expired cookie & browser has no newer cookie -> records auth_expired_at and notifies user once
+    auth_store.save("muse", {"cookie_header": "c_user=1; xs=dead", "last_keepalive_at": 0})
+    eng._last_keepalive_mono = 0.0
+
+    async def fake_read_none(bot, shell=None, machine_id=""):
+        return {"ok": False}
+
+    monkeypatch.setattr(BC, "read_browser_cookies", fake_read_none)
+    notifs = []
+    class _Notif:
+        async def notify(self, kind, title, body="", **kw):
+            notifs.append((kind, title, body))
+
+    res3 = await eng.keepalive_if_due(now=1_800_060_000.0, notifier=_Notif(), interval_s=3600.0)
+    assert res3.get("ok") is False and res3.get("auth_error") is True
+    assert auth_store.load("muse").get("auth_expired_at") == 1_800_060_000.0
+    assert len(notifs) == 1 and notifs[0][0] == "muse_auth_expired"
+
+
+@pytest.mark.asyncio
+async def test_cue_sync_default_dm_user_messages_desc_fallback_and_cloud_tick(tmp_path):
+    import time
+    store = Store(str(tmp_path / "aiw.db"))
+    bots = B.Bots(store, secrets=SecretBox(store, str(tmp_path)))
+    bots.auth_store.save("cue", {"api_key": "sk-manus-test", "mode": "openapi", "source": "manual"})
+
+    mode = {"step": 1}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert req.url.path.endswith("/task.listMessages")
+        order = req.url.params.get("order")
+        start_id = req.url.params.get("start_event_id")
+        if mode["step"] == 1:
+            # First bootstrap on an empty Cue DM (session was empty -> resolved to agent-default-main_task)
+            assert req.url.params.get("task_id") == "agent-default-main_task"
+            assert order == "desc"
+            return httpx.Response(200, json={"ok": True, "messages": [
+                {"id": "e2", "type": "assistant_message", "assistant_message": {
+                    "contents": [{"type": "text", "text": "已帮你整理好今天的日程。"}]
+                }},
+                {"id": "e1", "type": "user_message", "user_message": {"content": "在网页端发的消息：帮我整理日程"}},
+            ]})
+        # Step 2: start_event_id cursor rejected with HTTP 400 -> must recover via order=desc fallback!
+        if start_id:
+            return httpx.Response(400, json={"ok": False, "error": "invalid start_event_id"})
+        if order == "desc":
+            return httpx.Response(200, json={"ok": True, "messages": [
+                {"id": "e3", "type": "assistant_message", "assistant_message": {"content": "后台定时调研已完成！"}},
+                {"id": "e2", "type": "assistant_message", "assistant_message": {"content": "已帮你整理好今天的日程。"}},
+            ]})
+        return httpx.Response(200, json={"ok": True, "messages": []})
+
+    bots.engines["cue"].transport = httpx.MockTransport(handler)
+    dm = bots.dm("cue")
+    assert not dm.get("session")
+
+    # Step 1: Empty DM syncs both external user_message and assistant contents[] and binds session
+    added1 = await bots.sync_cloud(dm["id"], min_interval_s=0)
+    assert added1 == 2
+    assert bots.conv(dm["id"])["session"] == "agent-default-main_task"
+    msgs1 = bots.messages(dm["id"])
+    assert [(m["role"], m["text"]) for m in msgs1] == [
+        ("user", "在网页端发的消息：帮我整理日程"),
+        ("bot", "已帮你整理好今天的日程。"),
+    ]
+
+    # Step 2: Broken start_event_id recovers via desc fallback inside cloud_tick()
+    mode["step"] = 2
+    bots.engines["cue"]._last_sync[dm["id"]] = 0.0
+    bots._last_cloud_tick = 0.0
+    await bots.cloud_tick(time.time() + 120.0)
+    msgs2 = bots.messages(dm["id"])
+    assert len(msgs2) == 3 and msgs2[-1]["text"] == "后台定时调研已完成！"

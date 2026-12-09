@@ -1577,17 +1577,37 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
 
     @app.post("/api/settings/notify/test_sounds", dependencies=[Depends(auth)])
     async def test_sounds():
-        """3.9.0: one Bark push per ringtone, 3 s apart, so each spoken sound can be checked on the phone."""
+        """Send one push per distinct voice category, 3 s apart (works for both Aiw direct push and Bark)."""
         from . import notify as _n
-        samples = [("confirm", "需要你确认", ""), ("input", "需要你填写资料", ""), ("input", "需要你接管桌面", "takeover/x"),
-                   ("input", "任务卡住了，等你处理", ""), ("input", "Agent 在问你", ""), ("done", "任务完成", ""),
-                   ("failed", "任务失败", ""), ("watch", "追踪提醒", ""), ("watch_error", "监控出错", ""),
-                   ("xhs_warning", "小红书", ""), ("test", "Aiw", "")]
+        samples = [
+            ("done", "任务完成", ""),
+            ("done", "自动化完成：每日定时任务", ""),
+            ("failed", "任务失败了", ""),
+            ("confirm", "需要你确认", ""),
+            ("input", "需要你填写资料", ""),
+            ("input", "需要你接管桌面", "takeover/x"),
+            ("input", "任务卡住了，等你处理", ""),
+            ("input", "Agent 在问你", ""),
+            ("callrec_todo", "通话提醒：黄艳 交代了 1 件事", "callrec/test"),
+            ("reply", "Cue 回复了", "bots"),
+            ("reply", "引擎群聊「开发群」", "bots"),
+            ("reply", "小秘回复了", "chat"),
+            ("checkin", "自动签到 3/3 成功", ""),
+            ("watch", "京东降价提醒", ""),
+            ("watch", "订单已提交：耳机", ""),
+            ("watch_error", "监控出错了", ""),
+            ("event", "15 分钟后：产品评审会", ""),
+            ("review", "每日回顾", ""),
+            ("health", "今日健康小结", ""),
+            ("xhs_warning", "小红书需要处理", ""),
+            ("muse_auth_expired", "Meta Muse 登录已过期", "bots"),
+            ("test", "Aiw 小秘提醒", ""),
+        ]
 
         async def run():
             for kind, title, path in samples:
                 snd = _n.sound_for(kind, title, path)
-                await notifier._push(f"铃声测试：{title}", f"这条的铃声是 {snd}", kind, path or "chat")
+                await notifier.notify(kind, f"语音测试：{title}", f"对应语音：{snd}", deep=path or "chat")
                 await asyncio.sleep(3)
         asyncio.create_task(run())
         return {"sent": len(samples), "sounds": [_n.sound_for(k, t, p) for k, t, p in samples]}

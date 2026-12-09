@@ -1,4 +1,5 @@
 import SwiftUI
+import AVFoundation
 
 struct SettingsView: View {
     @EnvironmentObject var api: API
@@ -206,6 +207,11 @@ private struct DirectPushSection: View {
                 Text("系统默认").tag("default")
                 Text("静音").tag("off")
             }
+            NavigationLink {
+                DirectPushVoiceListView()
+            } label: {
+                Label("查看与试听各类提示语音（22种）", systemImage: "waveform")
+            }
             if loaded {
                 Picker("Bark 策略", selection: Binding(get: { barkMode }, set: { v in Task { await saveBarkMode(v) } })) {
                     Text("仅离线兜底（推荐）").tag("fallback")
@@ -259,6 +265,82 @@ private struct DirectPushSection: View {
             msg = "已发送测试通知"
         } catch {
             msg = "发送失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+private struct DirectPushVoiceListView: View {
+    @State private var player: AVAudioPlayer?
+    @State private var playing = ""
+
+    private let items: [(String, String, String)] = [
+        ("aiw-wancheng", "任务完成", "电脑/桌面任务执行完成"),
+        ("aiw-zidonghua", "自动化执行完成", "定时自动化 / 手机例程完成"),
+        ("aiw-shibai", "任务失败了", "任务或例程执行失败"),
+        ("aiw-shouquan", "请授权", "任务或引擎等待你确认操作"),
+        ("aiw-huida", "有问题需要你回答", "Agent 提问等你回复"),
+        ("aiw-jieguan", "请接管桌面", "需要人工接管 / 过验证码"),
+        ("aiw-tianxie", "请填写资料", "表单资料待填写"),
+        ("aiw-kazhu", "任务卡住了，请处理", "任务长时间停滞"),
+        ("aiw-tonghua", "有新的通话待办", "通话录音提取出对方交代的事"),
+        ("aiw-yinqing", "引擎有新回复", "Cue / Muse / Codex / Claude 等回复"),
+        ("aiw-qunliao", "引擎群聊有新消息", "多引擎协作群聊消息"),
+        ("aiw-huifu", "球球回复你了", "主聊天窗口小秘回复"),
+        ("aiw-qiandao", "自动签到完成", "每日自动签到结果"),
+        ("aiw-jiangjia", "价格提醒", "京东/淘宝降价或网页变化"),
+        ("aiw-xiadan", "商品已提交订单", "自动下单待付款"),
+        ("aiw-jiankong", "监控出错了", "价格/网页监控读取失败"),
+        ("aiw-richeng", "日程快开始了", "日历日程开始前提醒"),
+        ("aiw-huigu", "每日回顾已生成", "每晚自动生成的回顾摘要"),
+        ("aiw-jiankang", "今日健康小结", "每日健康数据汇总"),
+        ("aiw-xiaohongshu", "小红书需要你处理", "小红书运营需审核或登录"),
+        ("aiw-denglu", "登录已过期，请重新授权", "Muse Cookie 或连接器失效"),
+        ("aiw-tixing", "小秘提醒", "通用提醒与测试通知"),
+    ]
+
+    var body: some View {
+        List {
+            Section(footer: Text("点任意一行即可试听；对应类型的推送到达时会自动播报该中文语音，锁屏状态下也能正常播放。")) {
+                ForEach(items, id: \.0) { item in
+                    Button {
+                        play(item.0)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: playing == item.0 ? "speaker.wave.3.fill" : "play.circle.fill")
+                                .foregroundColor(amber)
+                                .font(.title3)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("「\(item.1)」")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(.primary)
+                                Text(item.2)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+        }
+        .navigationTitle("各类提示语音")
+        .navigationBarTitleDisplayMode(.inline)
+        .onDisappear { player?.stop(); player = nil }
+    }
+
+    private func play(_ name: String) {
+        guard let url = Bundle.main.url(forResource: name, withExtension: "caf") else { return }
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        player?.stop()
+        if let p = try? AVAudioPlayer(contentsOf: url) {
+            player = p
+            playing = name
+            p.play()
+            DispatchQueue.main.asyncAfter(deadline: .now() + p.duration + 0.2) {
+                if playing == name { playing = "" }
+            }
         }
     }
 }

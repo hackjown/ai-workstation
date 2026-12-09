@@ -42,29 +42,44 @@ WAITING_KINDS = ("confirm", "input")
 WATCH_KINDS = ("watch", "watch_error")
 GROUPS = {"done": "任务", "failed": "任务", "confirm": "需要你", "input": "需要你", "watch": "价格监控",
           "watch_error": "价格监控", "xhs_warning": "小红书", "xhs_login": "小红书",
-          "review": "每日回顾", "callrec_todo": "通话提醒"}
+          "review": "每日回顾", "callrec_todo": "通话提醒", "reply": "消息", "checkin": "自动签到",
+          "event": "日程", "health": "健康", "muse_auth_expired": "登录授权", "connector": "登录授权"}
 
 
-# push -> the Bark ringtone (file name without .caf in apps/web/sounds/), and what it says
+# push -> the voice ringtone (file name without .caf in apps/web/sounds/, bundled into AIW.app), and what it says
 SOUNDS = {
     "shouquan": ("aiw-shouquan", "请授权"),             # confirm: approve an action
     "tianxie": ("aiw-tianxie", "请填写资料"),           # input: a form to fill
     "jieguan": ("aiw-jieguan", "请接管桌面"),           # input: a takeover (captcha, login)
     "kazhu": ("aiw-kazhu", "任务卡住了，请处理"),        # input: a stuck task waiting for 继续 / 停止
     "huida": ("aiw-huida", "有问题需要你回答"),          # input: the agent asks a question (and its reminder)
-    "wancheng": ("aiw-wancheng", "任务完成"),
-    "shibai": ("aiw-shibai", "任务失败了"),
+    "wancheng": ("aiw-wancheng", "任务完成"),           # done: regular computer/desktop task done
+    "zidonghua": ("aiw-zidonghua", "自动化执行完成"),    # done: automation / phone routine finished
+    "shibai": ("aiw-shibai", "任务失败了"),             # failed: task or routine failed
     "jiangjia": ("aiw-jiangjia", "价格提醒"),           # watch: a price / page watch fired
+    "xiadan": ("aiw-xiadan", "商品已提交订单"),          # watch: auto-order submitted
     "jiankong": ("aiw-jiankong", "监控出错了"),         # watch_error
     "xiaohongshu": ("aiw-xiaohongshu", "小红书需要你处理"),
-    "tixing": ("aiw-tixing", "小秘提醒"),               # anything else (briefings, tests)
+    "tonghua": ("aiw-tonghua", "有新的通话待办"),        # callrec_todo: action item extracted from call recording
+    "yinqing": ("aiw-yinqing", "引擎有新回复"),          # reply: Cue / Muse / Codex / Claude / etc.
+    "qunliao": ("aiw-qunliao", "引擎群聊有新消息"),      # reply: bot group chat
+    "huifu": ("aiw-huifu", "球球回复你了"),             # reply: main chat reply
+    "qiandao": ("aiw-qiandao", "自动签到完成"),          # checkin: daily auto check-in summary
+    "richeng": ("aiw-richeng", "日程快开始了"),          # event: calendar lead reminder
+    "huigu": ("aiw-huigu", "每日回顾已生成"),            # review: daily review ready
+    "jiankang": ("aiw-jiankang", "今日健康小结"),        # health: daily health summary
+    "denglu": ("aiw-denglu", "登录已过期，请重新授权"),   # muse_auth_expired / connector reauth
+    "tixing": ("aiw-tixing", "小秘提醒"),               # anything else (general notices, tests)
 }
 
 
 # 3.9.17: sounds bundled in the Bark app (they play on a locked phone), per voice key
 BUILTIN = {"shouquan": "alarm", "tianxie": "multiwayinvitation", "jieguan": "alarm", "kazhu": "alarm",
-           "huida": "multiwayinvitation", "wancheng": "glass", "shibai": "descent", "jiangjia": "bell",
-           "jiankong": "descent", "xiaohongshu": "bell", "tixing": "newsflash"}
+           "huida": "multiwayinvitation", "wancheng": "glass", "zidonghua": "glass", "shibai": "descent",
+           "jiangjia": "bell", "xiadan": "bell", "jiankong": "descent", "xiaohongshu": "bell",
+           "tonghua": "bell", "yinqing": "glass", "qunliao": "glass", "huifu": "newsflash",
+           "qiandao": "glass", "richeng": "bell", "huigu": "newsflash", "jiankang": "newsflash",
+           "denglu": "alarm", "tixing": "newsflash"}
 
 
 def sound_mode(cfg: dict) -> str:
@@ -83,17 +98,51 @@ def builtin_sound_for(kind: str, title: str = "", path: str = "") -> str:
     return BUILTIN[key]
 
 
+_ENGINE_TITLE_HINTS = ("cue", "muse", "codex", "claude", "grok", "codebuddy", "antigravity", "agent", "引擎")
+
+
 def sound_for(kind: str, title: str = "", path: str = "") -> str:
-    """The Bark sound for a push, from its kind (and, for "input", what it is waiting for)."""
-    if kind == "confirm":
+    """Choose the distinct spoken Chinese ringtone (.caf basename) for each notification kind/title/path."""
+    k = str(kind or "").strip().lower()
+    t = str(title or "")
+    tl = t.lower()
+    p = str(path or "")
+    if k == "confirm":
         key = "shouquan"
-    elif kind == "input":
-        key = ("jieguan" if path.startswith("takeover/") or "接管" in title else
-               "tianxie" if "填写" in title or "资料" in title else
-               "kazhu" if "卡住" in title else "huida")
+    elif k == "input":
+        key = ("jieguan" if p.startswith("takeover/") or "接管" in t or "人工验证" in t else
+               "tianxie" if "填写" in t or "资料" in t else
+               "kazhu" if "卡住" in t else "huida")
+    elif k == "done":
+        key = "zidonghua" if ("自动化" in t or "例程" in t) else "wancheng"
+    elif k == "watch":
+        key = "xiadan" if ("订单已提交" in t or "正在下单" in t) else "jiangjia"
+    elif k == "reply":
+        if "群聊" in t or "group=" in p or p.startswith("bots/group"):
+            key = "qunliao"
+        elif p.startswith("bots") or any(h in tl for h in _ENGINE_TITLE_HINTS):
+            key = "yinqing"
+        else:
+            key = "huifu"
+    elif k in ("muse_auth_expired", "connector"):
+        key = "denglu"
     else:
-        key = {"done": "wancheng", "failed": "shibai", "watch": "jiangjia", "watch_error": "jiankong",
-               "xhs_warning": "xiaohongshu", "xhs_login": "xiaohongshu"}.get(kind, "tixing")
+        key = {
+            "failed": "shibai",
+            "watch_error": "jiankong",
+            "xhs_warning": "xiaohongshu",
+            "xhs_login": "xiaohongshu",
+            "callrec_todo": "tonghua",
+            "checkin": "qiandao",
+            "event": "richeng",
+            "review": "huigu",
+            "health": "jiankang",
+        }.get(k, "")
+        if not key:
+            if any(w in t for w in ("已过期", "重新登录", "重新授权")):
+                key = "denglu"
+            else:
+                key = "tixing"
     return SOUNDS[key][0]
 
 

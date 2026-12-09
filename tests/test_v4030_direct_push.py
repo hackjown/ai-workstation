@@ -116,3 +116,39 @@ def test_direct_push_ios_web_and_ipa_sound_wiring():
     app_js = (WEB / "app.js").read_text()
     assert "bark_mode" in ui_js and "Aiw 原生直推" in ui_js
     assert "bark_mode" in app_js
+
+
+def test_distinct_voice_sounds_per_notification_type():
+    from aiw_api import notify as N
+
+    cases = [
+        ("done", "任务完成", "task/1", "aiw-wancheng"),
+        ("done", "自动化完成：每日备份", "chat", "aiw-zidonghua"),
+        ("done", "手机例程完成：每日签到", "chat", "aiw-zidonghua"),
+        ("failed", "任务失败", "task/2", "aiw-shibai"),
+        ("confirm", "需要你确认", "task/3", "aiw-shouquan"),
+        ("callrec_todo", "通话提醒：黄艳 交代了 2 件事", "callrec/r1", "aiw-tonghua"),
+        ("reply", "Cue 回复了", "bots", "aiw-yinqing"),
+        ("reply", "引擎群聊「开发群」", "bots", "aiw-qunliao"),
+        ("reply", "小秘回复了", "chat?m=1", "aiw-huifu"),
+        ("checkin", "自动签到 3/3 成功", "chat", "aiw-qiandao"),
+        ("watch", "京东降价：耳机", "monitor/w1", "aiw-jiangjia"),
+        ("watch", "订单已提交：耳机", "monitor/w1", "aiw-xiadan"),
+        ("watch_error", "监控出错了", "monitor/w1", "aiw-jiankong"),
+        ("event", "15 分钟后：产品会", "chat", "aiw-richeng"),
+        ("review", "每日回顾", "chat", "aiw-huigu"),
+        ("health", "今日健康小结", "chat", "aiw-jiankang"),
+        ("muse_auth_expired", "Meta Muse 登录已过期", "bots", "aiw-denglu"),
+        ("connector", "Google 需要重新授权", "chat", "aiw-denglu"),
+        ("xhs_login", "小红书需要登录一次", "chat", "aiw-xiaohongshu"),
+        ("test", "Aiw", "chat", "aiw-tixing"),
+    ]
+    sounds_dir = WEB / "sounds"
+    for kind, title, path, expected in cases:
+        got = N.sound_for(kind, title, path)
+        assert got == expected, (kind, title, path, got, expected)
+        assert (sounds_dir / f"{got}.caf").stat().st_size > 10000
+    assert len(N.SOUNDS) == 22
+    for fname, _label in N.SOUNDS.values():
+        assert (sounds_dir / f"{fname}.caf").stat().st_size > 10000
+

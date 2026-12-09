@@ -43,7 +43,10 @@ struct AiwApp: App {
                         ExternalAudioGuard.shared.noteInterruptionEnded()
                     }
                     ImportCenter.shared.collectShared()
-                    if api.configured { DeviceBridge.shared.enterForeground() }
+                    if api.configured {
+                        hub.ensureConnected()
+                        DeviceBridge.shared.enterForeground()
+                    }
                 }   // v3.9.28: at once
                 // v3.9.27: iOS drops the socket anyway; calls queue on the server. v4.0.7: unless 控制 iPhone 界面 keeps it alive
                 if p == .background { DeviceBridge.shared.enterBackground() }
@@ -67,34 +70,118 @@ final class NotifyDelegate: NSObject, UNUserNotificationCenterDelegate {
     }
 }
 
-/// The console-wide stream (/ws/events): task status changes and notifications. Views listen to `tick`.
+/// The console-wide stream (/ws/events?client=ios): task status changes + native Aiw direct push notifications
+/// (supports offline catch-up via `after`, timeSensitive interruption, thread grouping, and lock-screen bundled voice sounds).
 final class Hub: ObservableObject {
     static let shared = Hub()
     @Published var tick = 0
     @Published var lastEvent: JSON = [:]
+    @Published var connected = false
+    @Published var directSound: String = UserDefaults.standard.string(forKey: "aiw.push.sound") ?? "voice" {
+        didSet { UserDefaults.standard.set(directSound, forKey: "aiw.push.sound") }
+    }
     /// Every event, one by one (onChange(of: tick) can coalesce a burst; the chat must not miss a message)
     let events = PassthroughSubject<JSON, Never>()
     private var sock: Socket?
+    private let tsKey = "aiw.push.lastTs"
+    private let seenKey = "aiw.push.seenIds"
+
+    private var lastNotifTs: Double {
+        get {
+            let v = UserDefaults.standard.double(forKey: tsKey)
+            if v > 0 { return v }
+            let now = Date().timeIntervalSince1970
+            UserDefaults.standard.set(now, forKey: tsKey)
+            return now
+        }
+        set {
+            if newValue > UserDefaults.standard.double(forKey: tsKey) {
+                UserDefaults.standard.set(newValue, forKey: tsKey)
+            }
+        }
+    }
+
+    private func isSeenOrMark(_ id: String) -> Bool {
+        guard !id.isEmpty else { return false }
+        var arr = UserDefaults.standard.stringArray(forKey: seenKey) ?? []
+        if arr.contains(id) { return true }
+        arr.append(id)
+        if arr.count > 120 { arr = Array(arr.suffix(120)) }
+        UserDefaults.standard.set(arr, forKey: seenKey)
+        return false
+    }
+
+    private func eventsURL() -> URL? {
+        let after = String(format: "%.3f", lastNotifTs)
+        return API.shared.wsURL("/ws/events?client=ios&after=\(after)")
+    }
+
     func start() {
         stop()
-        guard let u = API.shared.wsURL("/ws/events") else { return }
-        let s = Socket(u)
+        guard API.shared.configured else { return }
+        _ = lastNotifTs   // seed watermark on first run so ancient history is not replayed
+        let s = Socket(urlProvider: { [weak self] in self?.eventsURL() })
+        s.onStateChange = { [weak self] up in
+            self?.connected = up
+        }
         s.onMessage = { [weak self] m in
             guard let self = self else { return }
             self.lastEvent = m
             self.tick += 1
             self.events.send(m)
             if m.s("kind") == "notification" {
-                let n = m.o("notification")
-                let c = UNMutableNotificationContent()
-                c.title = n.s("title"); c.body = n.s("body"); c.sound = .default
-                if !n.s("deep").isEmpty { c.userInfo = ["deep": n.s("deep")] }
-                UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: n.s("id"), content: c, trigger: nil))
+                self.deliverLocalNotification(m.o("notification"))
             }
         }
         s.start(); sock = s
     }
-    func stop() { sock?.stop(); sock = nil }
+
+    func ensureConnected() {
+        guard API.shared.configured else { return }
+        if sock == nil {
+            start()
+        } else {
+            sock?.reconnectIfNeeded()
+        }
+    }
+
+    func stop() {
+        sock?.stop()
+        sock = nil
+        connected = false
+    }
+
+    private func deliverLocalNotification(_ n: JSON) {
+        let nid = n.s("id").isEmpty ? UUID().uuidString : n.s("id")
+        if isSeenOrMark(nid) { return }
+        let ts = n.d("created_at")
+        if ts > 0 { lastNotifTs = ts } else { lastNotifTs = Date().timeIntervalSince1970 }
+
+        let c = UNMutableNotificationContent()
+        c.title = n.s("title").isEmpty ? "Aiw" : n.s("title")
+        c.body = n.s("body")
+        let grp = n.s("group")
+        if !grp.isEmpty { c.threadIdentifier = grp }
+        let lvl = n.s("level").lowercased()
+        if lvl == "timesensitive" || lvl == "critical" {
+            c.interruptionLevel = .timeSensitive
+        }
+        let sndMode = directSound
+        if sndMode == "off" {
+            c.sound = nil
+        } else if sndMode == "voice" {
+            let snd = n.s("sound")
+            if !snd.isEmpty && Bundle.main.path(forResource: snd, ofType: "caf") != nil {
+                c.sound = UNNotificationSound(named: UNNotificationSoundName("\(snd).caf"))
+            } else {
+                c.sound = .default
+            }
+        } else {
+            c.sound = .default
+        }
+        if !n.s("deep").isEmpty { c.userInfo = ["deep": n.s("deep")] }
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: nid, content: c, trigger: nil))
+    }
 }
 
 struct ConnectView: View {

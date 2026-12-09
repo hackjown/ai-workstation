@@ -23,6 +23,8 @@ mkdir -p $APP/takeover && cp ../web/takeover.html ../web/takeover.js $APP/takeov
 mkdir -p $APP/mdview/vendor/markdown && cp ../web/mdview.html ../web/mdview.js ../web/mdview.css $APP/mdview/ && cp ../web/vendor/markdown/*.js ../web/vendor/markdown/LICENSE-* $APP/mdview/vendor/markdown/
 # v3.9.69 engine avatars (EngineView.swift EngineAvatar): the real logos, PNG
 mkdir -p $APP/engines && cp engines/eng-*.png engines/LICENSE $APP/engines/
+# Native direct push Chinese voice ringtones (AiwApp.swift Hub): placed at bundle root so UNNotificationSound plays them even on lock screen
+cp ../web/sounds/aiw-*.caf $APP/ 2>/dev/null || true
 # App icon (the 球球 face): loose PNGs from the 1024 master for CFBundleIconFiles, then Assets.car via actool when it works
 python3 - "$APP" <<'PY'
 import sys; from PIL import Image

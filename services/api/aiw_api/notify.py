@@ -173,17 +173,67 @@ def _bark_ok(r) -> bool:
 class Notifier:
     def __init__(self, store, secrets=None):
         self.store, self.secrets = store, secrets
-        self.subscribers: set = set()   # WebSockets of open consoles
+        self.subscribers: set = set()      # WebSockets of open consoles (web + iOS)
+        self.app_subscribers: set = set()  # WebSockets of native Aiw iOS/mobile apps (?client=ios)
+        try:
+            self.store._x("ALTER TABLE notifications ADD COLUMN deep TEXT")
+        except Exception:  # noqa: BLE001  already exists
+            pass
 
-    async def broadcast(self, msg: dict):
+    def register(self, ws, client: str = "") -> None:
+        self.subscribers.add(ws)
+        if str(client or "").strip().lower() in ("ios", "app", "iphone", "ipad"):
+            self.app_subscribers.add(ws)
+
+    def unregister(self, ws) -> None:
+        self.subscribers.discard(ws)
+        self.app_subscribers.discard(ws)
+
+    def has_app_online(self) -> bool:
+        return bool(self.app_subscribers)
+
+    def enrich(self, row: dict, deep: Optional[str] = None, level: Optional[str] = None) -> dict:
+        """Attach rich iOS direct-push metadata (deep, group, level, sound) to a notification row."""
+        kind = str(row.get("kind") or "")
+        title = str(row.get("title") or "")
+        path = deep or str(row.get("deep") or "").strip() or deep_path(
+            kind, row.get("task_id"), None, None
+        )
+        eff_level = level or ("timeSensitive" if (kind in WAITING_KINDS or kind in ("callrec_todo", "review", "muse_auth_expired")) else "active")
+        return {
+            **row,
+            "deep": path,
+            "group": GROUPS.get(kind, "Aiw"),
+            "level": eff_level,
+            "sound": sound_for(kind, title, path),
+        }
+
+    def missed_since(self, since_ts: float, limit: int = 20) -> list[dict]:
+        """Unread notifications created after `since_ts` (capped to last 24h) for iOS reconnect catch-up."""
+        import time as _t
+        floor = max(float(since_ts or 0), _t.time() - 86400.0)
+        if since_ts <= 0:
+            return []
+        rows = self.store._x(
+            "SELECT * FROM notifications WHERE read=0 AND created_at>? ORDER BY created_at ASC LIMIT ?",
+            (floor, max(1, min(int(limit or 20), 50))),
+        )
+        return [self.enrich(r) for r in rows]
+
+    async def broadcast(self, msg: dict) -> int:
+        """Fan out to all connected consoles; returns how many native Aiw app sockets received it."""
         dead = []
+        app_delivered = 0
         for ws in list(self.subscribers):
             try:
                 await ws.send_json(msg)
+                if ws in self.app_subscribers:
+                    app_delivered += 1
             except Exception:  # noqa: BLE001
                 dead.append(ws)
         for ws in dead:
-            self.subscribers.discard(ws)
+            self.unregister(ws)
+        return app_delivered
 
     async def notify(self, kind: str, title: str, body: str = "", task_id=None, thread_id=None, link=None,
                      push: bool = True, deep: Optional[str] = None, watch_id: Optional[str] = None,
@@ -198,12 +248,17 @@ class Notifier:
                 except Exception:  # noqa: BLE001
                     watch_id = None
             deep = deep_path(kind, task_id, watch_id, message_id)
-        n = self.store.insert("notifications", {"kind": kind, "title": title, "body": (body or "")[:2000],
-                                                "task_id": task_id, "thread_id": thread_id, "link": link, "read": 0})
-        n = {**n, "deep": deep}
-        await self.broadcast({"kind": "notification", "notification": n})
+        row_data = {"kind": kind, "title": title, "body": (body or "")[:2000],
+                    "task_id": task_id, "thread_id": thread_id, "link": link, "deep": deep, "read": 0}
+        try:
+            n = self.store.insert("notifications", row_data)
+        except Exception:  # noqa: BLE001  fallback if a test store lacks deep column
+            row_data.pop("deep", None)
+            n = self.store.insert("notifications", row_data)
+        n = self.enrich(n, deep=deep, level=level)
+        app_delivered = await self.broadcast({"kind": "notification", "notification": n})
         if push:
-            asyncio.create_task(self._push(title, body or "", kind, deep, level=level))
+            asyncio.create_task(self._push(title, body or "", kind, deep, level=level, app_delivered=app_delivered))
         return n
 
     def _log_push(self, entry: dict):
@@ -242,16 +297,26 @@ class Notifier:
         self._log_push({"kind": kind, "title": title[:60], "ok": False, "error": last[:400]})
         return False
 
-    async def _push(self, title: str, body: str, kind: str = "", deep: str = "chat", level: Optional[str] = None):
+    async def _push(self, title: str, body: str, kind: str = "", deep: str = "chat",
+                    level: Optional[str] = None, app_delivered: int = 0):
         cfg = self.store.kv_get("notify", {}) or {}
         bark = cfg.get("bark_url") or (self.secrets.get("bark_url") if self.secrets else None)
+        bark_mode = str(cfg.get("bark_mode") or "fallback").strip().lower()
+        if bark_mode not in ("fallback", "always", "off"):
+            bark_mode = "fallback"
         ntfy = cfg.get("ntfy_url")
         hook = cfg.get("webhook_url")
         mode, pub = link_settings(cfg)
         click = web_url(pub, deep) if mode == "web" else app_url(deep)
+        if app_delivered > 0 and bark_mode in ("fallback", "off") and deep != "open":
+            self._log_push({"kind": kind, "title": title[:60], "ok": True, "via": "ios_direct",
+                            "app_clients": app_delivered, "skipped_bark": bool(bark)})
         try:
             async with httpx.AsyncClient(timeout=15) as c:
-                if bark:
+                should_bark = bool(bark) and bark_mode != "off" and (
+                    bark_mode == "always" or app_delivered <= 0 or deep == "open"
+                )
+                if should_bark:
                     await self._bark(c, bark, title, body, kind, deep, cfg, level)
                 if ntfy:
                     await c.post(ntfy, params={"title": title}, headers={"Click": click}, content=body[:2000].encode())

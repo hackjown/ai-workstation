@@ -1382,8 +1382,9 @@ async function loadSettings() {
     <div class="row gap wrap"><button class="btn primary">保存</button>${vmnet.pve ? `<button type="button" class="btn" onclick="detectVmIp()">从 PVE 检测</button>` : ""}</div></form>
 
   <form class="card sec" id="sNotify" onsubmit="saveNotify(event)"><h3>${icon("bell")} 手机推送</h3>
-    <div class="muted">任务完成、失败、需要确认或回答、追踪触发时推送。iPhone 推荐 Bark。</div>
-    <div class="kv"><span class="muted">Bark 地址</span><input name="bark_url" value="${esc(notify.bark_url || "")}" placeholder="https://api.day.app/你的key" />
+    <div class="muted">任务完成、失败、需要确认或回答、追踪触发时推送。巨魔版 Aiw 已支持原生直推（当前：${notify.app_online ? "<b>在线</b>" : "离线"}），Bark 仅作可选兜底。</div>
+    <div class="kv"><span class="muted">Bark 策略</span><select name="bark_mode"><option value="fallback"${(notify.bark_mode || "fallback") === "fallback" ? " selected" : ""}>仅 Aiw 离线时用 Bark 兜底（推荐）</option><option value="off"${notify.bark_mode === "off" ? " selected" : ""}>停用 Bark（纯 Aiw 直推）</option><option value="always"${notify.bark_mode === "always" ? " selected" : ""}>始终同时发 Bark</option></select>
+    <span class="muted">Bark 地址</span><input name="bark_url" value="${esc(notify.bark_url || "")}" placeholder="https://api.day.app/你的key（可选）" />
     <span class="muted">ntfy 主题</span><input name="ntfy_url" value="${esc(notify.ntfy_url || "")}" placeholder="https://ntfy.sh/aiw-xxxx" />
     <span class="muted">Webhook</span><input name="webhook_url" value="${esc(notify.webhook_url || "")}" placeholder="POST {title, body}" />
     <span class="muted">Bark 铃声</span><select name="bark_sound"><option value="builtin"${!["voice", "off"].includes(notify.bark_sound) ? " selected" : ""}>Bark 内置铃声（锁屏也响，推荐）</option><option value="voice"${notify.bark_sound === "voice" ? " selected" : ""}>女声语音（只在解锁时响）</option><option value="off"${notify.bark_sound === "off" ? " selected" : ""}>Bark 默认铃声</option></select>
@@ -1710,7 +1711,7 @@ async function saveReviewPrefs(e) {   // v3.9.92 每日回顾
   catch (err) { toast(err.message); }
 }
 async function saveNotify(e) { e.preventDefault(); const f = e.target; await api("PUT", "/api/settings/notify", { bark_url: f.bark_url.value, ntfy_url: f.ntfy_url.value, webhook_url: f.webhook_url.value,
-  public_url: f.public_url ? f.public_url.value : undefined, link_mode: f.link_mode ? f.link_mode.value : undefined, bark_sound: f.bark_sound ? f.bark_sound.value : undefined, bark_critical: f.bark_critical ? f.bark_critical.value : undefined }); toast("已保存"); }
+  public_url: f.public_url ? f.public_url.value : undefined, link_mode: f.link_mode ? f.link_mode.value : undefined, bark_mode: f.bark_mode ? f.bark_mode.value : undefined, bark_sound: f.bark_sound ? f.bark_sound.value : undefined, bark_critical: f.bark_critical ? f.bark_critical.value : undefined }); toast("已保存"); }
 async function addMcp(e) {
   e.preventDefault(); const f = e.target; const cur = (await api("GET", "/api/integrations")).mcp_servers || [];
   cur.push({ name: f.name.value, url: f.url.value, headers: f.hk.value ? { [f.hk.value]: f.hv.value } : {} });

@@ -1530,18 +1530,32 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
 
     @app.get("/api/settings/notify", dependencies=[Depends(auth)])
     async def get_notify():
-        return store.kv_get("notify", {}) or {}
+        cfg = dict(store.kv_get("notify", {}) or {})
+        cfg.setdefault("bark_mode", "fallback")
+        cfg["app_online"] = notifier.has_app_online()
+        cfg["app_clients"] = len(notifier.app_subscribers)
+        return cfg
 
     @app.put("/api/settings/notify", dependencies=[Depends(auth)])
     async def put_notify(body: dict):
-        cfg = {k: (str(body.get(k) or "").strip() or None) for k in ("bark_url", "ntfy_url", "webhook_url", "public_url", "link_mode", "bark_sound",
-                                                             "bark_critical", "bark_volume")}
+        cur = store.kv_get("notify", {}) or {}
+        keys = ("bark_url", "ntfy_url", "webhook_url", "public_url", "link_mode", "bark_sound",
+                "bark_critical", "bark_volume", "bark_mode")
+        cfg = {}
+        for k in keys:
+            if k in body:
+                cfg[k] = str(body.get(k) or "").strip() or None
+            else:
+                cfg[k] = cur.get(k)
         if cfg["link_mode"] not in (None, "app", "web"):
             raise HTTPException(400, "link_mode is app or web")
+        if cfg["bark_mode"] not in (None, "fallback", "always", "off"):
+            raise HTTPException(400, "bark_mode is fallback, always, or off")
         if cfg["public_url"] and not cfg["public_url"].startswith(("http://", "https://")):
             raise HTTPException(400, "public_url must start with http:// or https://")
         store.kv_set("notify", cfg)
-        return cfg
+        return {**cfg, "bark_mode": cfg.get("bark_mode") or "fallback",
+                "app_online": notifier.has_app_online(), "app_clients": len(notifier.app_subscribers)}
 
     @app.get("/open/{path:path}")
     async def open_link(path: str, request: Request):
@@ -1597,8 +1611,11 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
 
     # ------------------------------------------------------------- notifications
     @app.get("/api/notifications", dependencies=[Depends(auth)])
-    async def notifications(unread: bool = False):
-        return store.all("notifications", "read=0" if unread else "1=1", limit=100)
+    async def notifications(unread: bool = False, since: float = 0.0):
+        if since > 0:
+            return notifier.missed_since(since, limit=50)
+        rows = store.all("notifications", "read=0" if unread else "1=1", limit=100)
+        return [notifier.enrich(r) for r in rows]
 
     @app.post("/api/notifications/read", dependencies=[Depends(auth)])
     async def read_notifications(body: dict):
@@ -2422,18 +2439,34 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
 
     @app.websocket("/ws/events")
     async def ws_events(ws: WebSocket):
-        """Console-wide stream: notifications, task status, plans (drives lists and badges)."""
+        """Console-wide stream: notifications, task status, plans (drives lists, badges, and iOS direct push)."""
         if not _ok(ws_token(ws)):
             await ws.close(code=4401); return
         await ws.accept()
-        notifier.subscribers.add(ws)
+        client_kind = str(ws.query_params.get("client") or "").strip().lower()
+        notifier.register(ws, client_kind)
         try:
+            # Offline catch-up for iOS app on reconnect: stream missed unread notifications created after `after`
+            raw_after = str(ws.query_params.get("after") or "").strip()
+            if raw_after:
+                try:
+                    after_ts = float(raw_after)
+                except ValueError:
+                    after_ts = 0.0
+                if after_ts > 0:
+                    for n in notifier.missed_since(after_ts, limit=20):
+                        await ws.send_json({"kind": "notification", "notification": n, "catchup": True})
             while True:
-                await ws.receive_text()
+                txt = await ws.receive_text()
+                if txt and "ping" in txt:
+                    try:
+                        await ws.send_json({"kind": "pong"})
+                    except Exception:  # noqa: BLE001
+                        break
         except WebSocketDisconnect:
             pass
         finally:
-            notifier.subscribers.discard(ws)
+            notifier.unregister(ws)
 
     @app.get("/api/health")
     async def health():

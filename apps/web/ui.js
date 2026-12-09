@@ -390,10 +390,12 @@ loadSettings = async function () {
   ${typeof travelSettingsHTML === "function" ? travelSettingsHTML(travelCfg, secNo("g-travel")) : ""}
 
   <form class="grp" id="g-notify" onsubmit="saveNotify(event)"><span id="sNotify" hidden></span>
-    <div class="grp-h"><h2>${secNo("g-notify")}通知</h2>${pill(!!(notify.bark_url || notify.ntfy_url || notify.webhook_url), "已配置", "未配置")}
+    <div class="grp-h"><h2>${secNo("g-notify")}通知</h2>${pill(!!(notify.app_online || notify.bark_url || notify.ntfy_url || notify.webhook_url), notify.app_online ? "Aiw 直推在线" : "已配置", "未配置")}
       <div class="act"><button type="button" class="btn sm" onclick="api('POST','/api/settings/notify/test').then(()=>toast('已发送测试通知'))">发送测试</button><button class="btn sm primary">保存</button></div></div>
     <div class="rows">
-      ${row("Bark", "iPhone 推荐", `<input name="bark_url" value="${esc(notify.bark_url || "")}" placeholder="https://api.day.app/你的key" />`)}
+      ${row("Aiw 原生直推", "巨魔后台保活直连弹窗，支持锁屏语音与断线补拉，不依赖 Bark", "", pill(!!notify.app_online, `已在线 (${notify.app_clients || 1})`, "离线"))}
+      ${row("Bark 策略", "避免 Aiw 直推与 Bark 重复弹窗", `<select name="bark_mode"><option value="fallback" ${(notify.bark_mode || "fallback") === "fallback" ? "selected" : ""}>仅 Aiw 离线时用 Bark 兜底（推荐）</option><option value="off" ${notify.bark_mode === "off" ? "selected" : ""}>停用 Bark（纯 Aiw 直推）</option><option value="always" ${notify.bark_mode === "always" ? "selected" : ""}>始终同时发 Bark</option></select>`)}
+      ${row("Bark（可选兜底）", "留空即纯 Aiw 直推", `<input name="bark_url" value="${esc(notify.bark_url || "")}" placeholder="https://api.day.app/你的key（可选）" />`)}
       ${row("ntfy 主题", "", `<input name="ntfy_url" value="${esc(notify.ntfy_url || "")}" placeholder="https://ntfy.sh/aiw-xxxx" />`)}
       ${row("Webhook", "POST {title, body}", `<input name="webhook_url" value="${esc(notify.webhook_url || "")}" placeholder="https://…" />`)}
       ${row("点通知打开", "Bark 等推送点开后去哪里", `<select name="link_mode"><option value="app" ${(notify.link_mode || "app") === "app" ? "selected" : ""}>Aiw App（aiw://）</option><option value="web" ${notify.link_mode === "web" ? "selected" : ""}>网页版（需要公网地址）</option></select>`)}

@@ -320,9 +320,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         if API.shared.configured {
             _ = ExternalAudioGuard.shared
             CallRecorder.shared.boot()
+            Hub.shared.ensureConnected()
             DeviceBridge.shared.start()
             if application.applicationState == .background && KeepAlive.shared.wanted {
-                AiwDiag.log("保活", "后台自动拉起成功，正在恢复保活与设备桥")
+                AiwDiag.log("保活", "后台自动拉起成功，正在恢复保活、直推与设备桥")
                 KeepAlive.shared.start()
             }
         }

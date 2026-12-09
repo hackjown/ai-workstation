@@ -92,7 +92,9 @@ final class API: ObservableObject {
     func wsURL(_ path: String) -> URL? {
         let base = server.replacingOccurrences(of: "https://", with: "wss://").replacingOccurrences(of: "http://", with: "ws://")
         var c = URLComponents(string: base + path)
-        c?.queryItems = [URLQueryItem(name: "token", value: token)]
+        var items = c?.queryItems ?? []
+        items.append(URLQueryItem(name: "token", value: token))
+        c?.queryItems = items
         return c?.url
     }
 
@@ -171,39 +173,104 @@ final class UploadProgress: NSObject, URLSessionTaskDelegate {
     }
 }
 
-/// A websocket that reconnects and hands each JSON message to `onMessage` on the main thread.
+/// A websocket that reconnects, sends periodic keepalive pings, and hands each JSON message to `onMessage` on the main thread.
 final class Socket {
     private var task: URLSessionWebSocketTask?
     private var alive = false
-    private let url: URL
+    private var gen = 0
+    private var pingTimer: Timer?
+    private let urlProvider: () -> URL?
     var onMessage: (JSON) -> Void = { _ in }
-    init(_ url: URL) { self.url = url }
-    func start() { alive = true; connect() }
-    func stop() { alive = false; task?.cancel(with: .goingAway, reason: nil); task = nil }
+    var onStateChange: (Bool) -> Void = { _ in }
+    init(_ url: URL) { self.urlProvider = { url } }
+    init(urlProvider: @escaping () -> URL?) { self.urlProvider = urlProvider }
+
+    func start() {
+        alive = true
+        connect()
+    }
+
+    func stop() {
+        alive = false
+        gen += 1
+        DispatchQueue.main.async {
+            self.pingTimer?.invalidate()
+            self.pingTimer = nil
+            self.onStateChange(false)
+        }
+        task?.cancel(with: .goingAway, reason: nil)
+        task = nil
+    }
+
+    func reconnectIfNeeded() {
+        guard alive else { return }
+        if let t = task, t.state == .running {
+            t.sendPing { [weak self] err in
+                if err != nil {
+                    DispatchQueue.main.async { self?.connect() }
+                }
+            }
+            return
+        }
+        connect()
+    }
+
     func send(_ obj: JSON) {
         guard let d = try? JSONSerialization.data(withJSONObject: obj), let s = String(data: d, encoding: .utf8) else { return }
         task?.send(.string(s)) { _ in }
     }
+
     private func connect() {
-        guard alive else { return }
-        task = URLSession.shared.webSocketTask(with: url)
-        task?.resume()
-        receive()
+        guard alive, let url = urlProvider() else { return }
+        gen += 1
+        let myGen = gen
+        task?.cancel(with: .goingAway, reason: nil)
+        let t = URLSession.shared.webSocketTask(with: url)
+        task = t
+        t.resume()
+        DispatchQueue.main.async {
+            self.onStateChange(true)
+            self.pingTimer?.invalidate()
+            self.pingTimer = Timer.scheduledTimer(withTimeInterval: 25, repeats: true) { [weak self] _ in
+                guard let self = self, self.alive, self.gen == myGen, let cur = self.task else { return }
+                cur.sendPing { [weak self] err in
+                    if err != nil {
+                        DispatchQueue.main.async {
+                            guard let self = self, self.alive, self.gen == myGen else { return }
+                            self.onStateChange(false)
+                            self.connect()
+                        }
+                    }
+                }
+                self.send(["type": "ping"])
+            }
+        }
+        receive(t, gen: myGen)
     }
-    private func receive() {
-        task?.receive { [weak self] res in
-            guard let self = self else { return }
+
+    private func receive(_ t: URLSessionWebSocketTask, gen myGen: Int) {
+        t.receive { [weak self] res in
+            guard let self = self, self.alive, self.gen == myGen else { return }
             switch res {
             case .success(let m):
                 var data: Data?
                 if case .string(let s) = m { data = s.data(using: .utf8) }
                 if case .data(let d) = m { data = d }
                 if let d = data, let o = try? JSONSerialization.jsonObject(with: d) as? JSON {
-                    DispatchQueue.main.async { self.onMessage(o) }
+                    if o.s("kind") != "pong" {
+                        DispatchQueue.main.async { self.onMessage(o) }
+                    }
                 }
-                self.receive()
+                self.receive(t, gen: myGen)
             case .failure:
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.connect() }
+                DispatchQueue.main.async {
+                    guard self.alive && self.gen == myGen else { return }
+                    self.onStateChange(false)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                        guard let self = self, self.alive, self.gen == myGen else { return }
+                        self.connect()
+                    }
+                }
             }
         }
     }

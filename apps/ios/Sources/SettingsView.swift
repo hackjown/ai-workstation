@@ -103,6 +103,7 @@ struct SettingsView: View {
                 Section(footer: Text("定时在 iPhone 上按步骤操作 App（如每天签到）、录制操作、自动解锁与后台保活，以及全部例程（v4.0.23）")) {
                     NavigationLink { PhoneAutomationSettingsView() } label: { Label("📱 手机自动化 / 例程", systemImage: "arrow.triangle.2.circlepath") }
                 }
+                DirectPushSection()
                 Section(footer: Text("对话标题旁的球球随任务状态变表情：接收、思考、操作、等你、完成、出错（形象仅供个人学习研究，非商用）")) {
                     Toggle("表情助手", isOn: $mate)
                 }
@@ -170,6 +171,94 @@ struct SettingsView: View {
         } catch {
             thinking = before
             thinkingError = "没能保存：" + error.localizedDescription
+        }
+    }
+}
+
+private struct DirectPushSection: View {
+    @EnvironmentObject var api: API
+    @ObservedObject private var hub = Hub.shared
+    @State private var barkMode = "fallback"
+    @State private var hasBark = false
+    @State private var loaded = false
+    @State private var msg = ""
+    @State private var testing = false
+
+    var body: some View {
+        Section(
+            header: Text("消息推送（Aiw 原生直推）"),
+            footer: Text(msg.isEmpty
+                         ? "借助巨魔后台保活，Aiw 可直接用本机通知弹窗（内置中文语音铃声，锁屏可响、断线重连自动补拉，无需依赖 Bark）。"
+                         : msg)
+        ) {
+            HStack {
+                Label("Aiw 原生直推", systemImage: "bell.badge.fill")
+                Spacer()
+                HStack(spacing: 5) {
+                    Circle().fill(hub.connected ? okGreen : .orange).frame(width: 7, height: 7)
+                    Text(hub.connected ? "已在线" : "重连中…")
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(hub.connected ? okGreen : .orange)
+                }
+            }
+            Picker("直推铃声", selection: $hub.directSound) {
+                Text("中文语音（锁屏也响）").tag("voice")
+                Text("系统默认").tag("default")
+                Text("静音").tag("off")
+            }
+            if loaded {
+                Picker("Bark 策略", selection: Binding(get: { barkMode }, set: { v in Task { await saveBarkMode(v) } })) {
+                    Text("仅离线兜底（推荐）").tag("fallback")
+                    Text("停用 Bark（纯直推）").tag("off")
+                    Text("始终同时发 Bark").tag("always")
+                }
+            }
+            Button {
+                Task { await sendTest() }
+            } label: {
+                HStack {
+                    Label("发送测试推送", systemImage: "paperplane")
+                    Spacer()
+                    if testing { ProgressView().controlSize(.mini) }
+                }
+            }
+            .disabled(testing)
+        }
+        .task { await loadNotify() }
+    }
+
+    private func loadNotify() async {
+        if let n = try? await api.obj("GET", "/api/settings/notify") {
+            let m = n.s("bark_mode")
+            barkMode = ["fallback", "off", "always"].contains(m) ? m : "fallback"
+            hasBark = !n.s("bark_url").isEmpty
+            loaded = true
+        }
+    }
+
+    private func saveBarkMode(_ mode: String) async {
+        let old = barkMode
+        barkMode = mode
+        do {
+            _ = try await api.obj("PUT", "/api/settings/notify", ["bark_mode": mode])
+            msg = mode == "off" ? "已切为纯 Aiw 直推，不再走 Bark"
+                : mode == "fallback" ? (hasBark ? "已设为：Aiw 在线时直推不重复，离线时由 Bark 兜底" : "已设为 Aiw 原生直推")
+                : "已设为：同时发 Aiw 直推与 Bark"
+        } catch {
+            barkMode = old
+            msg = "保存推送策略失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func sendTest() async {
+        testing = true
+        defer { testing = false }
+        hub.ensureConnected()
+        do {
+            _ = try await api.obj("POST", "/api/settings/notify/test", JSON())
+            msg = "已发送测试通知"
+        } catch {
+            msg = "发送失败：\(error.localizedDescription)"
         }
     }
 }

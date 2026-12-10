@@ -140,6 +140,12 @@ def explicit_vm(text: str) -> bool:
     return bool(s and _VM_EXPLICIT_RE.search(s) and not _HARD_PHONE_DEVICE_RE.search(s))
 
 
+def explicit_phone(text: str) -> bool:
+    """True when `text` explicitly names the iPhone / mobile phone device itself."""
+    s = (text or "").strip()
+    return bool(s and _HARD_PHONE_DEVICE_RE.search(s))
+
+
 def wants_phone(text: str) -> bool:
     """Return True when the user's text clearly asks to operate the iPhone / a mobile App."""
     s = (text or "").strip()
@@ -304,5 +310,5 @@ def online(store, machine_id: str, hub=None) -> bool:
 
 
 __all__ = ["PREFIX", "AUTO_PREFIX", "LABEL", "is_phone", "device_of", "is_auto", "auto_fallback", "wants_phone",
-           "pick_phone", "resolve_target", "PhoneTargetError", "NoComputerProvider", "computer", "targets",
-           "check", "label", "task_tools", "startup_extras", "online"]
+           "explicit_vm", "explicit_phone", "pick_phone", "resolve_target", "PhoneTargetError", "NoComputerProvider",
+           "computer", "targets", "check", "label", "task_tools", "startup_extras", "online"]

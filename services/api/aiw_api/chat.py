@@ -904,7 +904,8 @@ class Chat:
                 else:
                     machine_id, _ = _pt.resolve_target(self.store, text, machine_id)
             phone = _pt.is_phone(machine_id)   # v4.0.8: explicit or auto-detected 「我的 iPhone」 target
-            cands = self.recent_tasks() if mode == "auto" and not SKILL_RE.match(text) and not phone else []
+            # v4.0.31: still allow matching recent/running VM task follow-ups unless the user explicitly named iPhone/手机
+            cands = self.recent_tasks() if mode == "auto" and not SKILL_RE.match(text) and not _pt.explicit_phone(text) else []
             if cands:   # 3.8.5: a follow-up about an earlier task goes to THAT task, never to a new one
                 fu = await self.followup(text, attachments, user, cands)
                 if fu is not None:

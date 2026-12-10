@@ -12,8 +12,10 @@ import asyncio
 import base64
 import io
 import os
+import re
 import shlex
 import shutil
+import subprocess
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -101,6 +103,22 @@ async def _run(cmd: str, env: Optional[dict] = None, timeout: float = 15) -> tup
     return proc.returncode, out.decode(errors="replace"), err.decode(errors="replace")
 
 
+def parse_xrandr_fb_mismatch(text: str) -> Optional[tuple[int, int]]:
+    """If the X11 root framebuffer is larger than the single active connected output (e.g. 1600x900 fb wrapping
+    a 1280x720 Xvnc output, producing dead black right/bottom borders), return the real output `(w, h)` to snap back to."""
+    m_fb = re.search(r"current\s+(\d+)\s*x\s*(\d+)", text or "")
+    if not m_fb:
+        return None
+    fb_w, fb_h = int(m_fb.group(1)), int(m_fb.group(2))
+    outs = re.findall(r"^\S+\s+connected\b.*?(\d+)x(\d+)\+(\d+)\+(\d+)\b", text or "", re.M)
+    if len(outs) != 1:
+        return None
+    ow, oh, ox, oy = int(outs[0][0]), int(outs[0][1]), int(outs[0][2]), int(outs[0][3])
+    if ox == 0 and oy == 0 and ow > 0 and oh > 0 and (fb_w > ow or fb_h > oh):
+        return (ow, oh)
+    return None
+
+
 class X11Backend(DesktopBackend):
     """Real desktop. Requires DISPLAY, xdotool, and mss (or scrot fallback)."""
 
@@ -111,6 +129,22 @@ class X11Backend(DesktopBackend):
         self.env = {**os.environ, "DISPLAY": self.display}
         if not shutil.which("xdotool"):
             raise RuntimeError("xdotool not installed (apt install xdotool)")
+        self._heal_oversized_framebuffer()
+
+    def _heal_oversized_framebuffer(self) -> None:
+        """Snap an oversized X11 framebuffer back to the real connected output so screenshots have no black borders."""
+        if not shutil.which("xrandr"):
+            return
+        try:
+            r = subprocess.run(["xrandr", "--current"], env=self.env, capture_output=True, text=True, timeout=5)
+            if r.returncode != 0:
+                return
+            fix = parse_xrandr_fb_mismatch(r.stdout)
+            if fix:
+                subprocess.run(["xrandr", "--fb", f"{fix[0]}x{fix[1]}"], env=self.env,
+                               capture_output=True, text=True, timeout=5)
+        except Exception:  # noqa: BLE001
+            pass
 
     async def _xdo(self, args: str) -> str:
         code, out, err = await _run(f"xdotool {args}", env=self.env)

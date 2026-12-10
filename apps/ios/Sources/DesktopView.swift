@@ -82,7 +82,7 @@ struct DesktopPane: View {
                         }
                     } else { ProgressView().tint(.white) }
                 }
-                .frame(maxWidth: .infinity).aspectRatio(16 / 10, contentMode: .fit)
+                .frame(maxWidth: .infinity).aspectRatio(previewAspect, contentMode: .fit)
                 .onTapGesture { if image != nil { Task { await takeover() } } }
                 .transition(.opacity)
             }
@@ -126,6 +126,11 @@ struct DesktopPane: View {
     }
 
     var current: JSON { machines.first { $0.s("id") == api.machine } ?? [:] }
+    /// v4.0.31: match the live VM screenshot's real aspect ratio (default 16:9) so there are no extra black bars
+    private var previewAspect: CGFloat {
+        guard let img = image, img.size.height > 0 else { return 16 / 9 }
+        return max(1.25, min(2.2, img.size.width / img.size.height))
+    }
     func label(_ m: JSON) -> String {
         let n = m.s("name").isEmpty ? m.s("id") : m.s("name")   // display name: 云电脑 N or the user's own (shared with web)
         if m.s("provider") == "instabox" { return n.contains("云") ? n : n + "（云电脑）" }

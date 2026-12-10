@@ -438,6 +438,23 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
         from . import phone_target as _pt
         req_mid = body.machine_id
         from . import machine_fallback as _mf
+        # v4.0.31: continuing an existing thread must stay on that thread's own computer/phone unless the user
+        # explicitly asks to switch devices (e.g. names a different computer or explicitly names iPhone/手机).
+        thread_own_mid = None
+        if body.thread_id and not body.new_task:
+            prev_tasks = [t for t in store.thread_tasks(body.thread_id) if not t.get("parent_id") and t.get("machine_id")]
+            if prev_tasks:
+                thread_own_mid = prev_tasks[-1].get("machine_id")
+        if thread_own_mid and not _pt.is_phone(thread_own_mid):
+            named = _pt.named_machine(store, body.prompt)
+            if named:
+                req_mid = named
+            elif not _pt.explicit_phone(body.prompt):
+                # Keep VM threads pinned to their VM even if client sent global "auto:..." or sticky "iphone:..."
+                req_mid = thread_own_mid
+        elif thread_own_mid and _pt.is_phone(thread_own_mid):
+            if not _pt.explicit_vm(body.prompt) and not _pt.named_machine(store, body.prompt):
+                req_mid = thread_own_mid
         if _pt.is_auto(req_mid) or _pt.is_phone(req_mid):
             default_mid = (_mf.configured_default(store, settings) or (store.machines()[0]["id"] if store.machines() else (settings.machines[0].id if settings.machines else "ai-linux-001")))
             req_mid, _ = _pt.resolve_target(store, body.prompt, req_mid, fallback_machine=default_mid)
@@ -471,7 +488,9 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
                     from . import roles as _roles
                     prev = [t for t in store.thread_tasks(body.thread_id) if not t.get("parent_id")]
                     own = (prev[-1].get("machine_id") if prev else None) or mid
-                    mid2, notice = await _roles.continue_live(sessions, own)
+                    if own and not _pt.is_phone(own) and not _pt.named_machine(store, body.prompt):
+                        mid = own
+                    mid2, notice = await _roles.continue_live(sessions, mid)
                     if notice:
                         mid = mid2
                 except Exception as e:  # noqa: BLE001

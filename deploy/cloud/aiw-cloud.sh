@@ -68,16 +68,29 @@ desktop_icons() {  # "打开桌面上的 LibreCAD": put launchers on the XFCE de
 screen_size() {
   export DISPLAY=$DISP
   xdpyinfo >/dev/null 2>&1 || return 0
+  xr=$(xrandr --current 2>/dev/null) || return 0
+  out=$(printf '%s\n' "$xr" | awk '/ connected/{print $1; exit}')
+  [ -n "$out" ] || return 0
+  act=$(printf '%s\n' "$xr" | awk -v o="$out" '$1==o { for (i=2;i<=NF;i++) if ($i ~ /^[0-9]+x[0-9]+\+[0-9]+\+[0-9]+$/) { split($i,a,"+"); print a[1]; exit } }')
   cur=$(xdpyinfo | awk '/dimensions:/{print $2}')
-  [ "$cur" = "$SCREEN" ] && return 0
-  w=${SCREEN%x*}; h=${SCREEN#*x}
-  out=$(xrandr | awk '/ connected/{print $1; exit}')
-  if ! xrandr | grep -q "^ *$SCREEN "; then
-    ml=$(cvt "$w" "$h" 60 2>/dev/null | sed -n 's/^Modeline "[^"]*" *//p')
-    [ -n "$ml" ] && xrandr --newmode "$SCREEN" $ml 2>/dev/null
-    xrandr --addmode "$out" "$SCREEN" 2>/dev/null
+  # Only resize when the real RandR output mode changes; NEVER call `xrandr --fb` larger than the active output
+  # (that left a 1280x720 XFCE desktop inside a 1600x900 black framebuffer with 20% dead black borders on right & bottom).
+  if [ "$act" != "$SCREEN" ]; then
+    w=${SCREEN%x*}; h=${SCREEN#*x}
+    if ! printf '%s\n' "$xr" | grep -q "^ *$SCREEN "; then
+      ml=$(cvt "$w" "$h" 60 2>/dev/null | sed -n 's/^Modeline "[^"]*" *//p')
+      [ -n "$ml" ] && xrandr --newmode "$SCREEN" $ml 2>/dev/null || true
+      xrandr --addmode "$out" "$SCREEN" 2>/dev/null || true
+    fi
+    xrandr --output "$out" --mode "$SCREEN" 2>/dev/null || true
+    xr=$(xrandr --current 2>/dev/null) || return 0
+    act=$(printf '%s\n' "$xr" | awk -v o="$out" '$1==o { for (i=2;i<=NF;i++) if ($i ~ /^[0-9]+x[0-9]+\+[0-9]+\+[0-9]+$/) { split($i,a,"+"); print a[1]; exit } }')
+    cur=$(xdpyinfo | awk '/dimensions:/{print $2}')
   fi
-  xrandr --output "$out" --mode "$SCREEN" 2>/dev/null || xrandr --fb "$SCREEN" 2>/dev/null || true
+  # Heal any previously oversized framebuffer back to the real active output resolution
+  if [ -n "$act" ] && [ -n "$cur" ] && [ "$cur" != "$act" ]; then
+    xrandr --fb "$act" 2>/dev/null || true
+  fi
 }
 
 toolbox_bg() {  # everyday conversion tools (deploy/vm/toolbox-setup.sh), installed once in the background

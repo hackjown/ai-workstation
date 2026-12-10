@@ -186,7 +186,10 @@ final class ChatModel: ObservableObject {
                 let th = try await API.shared.obj("POST", "/api/threads", ["title": String(text.prefix(30))])
                 threadId = th.s("id")
             }
-            let r = try await API.shared.postTask(["prompt": text, "machine_id": API.shared.taskMachine, "thread_id": threadId ?? ""])
+            // v4.0.31: follow-up messages inside an existing thread stay on that thread's own machine instead of global target
+            let existingMid = tasks.last(where: { !$0.s("machine_id").isEmpty && $0.s("machine_id") != "<null>" })?.s("machine_id") ?? ""
+            let sendMid = existingMid.isEmpty ? API.shared.taskMachine : existingMid
+            let r = try await API.shared.postTask(["prompt": text, "machine_id": sendMid, "thread_id": threadId ?? ""])
             if !r.s("notice").isEmpty { err = r.s("notice") }   // v4.0.21 「原电脑「X」离线，已改用「Y」」
             await load()
             return true

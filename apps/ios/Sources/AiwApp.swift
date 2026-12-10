@@ -44,12 +44,16 @@ struct AiwApp: App {
                     }
                     ImportCenter.shared.collectShared()
                     if api.configured {
+                        hub.setBackground(false)
                         hub.ensureConnected()
                         DeviceBridge.shared.enterForeground()
                     }
                 }   // v3.9.28: at once
                 // v3.9.27: iOS drops the socket anyway; calls queue on the server. v4.0.7: unless 控制 iPhone 界面 keeps it alive
-                if p == .background { DeviceBridge.shared.enterBackground() }
+                if p == .background {
+                    hub.setBackground(true)
+                    DeviceBridge.shared.enterBackground()
+                }
                 HighRefresh.shared.update(enabled: force120, foreground: p == .active)   // invalidated in the background
             }
         }
@@ -134,6 +138,10 @@ final class Hub: ObservableObject {
             }
         }
         s.start(); sock = s
+    }
+
+    func setBackground(_ bg: Bool) {
+        sock?.setBackground(bg)
     }
 
     func ensureConnected() {

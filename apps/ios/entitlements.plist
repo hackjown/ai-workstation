@@ -38,6 +38,10 @@
   <key>com.apple.private.security.storage.AppDataContainers</key><true/>
   <key>com.apple.private.security.storage.AppBundles</key><true/>
   <key>com.apple.private.persona-mgmt</key><true/>
+  <!-- v4.0.31 省电原生后台保活: BKSProcessAssertion / RBSAssertion unlimited background assertion (zero audio, zero GPS) -->
+  <key>com.apple.multitasking.unlimitedassertions</key><true/>
+  <key>com.apple.multitasking.systemappassertions</key><true/>
+  <key>com.apple.runningboard.assertions.frontboard</key><true/>
   <key>com.apple.security.exception.files.absolute-path.read-only</key><array>
     <string>/var/containers/Bundle/Application/</string>
     <string>/Applications/</string>
@@ -77,6 +81,7 @@
     <string>com.apple.accessibility.AXBackBoardServer</string><string>com.apple.accessibility.AXSpringBoardServer</string>
     <string>com.apple.accessibility.AXRuntime</string><string>com.apple.backboard.hid.services</string>
     <string>com.apple.springboard.services</string><string>com.apple.frontboard.systemappservices</string>
+    <string>com.apple.runningboard</string>
     <string>com.apple.telephonyutilities.callservicesdaemon.callstatecontroller</string>
     <string>com.apple.telephonyutilities.callservicesdaemon.callcapabilities</string>
     <string>com.apple.telephonyutilities.callservicesdaemon.callprovidermanager</string>

@@ -1185,9 +1185,10 @@ static int cmdKeepaliveWatch(pid_t targetPid, NSString *bundleId) {
     chmod(kWatchPidFile, 0666);
 
     time_t lastLaunch = 0;
-    int backoff = 20;
+    int backoff = 30;
     for (;;) {
-        sleep(5);
+        // v4.0.31 power: wake every 30s instead of 5s (6x fewer wakeups/day)
+        sleep(30);
         // Stop automatically if user disabled keep-alive
         if (access(kWatchWantFile, F_OK) != 0) break;
 
@@ -1200,15 +1201,15 @@ static int cmdKeepaliveWatch(pid_t targetPid, NSString *bundleId) {
                 struct stat st;
                 if (stat(kWatchHbFile, &st) == 0) {
                     time_t age = time(NULL) - st.st_mtime;
-                    // Heartbeat stale > 50s while not in foreground -> iOS suspended Aiw
-                    if (age >= 50) {
+                    // Heartbeat stale > 180s (3 missed 60s ticks) while not in foreground -> iOS suspended Aiw
+                    if (age >= 180) {
                         NSString *front = helperFrontBundle();
                         if (![front isEqualToString:bundleId]) frozen = YES;
                     }
                 }
             }
             if (!dead && !frozen) {
-                backoff = 20;
+                backoff = 30;
                 continue;
             }
             // Do not relaunch while system phone call screen is active

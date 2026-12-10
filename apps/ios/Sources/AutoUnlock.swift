@@ -502,7 +502,12 @@ struct AutoUnlockSettingsView: View {
                 }
             }
             Section(header: Text("后台保活").textCase(nil),
-                    footer: Text("静音音频保活被来电等打断时，临时用低精度定位让 aiw 留在后台，音频恢复后立即关闭定位。需要定位权限（建议「始终」）；没有权限就跳过，不影响其他功能。")) {
+                    footer: Text("巨魔安装下优先使用系统原生省电断言（零音频、零定位、不抢微信/电话音频）；仅当原生断言不可用时才降级为 60 秒静音保活，并在被来电打断时临时用 1km 低精度定位兜底。")) {
+                HStack {
+                    Text("保活方式")
+                    Spacer()
+                    Text(KeepAlive.shared.modeSummary).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+                }.id(tick)
                 Toggle("音频被打断时用定位保活", isOn: $locFallback)
                     .onChange(of: locFallback) { v in LocationKeepAlive.shared.enabled = v; tick += 1 }
                 Text(LocationKeepAlive.shared.statusText).font(.caption).foregroundStyle(.secondary).id(tick)
@@ -546,7 +551,7 @@ struct AutoUnlockSettingsView: View {
         out.append("钥匙串：\(p == errSecSuccess ? "已保存" : p == errSecItemNotFound ? "未保存" : p == errSecInteractionNotAllowed ? "重启后未解锁，暂不可读" : "状态 \(p)")")
         out.append("机型：\(UnlockDevice.machine)（\(UnlockDevice.homeButtonModels.contains(UnlockDevice.machine) ? "Home 键" : "无 Home 键 / 未列出")）")
         out.append("巨魔权限：\(UIControl.shared.available ? "有" : "无") · 锁屏状态：\(PhoneLock.locked.map { $0 ? "锁定" : "未锁定" } ?? "未知")")
-        out.append("音频保活：\(KeepAlive.shared.running ? "运行中" : "未运行") · \(LocationKeepAlive.shared.statusText)")
+        out.append("后台保活：\(KeepAlive.shared.modeSummary) · \(LocationKeepAlive.shared.statusText)")
         let modes = (info["UIBackgroundModes"] as? [String]) ?? []
         out.append("后台模式：\(modes.joined(separator: ", "))")
         out.append("")

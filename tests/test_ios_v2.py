@@ -26,7 +26,7 @@ def test_home_v2_is_wired():
     # the mockup's colours and corners
     for needle in ("0xFF / 255, green: 0xBE / 255, blue: 0x4D", "0xF0 / 255, green: 0xA0 / 255, blue: 0x30", "0x2A / 255, green: 0x1A / 255, blue: 0x05",
                    "0x15 / 255, green: 0x12 / 255, blue: 0x0D", "0xFF / 255, green: 0xC3 / 255, blue: 0x5C",
-                   "BubbleShape(tl: 20, tr: 20, br: 6, bl: 20)", "BubbleShape(tl: 20, tr: 20, br: 20, bl: 6)", "every: 4.5",
+                   "BubbleShape(tl: 20, tr: 20, br: 6, bl: 20)", "BubbleShape(tl: 20, tr: 20, br: 20, bl: 6)", "4_500_000_000",
                    'emotion: "30"', "UTType.movie.identifier", "count: 4)"):
         assert needle in v2, needle
     for k in ("拍照", "录视频", "照片/视频", "文件", "新建任务", "链接", "技能 /"):

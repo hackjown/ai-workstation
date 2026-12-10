@@ -20,4 +20,22 @@ int AIWSpawnHelper(NSString *helperPath,
 int AIWSpawnHelperDetached(NSString *helperPath,
                            NSArray<NSString *> *args);
 
+/// v4.0.31: Acquires a native iOS background assertion (BKSProcessAssertion / RBSAssertion,
+/// PreventSuspend + AllowIdleSleep) using TrollStore's unlimitedassertions entitlement so Aiw
+/// stays alive in the background with ZERO silent audio playback and ZERO location updates.
+BOOL AIWAcquireNativeBackgroundAssertion(NSString * _Nullable * _Nullable outMode,
+                                         NSString * _Nullable * _Nullable outError);
+
+/// Releases any active native background assertion.
+void AIWReleaseNativeBackgroundAssertion(void);
+
+/// Returns YES if a native background assertion is currently held and still valid.
+BOOL AIWNativeBackgroundAssertionValid(void);
+
+/// Registers a callback invoked on the main queue if runningboardd invalidates the native assertion.
+void AIWSetNativeAssertionInvalidationHandler(void (^ _Nullable handler)(NSString *reason));
+
+/// Updates a file's mtime in-place using utimes() (creating it once if missing), avoiding temp files and fsync.
+BOOL AIWTouchFileMtime(NSString *path);
+
 NS_ASSUME_NONNULL_END

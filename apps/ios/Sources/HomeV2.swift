@@ -312,7 +312,7 @@ struct HomeStage: View {
     @State private var natural: CGSize = .zero // the bubble at its width, uncut
     @Environment(\.accessibilityReduceMotion) private var still
     @Environment(\.colorScheme) private var cs
-    private let tick = Timer.publish(every: 4.5, on: .main, in: .common).autoconnect()
+    @Environment(\.scenePhase) private var phase
 
     var item: JSON? { m.greet.isEmpty ? nil : m.greet[idx % m.greet.count] }
     /// the briefing text without Markdown marks (a bubble is plain text)
@@ -379,9 +379,14 @@ struct HomeStage: View {
             .onPreferenceChange(StageWidthKey.self) { lineW = $0 }
             .onPreferenceChange(StageSizeKey.self) { natural = $0 }
         }
-        .onReceive(tick) { _ in
-            guard !typing, m.greet.count > 1 else { return }
-            withAnimation(still ? nil : Animation.easeInOut(duration: 0.45)) { idx += 1 }
+        // v4.0.31 power: only cycle greeting bubbles while active in foreground (zero background wakeups / SwiftUI redraws)
+        .task(id: "\(phase == .active)-\(typing)-\(m.greet.count > 1)") {
+            guard phase == .active, !typing, m.greet.count > 1 else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 4_500_000_000)
+                guard !Task.isCancelled, phase == .active, !typing, m.greet.count > 1 else { break }
+                withAnimation(still ? nil : Animation.easeInOut(duration: 0.45)) { idx += 1 }
+            }
         }
         .onChange(of: m.greetAt) { _ in idx = 0 }
     }

@@ -469,7 +469,7 @@ def test_ios_wiring():
     assert cr.index("mayDelete(") < cr.index("removeItem(")
     # watchdog: process list, background launch first, foreground only when not in a call / not in use
     for k in ("proc_listallpids", "proc_pidpath", "TRCallMonitor", "wiki.qaq.trapp", "__ActivateSuspended",
-              "SBSLaunchApplicationWithIdentifier", "PhoneLock.screenOn", "CXCallObserver", "300"):
+              "SBSLaunchApplicationWithIdentifier", "PhoneLock.screenOn", "CXCallObserver", "1800"):
         assert k in cr, k
     # default off
     assert 'UserDefaults.standard.bool(forKey: "callrec.enabled")' in cr

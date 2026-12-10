@@ -179,6 +179,7 @@ final class Socket {
     private var alive = false
     private var gen = 0
     private var pingTimer: Timer?
+    private var inBackground = false
     private let urlProvider: () -> URL?
     var onMessage: (JSON) -> Void = { _ in }
     var onStateChange: (Bool) -> Void = { _ in }
@@ -220,6 +221,37 @@ final class Socket {
         task?.send(.string(s)) { _ in }
     }
 
+    func setBackground(_ bg: Bool) {
+        DispatchQueue.main.async {
+            guard self.inBackground != bg else { return }
+            self.inBackground = bg
+            if self.alive && self.task != nil {
+                self.schedulePingTimer(gen: self.gen)
+            }
+        }
+    }
+
+    private func schedulePingTimer(gen myGen: Int) {
+        self.pingTimer?.invalidate()
+        // v4.0.31: coalesce background radio wakeups (55s + 12s tolerance, single WS ping frame; no redundant JSON ping)
+        let interval: TimeInterval = self.inBackground ? 55 : 25
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            guard let self = self, self.alive, self.gen == myGen, let cur = self.task else { return }
+            cur.sendPing { [weak self] err in
+                if err != nil {
+                    DispatchQueue.main.async {
+                        guard let self = self, self.alive, self.gen == myGen else { return }
+                        self.onStateChange(false)
+                        self.connect()
+                    }
+                }
+            }
+        }
+        t.tolerance = self.inBackground ? 12 : 5
+        RunLoop.main.add(t, forMode: .common)
+        self.pingTimer = t
+    }
+
     private func connect() {
         guard alive, let url = urlProvider() else { return }
         gen += 1
@@ -230,20 +262,7 @@ final class Socket {
         t.resume()
         DispatchQueue.main.async {
             self.onStateChange(true)
-            self.pingTimer?.invalidate()
-            self.pingTimer = Timer.scheduledTimer(withTimeInterval: 25, repeats: true) { [weak self] _ in
-                guard let self = self, self.alive, self.gen == myGen, let cur = self.task else { return }
-                cur.sendPing { [weak self] err in
-                    if err != nil {
-                        DispatchQueue.main.async {
-                            guard let self = self, self.alive, self.gen == myGen else { return }
-                            self.onStateChange(false)
-                            self.connect()
-                        }
-                    }
-                }
-                self.send(["type": "ping"])
-            }
+            self.schedulePingTimer(gen: myGen)
         }
         receive(t, gen: myGen)
     }

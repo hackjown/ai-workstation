@@ -60,7 +60,7 @@ final class LocationKeepAlive: NSObject, CLLocationManagerDelegate {
         let m = CLLocationManager()
         m.delegate = self
         m.desiredAccuracy = kCLLocationAccuracyThreeKilometers
-        m.distanceFilter = kCLDistanceFilterNone
+        m.distanceFilter = 1000
         m.pausesLocationUpdatesAutomatically = false
         m.activityType = .other
         mgr = m
@@ -119,8 +119,11 @@ final class LocationKeepAlive: NSObject, CLLocationManagerDelegate {
             self.active = true; self.reason = why; self.since = Date()
             AiwDiag.log("保活", "音频保活中断（\(why)）→ 临时开启定位保活（低精度）\(st == .authorizedWhenInUse ? "；仅使用期间授权，后台可能无效" : "")")
             self.watchdog?.invalidate()
-            // the interruption-ended notification does not always come: retry the audio loop every 8 s
-            self.watchdog = Timer.scheduledTimer(withTimeInterval: 8, repeats: true) { _ in KeepAlive.shared.tryResumeAudio("定时重试") }
+            // the interruption-ended notification does not always come: retry the audio loop every 20 s (coalesced)
+            let w = Timer(timeInterval: 20, repeats: true) { _ in KeepAlive.shared.tryResumeAudio("定时重试") }
+            w.tolerance = 5
+            RunLoop.main.add(w, forMode: .common)
+            self.watchdog = w
         }
     }
 

@@ -38,6 +38,8 @@ final class DeviceBridge: NSObject, ObservableObject {
     private var alive = false
     private var backoff: Double = 2
     private var pingTimer: Timer?
+    private var pingInterval: TimeInterval = 25
+    private var inBackground = false
     private var lastPongAt: Date = .distantPast
     let events = EKEventStore()
     let contacts = CNContactStore()
@@ -112,12 +114,19 @@ final class DeviceBridge: NSObject, ObservableObject {
         DispatchQueue.main.async { self.online = false }
         connect()
     }
-    private func startPingTimer() {
+    private func startPingTimer(force: Bool = false) {
         DispatchQueue.main.async {
-            guard self.pingTimer == nil else { return }
-            self.pingTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
+            let wanted: TimeInterval = self.inBackground ? 55 : 25
+            if !force && self.pingTimer != nil && self.pingInterval == wanted { return }
+            self.pingTimer?.invalidate()
+            self.pingInterval = wanted
+            // v4.0.31: align with Hub background heartbeat + tolerance so iOS coalesces both into one radio wakeup
+            let t = Timer(timeInterval: wanted, repeats: true) { [weak self] _ in
                 self?.sendHeartbeat()
             }
+            t.tolerance = self.inBackground ? 12 : 5
+            RunLoop.main.add(t, forMode: .common)
+            self.pingTimer = t
         }
     }
     private func stopPingTimer() {
@@ -133,12 +142,13 @@ final class DeviceBridge: NSObject, ObservableObject {
             connect()
             return
         }
-        if online && lastPongAt != .distantPast && Date().timeIntervalSince(lastPongAt) > 50 {
+        let staleAfter = max(60, pingInterval * 2.5)
+        if online && lastPongAt != .distantPast && Date().timeIntervalSince(lastPongAt) > staleAfter {
             AiwDiag.log("保活", "设备桥心跳超时，立即重连")
             reconnectImmediately()
             return
         }
-        send(["type": "ping"])
+        // v4.0.31: single RFC 6455 WS ping frame (no duplicate JSON ping packet)
         t.sendPing { [weak self] err in
             DispatchQueue.main.async {
                 guard let self = self, t === self.task else { return }
@@ -156,13 +166,20 @@ final class DeviceBridge: NSObject, ObservableObject {
     var uiControlOn: Bool { enabled("ui.control") && UIControl.shared.available }
     var phoneControlOn: Bool { enabled("phone.control") && UIControl.shared.available }
     func enterBackground() {
+        inBackground = true
         // v4.0.17: 全面控制电话 keeps aiw alive even when the device socket is not up (the blacklist runs on the phone);
         // the socket itself stays only while one of the two is on, as before
         let keep = uiControlOn || phoneControlOn
         if keep { KeepAlive.shared.start() }
         if !((uiControlOn || phoneControlOn) && alive) { stop() }
+        else { startPingTimer(force: true) }
     }
-    func enterForeground() { KeepAlive.shared.stop(); connectNow() }
+    func enterForeground() {
+        inBackground = false
+        KeepAlive.shared.stop()
+        if alive { startPingTimer(force: true) }
+        connectNow()
+    }
     func stop() { alive = false; stopPingTimer(); task?.cancel(with: .goingAway, reason: nil); task = nil; DispatchQueue.main.async { self.online = false } }
     func restart() { stop(); start() }
 

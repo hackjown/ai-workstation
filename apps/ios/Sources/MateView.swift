@@ -86,6 +86,9 @@ struct MateView: UIViewRepresentable {
             if bus { MateBus.shared.loaded(w); return }
             ready = true
             push(w)
+            if let act = active {
+                w.evaluateJavaScript("window.aiwMate&&aiwMate.active(\(act))", completionHandler: nil)
+            }
         }
         /// standalone 球球: set the face it should show now (aiwMate.set in mate.html; burst on 完成)
         func push(_ w: WKWebView) {
@@ -125,11 +128,19 @@ struct MateView: UIViewRepresentable {
     }
 
     func updateUIView(_ w: WKWebView, context: Context) {
+        let c = context.coordinator
         guard bus else {
-            if let m = mood, m != context.coordinator.mood { context.coordinator.mood = m; context.coordinator.push(w) }
+            if let m = mood, m != c.mood { c.mood = m; c.push(w) }
+            // v4.0.31 power: also pause standalone animated 球球 (HomeStage) WKWebView when app is not active
+            let act = phase == .active && !still && animate
+            if c.active != act {
+                c.active = act
+                if c.ready {
+                    w.evaluateJavaScript("window.aiwMate&&aiwMate.active(\(act))", completionHandler: nil)
+                }
+            }
             return
         }
-        let c = context.coordinator
         MateBus.shared.attach(w, thread: threadId)
         if c.status != status {
             c.status = status

@@ -1959,10 +1959,22 @@ final class KeepAlive {
     var inCall = false
     /// v4.0.25: true while KeepAlive completely exited audio for an external voice/video call and awaits .ended to restore
     private var suspendedByExternal = false
-    var running: Bool { player?.isPlaying == true || inCall }
+    /// v4.0.31: true while TrollStore native BKSProcessAssertion/RBSAssertion keeps Aiw alive with zero audio & zero GPS
+    private(set) var nativeAssertionActive = false
+    private(set) var nativeMode = ""
+    private var hbTimer: Timer?
+    var running: Bool { nativeAssertionActive || player?.isPlaying == true || inCall }
     /// v4.0.28: the silent keep-alive is on (playing, or yielded to an external call and waiting to come back).
     /// ExternalAudioGuard polls only while this is true or a 球球 call is live.
     var active: Bool { player != nil || suspendedByExternal }
+    var modeSummary: String {
+        if nativeAssertionActive { return "原生省电断言（零音频 · \(nativeMode.isEmpty ? "BKS" : nativeMode)）" }
+        if player?.isPlaying == true { return "静音音频降级（60 秒循环）" }
+        if suspendedByExternal { return "外部通话让路中" }
+        if inCall { return "通话保活中" }
+        if !wanted { return "未启用（开启「控制 iPhone 界面」或「全面控制电话」后生效）" }
+        return UIControl.shared.available ? "待命（退到后台自动启用巨魔原生省电断言，零音频）" : "待命（退到后台启用 60 秒静音保活）"
+    }
 
     /// v4.0.29: detached TrollStore root helper watchdog so if iOS suspends or Jetsam-kills Aiw during a WeChat/phone
     /// call (after audio yielded), aiwhelper silently revives Aiw in the background once the call ends.
@@ -1971,13 +1983,37 @@ final class KeepAlive {
     private var lastHbAt: TimeInterval = 0
     private var helperArmed = false
 
-    func touchHeartbeatIfNeeded() {
+    func touchHeartbeatIfNeeded(force: Bool = false) {
         guard wanted else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastHbAt >= 8 else { return }
+        guard force || now - lastHbAt >= 55 else { return }
         lastHbAt = now
-        let stamp = "\(Int(Date().timeIntervalSince1970))\n"
-        try? stamp.write(toFile: Self.watchHbPath, atomically: true, encoding: .utf8)
+        _ = AIWTouchFileMtime(Self.watchHbPath)
+    }
+
+    private func startHeartbeatTimer() {
+        hbTimer?.invalidate()
+        let t = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
+            guard let self = self, self.wanted else { self?.stopHeartbeatTimer(); return }
+            if self.nativeAssertionActive && !AIWNativeBackgroundAssertionValid() {
+                self.nativeAssertionActive = false
+                self.nativeMode = ""
+                if !self.inCall && UIApplication.shared.applicationState != .active {
+                    AiwDiag.log("保活", "巡检发现原生断言已失效，正在重新申请")
+                    self.start()
+                    return
+                }
+            }
+            self.touchHeartbeatIfNeeded()
+        }
+        t.tolerance = 15
+        RunLoop.main.add(t, forMode: .common)
+        hbTimer = t
+    }
+
+    private func stopHeartbeatTimer() {
+        hbTimer?.invalidate()
+        hbTimer = nil
     }
 
     func armHelperWatchdog() {
@@ -2010,6 +2046,11 @@ final class KeepAlive {
     /// v4.0.25: immediately exit audio when an external phone / WeChat voice/video call starts so we never block it
     func yieldForExternalCall() {
         DispatchQueue.main.async {
+            // v4.0.31: native zero-audio assertion never touches AVAudioSession, so no audio yield or location fallback needed
+            if self.nativeAssertionActive && self.player == nil {
+                ExternalAudioGuard.shared.updatePolling()
+                return
+            }
             self.holdBackground(30)
             self.player?.stop()
             self.player = nil
@@ -2118,7 +2159,7 @@ final class KeepAlive {
         guard !observing else { return }
         observing = true
         NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
-            guard let self = self, !self.inCall, (self.player != nil || self.suspendedByExternal || self.wanted),
+            guard let self = self, !self.inCall, (self.player != nil || self.suspendedByExternal || (self.wanted && !self.nativeAssertionActive)),
                   let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             if type == .began {
@@ -2147,7 +2188,7 @@ final class KeepAlive {
             }
         }
         NotificationCenter.default.addObserver(forName: AVAudioSession.silenceSecondaryAudioHintNotification, object: nil, queue: .main) { [weak self] n in
-            guard let self = self, !self.inCall, (self.player != nil || self.suspendedByExternal || self.wanted),
+            guard let self = self, !self.inCall, (self.player != nil || self.suspendedByExternal || (self.wanted && !self.nativeAssertionActive)),
                   let raw = n.userInfo?[AVAudioSessionSilenceSecondaryAudioHintTypeKey] as? UInt,
                   let type = AVAudioSession.SilenceSecondaryAudioHintType(rawValue: raw) else { return }
             if type == .begin {
@@ -2271,6 +2312,44 @@ final class KeepAlive {
             self.observe()
             if self.wanted { self.armHelperWatchdog() }
             guard !self.inCall else { return }
+            // v4.0.31: Prefer TrollStore native background assertion (zero audio, zero GPS, zero ExternalAudioGuard polling)
+            if UIControl.shared.available {
+                AIWSetNativeAssertionInvalidationHandler { [weak self] mode in
+                    guard let self = self else { return }
+                    self.nativeAssertionActive = false
+                    self.nativeMode = ""
+                    self.stopHeartbeatTimer()
+                    if self.wanted && !self.inCall && UIApplication.shared.applicationState != .active {
+                        AiwDiag.log("保活", "系统回收了原生断言（\(mode)），自动重新申请或切换静音降级")
+                        self.start()
+                    }
+                }
+                var mode: NSString?
+                var err: NSString?
+                if AIWAcquireNativeBackgroundAssertion(&mode, &err) {
+                    let wasActive = self.nativeAssertionActive
+                    self.nativeAssertionActive = true
+                    self.nativeMode = (mode as String?) ?? "BKSProcessAssertion"
+                    self.suspendedByExternal = false
+                    if self.player != nil {
+                        self.player?.stop()
+                        self.player = nil
+                        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                    }
+                    LocationKeepAlive.shared.end("已切换原生省电断言保活")
+                    self.startHeartbeatTimer()
+                    self.touchHeartbeatIfNeeded(force: true)
+                    ExternalAudioGuard.shared.updatePolling()
+                    if !wasActive {
+                        AiwDiag.log("保活", "已启用巨魔原生省电保活（零音频）：\(self.nativeMode)")
+                    }
+                    return
+                } else {
+                    self.nativeAssertionActive = false
+                    self.nativeMode = ""
+                    AiwDiag.log("保活", "原生断言不可用（\((err as String?) ?? "未知")），降级使用 60 秒静音保活")
+                }
+            }
             if ExternalAudioGuard.shared.shouldYield() {
                 // waits as a yielded keep-alive: the poll brings the silent loop back once the external call is over
                 self.suspendedByExternal = true
@@ -2283,11 +2362,12 @@ final class KeepAlive {
             do {
                 try AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
                 try AVAudioSession.sharedInstance().setActive(true)
-                let p = try AVAudioPlayer(data: Self.silentWav())
+                let p = try AVAudioPlayer(data: Self.cachedSilentWav)
                 p.numberOfLoops = -1; p.volume = 0
                 p.play()
                 self.player = p
                 self.suspendedByExternal = false
+                self.startHeartbeatTimer()
                 if p.isPlaying { LocationKeepAlive.shared.end("音频保活已启动") }
                 else if UIApplication.shared.applicationState != .active { LocationKeepAlive.shared.begin("静音音频没有播放") }
             } catch {
@@ -2301,6 +2381,12 @@ final class KeepAlive {
         releaseScreenAwake()
         LocationKeepAlive.shared.end("后台保活关闭")
         DispatchQueue.main.async {
+            self.stopHeartbeatTimer()
+            if self.nativeAssertionActive {
+                AIWReleaseNativeBackgroundAssertion()
+                self.nativeAssertionActive = false
+                self.nativeMode = ""
+            }
             if !self.wanted { self.disarmHelperWatchdog() }
             self.suspendedByExternal = false
             defer { ExternalAudioGuard.shared.updatePolling() }   // v4.0.28: keep-alive off → poll stops (unless a call is live)
@@ -2315,10 +2401,11 @@ final class KeepAlive {
     private func endTask() {
         if bgTask != .invalid { UIApplication.shared.endBackgroundTask(bgTask); bgTask = .invalid }
     }
-    /// 1 s of 8 kHz mono 16-bit silence
+    /// v4.0.31: 60 s of 8 kHz mono 16-bit silence (cached once; 60x fewer AVAudioPlayer loop wakeups than 1 s)
+    private static let cachedSilentWav: Data = silentWav()
     static func silentWav() -> Data {
-        let rate: UInt32 = 8000, n = rate
-        var d = Data()
+        let rate: UInt32 = 8000, n = rate * 60
+        var d = Data(capacity: 44 + Int(n * 2))
         func u32(_ v: UInt32) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 4)) }
         func u16(_ v: UInt16) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 2)) }
         d.append("RIFF".data(using: .ascii)!); u32(36 + n * 2); d.append("WAVEfmt ".data(using: .ascii)!)

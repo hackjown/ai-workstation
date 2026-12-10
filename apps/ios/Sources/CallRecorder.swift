@@ -62,7 +62,9 @@ final class CallRecorder: ObservableObject {
     static let stableSeconds: Double = 30
     static let minAge: Double = 20
     static let scanEvery: Double = 60
-    static let watchdogEvery: Double = 300
+    /// v4.0.31 power: when no pending recordings exist, relax periodic scan to 15 min (CXCallObserver still triggers immediately after any call)
+    static let idleScanEvery: Double = 900
+    static let watchdogEvery: Double = 1800
     static let maxDepth = 4
     /// TrollRecorder's background service binaries seen so far (TRCallMonitor: the call monitor daemon in TRApp.app, named
     /// in TrollRecorder's own crash reports). Any other non-main executable of TRApp.app counts too.
@@ -101,6 +103,7 @@ final class CallRecorder: ObservableObject {
     private struct Backoff: Codable { var fails = 0; var nextTry: Double = 0; var lastError = ""; var at: Double = 0 }
     private var backoffs: [String: Backoff] = [:]
     private var timer: DispatchSourceTimer?
+    private var currentScanInterval: Double = 0
     private let q = DispatchQueue(label: "aiw.callrec", qos: .utility)
     private let lock = NSLock()
     private var running = false
@@ -136,12 +139,24 @@ final class CallRecorder: ObservableObject {
     func start() {
         guard timer == nil else { return }
         let t = DispatchSource.makeTimerSource(queue: q)
+        currentScanInterval = CallRecorder.scanEvery
         t.schedule(deadline: .now() + 5, repeating: CallRecorder.scanEvery, leeway: .seconds(10))
         t.setEventHandler { [weak self] in self?.kick(force: false) }
         t.resume()
         timer = t
     }
-    func stop() { timer?.cancel(); timer = nil }
+    func stop() { timer?.cancel(); timer = nil; currentScanInterval = 0 }
+
+    /// v4.0.31 power: fast 60 s cadence only while recordings are pending; 15 min + 60 s leeway when idle
+    private func retuneTimer(hasPending: Bool) {
+        let wanted = hasPending ? CallRecorder.scanEvery : CallRecorder.idleScanEvery
+        q.async {
+            guard let t = self.timer, self.currentScanInterval != wanted else { return }
+            self.currentScanInterval = wanted
+            let leeway: DispatchTimeInterval = hasPending ? .seconds(10) : .seconds(60)
+            t.schedule(deadline: .now() + wanted, repeating: wanted, leeway: leeway)
+        }
+    }
 
     /// 立即处理一次 (force: the watchdog runs now and waiting retries are retried now)
     func runNow() { q.async { self.kick(force: true) } }
@@ -214,6 +229,7 @@ final class CallRecorder: ObservableObject {
         backoffs = backoffs.filter { $0.value.at > weekAgo }
         saveState()
         let pending = files.count
+        retuneTimer(hasPending: pending > 0 || kept > 0)
         ui {
             self.busy = false; self.lastRun = Date(); self.pendingCount = pending
             self.lastSummary = done + kept == 0 ? "没有新的已完成录音" : "本轮：处理完并删除 \(done) 个，保留待重试 \(kept) 个"

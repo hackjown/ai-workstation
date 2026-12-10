@@ -35,7 +35,6 @@ struct DesktopPane: View {
     @State private var keyboard = false
     @State private var lastGrab = Date.distantPast
     @Environment(\.scenePhase) var phase
-    private let timer = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -106,11 +105,18 @@ struct DesktopPane: View {
             Task { await takeover() }
         }
         .onChange(of: liveSession) { s in if s != nil { withAnimation { open = true } } }
-        // 3.9.0 typing lag: one picture at a time, and every 6 s instead of 1.5 s while the keyboard is up
-        .onReceive(timer) { _ in
-            guard open && phase == .active && !taking && !grabbing else { return }
-            if keyboard && Date().timeIntervalSince(lastGrab) < 6 { return }
-            Task { await grab() }
+        // 3.9.0 typing lag: one picture at a time, and every 6 s instead of 1.5 s while the keyboard is up.
+        // v4.0.31 power: cancelled automatically when collapsed, taking over, or in background (zero background wakeups)
+        .task(id: "\(open)-\(phase == .active)-\(taking)") {
+            guard open && phase == .active && !taking else { return }
+            while !Task.isCancelled {
+                let waitNs: UInt64 = keyboard ? 6_000_000_000 : 1_500_000_000
+                try? await Task.sleep(nanoseconds: waitNs)
+                guard !Task.isCancelled, open && phase == .active && !taking else { break }
+                if grabbing { continue }
+                if keyboard && Date().timeIntervalSince(lastGrab) < 6 { continue }
+                await grab()
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboard = true }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboard = false }
@@ -324,6 +330,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             DeviceBridge.shared.start()
             if application.applicationState == .background && KeepAlive.shared.wanted {
                 AiwDiag.log("保活", "后台自动拉起成功，正在恢复保活、直推与设备桥")
+                Hub.shared.setBackground(true)
+                DeviceBridge.shared.enterBackground()
                 KeepAlive.shared.start()
             }
         }

@@ -15,73 +15,158 @@
   const NATIVE = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.studio;
   const toApp = (m) => { try { NATIVE.postMessage(m); return true; } catch (e) { return false; } };
 
+  // v4.0.37 restyled on the AIW tokens (ui.css: --bg/--panel/--line/--acc, mono meta, near-square corners). In the
+  // iOS app the page is the studio alone: the app shell is hidden, the body never scrolls sideways, inputs are 16 px
+  // (WKWebView zooms into smaller ones, and the zoomed page then slides left and right) and pinch zoom is off.
+  const EMBED = /[?&]embed=ios\b/.test(location.search) || !!NATIVE;
+  if (EMBED) {
+    document.documentElement.classList.add("stu-embed");
+    const vp = document.querySelector('meta[name="viewport"]');
+    if (vp) vp.setAttribute("content", "width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover");
+  }
   const st = document.createElement("style");
   st.textContent = `
-  .stu-ov{position:fixed;inset:0;z-index:60;background:var(--bg,#0a0a0a);overflow:auto;-webkit-overflow-scrolling:touch}
-  .stu-ov .wrap{max-width:1100px;margin:0 auto;padding:18px 16px 90px}
-  .stu-ov .top{display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap}
-  .stu-ov .top h2{flex:1;margin:0;font-size:20px;min-width:160px}
-  .stu-ov .box{border:1px solid var(--line,rgba(127,127,127,.25));border-radius:12px;padding:14px;margin:12px 0}
-  .stu-ov .box>h3{margin:0 0 8px;font-size:15px}
-  .stu-note{font-size:12px;opacity:.78}
-  .stu-warn{padding:10px 12px;border-radius:10px;background:rgba(220,60,60,.12);margin:10px 0;font-size:13px}
-  .stu-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}
-  .stu-slot,.stu-seg{border:1px solid var(--line,rgba(127,127,127,.25));border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:8px}
-  .stu-slot .hd,.stu-seg .hd{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
-  .stu-slot .tag{font-weight:600;color:var(--accent,#c87618)}
-  .stu-slot input.id{flex:1;min-width:80px}
-  .stu-ov textarea{width:100%;min-height:90px;font-size:13px;line-height:1.5}
-  .stu-seg textarea{min-height:160px}
-  .stu-main{width:100%;aspect-ratio:16/9;object-fit:contain;background:rgba(127,127,127,.08);border-radius:8px}
-  .stu-ph{width:100%;aspect-ratio:16/9;border-radius:8px;background:rgba(127,127,127,.08);display:flex;align-items:center;justify-content:center;font-size:12px;opacity:.7}
-  .stu-th{display:flex;gap:6px;flex-wrap:wrap}
-  .stu-th .t{position:relative}
-  .stu-th img{width:54px;height:54px;object-fit:cover;border-radius:6px;cursor:pointer;border:2px solid transparent}
-  .stu-th img.on{border-color:var(--accent,#c87618)}
-  .stu-th .x{position:absolute;top:-6px;right:-6px;width:18px;height:18px;border-radius:9px;border:0;background:#000a;color:#fff;font-size:12px;line-height:18px;padding:0;cursor:pointer}
+  .stu-ov{position:fixed;inset:0;z-index:60;background:var(--bg);color:var(--text);overflow-x:hidden;overflow-y:auto;
+    -webkit-overflow-scrolling:touch;overscroll-behavior:contain;font:14px/1.55 var(--sans,inherit)}
+  .stu-ov *{box-sizing:border-box;min-width:0}
+  .stu-ov img,.stu-ov video{max-width:100%;display:block}
+  html.stu-embed,html.stu-embed body{overflow:hidden!important;position:fixed;inset:0;width:100%;height:100%;overscroll-behavior:none}
+  html.stu-embed body>*:not(#stuOv):not(.toast):not(#toast){display:none!important}
+  html.stu-embed .stu-ov{touch-action:pan-y}
+  html.stu-embed .stu-hide-embed{display:none!important}
+
+  /* top bar: like the app's #top */
+  .stu-top{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:10px;padding:calc(10px + env(safe-area-inset-top,0px)) 20px 10px;
+    background:var(--glass,var(--bg));backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-bottom:1px solid var(--line)}
+  html.stu-embed .stu-top{padding-top:10px}
+  .stu-top .tt{flex:1;display:flex;flex-direction:column;min-width:0}
+  .stu-top .tt b{font-size:16px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .stu-top .tt span{font:500 12px var(--mono);color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .stu-top .acts{display:flex;gap:6px;flex:none}
+  .stu-body{max-width:1240px;margin:0 auto;padding:18px 20px 96px;display:flex;flex-direction:column;gap:16px}
+
+  .stu-ov .stu-stats{display:flex;flex-wrap:wrap;gap:6px}
+  .stu-ov .stu-stats .chip{white-space:nowrap}
+  .stu-tabs{display:flex;gap:6px;position:sticky;top:61px;z-index:4;background:var(--bg);padding:6px 0}
+  html.stu-embed .stu-tabs{top:57px}
+  .stu-tabs button{flex:none;display:inline-flex;align-items:center;gap:8px;padding:7px 14px;border-radius:var(--r-sm);border:1px solid var(--line2);
+    background:transparent;color:var(--mute);font:600 13px var(--sans);cursor:pointer}
+  .stu-tabs button i{font:600 12px var(--mono);font-style:normal;color:var(--dim)}
+  .stu-tabs button.on{background:var(--text);color:var(--bg);border-color:var(--text)}
+  .stu-tabs button.on i{color:var(--bg);opacity:.7}
+
+  .stu-sec{display:flex;flex-direction:column;gap:12px}
+  .stu-sh{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap}
+  .stu-sh h3{margin:0;font-size:16px;font-weight:700}
+  .stu-sh h3 em{font:600 12px var(--mono);font-style:normal;color:var(--acc);margin-right:8px}
+  .stu-sh p{margin:4px 0 0;color:var(--mute);font-size:12px;line-height:18px;max-width:760px}
+  .stu-note{font-size:12px;line-height:18px;color:var(--mute)}
+  .stu-meta{font:500 12px/18px var(--mono);color:var(--dim);word-break:break-all}
+  .stu-warn{padding:10px 12px;border-radius:var(--r-md);background:var(--badBg);border:1px solid var(--badLine);color:var(--bad);font-size:13px}
+  .stu-tip{font-size:12px;line-height:18px;padding:8px 10px;border-radius:var(--r-md);background:var(--accBg);border:1px solid var(--accLine);color:var(--text)}
+  .stu-err{font-size:12px;color:var(--bad);white-space:pre-wrap;word-break:break-all;background:var(--badBg);border:1px solid var(--badLine);border-radius:var(--r-md);padding:7px 10px}
+  .stu-lbl{font:600 12px var(--mono);color:var(--dim);letter-spacing:.02em;text-transform:uppercase;display:flex;align-items:center;gap:8px}
+  .stu-lbl::after{content:"";flex:1;height:1px;background:var(--line)}
+
+  .stu-ov input:not([type=checkbox]):not([type=radio]),.stu-ov select,.stu-ov textarea{width:100%;min-height:36px;padding:6px 10px;font-size:14px;border-radius:var(--r-input)}
+  .stu-ov select{padding-right:30px;text-overflow:ellipsis}
+  .stu-ov textarea{min-height:96px;line-height:1.55;padding:10px 12px;resize:vertical}
+  .stu-ov .btn{white-space:nowrap}
+  .stu-ov .btn.ic{width:32px;padding:0;flex:none}
   .stu-bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
   .stu-bar label.fl{cursor:pointer}
   .stu-bar label.fl input{display:none}
-  .stu-seg video,.stu-vid video{width:100%;max-height:520px;border-radius:8px;background:#000}
-  .stu-err{font-size:12px;color:var(--bad,#e05050);white-space:pre-wrap;word-break:break-all}
-  .stu-list a{display:block;padding:10px 12px;border-radius:10px;border:1px solid var(--line,rgba(127,127,127,.25));margin:8px 0;cursor:pointer}
+
+  /* ① slots */
+  .stu-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
+  .stu-slot{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-lg);display:flex;flex-direction:column;overflow:hidden}
+  .stu-slot .pic{position:relative;background:var(--panel2);border-bottom:1px solid var(--line)}
+  .stu-slot .pic img,.stu-slot .pic .e{width:100%;aspect-ratio:4/3;object-fit:contain;cursor:zoom-in}
+  .stu-slot .pic .e{display:flex;align-items:center;justify-content:center;gap:8px;color:var(--dim);font-size:12px;padding:12px;text-align:center;cursor:default}
+  .stu-slot .pic .tag{position:absolute;top:8px;left:8px}
+  .stu-slot .pic .del{position:absolute;top:8px;right:8px;background:var(--glass)}
+  .stu-slot .in{padding:12px;display:flex;flex-direction:column;gap:8px}
+  .stu-slot .r2{display:grid;grid-template-columns:minmax(0,1fr) 84px 76px;gap:6px}
+  .stu-ov .stu-slot textarea{min-height:76px;font-size:13px}
+  .stu-th{display:flex;gap:6px;flex-wrap:wrap}
+  .stu-th .t{position:relative}
+  .stu-th img{width:44px;height:44px;object-fit:cover;border-radius:var(--r-sm);cursor:pointer;border:1px solid var(--line2)}
+  .stu-th img.on{border:2px solid var(--acc)}
+  .stu-th .x{position:absolute;top:-6px;right:-6px;width:18px;height:18px;border-radius:9px;border:1px solid var(--line2);background:var(--panel);color:var(--text);font-size:12px;line-height:16px;padding:0;cursor:pointer}
+  .stu-slot .gen{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px}
+  .stu-slot .gen .btn{min-height:36px}
+
+  /* ② clips */
+  .stu-segs{display:flex;flex-direction:column;gap:16px}
+  .stu-seg{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-lg);overflow:hidden}
+  .stu-seg>.hd{display:flex;gap:8px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--line);background:var(--panel3,var(--panel))}
+  .stu-seg>.hd .no{font:700 12px var(--mono);color:var(--acc);flex:none}
+  .stu-ov .stu-seg>.hd input.ttl{flex:1;font-weight:600;border-color:transparent;background:transparent;padding-left:4px}
+  .stu-ov .stu-seg>.hd input.ttl:hover,.stu-ov .stu-seg>.hd input.ttl:focus{border-color:var(--line2);background:var(--bg)}
+  .stu-ov .stu-seg>.hd input.sec{width:64px;flex:none}
+  .stu-ov .stu-seg>.hd select{width:auto;flex:none}
+  .stu-seg>.hd .u{color:var(--mute);font-size:13px;flex:none}
+  .stu-seg>.bd{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1fr);gap:0}
+  .stu-seg .col{display:flex;flex-direction:column;gap:10px;padding:14px;min-width:0}
+  .stu-seg .col+.col{border-left:1px solid var(--line);background:var(--bg)}
+  .stu-ov .stu-seg textarea{min-height:150px;font-size:13px}
+
+  .stu-flow{display:grid;grid-template-columns:minmax(0,1fr) 14px minmax(0,1fr) 14px minmax(0,1fr);align-items:start;gap:4px}
+  .stu-flow .ar{align-self:center;margin-top:-60px;text-align:center;color:var(--dim);font:600 12px var(--mono)}
+  .stu-flow .c{border:1px solid var(--line);border-radius:var(--r-md);padding:6px;display:flex;flex-direction:column;gap:6px;background:var(--bg)}
+  .stu-flow .c.on{border-color:var(--accLine)}
+  .stu-flow .c img,.stu-flow .c .e{width:100%;aspect-ratio:1;object-fit:cover;border-radius:var(--r-sm);background:var(--panel2);cursor:zoom-in}
+  .stu-flow .c .e{display:flex;align-items:center;justify-content:center;font-size:12px;color:var(--dim);text-align:center;padding:6px;cursor:default}
+  .stu-flow .c .n{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--mute)}
+  .stu-flow .c .n b{font:700 12px var(--mono);color:var(--acc);margin-right:4px}
+  .stu-ov .stu-flow select.msel{font-size:12px;min-height:30px;padding:3px 24px 3px 8px;background-position:right 6px center}
+  .stu-flow .c .btn{width:100%;min-height:30px;padding:4px 6px;font-size:12px}
+  .stu-pick{display:grid;grid-template-columns:auto minmax(0,1fr) auto minmax(0,1fr);gap:6px 8px;align-items:center;font-size:12px;color:var(--mute)}
+  .stu-ov details.man>summary{cursor:pointer;font-size:12px;color:var(--mute)}
+  .stu-ov .stu-refs{display:flex;flex-wrap:wrap;gap:8px 14px;margin-top:8px}
+  .stu-ov .stu-refs label{display:inline-flex;align-items:center;gap:6px;margin:0;font-size:13px;cursor:pointer}
+
+  .stu-board{width:100%;aspect-ratio:16/9;object-fit:contain;background:var(--panel2);border:1px solid var(--line);border-radius:var(--r-md);cursor:zoom-in}
+  .stu-ph{width:100%;aspect-ratio:16/9;border-radius:var(--r-md);border:1px dashed var(--line2);display:flex;align-items:center;justify-content:center;gap:8px;font-size:12px;color:var(--dim);text-align:center;padding:12px}
+  .stu-ph.v{aspect-ratio:auto;min-height:120px}
+  .stu-seg video,.stu-vid video{width:100%;max-height:560px;border-radius:var(--r-md);background:#000;border:1px solid var(--line)}
+  .stu-go{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .stu-go .btn.primary{min-height:40px;padding:8px 18px}
+
+  .stu-imgpick{display:grid;grid-template-columns:minmax(0,320px) minmax(0,320px);gap:8px}
+  @media (max-width:600px){.stu-imgpick{grid-template-columns:minmax(0,1fr)}}
+  .stu-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:10px}
+  .stu-list a{display:flex;flex-direction:column;gap:4px;padding:14px 16px;border-radius:var(--r-lg);border:1px solid var(--line);background:var(--panel);cursor:pointer;text-decoration:none}
+  .stu-list a:hover{border-color:var(--accLine)}
+  .stu-list a b{font-size:15px}
   .stu-open{margin:6px 0 10px}
   .stu-vid{margin:6px 0 10px;max-width:560px}
-  /* v4.0.34: the app's global input/select rules (width:100%, checkbox = switch) broke these rows */
-  .stu-ov input:not([type=checkbox]):not([type=radio]),.stu-ov select{width:auto;min-width:0;min-height:36px;padding:6px 10px;font-size:14px}
-  .stu-ov select{padding-right:30px}
-  .stu-ov textarea{box-sizing:border-box;padding:10px 12px}
-  .stu-slot .hd{flex-wrap:nowrap}
-  .stu-slot .hd input.id{flex:1 1 60px;width:0}
-  .stu-slot .hd .btn{flex:none}
-  .stu-slot .hd select{flex:0 0 auto}
-  .stu-segs{display:flex;flex-direction:column;gap:14px}
-  .stu-seg{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px 16px;padding:14px}
-  .stu-seg>.hd{grid-column:1/-1}
-  .stu-seg .hd input.ttl{flex:1 1 160px;font-weight:600}
-  .stu-seg .hd input.sec{width:70px;flex:none}
-  .stu-seg .hd .x{flex:none}
-  .stu-seg .col{display:flex;flex-direction:column;gap:8px;min-width:0}
-  .stu-seg .lbl{font-size:12px;font-weight:600;opacity:.85;margin-top:2px}
-  .stu-send{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
-  .stu-send .c{border:1px solid var(--line,rgba(127,127,127,.25));border-radius:10px;padding:6px;display:flex;flex-direction:column;gap:4px;min-width:0}
-  .stu-send .c img,.stu-send .c .e{width:100%;aspect-ratio:1;object-fit:cover;border-radius:6px;background:rgba(127,127,127,.08)}
-  .stu-send .c .e{display:flex;align-items:center;justify-content:center;font-size:11px;opacity:.6;text-align:center;padding:4px;box-sizing:border-box}
-  .stu-send .c .n{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .stu-ov .stu-send .c select.msel{width:100%;font-size:12px;min-height:30px;padding:4px 24px 4px 8px}
-  .stu-send .c .btn{width:100%;justify-content:center}
-  .stu-ov .stu-slot .stu-bar select.msel{max-width:100%}
-  .stu-send .c .n b{color:var(--accent,var(--acc,#c87618));margin-right:3px}
-  .stu-pick{display:grid;grid-template-columns:auto minmax(0,1fr) auto minmax(0,1fr);gap:8px;align-items:center;font-size:13px}
-  .stu-ov .stu-pick select{width:100%}
-  .stu-board{width:100%;aspect-ratio:16/9;object-fit:contain;background:rgba(127,127,127,.08);border-radius:8px;cursor:zoom-in}
-  .stu-imgpick{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 10px}
-  .stu-ov .stu-imgpick input{flex:1 1 220px}
-  .stu-tip{font-size:12px;padding:8px 10px;border-radius:8px;background:var(--accBg,rgba(200,118,24,.12))}
-  .stu-ov .stu-refs{display:flex;flex-wrap:wrap;gap:8px 14px}
-  .stu-ov .stu-refs label{display:inline-flex;align-items:center;gap:6px;margin:0;font-size:13px;cursor:pointer}
-  .stu-ov details.man>summary{cursor:pointer;font-size:12px;opacity:.8}
-  @media (max-width:820px){.stu-seg{grid-template-columns:minmax(0,1fr)}.stu-ov .wrap{padding:12px 10px 80px}.stu-grid{grid-template-columns:minmax(0,1fr)!important}.stu-pick{grid-template-columns:auto minmax(0,1fr)}.stu-ov .box{padding:10px}.stu-seg{padding:10px}}
+
+  @media (max-width:900px){
+    .stu-seg>.bd{grid-template-columns:minmax(0,1fr)}
+    .stu-seg .col+.col{border-left:0;border-top:1px solid var(--line)}
+  }
+  @media (max-width:600px){
+    .stu-top{padding-left:12px;padding-right:12px;gap:8px}
+    .stu-top .acts .btn{padding:5px 9px}
+    .stu-body{padding:12px 12px 90px;gap:12px}
+    .stu-tabs{top:57px}
+    .stu-grid{grid-template-columns:minmax(0,1fr)}
+    .stu-seg>.hd{flex-wrap:wrap;padding:10px}
+    .stu-ov .stu-seg>.hd input.ttl{order:-1}
+    .stu-seg .col{padding:10px}
+    .stu-flow{grid-template-columns:minmax(0,1fr);gap:6px}
+    .stu-flow .ar{display:none}
+    .stu-flow .c{display:grid;grid-template-columns:76px minmax(0,1fr);grid-auto-rows:auto;column-gap:10px;row-gap:6px;align-items:center}
+    .stu-flow .c img,.stu-flow .c .e{grid-row:1/span 3;width:76px;height:76px;aspect-ratio:auto;font-size:11px}
+    .stu-flow .c .btn{min-height:34px}
+    .stu-ov .stu-seg>.hd .no{order:-2}
+    .stu-ov .stu-seg>.hd input.ttl{flex:1 1 calc(100% - 40px)}
+    .stu-pick{grid-template-columns:auto minmax(0,1fr)}
+    .stu-ov input:not([type=checkbox]):not([type=radio]),.stu-ov select,.stu-ov textarea{font-size:16px}
+    .stu-ov .stu-flow select.msel{font-size:16px;min-height:34px}
+  }
+  html.stu-embed .stu-ov input:not([type=checkbox]):not([type=radio]),html.stu-embed .stu-ov select,html.stu-embed .stu-ov textarea{font-size:16px}
   `;
   document.head.appendChild(st);
 
@@ -121,18 +206,23 @@
     if (NATIVE) { toApp({ save: new URL(artUrl(path, true), location.href).href, name: path.split("/").pop() }); return false; }
     return true;
   };
+  // the sticky bar on every studio page; 关闭 is the app's own back button inside the iOS app
+  const topBar = (back, title, meta, acts) => `<div class="stu-top">${back}
+    <div class="tt"><b>${title}</b>${meta ? `<span>${meta}</span>` : ""}</div><div class="acts">${acts || ""}
+    <button class="btn sm stu-hide-embed" onclick="studioClose()">关闭</button></div></div>`;
+  let TAB = "segs";
+  window.stuTab = (t) => { TAB = t; if (CUR) render(CUR); };
   window.studioOpen = async function (pid) {
     if (pid) return studioLoad(pid);
     const o = ov();
-    o.innerHTML = `<div class="wrap"><div class="top"><button class="btn sm" onclick="studioClose()">‹ 返回</button><h2>视频工作台</h2></div><div class="muted">加载中…</div></div>`;
+    o.innerHTML = topBar("", "视频工作台", "", "") + `<div class="stu-body"><div class="stu-note">加载中…</div></div>`;
     let r;
     try { r = await api("GET", "/api/studio"); } catch (e) { toast(e.message); return; }
     CUR = null;
-    o.innerHTML = `<div class="wrap"><div class="top"><button class="btn sm" onclick="studioClose()">‹ 返回</button><h2>视频工作台</h2>
-      <button class="btn sm primary" onclick="studioNew()">新建片段工作台</button></div>
-      <div class="stu-note">复刻视频任务交付的「复刻_….json」文件下有「在视频工作台打开」按钮；也可以新建一个空工作台，自己加角色和片段，一段一段生成 3–15 秒的视频。</div>
+    o.innerHTML = topBar("", "视频工作台", `${(r.projects || []).length} 个工作台`, `<button class="btn sm primary" onclick="studioNew()">新建</button>`) + `<div class="stu-body">
+      <div class="stu-sh"><div><h3><em>00</em>全部工作台</h3><p>复刻视频任务交付的「复刻_….json」文件下有「在视频工作台打开」按钮；也可以新建一个空工作台，自己加角色和片段，一段一段生成 3–15 秒的视频。</p></div></div>
       <div class="stu-list">${(r.projects || []).map((p) => `<a onclick="studioOpen('${Q(p.id)}')"><b>${Q(p.title)}</b>
-        <div class="stu-note">${p.slots} 个槽位 · ${p.segments} 段 · 已生成 ${p.videos} 条视频 · ${when(p.updated_at)}</div></a>`).join("") || '<div class="stu-note" style="margin-top:12px">还没有工作台。</div>'}</div></div>`;
+        <span class="stu-meta">${p.slots} 个角色/场景 · ${p.segments} 段 · ${p.videos} 条视频 · ${when(p.updated_at)}</span></a>`).join("") || '<div class="stu-note">还没有工作台。</div>'}</div></div>`;
   };
   window.studioNew = async function () {
     const t = prompt("工作台名称", "视频片段"); if (t === null) return;
@@ -140,7 +230,7 @@
     try { const v = await api("POST", "/api/studio", { title: t, aspect: portrait ? "9:16" : "16:9" }); render(v); } catch (e) { toast(e.message); }
   };
   async function studioFrom(path) {
-    ov().innerHTML = `<div class="wrap"><div class="top"><button class="btn sm" onclick="studioClose()">‹ 返回</button><h2>视频工作台</h2></div><div class="muted">正在读取复刻文件…</div></div>`;
+    ov().innerHTML = topBar("", "视频工作台", "", "") + `<div class="stu-body"><div class="stu-note">正在读取复刻文件…</div></div>`;
     try { render(await api("POST", "/api/studio", { source: path })); } catch (e) { toast(e.message); studioClose(); }
   }
   async function studioLoad(pid) {
@@ -217,26 +307,27 @@
 
   /* ---------------- render */
   function slotHTML(s) {
-    const img = s.image ? `<img class="stu-main" src="${Q(artUrl(s.image))}" onclick="window.open('${Q(artUrl(s.image))}')"/>`
-      : `<div class="stu-ph">${s.busy ? '<span class="spin"></span>&nbsp;生成中…' : "还没有图：写好提示词点「生成」，或上传自己的图"}</div>`;
+    const big = s.image ? `<img src="${Q(artUrl(s.image))}" onclick="window.open('${Q(artUrl(s.image))}')"/>`
+      : `<div class="e">${s.busy ? '<span class="spin"></span> 生成中…' : "还没有图：写好提示词点「生成」，或上传自己的图"}</div>`;
     const hist = s.images.length > 1 ? `<div class="stu-th">${s.images.map((x, i) => `<img src="${Q(artUrl(x.path))}" class="${i === s.current ? "on" : ""}" title="${x.from === "upload" ? "上传" : Q(x.model || "")}" onclick="stuSlotPick('${Q(s.slot)}',${i})"/>`).join("")}</div>` : "";
-    const refs = s.refs.length ? `<div class="stu-note">参考图（生成时一起发给生图模型）：</div><div class="stu-th">${s.refs.map((p, i) => `<span class="t"><img src="${Q(artUrl(p))}"/><button class="x" title="移除" onclick="stuSlotDropRef('${Q(s.slot)}',${i})">×</button></span>`).join("")}</div>` : "";
+    const refs = s.refs.length ? `<div class="stu-note">参考照片（生成时一起发给生图模型）</div><div class="stu-th">${s.refs.map((p, i) => `<span class="t"><img src="${Q(artUrl(p))}"/><button class="x" title="移除" onclick="stuSlotDropRef('${Q(s.slot)}',${i})">×</button></span>`).join("")}</div>` : "";
     return `<div class="stu-slot">
-      <div class="hd"><span class="tag">${Q(s.slot)}</span>
-        <input class="id" value="${Q(s.id)}" onchange="stuSlotSave('${Q(s.slot)}','id',this.value)"/>
-        <select onchange="stuSlotSave('${Q(s.slot)}','role',this.value)">${ROLES.map(([k, t]) => `<option value="${k}" ${k === s.role ? "selected" : ""}>${t}</option>`).join("")}</select>
-        <select title="生图画幅" onchange="stuSlotSave('${Q(s.slot)}','aspect',this.value)">${ASPECTS.map((a) => `<option ${a === s.aspect ? "selected" : ""}>${a}</option>`).join("")}</select>
-        <button class="btn sm" title="删除槽位" onclick="stuSlotDel('${Q(s.slot)}')">✕</button></div>
-      ${img}${hist}
-      <textarea id="stuP-${Q(s.slot)}" placeholder="生图提示词" onchange="stuSlotSave('${Q(s.slot)}','prompt',this.value)">${Q(s.prompt)}</textarea>
-      ${refs}
-      <div class="stu-bar">
-        ${modelSel(CUR, s.image_pick, `stuSlotModel('${Q(s.slot)}',this.value)`)}
-        <button class="btn sm primary" ${s.busy ? "disabled" : ""} onclick="stuSlotGen('${Q(s.slot)}')">${s.busy ? '<span class="spin"></span> 生成中' : s.image ? "重新生成" : "生成"}</button>
-        ${s.refs.length < 3 ? `<label class="btn sm fl">+ 参考图<input type="file" accept="image/*" multiple onchange="stuSlotFile('${Q(s.slot)}','ref',this)"/></label>` : ""}
-        <label class="btn sm fl">用自己的图<input type="file" accept="image/*" onchange="stuSlotFile('${Q(s.slot)}','image',this)"/></label>
-      </div>
-      ${s.error ? `<div class="stu-err">${Q(s.error)}</div>` : ""}</div>`;
+      <div class="pic">${big}<span class="chip live nodot tag">${Q(s.slot)}</span>
+        <button class="btn sm ic del" title="删除" onclick="stuSlotDel('${Q(s.slot)}')">✕</button></div>
+      <div class="in">
+        <div class="r2"><input value="${Q(s.id)}" placeholder="名字" onchange="stuSlotSave('${Q(s.slot)}','id',this.value)"/>
+          <select onchange="stuSlotSave('${Q(s.slot)}','role',this.value)">${ROLES.map(([k, t]) => `<option value="${k}" ${k === s.role ? "selected" : ""}>${t}</option>`).join("")}</select>
+          <select title="生图画幅" onchange="stuSlotSave('${Q(s.slot)}','aspect',this.value)">${ASPECTS.map((a) => `<option ${a === s.aspect ? "selected" : ""}>${a}</option>`).join("")}</select></div>
+        ${hist}
+        <textarea id="stuP-${Q(s.slot)}" placeholder="生图提示词" onchange="stuSlotSave('${Q(s.slot)}','prompt',this.value)">${Q(s.prompt)}</textarea>
+        ${refs}
+        <div class="gen">${modelSel(CUR, s.image_pick, `stuSlotModel('${Q(s.slot)}',this.value)`)}
+          <button class="btn sm primary" ${s.busy ? "disabled" : ""} onclick="stuSlotGen('${Q(s.slot)}')">${s.busy ? '<span class="spin"></span> 生成中' : s.image ? "重新生成" : "生成"}</button></div>
+        <div class="stu-bar">
+          ${s.refs.length < 3 ? `<label class="btn sm fl">+ 参考照片<input type="file" accept="image/*" multiple onchange="stuSlotFile('${Q(s.slot)}','ref',this)"/></label>` : ""}
+          <label class="btn sm fl">用自己的图<input type="file" accept="image/*" onchange="stuSlotFile('${Q(s.slot)}','image',this)"/></label>
+        </div>
+        ${s.error ? `<div class="stu-err">${Q(s.error)}</div>` : ""}</div></div>`;
   }
   function segHTML(g, v) {
     const sl = (k) => v.slots.find((s) => s.slot === k);
@@ -246,18 +337,18 @@
     // v4.0.36 three fixed places: 1 lead, 2 scene, 3 storyboard (drawn from 1 + 2); each with its model + 生成
     const place = (k, n, what) => {
       const s = k ? sl(k) : null;
-      if (!s) return `<div class="c"><div class="e">这段提示词里没有${what}</div><div class="n"><b>${n}</b>${what}</div></div>`;
-      return `<div class="c">${s.image ? `<img src="${Q(artUrl(s.image))}" onclick="window.open('${Q(artUrl(s.image))}')"/>` : `<div class="e">${s.busy ? '<span class="spin"></span>' : "还没生成"}</div>`}
+      if (!s) return `<div class="c"><div class="e">提示词里没有${what}</div><div class="n"><b>${n}</b>${what}</div></div>`;
+      return `<div class="c ${s.image ? "on" : ""}">${s.image ? `<img src="${Q(artUrl(s.image))}" onclick="window.open('${Q(artUrl(s.image))}')"/>` : `<div class="e">${s.busy ? '<span class="spin"></span>' : "还没生成"}</div>`}
         <div class="n"><b>${n}</b>${what} ${Q(s.id)}</div>
         ${modelSel(v, s.image_pick, `stuSlotModel('${Q(s.slot)}',this.value)`)}
         <button class="btn sm ${s.image ? "" : "primary"}" ${s.busy ? "disabled" : ""} onclick="stuSlotGen('${Q(s.slot)}')">${s.busy ? "生成中" : s.image ? "重新生成" : "生成"}</button></div>`;
     };
     const needs = g.board_needs || [];
-    const boardCell = `<div class="c">${g.board_image ? `<img src="${Q(artUrl(g.board_image))}" onclick="window.open('${Q(artUrl(g.board_image))}')"/>` : `<div class="e">${g.board_busy ? '<span class="spin"></span>' : needs.length ? "先生成 1 和 2" : "还没生成"}</div>`}
+    const boardCell = `<div class="c ${g.board_image ? "on" : ""}">${g.board_image ? `<img src="${Q(artUrl(g.board_image))}" onclick="window.open('${Q(artUrl(g.board_image))}')"/>` : `<div class="e">${g.board_busy ? '<span class="spin"></span>' : needs.length ? "先生成 1 和 2" : "还没生成"}</div>`}
         <div class="n"><b>3</b>故事看板</div>
         ${modelSel(v, g.board_pick, `stuBoardModel('${id}',this.value)`)}
         <button class="btn sm ${g.board_image ? "" : "primary"}" ${g.board_busy || needs.length ? "disabled" : ""} title="${needs.length ? "先生成" + Q(needs.join("和")) : "用第 1、2 张和这段的其他角色图画看板"}" onclick="stuBoardGen('${id}')">${g.board_busy ? "生成中" : g.board_image ? "重新生成" : "生成看板"}</button></div>`;
-    const send = place(g.plan_lead, 1, "主角") + place(g.plan_scene, 2, "场景") + boardCell;
+    const send = place(g.plan_lead, 1, "主角") + '<div class="ar">→</div>' + place(g.plan_scene, 2, "场景") + '<div class="ar">→</div>' + boardCell;
     const sendNote = !auto ? `手动挑选：${g.send.map((k) => k === BOARD ? "故事看板" : Q(k)).join("、") || "无"}`
       : g.board_image ? "发给视频：1 主角 + 2 场景 + 3 看板" : `还没有看板，现在发给视频：${g.send.map((k) => Q(k)).join("、") || "无"}`;
     const stale = g.board_stale ? `<div class="stu-tip">主角或场景图换过了，看板还是用旧图画的，建议重新生成看板。</div>` : "";
@@ -266,70 +357,80 @@
     const pick = auto ? `<div class="stu-pick">第 1 张主角 <select onchange="stuSegSave('${id}','lead',this.value)">${opt("lead", ["lead", "supporting", "character", "group"])}</select>
         第 2 张场景 <select onchange="stuSegSave('${id}','scene',this.value)">${opt("scene", ["scene", "prop"])}</select></div>` : "";
     const boxes = (g.board_image ? [{ slot: BOARD, id: "故事看板" }] : []).concat(v.slots.filter((s) => s.image));
-    const manual = `<details class="man" ${auto ? "" : "open"}><summary>手动挑选参考图</summary><div class="stu-refs" id="stuR-${id}" style="margin-top:6px">
+    const manual = `<details class="man" ${auto ? "" : "open"}><summary>手动挑选参考图</summary><div class="stu-refs" id="stuR-${id}">
       <label><input type="checkbox" data-auto ${auto ? "checked" : ""} onchange="stuSegRefs('${id}')"/>自动</label>
       ${boxes.map((s) => `<label><input type="checkbox" data-slot="${Q(s.slot)}" ${g.send.includes(s.slot) ? "checked" : ""} ${auto ? "disabled" : ""} onchange="stuSegRefs('${id}')"/>${s.slot === BOARD ? "故事看板" : Q(s.slot) + " " + Q(s.id)}</label>`).join("")}</div></details>`;
     const tip = !g.board_image && g.uses.length > v.max_refs ? `<div class="stu-tip">这段用到 ${g.uses.length} 个角色/场景，超过 ${v.max_refs} 张：按 1 → 2 → 3 生成，配角和群像会画进看板里。</div>` : "";
     const board = g.board_image ? `<img class="stu-board" src="${Q(artUrl(g.board_image))}" onclick="window.open('${Q(artUrl(g.board_image))}')"/>`
-      : `<div class="stu-ph">${g.board_busy ? '<span class="spin"></span>&nbsp;正在画故事看板…' : (g.board_needs || []).length ? "先生成左边的 1 主角、2 场景，再生成故事看板" : "点左边第 3 张的「生成看板」，或上传自己的"}</div>`;
+      : `<div class="stu-ph">${g.board_busy ? '<span class="spin"></span> 正在画故事看板…' : (g.board_needs || []).length ? "先生成 1 主角、2 场景，再生成故事看板" : "点第 3 张的「生成看板」，或上传自己的"}</div>`;
     const bh = g.boards.length > 1 ? `<div class="stu-th">${g.boards.map((x, i) => `<img src="${Q(artUrl(x.path))}" class="${i === g.board ? "on" : ""}" title="${x.from === "upload" ? "上传" : Q(x.model || "")}" onclick="stuBoardPick('${id}',${i})"/>`).join("")}</div>` : "";
     const vid = g.current >= 0 && g.videos[g.current] ? `<video controls playsinline preload="metadata" src="${Q(artUrl(g.videos[g.current].path))}"></video>
       <div class="stu-bar"><a class="btn sm" href="${Q(artUrl(g.videos[g.current].path, true))}" download onclick="return stuSave('${Q(g.videos[g.current].path)}')">${NATIVE ? "存到相册" : "下载"}</a>
       ${g.videos.length > 1 ? g.videos.map((x, i) => `<button class="btn sm ${i === g.current ? "primary" : ""}" onclick="stuSegPick('${id}',${i})">第 ${i + 1} 版</button>`).join("") : ""}</div>` : "";
+    const no = String(v.segments.indexOf(g) + 1).padStart(2, "0");
     return `<div class="stu-seg">
-      <div class="hd"><input class="ttl" value="${Q(g.title)}" onchange="stuSegSave('${id}','title',this.value)"/>
-        <input class="sec" type="number" min="3" max="15" value="${g.seconds}" onchange="stuSegSave('${id}','seconds',+this.value)"/><span>秒</span>
+      <div class="hd"><span class="no">${no}</span><input class="ttl" value="${Q(g.title)}" onchange="stuSegSave('${id}','title',this.value)"/>
+        <input class="sec" type="number" min="3" max="15" value="${g.seconds}" onchange="stuSegSave('${id}','seconds',+this.value)"/><span class="u">秒</span>
         <select onchange="stuSegSave('${id}','orientation',this.value)"><option value="portrait" ${g.orientation === "portrait" ? "selected" : ""}>竖屏</option><option value="landscape" ${g.orientation === "landscape" ? "selected" : ""}>横屏</option></select>
-        <button class="btn sm x" title="删除这一段" onclick="stuSegDel('${id}')">✕</button></div>
-      <div class="col">
-        <textarea id="stuS-${id}" placeholder="视频提示词，用 @图片1 这样引用上面的角色和场景" onchange="stuSegSave('${id}','prompt',this.value)">${Q(g.prompt)}</textarea>
-        <div class="stu-note">用到：${g.uses.length ? g.uses.map((x) => Q(x)).join("、") : "无"}${g.missing.length ? ` · <span style="color:${g.board_image ? "inherit" : "var(--bad,#e05050)"}">${g.board_image ? "按看板" : "只按文字"}：${g.missing.map((x) => Q(x)).join("、")}</span>` : ""}${g.model ? ` · ${Q(g.model)}` : ""}${g.credits != null ? ` · 约 ${g.credits} 积分` : ""}</div>
+        <button class="btn sm ic" title="删除这一段" onclick="stuSegDel('${id}')">✕</button></div>
+      <div class="bd"><div class="col">
+        <div class="stu-lbl">提示词</div>
+        <textarea id="stuS-${id}" placeholder="视频提示词，用 @图片1 这样引用角色和场景" onchange="stuSegSave('${id}','prompt',this.value)">${Q(g.prompt)}</textarea>
+        <div class="stu-meta">用到 ${g.uses.length ? g.uses.map((x) => Q(x)).join(" ") : "无"}${g.missing.length ? ` · <span style="color:${g.board_image ? "inherit" : "var(--bad)"}">${g.board_image ? "按看板" : "只按文字"} ${g.missing.map((x) => Q(x)).join(" ")}</span>` : ""}${g.model ? ` · ${Q(g.model)}` : ""}${g.credits != null ? ` · 约 ${g.credits} 积分` : ""}</div>
         ${tip}
-        <div class="lbl">参考图（按顺序：1 主角 → 2 场景 → 3 用前两张画的故事看板）</div>
-        <div class="stu-send">${send}</div>
+        <div class="stu-lbl">参考图 1 主角 → 2 场景 → 3 看板</div>
+        <div class="stu-flow">${send}</div>
         <div class="stu-note">${sendNote}</div>${stale}
         ${pick}${manual}
       </div>
       <div class="col">
-        <div class="lbl">故事看板</div>
+        <div class="stu-lbl">故事看板</div>
         ${board}${bh}
         <div class="stu-bar"><label class="btn sm fl">上传看板<input type="file" accept="image/*" onchange="stuBoardFile('${id}',this)"/></label>
-          ${g.board_image ? `<button class="btn sm" onclick="stuBoardPick('${id}',-1)">不用看板</button>` : ""}</div>
+          ${g.board_image ? `<button class="btn sm ghost" onclick="stuBoardPick('${id}',-1)">不用看板</button>` : ""}</div>
         ${g.board_error ? `<div class="stu-err">${Q(g.board_error)}</div>` : ""}
-        <div class="lbl">视频</div>
-        ${vid}
-        <div class="stu-bar"><button class="btn sm primary" ${busy || !v.video_ready ? "disabled" : ""} title="${g.credits != null ? "每次约 " + g.credits + " 积分" : ""}" onclick="stuSegGen('${id}')">${busy ? '<span class="spin"></span> ' + STATUS[g.status] : g.videos.length ? "重新生成视频" : "生成视频"}</button>
+        <div class="stu-lbl">视频</div>
+        ${vid || `<div class="stu-ph v">${busy ? '<span class="spin"></span> ' + STATUS[g.status] : "还没有视频"}</div>`}
+        <div class="stu-go"><button class="btn primary" ${busy || !v.video_ready ? "disabled" : ""} title="${g.credits != null ? "每次约 " + g.credits + " 积分" : ""}" onclick="stuSegGen('${id}')">${busy ? '<span class="spin"></span> ' + STATUS[g.status] : g.videos.length ? "重新生成视频" : "生成视频"}</button>
+          ${g.credits != null ? `<span class="stu-meta">约 ${g.credits} 积分</span>` : ""}
           ${g.status === "done" ? '<span class="chip ok">已生成</span>' : ""}${g.status === "failed" ? '<span class="chip bad">失败</span>' : ""}</div>
         ${g.error ? `<div class="stu-err">${Q(g.error)}</div>` : ""}
-      </div></div>`;
+      </div></div></div>`;
   }
+  let TAB_ID = null;
   function render(v) {
+    if (TAB_ID !== v.id) { TAB_ID = v.id; TAB = v.slots.some((x) => x.image) ? "segs" : "slots"; }
     CUR = v;
     const o = ov();
     const lg = v.log || [];
     const ok = (k) => lg.filter((x) => x.kind === k && x.ok).length, bad = (k) => lg.filter((x) => x.kind === k && !x.ok).length;
     const secs = lg.filter((x) => x.kind === "video" && x.ok).reduce((a, x) => a + (x.seconds || 0), 0);
     const y = o.scrollTop;
-    o.innerHTML = `<div class="wrap">
-      <div class="top"><button class="btn sm" onclick="studioOpen()">‹ 全部</button><h2>${Q(v.title)}</h2>
-        <button class="btn sm" onclick="stuRename()">改名</button><button class="btn sm danger" onclick="stuDelete()">删除</button><button class="btn sm" onclick="studioClose()">关闭</button></div>
+    const meta = `生图 ${v.image_ready[0] || "未配置"} · 生视频 ${v.video_ready ? v.video_ready.model : "未配置"}`;
+    const ready = v.slots.filter((x) => x.image).length;
+    const imgPick = (v.image_eps || []).length ? `<div class="stu-imgpick">
+          <select id="stuImgEp" title="默认生图接口" onchange="$('stuImgModel').value='';stuImgPick()">${v.image_eps.map((e, i) => `<option value="${Q(e.id)}" ${(v.image_pick.ep ? v.image_pick.ep === e.id : i === 0) ? "selected" : ""}>${Q(e.model)}（${Q(e.name)}）</option>`).join("")}</select>
+          <input id="stuImgModel" list="stuImgList" placeholder="换模型名（可空）" value="${Q(v.image_pick.model || "")}" onchange="stuImgPick()"/>
+          <datalist id="stuImgList">${["gpt-image-2.6", "gpt-image-2", "gemini-nano-banana-3", "gemini-nano-banana-3-portrait", "gemini-nano-banana-3-landscape", "gemini-3.1-flash-image"].map((m) => `<option value="${m}">`).join("")}</datalist></div>` : "";
+    const slots = `<div class="stu-sec"><div class="stu-sh"><div><h3><em>01</em>角色和场景</h3>
+          <p>先把图定下来，视频才不会白做。主角/配角可以上传演员照片做参考；满意的图会作为这个槽位的参考图用于所有片段。每张图可以单独选生图模型，「默认」用下面这个。</p></div>
+          <button class="btn sm" onclick="stuSlotAdd()">+ 角色/场景</button></div>
+        ${imgPick ? `<div class="stu-lbl">默认生图模型</div>${imgPick}` : ""}
+        <div class="stu-grid">${v.slots.map(slotHTML).join("")}</div></div>`;
+    const segs = `<div class="stu-sec"><div class="stu-sh"><div><h3><em>02</em>片段</h3>
+          <p>每段 3–15 秒，参考图按 1 主角 → 2 场景 → 3 故事看板 发给视频模型，配角和群像画进看板里。提示词里的 @图片N 会换成「参考图1/2/3」。片段排队依次生成，间隔一会儿，避免触发风控。</p></div>
+          <button class="btn sm" onclick="stuSegAdd()">+ 片段</button></div>
+        <div class="stu-segs">${v.segments.map((g) => segHTML(g, v)).join("") || '<div class="stu-ph v">还没有片段</div>'}</div></div>`;
+    o.innerHTML = topBar(`<button class="btn sm" onclick="studioOpen()">‹ 全部</button>`, Q(v.title), Q(meta),
+      `<button class="btn sm ghost" onclick="stuRename()">改名</button><button class="btn sm danger" onclick="stuDelete()">删除</button>`) + `<div class="stu-body">
       ${!v.image_ready.length ? '<div class="stu-warn">没有配置生图接口：设置 → 模型 → 生图接口（如 Flow2API · gemini-nano-banana-3）。</div>' : ""}
       ${!v.video_ready ? '<div class="stu-warn">没有配置生视频接口：设置 → 模型 → 生视频接口（如 Flow2API · omni-1.2-flash）。</div>' : ""}
-      <div class="stu-note">生图：${Q(v.image_ready.join(" → ") || "未配置")} · 生视频：${v.video_ready ? Q(v.video_ready.model + "（" + (v.video_ready.endpoint || "") + "）") : "未配置"} ·
-        已生成 ${ok("image")} 张图、${ok("video")} 段视频（共 ${secs} 秒，视频约用 ${v.credits_used || 0} Flow 积分${v.credits_unknown ? `，另有 ${v.credits_unknown} 段模型未知未计` : ""}）${bad("image") + bad("video") ? `，失败 ${bad("image") + bad("video")} 次` : ""}</div>
-      <div class="box"><h3>① 角色和场景（先把图定下来，视频才不会白做）</h3>
-        ${(v.image_eps || []).length ? `<div class="stu-imgpick"><span class="lbl">生图模型</span>
-          <select id="stuImgEp" onchange="$('stuImgModel').value='';stuImgPick()">${v.image_eps.map((e, i) => `<option value="${Q(e.id)}" ${(v.image_pick.ep ? v.image_pick.ep === e.id : i === 0) ? "selected" : ""}>${Q(e.model)}（${Q(e.name)}）</option>`).join("")}</select>
-          <input id="stuImgModel" list="stuImgList" placeholder="换模型名（可空，如 gemini-nano-banana-3-portrait）" value="${Q(v.image_pick.model || "")}" onchange="stuImgPick()"/>
-          <datalist id="stuImgList">${["gpt-image-2.6", "gpt-image-2", "gemini-nano-banana-3", "gemini-nano-banana-3-portrait", "gemini-nano-banana-3-landscape", "gemini-3.1-flash-image"].map((m) => `<option value="${m}">`).join("")}</datalist>
-          <span class="stu-note">角色图和故事看板都用它画；出错时自动换另一个接口</span></div>` : ""}
-        <div class="stu-note" style="margin-bottom:8px">主角/配角可以「+ 参考图」上传演员照片，生成时会保持脸和发型；满意的图会作为这个槽位的参考图用于所有片段。</div>
-        <div class="stu-grid">${v.slots.map(slotHTML).join("")}</div>
-        <div class="stu-bar" style="margin-top:10px"><button class="btn sm" onclick="stuSlotAdd()">+ 角色/场景</button></div></div>
-      <div class="box"><h3>② 片段（每段 3–15 秒，一次生成一段）</h3>
-        <div class="stu-note" style="margin-bottom:8px">每段最多 3 张参考图：有故事看板时发 主角 + 场景 + 看板，配角和群像按看板里的造型；没有看板时按 主角 → 配角 → 场景 → 群像 自动挑，也可以手动挑。提示词里的 @图片N 会换成「参考图1/2/3」。片段排队依次生成，间隔一会儿，避免触发风控。</div>
-        <div class="stu-segs">${v.segments.map((g) => segHTML(g, v)).join("")}</div>
-        <div class="stu-bar" style="margin-top:10px"><button class="btn sm" onclick="stuSegAdd()">+ 片段</button></div></div>
+      <div class="stu-stats"><span class="chip nodot">图 ${ok("image")} 张</span><span class="chip nodot">视频 ${ok("video")} 段 · ${secs} 秒</span>
+        <span class="chip live nodot">约 ${v.credits_used || 0} Flow 积分${v.credits_unknown ? ` · ${v.credits_unknown} 段未计` : ""}</span>
+        ${bad("image") + bad("video") ? `<span class="chip bad nodot">失败 ${bad("image") + bad("video")} 次</span>` : ""}</div>
+      <div class="stu-tabs"><button class="${TAB === "slots" ? "on" : ""}" onclick="stuTab('slots')">角色和场景 <i>${ready}/${v.slots.length}</i></button>
+        <button class="${TAB === "segs" ? "on" : ""}" onclick="stuTab('segs')">片段 <i>${v.segments.length}</i></button></div>
+      ${TAB === "slots" ? slots : segs}
     </div>`;
     o.scrollTop = y;
     clearTimeout(POLL);

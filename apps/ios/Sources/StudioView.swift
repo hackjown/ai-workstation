@@ -76,6 +76,13 @@ struct StudioWebView: UIViewRepresentable {
         let w = WKWebView(frame: .zero, configuration: cfg)
         w.isOpaque = false
         w.backgroundColor = .systemBackground
+        // v4.0.37 the page scrolls itself (its own overlay); the web view never pans sideways or zooms
+        w.scrollView.bounces = false
+        w.scrollView.alwaysBounceHorizontal = false
+        w.scrollView.showsHorizontalScrollIndicator = false
+        w.scrollView.isDirectionalLockEnabled = true
+        w.scrollView.pinchGestureRecognizer?.isEnabled = false
+        w.scrollView.delegate = context.coordinator
         w.load(URLRequest(url: url))
         return w
     }
@@ -87,9 +94,15 @@ struct StudioWebView: UIViewRepresentable {
         w.configuration.userContentController.removeScriptMessageHandler(forName: "studio")
     }
 
-    final class Coordinator: NSObject, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKScriptMessageHandler, UIScrollViewDelegate {
         var parent: StudioWebView
         init(_ p: StudioWebView) { parent = p }
+
+        // keep the web view pinned: no sideways offset, no zoom (a focused field must not slide the page)
+        func scrollViewDidScroll(_ sv: UIScrollView) {
+            if sv.contentOffset.x != 0 { sv.contentOffset.x = 0 }
+        }
+        func viewForZooming(in sv: UIScrollView) -> UIView? { nil }
 
         func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
             guard let d = m.body as? [String: Any] else { return }

@@ -149,10 +149,10 @@ def test_image_generate_refs_go_through_chat_with_aspect(monkeypatch):
         kw.pop("follow_redirects", None)
         return real(transport=httpx.MockTransport(h), follow_redirects=True, timeout=30)
     monkeypatch.setattr(IE, "httpx", types.SimpleNamespace(AsyncClient=client, HTTPError=httpx.HTTPError))
-    outs = asyncio.run(IE.generate("http://f2a/v1", "k", "gpt-image-1", "主角设定图", "9:16", 1, 30, [_png()]))
+    outs = asyncio.run(IE.generate("http://f2a/v1", "k", "gemini-nano-banana-3", "主角设定图", "9:16", 1, 30, [_png()]))
     assert len(outs) == 1
     path, body = seen[0]
-    assert path.endswith("/chat/completions")   # refs force the chat route even for an images-API model
+    assert path.endswith("/chat/completions")   # refs go through chat (v4.0.35: gpt-image ones through /images/edits)
     assert body["generationConfig"] == {"imageConfig": {"aspectRatio": "9:16"}}
     assert body["messages"][0]["content"][1]["type"] == "image_url"
 

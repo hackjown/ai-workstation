@@ -187,6 +187,7 @@ def gen_size(size: str) -> Optional[str]:
 
 async def _gen_images_api(c, base, key, model, prompt: str, size: Optional[str], n: int) -> list[bytes]:
     body = {"model": model, "prompt": prompt, "n": n}
+    size = gen_size(size) or (size if size and not re.search(r"\d+\s*:\s*\d+", str(size)) else None)
     if size:
         body["size"] = size
     r = await c.post(f"{base}/images/generations", headers={"Authorization": f"Bearer {key}"}, json=body)
@@ -203,6 +204,40 @@ async def _gen_images_api(c, base, key, model, prompt: str, size: Optional[str],
             out.append(await _decode(c, d["url"]))
     if not out:
         raise ImageEditError("/images/generations returned no image")
+    return out
+
+
+async def _gen_images_edits(c, base, key, model, prompt: str, size: Optional[str], n: int, refs) -> list[bytes]:
+    """v4.0.35: gpt-image style models with reference pictures: /images/edits with every picture as image[]."""
+    data = {"model": model, "prompt": prompt, "n": str(n)}
+    sz = gen_size(size)
+    if sz:
+        data["size"] = sz
+    if re.search(r"gpt-image", model, re.I):
+        data["input_fidelity"] = "high"
+    field = "image[]"
+
+    async def post():
+        files = [(field, (f"ref{i + 1}.png", _png(r), "image/png")) for i, r in enumerate(refs)]
+        return await c.post(f"{base}/images/edits", headers={"Authorization": f"Bearer {key}"}, data=data, files=files)
+    r = await post()
+    for k in ("input_fidelity", "size"):
+        if r.status_code in (400, 422) and k in r.text and k in data:
+            data.pop(k)
+            r = await post()
+    if r.status_code in (400, 422) and re.search(r"image", r.text, re.I):
+        field = "image"
+        r = await post()
+    if r.status_code >= 400:
+        raise ImageEditError(f"/images/edits {r.status_code}: {r.text[:300]}")
+    out = []
+    for d in (r.json().get("data") or []):
+        if d.get("b64_json"):
+            out.append(base64.b64decode(d["b64_json"]))
+        elif d.get("url"):
+            out.append(await _decode(c, d["url"]))
+    if not out:
+        raise ImageEditError("/images/edits returned no image")
     return out
 
 
@@ -262,13 +297,13 @@ async def generate(base_url: str, key: str, model: str, prompt: str, size: Optio
     n = max(1, min(4, int(n or 1)))
     refs = [r for r in (refs or []) if r][:3]
     order = [_gen_images_api, _gen_chat] if IMAGES_API_HINT.search(model) else [_gen_chat, _gen_images_api]
-    if refs:
-        order = [_gen_chat]
+    if refs:   # v4.0.35: gpt-image style models take the pictures through /images/edits
+        order = [_gen_images_edits, _gen_chat] if IMAGES_API_HINT.search(model) else [_gen_chat]
     errs = []
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as c:
         for fn in order:
             try:
-                outs = await (fn(c, base, key, model, prompt, size, n, refs) if fn is _gen_chat
+                outs = await (fn(c, base, key, model, prompt, size, n, refs) if fn in (_gen_chat, _gen_images_edits)
                               else fn(c, base, key, model, prompt, size, n))
                 for o in outs:
                     Image.open(io.BytesIO(o)).verify()
@@ -300,6 +335,21 @@ async def edit_chain(cfg, img_bytes: bytes, prompt: str, timeout: float = 300) -
         except Exception as e:  # noqa: BLE001
             errs.append(f"{p.get('name') or p['model']}（{p['model']}）: {str(e)[:300]}")
     raise ImageEditError(" || ".join(errs) or "no image model is set up")
+
+
+def pick_chain(cfg: Optional[dict], ep: str = "", model: str = "") -> dict:
+    """v4.0.35 the 生图模型 the user picked (视频工作台): endpoint ep ("custom" / "gateway" / its name) first,
+    with model replacing its model name when given; the other endpoints stay as the fallback."""
+    ch = [dict(p) for p in chain_of(cfg)]
+    if not ep and not model:
+        return {**(cfg or {}), "chain": ch}
+    i = next((k for k, p in enumerate(ch) if ep and ep in (p.get("id"), p.get("name"))), 0 if ch else -1)
+    if i >= 0:
+        first = ch.pop(i)
+        if model:
+            first["model"] = model
+        ch.insert(0, first)
+    return {**(cfg or {}), "chain": ch}
 
 
 async def generate_chain(cfg, prompt: str, size: Optional[str] = None, n: int = 1,

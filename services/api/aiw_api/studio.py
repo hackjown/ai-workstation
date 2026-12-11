@@ -211,6 +211,12 @@ class Studio:
         fn = getattr(self.sessions, "_image_cfg", None)
         return (fn() if fn else None) or {}
 
+    def image_cfg(self, st: dict) -> dict:
+        """v4.0.35 the image endpoints with this project's 生图模型 pick first (st.image_pick {ep, model})."""
+        from agent_runtime import image_edit as ie
+        pk = st.get("image_pick") or {}
+        return ie.pick_chain(self.cfg(), pk.get("ep") or "", (pk.get("model") or "").strip())
+
     def _log(self, st: dict, **kw) -> None:
         st.setdefault("log", []).append({"at": time.time(), **kw})
         st["log"] = st["log"][-300:]
@@ -231,7 +237,7 @@ class Studio:
                         + "，按下面的要求生成。\n" + prompt
                 t0 = time.time()
                 try:
-                    outs, used = await ie.generate_chain(cfg, prompt, s.get("aspect") or "16:9", 1,
+                    outs, used = await ie.generate_chain(self.image_cfg(st), prompt, s.get("aspect") or "16:9", 1,
                                                          float(os.environ.get("AIW_IMAGE_EDIT_TIMEOUT", "300")), refs)
                     png = await asyncio.to_thread(ie.to_png, outs[0])
                     path = self.write(pid, "images", f"{_safe(s['slot'])}-{int(time.time())}.png", png)
@@ -308,7 +314,7 @@ class Studio:
                 prompt = vg.board_prompt(g["prompt"], st["slots"], sent, g["seconds"], g["orientation"], g.get("board_title") or "")
                 t0 = time.time()
                 try:
-                    outs, used = await ie.generate_chain(self.cfg(), prompt, "16:9", 1,
+                    outs, used = await ie.generate_chain(self.image_cfg(st), prompt, "16:9", 1,
                                                          float(os.environ.get("AIW_IMAGE_EDIT_TIMEOUT", "300")), refs)
                     png = await asyncio.to_thread(ie.to_png, outs[0])
                     path = self.write(pid, "boards", f"{_safe(g['title'])}-{int(time.time())}.png", png)
@@ -432,7 +438,10 @@ def mount(app, settings, sessions, auth) -> Studio:
         c = studio.cfg() or {}
         vc = c.get("video")
         v["video_ready"] = {"model": vc["model"], "endpoint": vc.get("name")} if vc else None
-        v["image_ready"] = [p.get("model") for p in (c.get("chain") or [])]
+        v["image_ready"] = [p.get("model") for p in (studio.image_cfg(st).get("chain") or [])]
+        v["image_eps"] = [{"id": p.get("id") or p.get("name"), "name": p.get("name"), "model": p.get("model")}
+                          for p in (c.get("chain") or [])]
+        v["image_pick"] = st.get("image_pick") or {}
         for g in v["segments"]:
             if vc:
                 from agent_runtime import video_gen as vg
@@ -490,6 +499,9 @@ def mount(app, settings, sessions, auth) -> Studio:
         st = get(pid)
         if body.get("title"):
             st["title"] = str(body["title"]).strip()[:60]
+        if "image_pick" in body:   # v4.0.35 {ep, model}: which image endpoint / model this project draws with
+            pk = body["image_pick"] or {}
+            st["image_pick"] = {"ep": str(pk.get("ep") or "")[:40], "model": str(pk.get("model") or "").strip()[:80]}
         return full(studio.save(st))
 
     @app.delete("/api/studio/{pid}", dependencies=dep)

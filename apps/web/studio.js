@@ -51,7 +51,9 @@
   .stu-ov input:not([type=checkbox]):not([type=radio]),.stu-ov select{width:auto;min-width:0;min-height:36px;padding:6px 10px;font-size:14px}
   .stu-ov select{padding-right:30px}
   .stu-ov textarea{box-sizing:border-box;padding:10px 12px}
-  .stu-slot .hd input.id{flex:1 1 90px}
+  .stu-slot .hd{flex-wrap:nowrap}
+  .stu-slot .hd input.id{flex:1 1 60px;width:0}
+  .stu-slot .hd .btn{flex:none}
   .stu-slot .hd select{flex:0 0 auto}
   .stu-segs{display:flex;flex-direction:column;gap:14px}
   .stu-seg{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px 16px;padding:14px}
@@ -70,6 +72,8 @@
   .stu-pick{display:grid;grid-template-columns:auto minmax(0,1fr) auto minmax(0,1fr);gap:8px;align-items:center;font-size:13px}
   .stu-ov .stu-pick select{width:100%}
   .stu-board{width:100%;aspect-ratio:16/9;object-fit:contain;background:rgba(127,127,127,.08);border-radius:8px;cursor:zoom-in}
+  .stu-imgpick{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 10px}
+  .stu-ov .stu-imgpick input{flex:1 1 220px}
   .stu-tip{font-size:12px;padding:8px 10px;border-radius:8px;background:var(--accBg,rgba(200,118,24,.12))}
   .stu-ov .stu-refs{display:flex;flex-wrap:wrap;gap:8px 14px}
   .stu-ov .stu-refs label{display:inline-flex;align-items:center;gap:6px;margin:0;font-size:13px;cursor:pointer}
@@ -189,6 +193,10 @@
   window.stuSegPick = (sid, i) => call("PATCH", P() + "/segments/" + sid, { current: i });
   window.stuSegDel = (sid) => { if (confirm("删除这一段？")) call("DELETE", P() + "/segments/" + sid); };
   window.stuSegAdd = () => call("POST", P() + "/segments", { prompt: "", seconds: 10 });
+  window.stuImgPick = () => {   // v4.0.35 生图模型: endpoint + optional model name
+    const ep = $("stuImgEp"), md = $("stuImgModel");
+    call("PATCH", P(), { image_pick: { ep: ep ? ep.value : "", model: md ? md.value.trim() : "" } });
+  };
   window.stuRename = () => { const t = prompt("名称", CUR.title); if (t) call("PATCH", P(), { title: t }); };
   window.stuDelete = async () => { if (!confirm("删除整个工作台（图片和视频一起删）？")) return; try { await api("DELETE", P()); studioOpen(); } catch (e) { toast(e.message); } };
 
@@ -282,6 +290,11 @@
       <div class="stu-note">生图：${Q(v.image_ready.join(" → ") || "未配置")} · 生视频：${v.video_ready ? Q(v.video_ready.model + "（" + (v.video_ready.endpoint || "") + "）") : "未配置"} ·
         已生成 ${ok("image")} 张图、${ok("video")} 段视频（共 ${secs} 秒，视频约用 ${v.credits_used || 0} Flow 积分${v.credits_unknown ? `，另有 ${v.credits_unknown} 段模型未知未计` : ""}）${bad("image") + bad("video") ? `，失败 ${bad("image") + bad("video")} 次` : ""}</div>
       <div class="box"><h3>① 角色和场景（先把图定下来，视频才不会白做）</h3>
+        ${(v.image_eps || []).length ? `<div class="stu-imgpick"><span class="lbl">生图模型</span>
+          <select id="stuImgEp" onchange="$('stuImgModel').value='';stuImgPick()">${v.image_eps.map((e, i) => `<option value="${Q(e.id)}" ${(v.image_pick.ep ? v.image_pick.ep === e.id : i === 0) ? "selected" : ""}>${Q(e.model)}（${Q(e.name)}）</option>`).join("")}</select>
+          <input id="stuImgModel" list="stuImgList" placeholder="换模型名（可空，如 gemini-nano-banana-3-portrait）" value="${Q(v.image_pick.model || "")}" onchange="stuImgPick()"/>
+          <datalist id="stuImgList">${["gpt-image-2.6", "gpt-image-2", "gemini-nano-banana-3", "gemini-nano-banana-3-portrait", "gemini-nano-banana-3-landscape", "gemini-3.1-flash-image"].map((m) => `<option value="${m}">`).join("")}</datalist>
+          <span class="stu-note">角色图和故事看板都用它画；出错时自动换另一个接口</span></div>` : ""}
         <div class="stu-note" style="margin-bottom:8px">主角/配角可以「+ 参考图」上传演员照片，生成时会保持脸和发型；满意的图会作为这个槽位的参考图用于所有片段。</div>
         <div class="stu-grid">${v.slots.map(slotHTML).join("")}</div>
         <div class="stu-bar" style="margin-top:10px"><button class="btn sm" onclick="stuSlotAdd()">+ 角色/场景</button></div></div>

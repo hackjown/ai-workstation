@@ -111,6 +111,27 @@ BOARD = "看板"   # v4.0.34: the clip's 故事看板 (storyboard sheet) as one 
 _CHAR_ROLES = ("lead", "supporting", "character")
 
 
+def plan_slots(text: str, slots: list[dict], lead: Optional[str] = None,
+               scene: Optional[str] = None) -> tuple[Optional[str], Optional[str]]:
+    """v4.0.36 a clip's picture 1 (lead) and picture 2 (scene) slots, whether or not they have a picture yet: the user's
+    pick, else the first 主角 the prompt uses (else the first other character), and the first 场景 it uses."""
+    used = slots_in(text)
+    role = {s.get("slot"): s.get("role") or "character" for s in slots}
+    ld = lead if lead in role else next((s for s in used if role.get(s) == "lead"), None) \
+        or next((s for s in used if role.get(s) in _CHAR_ROLES), None)
+    sc = scene if scene in role else next((s for s in used if role.get(s) == "scene"), None)
+    return ld, sc
+
+
+def board_inputs(text: str, slots: list[dict], have: set, lead: Optional[str] = None, scene: Optional[str] = None,
+                 limit: int = 6) -> list[str]:
+    """v4.0.36 the pictures the storyboard is drawn from, in order: 1 the lead, 2 the scene (the clip's picture 1 and 2),
+    then the other slots the clip uses."""
+    ld, sc = plan_slots(text, slots, lead, scene)
+    out = [k for k in (ld, sc) if k and k in have]
+    return out + [k for k in pick_refs(text, slots, have, 99) if k not in out][:max(0, limit - len(out))]
+
+
 def board_refs(text: str, slots: list[dict], have: set, lead: Optional[str] = None,
                scene: Optional[str] = None, limit: int = MAX_REFS) -> list[str]:
     """v4.0.34 the 3 picture places with a storyboard: 1 the lead (the first 主角 the prompt uses, else the first other
@@ -252,6 +273,8 @@ def board_prompt(text: str, slots: list[dict], sent: list[str], seconds: float, 
     step = secs / n
     times = "、".join(f"{int(round(i * step))}-{int(round((i + 1) * step))}s" for i in range(n))
     refs = [f"参考图{i + 1} = {ROLE_NAMES.get(info.get(k, {}).get('role'), '')}{info.get(k, {}).get('id') or k}"
+            + ("（主角：每一格里这个人的脸、发型、服装都和这张图一致）" if info.get(k, {}).get("role") in _CHAR_ROLES and i == 0 else "")
+            + ("（场景：每一格的空间、陈设、光线和色调都和这张图一致）" if info.get(k, {}).get("role") in ("scene", "prop") else "")
             for i, k in enumerate(sent)]
     pos = {k: i + 1 for i, k in enumerate(sent)}
 

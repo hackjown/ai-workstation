@@ -38,7 +38,7 @@ def test_board_prompt_layout():
     assert "16:9" in p and "5 个竖版分镜" in p and "10-SECOND CINEMATIC STORYBOARD" in p
     assert "0-2s、2-4s、4-6s、6-8s、8-10s" in p
     assert "画面 / 动作 / 镜头" in p and "色彩方案" in p
-    assert "参考图1 = 主角主角A；参考图2 = 配角配角B；参考图3 = 场景场景1" in p
+    assert "参考图1 = 主角主角A（主角：" in p and "参考图2 = 配角配角B；参考图3 = 场景场景1（场景：" in p
     assert "主角A（参考图1）" in p and "群像1（三位酒客）" in p and "@图片" not in p
     assert "两行" in VG.board_prompt("x", FIVE, [], 8, "landscape")
 
@@ -108,3 +108,56 @@ def test_routes_board_flow(tmp_path, monkeypatch):
         st["segments"][0].pop(k, None)
     app.state.studio.save(st)
     assert c.get(f"/api/studio/{pid}").json()["segments"][0]["boards"] == []
+
+
+# ------------------------------------------------------------------ v4.0.36: 1 lead -> 2 scene -> 3 storyboard
+
+def test_plan_and_board_inputs_order():
+    assert VG.plan_slots(TEXT5, FIVE) == ("@图片1", "@图片4")
+    assert VG.plan_slots(TEXT5, FIVE, lead="@图片5") == ("@图片5", "@图片4")
+    assert VG.plan_slots("只有文字", FIVE) == (None, None)
+    # the storyboard is drawn from picture 1 (lead) and 2 (scene) first, then the other roles
+    assert VG.board_inputs(TEXT5, FIVE, ALL5) == ["@图片1", "@图片4", "@图片2", "@图片5", "@图片3"]
+    p = VG.board_prompt(TEXT5, FIVE, ["@图片1", "@图片4", "@图片2"], 10, "portrait")
+    assert "参考图1 = 主角主角A（主角：" in p and "参考图2 = 场景场景1（场景：" in p
+
+
+def test_board_needs_lead_and_scene_and_models(tmp_path, monkeypatch):
+    cfg = {"chain": [{"id": "custom", "name": "自定义生图接口", "base_url": "http://g/v1", "key": "k1", "model": "gpt-image-2.6"},
+                     {"id": "gateway", "name": "主网关", "base_url": "http://f2a/v1", "key": "k2", "model": "gemini-nano-banana-3"}]}
+    c, app = _app(tmp_path, cfg)
+    pid = c.post("/api/studio", json={"title": "t", "aspect": "9:16"}).json()["id"]
+    for name, role in (("女主", "lead"), ("配角", "supporting"), ("地下通道", "scene")):
+        c.post(f"/api/studio/{pid}/slots", json={"id": name, "role": role, "prompt": name})
+    v = c.post(f"/api/studio/{pid}/segments", json={"prompt": "@图片2走向@图片1，场景@图片3", "seconds": 10}).json()
+    g = v["segments"][0]
+    assert (g["plan_lead"], g["plan_scene"]) == ("@图片1", "@图片3")
+    assert g["board_needs"] == ["主角图（第 1 张）", "场景图（第 2 张）"]
+    r = c.post(f"/api/studio/{pid}/segments/{g['id']}/board/generate", json={})
+    assert r.status_code == 400 and "主角图" in r.json()["detail"]
+    seen = []
+
+    async def fake(cfg_, prompt, size=None, n=1, timeout=300, refs=None):
+        seen.append((cfg_["chain"][0]["model"], len(refs or []), prompt[:40]))
+        return [_png((len(seen) * 20 % 255, 0, 0))], cfg_["chain"][0]
+    monkeypatch.setattr(IE, "generate_chain", fake)
+    # each picture its own model: lead on gpt-image, scene on NB3 portrait, storyboard on NB3
+    c.patch(f"/api/studio/{pid}/slots/@图片1", json={"image_pick": {"ep": "custom", "model": ""}})
+    c.patch(f"/api/studio/{pid}/slots/@图片3", json={"image_pick": {"ep": "gateway", "model": "gemini-nano-banana-3-portrait"}})
+    c.patch(f"/api/studio/{pid}/segments/{g['id']}", json={"board_pick": {"ep": "gateway", "model": ""}})
+    asyncio.run(app.state.studio.gen_slot(pid, "@图片1"))
+    g = c.get(f"/api/studio/{pid}").json()["segments"][0]
+    assert g["board_needs"] == ["场景图（第 2 张）"]
+    asyncio.run(app.state.studio.gen_slot(pid, "@图片3"))
+    assert [x[0] for x in seen] == ["gpt-image-2.6", "gemini-nano-banana-3-portrait"]
+    assert c.get(f"/api/studio/{pid}").json()["segments"][0]["board_needs"] == []
+    asyncio.run(app.state.studio.gen_board(pid, g["id"]))
+    assert seen[-1][0] == "gemini-nano-banana-3" and seen[-1][1] == 2   # lead + scene (配角 has no picture)
+    st = app.state.studio.load(pid)
+    b = st["segments"][0]["boards"][-1]
+    assert b["refs"] == ["@图片1", "@图片3"]
+    g = c.get(f"/api/studio/{pid}").json()["segments"][0]
+    assert not g["board_stale"] and g["send"] == ["@图片1", "@图片3", VG.BOARD]
+    # a new lead picture -> the board is stale
+    asyncio.run(app.state.studio.gen_slot(pid, "@图片1"))
+    assert c.get(f"/api/studio/{pid}").json()["segments"][0]["board_stale"]

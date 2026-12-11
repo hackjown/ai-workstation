@@ -211,10 +211,11 @@ class Studio:
         fn = getattr(self.sessions, "_image_cfg", None)
         return (fn() if fn else None) or {}
 
-    def image_cfg(self, st: dict) -> dict:
-        """v4.0.35 the image endpoints with this project's 生图模型 pick first (st.image_pick {ep, model})."""
+    def image_cfg(self, st: dict, pick: Optional[dict] = None) -> dict:
+        """v4.0.35 the image endpoints with this project's 生图模型 pick first (st.image_pick {ep, model});
+        v4.0.36 pick = a slot's or a storyboard's own pick, which wins when it names an endpoint or a model."""
         from agent_runtime import image_edit as ie
-        pk = st.get("image_pick") or {}
+        pk = pick if pick and (pick.get("ep") or pick.get("model")) else (st.get("image_pick") or {})
         return ie.pick_chain(self.cfg(), pk.get("ep") or "", (pk.get("model") or "").strip())
 
     def _log(self, st: dict, **kw) -> None:
@@ -237,10 +238,10 @@ class Studio:
                         + "，按下面的要求生成。\n" + prompt
                 t0 = time.time()
                 try:
-                    outs, used = await ie.generate_chain(self.image_cfg(st), prompt, s.get("aspect") or "16:9", 1,
+                    outs, used = await ie.generate_chain(self.image_cfg(st, s.get("image_pick")), prompt, s.get("aspect") or "16:9", 1,
                                                          float(os.environ.get("AIW_IMAGE_EDIT_TIMEOUT", "300")), refs)
                     png = await asyncio.to_thread(ie.to_png, outs[0])
-                    path = self.write(pid, "images", f"{_safe(s['slot'])}-{int(time.time())}.png", png)
+                    path = self.write(pid, "images", f"{_safe(s['slot'])}-{int(time.time())}-{uuid.uuid4().hex[:4]}.png", png)
                     st = self.load(pid)
                     s = _slot(st, slot)
                     s["images"].append({"path": path, "at": time.time(), "model": used.get("model"), "from": "gen"})
@@ -309,19 +310,20 @@ class Studio:
                 st = self.load(pid)
                 g = _seg(st, sid)
                 have = {s["slot"] for s in st["slots"] if _cur(s)}
-                sent = vg.pick_refs(g["prompt"], st["slots"], have, int(os.environ.get("AIW_BOARD_MAX_REFS", "6")))
+                sent = vg.board_inputs(g["prompt"], st["slots"], have, g.get("lead"), g.get("scene"),
+                                       int(os.environ.get("AIW_BOARD_MAX_REFS", "6")))
                 refs = [open(_cur(_slot(st, k)), "rb").read() for k in sent]
                 prompt = vg.board_prompt(g["prompt"], st["slots"], sent, g["seconds"], g["orientation"], g.get("board_title") or "")
                 t0 = time.time()
                 try:
-                    outs, used = await ie.generate_chain(self.image_cfg(st), prompt, "16:9", 1,
+                    outs, used = await ie.generate_chain(self.image_cfg(st, g.get("board_pick")), prompt, "16:9", 1,
                                                          float(os.environ.get("AIW_IMAGE_EDIT_TIMEOUT", "300")), refs)
                     png = await asyncio.to_thread(ie.to_png, outs[0])
-                    path = self.write(pid, "boards", f"{_safe(g['title'])}-{int(time.time())}.png", png)
+                    path = self.write(pid, "boards", f"{_safe(g['title'])}-{int(time.time())}-{uuid.uuid4().hex[:4]}.png", png)
                     st = self.load(pid)
                     g = _seg(st, sid)
                     g["boards"].append({"path": path, "at": time.time(), "model": used.get("model"), "from": "gen",
-                                        "refs": sent})
+                                        "refs": sent, "pics": [_cur(_slot(st, k)) for k in sent]})
                     g["board"], g["board_error"] = len(g["boards"]) - 1, ""
                     self._log(st, kind="image", target=g["title"] + " 看板", model=used.get("model"),
                               endpoint=used.get("name"), ok=True, ms=int((time.time() - t0) * 1000))
@@ -405,6 +407,16 @@ def view(st: dict) -> dict:
         g["board_image"] = _board_cur(g)
         g["board_busy"] = bool(g.get("board_busy"))
         g["with_pic"] = [u for u in used if u in {s["slot"] for s in st["slots"] if _cur(s)}]
+        # v4.0.36 the three fixed places: 1 lead, 2 scene, 3 storyboard (drawn from 1 + 2)
+        ld, sc = vg.plan_slots(g["prompt"], st["slots"], g.get("lead"), g.get("scene"))
+        g["plan_lead"], g["plan_scene"] = ld, sc
+        need = [(k, n) for k, n in ((ld, "主角图（第 1 张）"), (sc, "场景图（第 2 张）")) if k]
+        g["board_needs"] = [n for k, n in need if not _cur(_slot(st, k))] if ld else ["主角（提示词里没有用到主角）"]
+        b = (g.get("boards") or [])[g["board"]] if 0 <= g.get("board", -1) < len(g.get("boards") or []) else None
+        now = {k: _cur(_slot(st, k)) for k in (ld, sc) if k}
+        g["board_stale"] = bool(b and b.get("from") == "gen" and any(
+            k in (b.get("refs") or []) and (b.get("pics") or [None] * 9)[(b.get("refs") or []).index(k)] != p
+            for k, p in now.items()))
     vcfg = None
     return {**out, "video_ready": vcfg, "max_refs": vg.MAX_REFS}
 
@@ -537,6 +549,9 @@ def mount(app, settings, sessions, auth) -> Studio:
             if not -1 <= i < len(s["images"]):
                 raise HTTPException(400, "没有这张图")
             s["current"] = i
+        if "image_pick" in body:   # v4.0.36 this slot's own 生图模型
+            pk = body["image_pick"] or {}
+            s["image_pick"] = {"ep": str(pk.get("ep") or "")[:40], "model": str(pk.get("model") or "").strip()[:80]}
         if "drop_ref" in body:
             i = int(body["drop_ref"])
             if 0 <= i < len(s["refs"]):
@@ -632,6 +647,9 @@ def mount(app, settings, sessions, auth) -> Studio:
         for k in ("lead", "scene"):
             if k in body:
                 g[k] = str(body[k]) if body[k] else None
+        if "board_pick" in body:   # v4.0.36 the storyboard's own 生图模型
+            pk = body["board_pick"] or {}
+            g["board_pick"] = {"ep": str(pk.get("ep") or "")[:40], "model": str(pk.get("model") or "").strip()[:80]}
         if "board_title" in body:
             g["board_title"] = str(body["board_title"] or "")[:30]
         return full(studio.save(st))
@@ -647,6 +665,9 @@ def mount(app, settings, sessions, auth) -> Studio:
             g["prompt"] = str(body["prompt"])
         if not g["prompt"].strip():
             raise HTTPException(400, "这一段还没有提示词")
+        need = view(st)["segments"][st["segments"].index(g)]["board_needs"]
+        if need:
+            raise HTTPException(400, "先生成" + "和".join(need) + "，故事看板要用它们画")
         key = f"{pid}:{sid}:board"
         if key not in _JOBS:
             g["board_busy"], g["board_error"] = True, ""

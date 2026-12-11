@@ -68,6 +68,9 @@
   .stu-send .c img,.stu-send .c .e{width:100%;aspect-ratio:1;object-fit:cover;border-radius:6px;background:rgba(127,127,127,.08)}
   .stu-send .c .e{display:flex;align-items:center;justify-content:center;font-size:11px;opacity:.6;text-align:center;padding:4px;box-sizing:border-box}
   .stu-send .c .n{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .stu-ov .stu-send .c select.msel{width:100%;font-size:12px;min-height:30px;padding:4px 24px 4px 8px}
+  .stu-send .c .btn{width:100%;justify-content:center}
+  .stu-ov .stu-slot .stu-bar select.msel{max-width:100%}
   .stu-send .c .n b{color:var(--accent,var(--acc,#c87618));margin-right:3px}
   .stu-pick{display:grid;grid-template-columns:auto minmax(0,1fr) auto minmax(0,1fr);gap:8px;align-items:center;font-size:13px}
   .stu-ov .stu-pick select{width:100%}
@@ -193,6 +196,18 @@
   window.stuSegPick = (sid, i) => call("PATCH", P() + "/segments/" + sid, { current: i });
   window.stuSegDel = (sid) => { if (confirm("删除这一段？")) call("DELETE", P() + "/segments/" + sid); };
   window.stuSegAdd = () => call("POST", P() + "/segments", { prompt: "", seconds: 10 });
+  // v4.0.36 a 生图模型 select for one picture (a slot, or a clip's storyboard): "" = the workstation's pick
+  function modelSel(v, pick, onchange) {
+    const cur = pick && (pick.ep || pick.model) ? `${pick.ep || ""}|${pick.model || ""}` : "";
+    const base = v.image_ready && v.image_ready[0] ? v.image_ready[0] : "未配置";
+    const opts = [["", `默认 · ${base}`]].concat((v.image_eps || []).map((e) => [`${e.id}|`, e.model]));
+    if (v.image_pick && v.image_pick.model) opts.push([`${v.image_pick.ep || ""}|${v.image_pick.model}`, v.image_pick.model]);
+    if (cur && !opts.some((o) => o[0] === cur)) opts.push([cur, pick.model || cur]);
+    return `<select class="msel" title="生图模型（默认 = 工作台顶部选的）" onchange="${onchange}">${opts.map(([k, t]) => `<option value="${Q(k)}" ${k === cur ? "selected" : ""}>${Q(t)}</option>`).join("")}</select>`;
+  }
+  const pickOf = (val) => { const [ep, model] = String(val || "").split("|"); return { ep: ep || "", model: model || "" }; };
+  window.stuSlotModel = (slot, val) => call("PATCH", SP(slot), { image_pick: pickOf(val) });
+  window.stuBoardModel = (sid, val) => call("PATCH", P() + "/segments/" + sid, { board_pick: pickOf(val) });
   window.stuImgPick = () => {   // v4.0.35 生图模型: endpoint + optional model name
     const ep = $("stuImgEp"), md = $("stuImgModel");
     call("PATCH", P(), { image_pick: { ep: ep ? ep.value : "", model: md ? md.value.trim() : "" } });
@@ -216,6 +231,7 @@
       <textarea id="stuP-${Q(s.slot)}" placeholder="生图提示词" onchange="stuSlotSave('${Q(s.slot)}','prompt',this.value)">${Q(s.prompt)}</textarea>
       ${refs}
       <div class="stu-bar">
+        ${modelSel(CUR, s.image_pick, `stuSlotModel('${Q(s.slot)}',this.value)`)}
         <button class="btn sm primary" ${s.busy ? "disabled" : ""} onclick="stuSlotGen('${Q(s.slot)}')">${s.busy ? '<span class="spin"></span> 生成中' : s.image ? "重新生成" : "生成"}</button>
         ${s.refs.length < 3 ? `<label class="btn sm fl">+ 参考图<input type="file" accept="image/*" multiple onchange="stuSlotFile('${Q(s.slot)}','ref',this)"/></label>` : ""}
         <label class="btn sm fl">用自己的图<input type="file" accept="image/*" onchange="stuSlotFile('${Q(s.slot)}','image',this)"/></label>
@@ -227,23 +243,35 @@
     const id = Q(g.id);
     const auto = g.refs === null || g.refs === undefined;
     const busy = g.status === "running" || g.status === "queued";
-    const cell = (k, i) => {
-      if (k === BOARD) return `<div class="c">${g.board_image ? `<img src="${Q(artUrl(g.board_image))}"/>` : '<div class="e">故事看板</div>'}<div class="n"><b>${i + 1}</b>故事看板</div></div>`;
-      const s = sl(k) || {};
-      return `<div class="c">${s.image ? `<img src="${Q(artUrl(s.image))}"/>` : '<div class="e">无图</div>'}<div class="n"><b>${i + 1}</b>${Q(s.role_name || "")} ${Q(s.id || k)}</div></div>`;
+    // v4.0.36 three fixed places: 1 lead, 2 scene, 3 storyboard (drawn from 1 + 2); each with its model + 生成
+    const place = (k, n, what) => {
+      const s = k ? sl(k) : null;
+      if (!s) return `<div class="c"><div class="e">这段提示词里没有${what}</div><div class="n"><b>${n}</b>${what}</div></div>`;
+      return `<div class="c">${s.image ? `<img src="${Q(artUrl(s.image))}" onclick="window.open('${Q(artUrl(s.image))}')"/>` : `<div class="e">${s.busy ? '<span class="spin"></span>' : "还没生成"}</div>`}
+        <div class="n"><b>${n}</b>${what} ${Q(s.id)}</div>
+        ${modelSel(v, s.image_pick, `stuSlotModel('${Q(s.slot)}',this.value)`)}
+        <button class="btn sm ${s.image ? "" : "primary"}" ${s.busy ? "disabled" : ""} onclick="stuSlotGen('${Q(s.slot)}')">${s.busy ? "生成中" : s.image ? "重新生成" : "生成"}</button></div>`;
     };
-    const send = g.send.map(cell).join("") + Array.from({ length: Math.max(0, v.max_refs - g.send.length) }, () => '<div class="c"><div class="e">空</div><div class="n">—</div></div>').join("");
-    const used = v.slots.filter((s) => g.uses.includes(s.slot) && s.image);
+    const needs = g.board_needs || [];
+    const boardCell = `<div class="c">${g.board_image ? `<img src="${Q(artUrl(g.board_image))}" onclick="window.open('${Q(artUrl(g.board_image))}')"/>` : `<div class="e">${g.board_busy ? '<span class="spin"></span>' : needs.length ? "先生成 1 和 2" : "还没生成"}</div>`}
+        <div class="n"><b>3</b>故事看板</div>
+        ${modelSel(v, g.board_pick, `stuBoardModel('${id}',this.value)`)}
+        <button class="btn sm ${g.board_image ? "" : "primary"}" ${g.board_busy || needs.length ? "disabled" : ""} title="${needs.length ? "先生成" + Q(needs.join("和")) : "用第 1、2 张和这段的其他角色图画看板"}" onclick="stuBoardGen('${id}')">${g.board_busy ? "生成中" : g.board_image ? "重新生成" : "生成看板"}</button></div>`;
+    const send = place(g.plan_lead, 1, "主角") + place(g.plan_scene, 2, "场景") + boardCell;
+    const sendNote = !auto ? `手动挑选：${g.send.map((k) => k === BOARD ? "故事看板" : Q(k)).join("、") || "无"}`
+      : g.board_image ? "发给视频：1 主角 + 2 场景 + 3 看板" : `还没有看板，现在发给视频：${g.send.map((k) => Q(k)).join("、") || "无"}`;
+    const stale = g.board_stale ? `<div class="stu-tip">主角或场景图换过了，看板还是用旧图画的，建议重新生成看板。</div>` : "";
+    const used = v.slots.filter((s) => g.uses.includes(s.slot));
     const opt = (k, roles) => `<option value="">自动</option>` + used.filter((s) => roles.includes(s.role)).map((s) => `<option value="${Q(s.slot)}" ${g[k] === s.slot ? "selected" : ""}>${Q(s.slot)} ${Q(s.id)}</option>`).join("");
-    const pick = g.board_image && auto ? `<div class="stu-pick">主角图 <select onchange="stuSegSave('${id}','lead',this.value)">${opt("lead", ["lead", "supporting", "character", "group"])}</select>
-        场景图 <select onchange="stuSegSave('${id}','scene',this.value)">${opt("scene", ["scene", "prop"])}</select></div>` : "";
+    const pick = auto ? `<div class="stu-pick">第 1 张主角 <select onchange="stuSegSave('${id}','lead',this.value)">${opt("lead", ["lead", "supporting", "character", "group"])}</select>
+        第 2 张场景 <select onchange="stuSegSave('${id}','scene',this.value)">${opt("scene", ["scene", "prop"])}</select></div>` : "";
     const boxes = (g.board_image ? [{ slot: BOARD, id: "故事看板" }] : []).concat(v.slots.filter((s) => s.image));
     const manual = `<details class="man" ${auto ? "" : "open"}><summary>手动挑选参考图</summary><div class="stu-refs" id="stuR-${id}" style="margin-top:6px">
       <label><input type="checkbox" data-auto ${auto ? "checked" : ""} onchange="stuSegRefs('${id}')"/>自动</label>
       ${boxes.map((s) => `<label><input type="checkbox" data-slot="${Q(s.slot)}" ${g.send.includes(s.slot) ? "checked" : ""} ${auto ? "disabled" : ""} onchange="stuSegRefs('${id}')"/>${s.slot === BOARD ? "故事看板" : Q(s.slot) + " " + Q(s.id)}</label>`).join("")}</div></details>`;
-    const tip = !g.board_image && g.uses.length > v.max_refs ? `<div class="stu-tip">这段用到 ${g.uses.length} 个角色/场景，超过 ${v.max_refs} 张：先「生成故事看板」，参考图就用 主角 + 场景 + 看板，配角和群像画进看板里。</div>` : "";
+    const tip = !g.board_image && g.uses.length > v.max_refs ? `<div class="stu-tip">这段用到 ${g.uses.length} 个角色/场景，超过 ${v.max_refs} 张：按 1 → 2 → 3 生成，配角和群像会画进看板里。</div>` : "";
     const board = g.board_image ? `<img class="stu-board" src="${Q(artUrl(g.board_image))}" onclick="window.open('${Q(artUrl(g.board_image))}')"/>`
-      : `<div class="stu-ph">${g.board_busy ? '<span class="spin"></span>&nbsp;正在画故事看板…' : "还没有故事看板：用这段用到的全部角色图生成，或上传自己的"}</div>`;
+      : `<div class="stu-ph">${g.board_busy ? '<span class="spin"></span>&nbsp;正在画故事看板…' : (g.board_needs || []).length ? "先生成左边的 1 主角、2 场景，再生成故事看板" : "点左边第 3 张的「生成看板」，或上传自己的"}</div>`;
     const bh = g.boards.length > 1 ? `<div class="stu-th">${g.boards.map((x, i) => `<img src="${Q(artUrl(x.path))}" class="${i === g.board ? "on" : ""}" title="${x.from === "upload" ? "上传" : Q(x.model || "")}" onclick="stuBoardPick('${id}',${i})"/>`).join("")}</div>` : "";
     const vid = g.current >= 0 && g.videos[g.current] ? `<video controls playsinline preload="metadata" src="${Q(artUrl(g.videos[g.current].path))}"></video>
       <div class="stu-bar"><a class="btn sm" href="${Q(artUrl(g.videos[g.current].path, true))}" download onclick="return stuSave('${Q(g.videos[g.current].path)}')">${NATIVE ? "存到相册" : "下载"}</a>
@@ -257,15 +285,15 @@
         <textarea id="stuS-${id}" placeholder="视频提示词，用 @图片1 这样引用上面的角色和场景" onchange="stuSegSave('${id}','prompt',this.value)">${Q(g.prompt)}</textarea>
         <div class="stu-note">用到：${g.uses.length ? g.uses.map((x) => Q(x)).join("、") : "无"}${g.missing.length ? ` · <span style="color:${g.board_image ? "inherit" : "var(--bad,#e05050)"}">${g.board_image ? "按看板" : "只按文字"}：${g.missing.map((x) => Q(x)).join("、")}</span>` : ""}${g.model ? ` · ${Q(g.model)}` : ""}${g.credits != null ? ` · 约 ${g.credits} 积分` : ""}</div>
         ${tip}
-        <div class="lbl">发送的参考图（最多 ${v.max_refs} 张，按顺序）</div>
+        <div class="lbl">参考图（按顺序：1 主角 → 2 场景 → 3 用前两张画的故事看板）</div>
         <div class="stu-send">${send}</div>
+        <div class="stu-note">${sendNote}</div>${stale}
         ${pick}${manual}
       </div>
       <div class="col">
         <div class="lbl">故事看板</div>
         ${board}${bh}
-        <div class="stu-bar"><button class="btn sm" ${g.board_busy ? "disabled" : ""} onclick="stuBoardGen('${id}')">${g.board_busy ? '<span class="spin"></span> 生成中' : g.board_image ? "重新生成看板" : "生成故事看板"}</button>
-          <label class="btn sm fl">上传看板<input type="file" accept="image/*" onchange="stuBoardFile('${id}',this)"/></label>
+        <div class="stu-bar"><label class="btn sm fl">上传看板<input type="file" accept="image/*" onchange="stuBoardFile('${id}',this)"/></label>
           ${g.board_image ? `<button class="btn sm" onclick="stuBoardPick('${id}',-1)">不用看板</button>` : ""}</div>
         ${g.board_error ? `<div class="stu-err">${Q(g.board_error)}</div>` : ""}
         <div class="lbl">视频</div>

@@ -206,10 +206,41 @@ async def _gen_images_api(c, base, key, model, prompt: str, size: Optional[str],
     return out
 
 
-async def _gen_chat(c, base, key, model, prompt: str, size: Optional[str], n: int) -> list[bytes]:
+def aspect_of(size: Optional[str]) -> Optional[str]:
+    """v3.9.50: "1536x1024" / "9:16" / "portrait" -> a Gemini aspectRatio (16:9, 9:16, 1:1, 4:3, 3:4) or None."""
+    s = str(size or "").strip().lower()
+    if not s or s == "auto":
+        return None
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*[x:×：]\s*(\d+(?:\.\d+)?)$", s)
+    if m:
+        r = float(m.group(1)) / float(m.group(2)) if float(m.group(2)) else 1
+    elif re.search(r"竖|portrait|tall", s):
+        r = 9 / 16
+    elif re.search(r"横|landscape|wide", s):
+        r = 16 / 9
+    elif re.search(r"方|square", s):
+        r = 1
+    else:
+        return None
+    return min((("16:9", 16 / 9), ("4:3", 4 / 3), ("1:1", 1.0), ("3:4", 3 / 4), ("9:16", 9 / 16)),
+               key=lambda x: abs(x[1] - r))[0]
+
+
+async def _gen_chat(c, base, key, model, prompt: str, size: Optional[str], n: int, refs=None) -> list[bytes]:
     text = prompt + (f"\n画幅：{size}" if size else "") + "\nReturn the picture itself as an image."
-    body = {"model": model, "modalities": ["image", "text"], "messages": [{"role": "user", "content": text}]}
+    content = text
+    if refs:   # v3.9.50: reference pictures (a face, an outfit) as image parts after the words
+        content = [{"type": "text", "text": text}] + [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(_png(r)).decode()}}
+            for r in refs]
+    body = {"model": model, "modalities": ["image", "text"], "messages": [{"role": "user", "content": content}]}
+    ar = aspect_of(size)
+    if ar:   # v3.9.50: Gemini-style aspect (flow2api, Gemini OpenAI-compat); dropped if the gateway refuses it
+        body["generationConfig"] = {"imageConfig": {"aspectRatio": ar}}
     r = await c.post(f"{base}/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=body)
+    if r.status_code in (400, 422) and "generationConfig" in body:
+        body.pop("generationConfig")
+        r = await c.post(f"{base}/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=body)
     if r.status_code == 400 and "modalities" in r.text:
         body.pop("modalities")
         r = await c.post(f"{base}/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=body)
@@ -224,16 +255,21 @@ async def _gen_chat(c, base, key, model, prompt: str, size: Optional[str], n: in
 
 
 async def generate(base_url: str, key: str, model: str, prompt: str, size: Optional[str] = None, n: int = 1,
-                   timeout: float = 300) -> list[bytes]:
-    """Text to image: /images/generations for gpt-image/dall-e style models, else a chat model that answers with one."""
+                   timeout: float = 300, refs: Optional[list] = None) -> list[bytes]:
+    """Text to image: /images/generations for gpt-image/dall-e style models, else a chat model that answers with one.
+    v3.9.50: refs = reference pictures (bytes); with refs only the chat route is used (it carries pictures)."""
     base = (base_url or "https://api.openai.com/v1").rstrip("/")
     n = max(1, min(4, int(n or 1)))
+    refs = [r for r in (refs or []) if r][:3]
     order = [_gen_images_api, _gen_chat] if IMAGES_API_HINT.search(model) else [_gen_chat, _gen_images_api]
+    if refs:
+        order = [_gen_chat]
     errs = []
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as c:
         for fn in order:
             try:
-                outs = await fn(c, base, key, model, prompt, size, n)
+                outs = await (fn(c, base, key, model, prompt, size, n, refs) if fn is _gen_chat
+                              else fn(c, base, key, model, prompt, size, n))
                 for o in outs:
                     Image.open(io.BytesIO(o)).verify()
                 return outs
@@ -267,10 +303,12 @@ async def edit_chain(cfg, img_bytes: bytes, prompt: str, timeout: float = 300) -
 
 
 async def generate_chain(cfg, prompt: str, size: Optional[str] = None, n: int = 1,
-                         timeout: float = 300) -> tuple[list[bytes], dict]:
+                         timeout: float = 300, refs: Optional[list] = None) -> tuple[list[bytes], dict]:
     errs = []
     for p in chain_of(cfg):
         try:
+            if refs:
+                return await generate(p.get("base_url") or "", p["key"], p["model"], prompt, size, n, timeout, refs), p
             return await generate(p.get("base_url") or "", p["key"], p["model"], prompt, size, n, timeout), p
         except Exception as e:  # noqa: BLE001
             errs.append(f"{p.get('name') or p['model']}（{p['model']}）: {str(e)[:300]}")

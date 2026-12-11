@@ -1,0 +1,587 @@
+"""v3.9.50 视频工作台 (/api/studio/*): turn a 复刻视频 deliverable into real pictures and clips.
+
+A project holds
+  slots     @图片N · ID · role (lead 主角 / supporting 配角 / group 群像 / scene 场景 / prop 道具) · prompt ·
+            reference pictures the user adds (a face, an outfit) · generated / uploaded pictures (the current one is
+            what the clips use)
+  segments  one clip each (3-15 s, one shot of a short drama): prompt with @图片N, seconds, orientation, which slots
+            get the 3 picture places (auto: leads, supporting roles, scenes, groups), generated clips
+  log       every image / video call: model, endpoint, seconds, ok, error (for counting Flow credits)
+
+Pictures go through the image endpoints (generate_chain; with reference pictures on the chat route) and clips through
+the 生视频接口 (video_gen). Clips run one at a time (a lock), so a whole drama is never fired at Google at once.
+Everything lives under <artifacts>/studio/<id>/ and is served by /api/artifacts.
+
+A project is made from a task's 复刻_<名>.json (or .md, parsed with the skill's remake.py), or empty for standalone
+clips (片段任务).
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import importlib.util
+import json
+import logging
+import os
+import re
+import time
+import uuid
+from pathlib import Path
+from typing import Optional
+
+log = logging.getLogger("aiw.studio")
+
+ROLES = {"lead": "主角", "supporting": "配角", "character": "人物", "group": "群像", "scene": "场景", "prop": "道具"}
+MAX_REF_UPLOAD = 15 * 1024 * 1024
+_VIDEO_LOCK: Optional[asyncio.Lock] = None
+_IMG_SEM: Optional[asyncio.Semaphore] = None
+_JOBS: dict = {}
+
+
+def _lock() -> asyncio.Lock:
+    global _VIDEO_LOCK
+    if _VIDEO_LOCK is None:
+        _VIDEO_LOCK = asyncio.Lock()
+    return _VIDEO_LOCK
+
+
+def _sem() -> asyncio.Semaphore:
+    global _IMG_SEM
+    if _IMG_SEM is None:
+        _IMG_SEM = asyncio.Semaphore(2)
+    return _IMG_SEM
+
+
+# ------------------------------------------------------------------------------------------------ parsing
+
+def role_of(ident: str, kind: str = "", typ: str = "") -> str:
+    s = f"{ident} {kind}"
+    if re.search(r"主角|女主|男主|主演", s):
+        return "lead"
+    if re.search(r"配角", s):
+        return "supporting"
+    t = typ or ""
+    if t in ("scene", "group", "prop"):
+        return t
+    if re.search(r"场景|空景|地点", s):
+        return "scene"
+    if re.search(r"群像|群演|路人", s):
+        return "group"
+    return "character"
+
+
+def split_segments(final: str) -> list[tuple[str, str]]:
+    """[(title, prompt)]: one per full prompt (each with its own 参考图绑定); a single prompt is one segment."""
+    lines = (final or "").splitlines()
+    starts = [i for i, ln in enumerate(lines) if re.fullmatch(r"[\s#*>]*(参考图绑定|图片绑定|参考图槽位)[\s*:：]*", ln)]
+    if len(starts) < 2:
+        return [("片段 1", (final or "").strip())] if (final or "").strip() else []
+    cut = []
+    for s in starts:   # a 片段 heading just above (blank lines allowed) belongs to the segment
+        j = s - 1
+        while j >= 0 and not lines[j].strip():
+            j -= 1
+        cut.append(j if j >= 0 and re.match(r"[\s#*]*片段\s*\d+", lines[j]) else s)
+    out = []
+    for k, a in enumerate(cut):
+        b = cut[k + 1] if k + 1 < len(cut) else len(lines)
+        chunk = lines[a:b]
+        title = chunk[0].strip("#* \t") if re.match(r"[\s#*]*片段\s*\d+", chunk[0]) else f"片段 {k + 1}"
+        out.append((title[:40], "\n".join(chunk[1:] if chunk[0].strip("#* \t") == title else chunk).strip()))
+    return out
+
+
+def _remake_module():
+    root = Path(__file__).resolve().parents[3]
+    p = root / "skills" / "video-remake" / "remake.py"
+    if not p.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("aiw_remake", p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def project_from_deliverable(d: dict, source: str = "") -> dict:
+    from agent_runtime import video_gen as vg
+    video = d.get("video") or {}
+    glob = "\n".join(d.get("global") or [])
+    aspect = video.get("aspect") or (re.search(r"(\d+(?:\.\d+)?\s*[:：]\s*\d+)", glob) or [None, ""])[1] or "9:16"
+    aspect = aspect.replace("：", ":").replace(" ", "")
+    slots = []
+    for s in d.get("slots") or []:
+        row = s.get("table_row") or []
+        kind = row[2] if len(row) > 2 else ""
+        slots.append({"slot": s.get("slot"), "id": s.get("id") or s.get("slot"), "desc": s.get("desc") or "",
+                      "role": role_of(s.get("id") or "", kind, s.get("type") or ""),
+                      "prompt": s.get("prompt") or "", "refs": [], "images": [], "current": -1,
+                      "aspect": aspect if role_of(s.get("id") or "", kind, s.get("type") or "") == "scene" else "16:9"})
+    total = float(d.get("duration") or 0) or 8
+    segs = []
+    for i, (title, text) in enumerate(split_segments(d.get("final_prompt") or "")):
+        segs.append(_segment(title, text, vg.seconds_of(text, min(15, total)), vg.orientation_of(
+            (re.search(r"画幅[^\n]*", text) or [aspect])[0]) if re.search(r"画幅", text) else vg.orientation_of(aspect)))
+    return {"title": (d.get("title") or "复刻视频").replace("复刻视频：", "").strip()[:60] or "复刻视频",
+            "source": source, "aspect": aspect, "slots": slots, "segments": segs}
+
+
+def _segment(title: str, prompt: str, seconds, orientation: str) -> dict:
+    return {"id": uuid.uuid4().hex[:8], "title": title or "片段", "prompt": prompt, "seconds": max(3, min(15, int(seconds or 8))),
+            "orientation": "portrait" if orientation == "portrait" else "landscape", "refs": None,
+            "status": "idle", "error": "", "videos": [], "current": -1}
+
+
+# ------------------------------------------------------------------------------------------------ storage
+
+class Studio:
+    def __init__(self, root: str, sessions):
+        self.root = os.path.join(root, "studio")
+        self.sessions = sessions
+        os.makedirs(self.root, exist_ok=True)
+
+    def _dir(self, pid: str) -> str:
+        if not re.fullmatch(r"[a-f0-9]{10}", pid or ""):
+            raise KeyError(pid)
+        return os.path.join(self.root, pid)
+
+    def load(self, pid: str) -> dict:
+        p = os.path.join(self._dir(pid), "state.json")
+        if not os.path.isfile(p):
+            raise KeyError(pid)
+        with open(p, encoding="utf-8") as f:
+            st = json.load(f)
+        for s in st["segments"]:   # a job the server lost (restart) is not running any more
+            if s["status"] in ("running", "queued") and f"{pid}:{s['id']}" not in _JOBS:
+                s["status"], s["error"] = "failed", "服务器重启，生成被中断，请重新生成"
+        for s in st["slots"]:
+            if s.get("busy") and f"{pid}:{s['slot']}" not in _JOBS:
+                s["busy"], s["error"] = False, "服务器重启，生成被中断"
+        return st
+
+    def save(self, st: dict) -> dict:
+        st["updated_at"] = time.time()
+        d = self._dir(st["id"])
+        os.makedirs(d, exist_ok=True)
+        tmp = os.path.join(d, "state.json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, os.path.join(d, "state.json"))
+        return st
+
+    def create(self, base: dict) -> dict:
+        pid = uuid.uuid4().hex[:10]
+        st = {"id": pid, "title": base.get("title") or "视频片段", "source": base.get("source") or "",
+              "aspect": base.get("aspect") or "9:16", "slots": base.get("slots") or [],
+              "segments": base.get("segments") or [], "log": [], "created_at": time.time()}
+        for sub in ("refs", "images", "videos"):
+            os.makedirs(os.path.join(self._dir(pid), sub), exist_ok=True)
+        return self.save(st)
+
+    def list(self) -> list:
+        out = []
+        for pid in sorted(os.listdir(self.root)):
+            try:
+                st = self.load(pid)
+            except (KeyError, OSError, ValueError):
+                continue
+            out.append({"id": pid, "title": st["title"], "source": st.get("source"), "updated_at": st.get("updated_at"),
+                        "slots": len(st["slots"]), "segments": len(st["segments"]),
+                        "videos": sum(len(s["videos"]) for s in st["segments"])})
+        return sorted(out, key=lambda x: -(x["updated_at"] or 0))
+
+    def write(self, pid: str, sub: str, name: str, data: bytes) -> str:
+        p = os.path.join(self._dir(pid), sub, name)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(data)
+        return p
+
+    # -------------------------------------------------------------------------------------------- jobs
+
+    def cfg(self) -> dict:
+        fn = getattr(self.sessions, "_image_cfg", None)
+        return (fn() if fn else None) or {}
+
+    def _log(self, st: dict, **kw) -> None:
+        st.setdefault("log", []).append({"at": time.time(), **kw})
+        st["log"] = st["log"][-300:]
+
+    async def gen_slot(self, pid: str, slot: str) -> None:
+        from agent_runtime import image_edit as ie
+        key = f"{pid}:{slot}"
+        try:
+            async with _sem():
+                st = self.load(pid)
+                s = _slot(st, slot)
+                cfg = self.cfg()
+                refs = [open(p, "rb").read() for p in s.get("refs") or [] if os.path.isfile(p)][:3]
+                prompt = s["prompt"].strip() or f"{ROLES.get(s['role'], '')}{s['id']}设定参考图"
+                if refs:
+                    prompt = ("以上传的参考图为准：人物的脸型、五官、发型、肤色、体型保持与参考图一致"
+                              if s["role"] not in ("scene", "prop") else "以上传的参考图为准：空间结构、陈设与色调保持一致") \
+                        + "，按下面的要求生成。\n" + prompt
+                t0 = time.time()
+                try:
+                    outs, used = await ie.generate_chain(cfg, prompt, s.get("aspect") or "16:9", 1,
+                                                         float(os.environ.get("AIW_IMAGE_EDIT_TIMEOUT", "300")), refs)
+                    png = await asyncio.to_thread(ie.to_png, outs[0])
+                    path = self.write(pid, "images", f"{_safe(s['slot'])}-{int(time.time())}.png", png)
+                    st = self.load(pid)
+                    s = _slot(st, slot)
+                    s["images"].append({"path": path, "at": time.time(), "model": used.get("model"), "from": "gen"})
+                    s["current"], s["error"] = len(s["images"]) - 1, ""
+                    self._log(st, kind="image", target=s["slot"], model=used.get("model"), endpoint=used.get("name"),
+                              ok=True, ms=int((time.time() - t0) * 1000))
+                except Exception as e:  # noqa: BLE001
+                    st = self.load(pid)
+                    s = _slot(st, slot)
+                    s["error"] = str(e)[:400] or type(e).__name__
+                    self._log(st, kind="image", target=s["slot"], ok=False, error=s["error"][:200],
+                              ms=int((time.time() - t0) * 1000))
+                s["busy"] = False
+                self.save(st)
+        finally:
+            _JOBS.pop(key, None)
+
+    async def gen_segment(self, pid: str, sid: str) -> None:
+        from agent_runtime import video_gen as vg
+        key = f"{pid}:{sid}"
+        try:
+            async with _lock():
+                st = self.load(pid)
+                g = _seg(st, sid)
+                g["status"], g["started_at"] = "running", time.time()
+                self.save(st)
+                vcfg = (self.cfg() or {}).get("video")
+                t0 = time.time()
+                model = ""
+                try:
+                    if not vcfg:
+                        raise vg.VideoGenError("没有配置生视频接口（设置 → 模型 → 生视频接口）")
+                    chosen = refs_for(st, g)
+                    pics = [open(_cur(_slot(st, s)), "rb").read() for s in chosen]
+                    prompt = vg.bind_prompt(g["prompt"], st["slots"], chosen)
+                    model = vg.model_for(vcfg["model"], g["seconds"], g["orientation"], len(pics))
+                    raw, src = await vg.generate(vcfg["base_url"], vcfg["key"], model, prompt, pics,
+                                                 float(os.environ.get("AIW_VIDEOGEN_TIMEOUT", "900")), vcfg.get("proxy") or None)
+                    path = self.write(pid, "videos", f"{_safe(g['title'])}-{int(time.time())}.mp4", raw)
+                    st = self.load(pid)
+                    g = _seg(st, sid)
+                    g["videos"].append({"path": path, "at": time.time(), "model": model, "seconds": g["seconds"],
+                                        "refs": chosen, "bytes": len(raw)})
+                    g["current"], g["status"], g["error"] = len(g["videos"]) - 1, "done", ""
+                    self._log(st, kind="video", target=g["title"], model=model, endpoint=vcfg.get("name"),
+                              seconds=g["seconds"], credits=vg.flow_credits(model, g["seconds"]), ok=True,
+                              ms=int((time.time() - t0) * 1000))
+                except Exception as e:  # noqa: BLE001
+                    st = self.load(pid)
+                    g = _seg(st, sid)
+                    g["status"], g["error"] = "failed", str(e)[:500] or type(e).__name__
+                    self._log(st, kind="video", target=g["title"], model=model, seconds=g["seconds"], ok=False,
+                              error=g["error"][:200], ms=int((time.time() - t0) * 1000))
+                self.save(st)
+                await asyncio.sleep(float(os.environ.get("AIW_VIDEOGEN_GAP", "20")))   # space clips out (Google 风控)
+        finally:
+            _JOBS.pop(key, None)
+
+
+def _safe(s: str) -> str:
+    return re.sub(r"[^\w\u4e00-\u9fff-]+", "_", s or "x")[:40]
+
+
+def _slot(st: dict, slot: str) -> dict:
+    s = next((x for x in st["slots"] if x["slot"] == slot), None)
+    if not s:
+        raise KeyError(slot)
+    return s
+
+
+def _seg(st: dict, sid: str) -> dict:
+    g = next((x for x in st["segments"] if x["id"] == sid), None)
+    if not g:
+        raise KeyError(sid)
+    return g
+
+
+def _cur(s: dict) -> Optional[str]:
+    i = s.get("current", -1)
+    if 0 <= i < len(s.get("images") or []) and os.path.isfile(s["images"][i]["path"]):
+        return s["images"][i]["path"]
+    return None
+
+
+def refs_for(st: dict, g: dict) -> list[str]:
+    """The slots whose current picture goes with this clip: the user's pick (g.refs), else automatic."""
+    from agent_runtime import video_gen as vg
+    have = {s["slot"] for s in st["slots"] if _cur(s)}
+    if g.get("refs") is not None:
+        return [s for s in g["refs"] if s in have][:vg.MAX_REFS]
+    return vg.pick_refs(g["prompt"], st["slots"], have)
+
+
+def view(st: dict) -> dict:
+    """The state plus what the page needs: which slots each clip uses / will send, and what is missing."""
+    from agent_runtime import video_gen as vg
+    out = json.loads(json.dumps(st))
+    for s in out["slots"]:
+        s["role_name"] = ROLES.get(s["role"], s["role"])
+        s["image"] = _cur(s)
+        s["busy"] = bool(s.get("busy"))
+    for g in out["segments"]:
+        used = vg.slots_in(g["prompt"])
+        send = refs_for(st, g)
+        g["uses"], g["send"] = used, send
+        g["missing"] = [u for u in used if u not in send]
+        g["model"] = ""
+    vcfg = None
+    return {**out, "video_ready": vcfg, "max_refs": vg.MAX_REFS}
+
+
+def _data(b64: str) -> bytes:
+    raw = base64.b64decode(re.sub(r"^data:[^,]*,", "", b64 or ""))
+    if not raw or len(raw) > MAX_REF_UPLOAD:
+        raise ValueError("图片为空或超过 15MB")
+    from PIL import Image
+    import io
+    Image.open(io.BytesIO(raw)).verify()
+    return raw
+
+
+# ------------------------------------------------------------------------------------------------ routes
+
+def mount(app, settings, sessions, auth) -> Studio:
+    from fastapi import Depends, HTTPException
+    studio = Studio(settings.artifacts_dir, sessions)
+    dep = [Depends(auth)]
+    art = os.path.realpath(settings.artifacts_dir)
+
+    def get(pid: str) -> dict:
+        try:
+            return studio.load(pid)
+        except KeyError:
+            raise HTTPException(404, "没有这个工作台")
+
+    def full(st: dict) -> dict:
+        v = view(st)
+        c = studio.cfg() or {}
+        vc = c.get("video")
+        v["video_ready"] = {"model": vc["model"], "endpoint": vc.get("name")} if vc else None
+        v["image_ready"] = [p.get("model") for p in (c.get("chain") or [])]
+        for g in v["segments"]:
+            if vc:
+                from agent_runtime import video_gen as vg
+                g["model"] = vg.model_for(vc["model"], g["seconds"], g["orientation"], len(g["send"]))
+                g["credits"] = vg.flow_credits(g["model"], g["seconds"])
+        lg = [x for x in v.get("log") or [] if x.get("kind") == "video" and x.get("ok")]
+        v["credits_used"] = sum(x.get("credits") or 0 for x in lg)
+        v["credits_unknown"] = sum(1 for x in lg if x.get("credits") is None)
+        return v
+
+    @app.get("/api/studio", dependencies=dep)
+    async def studio_list():
+        return {"projects": studio.list()}
+
+    @app.post("/api/studio", dependencies=dep)
+    async def studio_new(body: dict):
+        """{source: an artifact path of 复刻_<名>.json / .md} or {title, aspect} for an empty project."""
+        src = str((body or {}).get("source") or "").strip()
+        if src:
+            real = os.path.realpath(src)
+            if not real.startswith(art + os.sep) or not os.path.isfile(real):
+                raise HTTPException(404, "找不到这个文件")
+            for p in studio.list():   # the same deliverable opens the same project
+                if p.get("source") == real:
+                    return full(studio.load(p["id"]))
+            text = open(real, encoding="utf-8", errors="ignore").read()
+            if real.lower().endswith(".json"):
+                try:
+                    d = json.loads(text)
+                except ValueError:
+                    raise HTTPException(400, "JSON 读不了")
+            else:
+                sib = os.path.splitext(real)[0] + ".json"
+                if os.path.isfile(sib):
+                    d = json.loads(open(sib, encoding="utf-8").read())
+                else:
+                    mod = _remake_module()
+                    if not mod:
+                        raise HTTPException(400, "缺少 remake.py，请打开复刻的 .json 文件")
+                    d = mod.to_json(text)
+            base = project_from_deliverable(d, real)
+            if not base["slots"] and not base["segments"]:
+                raise HTTPException(400, "这个文件里没有槽位和视频提示词")
+            return full(studio.create(base))
+        title = str((body or {}).get("title") or "视频片段").strip()[:60]
+        aspect = str((body or {}).get("aspect") or "9:16").strip()
+        return full(studio.create({"title": title, "aspect": aspect}))
+
+    @app.get("/api/studio/{pid}", dependencies=dep)
+    async def studio_get(pid: str):
+        return full(get(pid))
+
+    @app.patch("/api/studio/{pid}", dependencies=dep)
+    async def studio_patch(pid: str, body: dict):
+        st = get(pid)
+        if body.get("title"):
+            st["title"] = str(body["title"]).strip()[:60]
+        return full(studio.save(st))
+
+    @app.delete("/api/studio/{pid}", dependencies=dep)
+    async def studio_del(pid: str):
+        import shutil
+        get(pid)
+        shutil.rmtree(studio._dir(pid), ignore_errors=True)
+        return {"ok": True}
+
+    # ---- slots
+    @app.post("/api/studio/{pid}/slots", dependencies=dep)
+    async def slot_add(pid: str, body: dict):
+        st = get(pid)
+        n = max([int(re.sub(r"\D", "", s["slot"]) or 0) for s in st["slots"]] + [0]) + 1
+        role = body.get("role") if body.get("role") in ROLES else "lead"
+        st["slots"].append({"slot": f"@图片{n}", "id": str(body.get("id") or f"{ROLES[role]}{n}").strip()[:30],
+                            "desc": str(body.get("desc") or "")[:200], "role": role,
+                            "prompt": str(body.get("prompt") or ""), "refs": [], "images": [], "current": -1,
+                            "aspect": body.get("aspect") or (st["aspect"] if role == "scene" else "16:9")})
+        return full(studio.save(st))
+
+    @app.patch("/api/studio/{pid}/slots/{slot}", dependencies=dep)
+    async def slot_patch(pid: str, slot: str, body: dict):
+        st = get(pid)
+        s = _slot_or_404(st, slot)
+        for k in ("prompt", "id", "desc", "aspect"):
+            if k in body:
+                s[k] = str(body[k] or "")
+        if body.get("role") in ROLES:
+            s["role"] = body["role"]
+        if "current" in body:
+            i = int(body["current"])
+            if not -1 <= i < len(s["images"]):
+                raise HTTPException(400, "没有这张图")
+            s["current"] = i
+        if "drop_ref" in body:
+            i = int(body["drop_ref"])
+            if 0 <= i < len(s["refs"]):
+                s["refs"].pop(i)
+        return full(studio.save(st))
+
+    @app.delete("/api/studio/{pid}/slots/{slot}", dependencies=dep)
+    async def slot_del(pid: str, slot: str):
+        st = get(pid)
+        _slot_or_404(st, slot)
+        st["slots"] = [s for s in st["slots"] if s["slot"] != slot]
+        return full(studio.save(st))
+
+    @app.post("/api/studio/{pid}/slots/{slot}/refs", dependencies=dep)
+    async def slot_ref(pid: str, slot: str, body: dict):
+        """{data: a data URL}: a reference picture for generating this slot (max 3)."""
+        st = get(pid)
+        s = _slot_or_404(st, slot)
+        if len(s["refs"]) >= 3:
+            raise HTTPException(400, "每个槽位最多 3 张参考图")
+        try:
+            raw = _data(body.get("data"))
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(400, f"不是图片：{e}")
+        s["refs"].append(studio.write(pid, "refs", f"{_safe(slot)}-{uuid.uuid4().hex[:6]}.png", raw))
+        return full(studio.save(st))
+
+    @app.post("/api/studio/{pid}/slots/{slot}/image", dependencies=dep)
+    async def slot_image(pid: str, slot: str, body: dict):
+        """{data}: use the user's own picture for this slot (no generation)."""
+        st = get(pid)
+        s = _slot_or_404(st, slot)
+        try:
+            raw = _data(body.get("data"))
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(400, f"不是图片：{e}")
+        s["images"].append({"path": studio.write(pid, "images", f"{_safe(slot)}-up-{int(time.time())}.png", raw),
+                            "at": time.time(), "model": "", "from": "upload"})
+        s["current"] = len(s["images"]) - 1
+        return full(studio.save(st))
+
+    @app.post("/api/studio/{pid}/slots/{slot}/generate", dependencies=dep)
+    async def slot_gen(pid: str, slot: str, body: dict | None = None):
+        st = get(pid)
+        s = _slot_or_404(st, slot)
+        if not (studio.cfg() or {}).get("chain"):
+            raise HTTPException(400, "没有配置生图接口（设置 → 模型 → 生图接口）")
+        if (body or {}).get("prompt") is not None:
+            s["prompt"] = str(body["prompt"])
+        key = f"{pid}:{slot}"
+        if key in _JOBS:
+            return full(st)
+        s["busy"], s["error"] = True, ""
+        studio.save(st)
+        _JOBS[key] = asyncio.create_task(studio.gen_slot(pid, slot))
+        return full(st)
+
+    # ---- segments
+    @app.post("/api/studio/{pid}/segments", dependencies=dep)
+    async def seg_add(pid: str, body: dict):
+        from agent_runtime import video_gen as vg
+        st = get(pid)
+        text = str(body.get("prompt") or "")
+        st["segments"].append(_segment(str(body.get("title") or f"片段 {len(st['segments']) + 1}")[:40], text,
+                                       body.get("seconds") or vg.seconds_of(text, 10),
+                                       body.get("orientation") or vg.orientation_of(st["aspect"])))
+        return full(studio.save(st))
+
+    @app.patch("/api/studio/{pid}/segments/{sid}", dependencies=dep)
+    async def seg_patch(pid: str, sid: str, body: dict):
+        from agent_runtime import video_gen as vg
+        st = get(pid)
+        g = _seg_or_404(st, sid)
+        if "prompt" in body:
+            g["prompt"] = str(body["prompt"] or "")
+        if "title" in body:
+            g["title"] = str(body["title"] or "片段")[:40]
+        if "seconds" in body:
+            g["seconds"] = max(3, min(15, int(body["seconds"] or 8)))
+        if body.get("orientation") in ("landscape", "portrait"):
+            g["orientation"] = body["orientation"]
+        if "refs" in body:
+            r = body["refs"]
+            g["refs"] = None if r is None else [str(x) for x in r][:vg.MAX_REFS]
+        if "current" in body:
+            i = int(body["current"])
+            if 0 <= i < len(g["videos"]):
+                g["current"] = i
+        return full(studio.save(st))
+
+    @app.delete("/api/studio/{pid}/segments/{sid}", dependencies=dep)
+    async def seg_del(pid: str, sid: str):
+        st = get(pid)
+        _seg_or_404(st, sid)
+        st["segments"] = [g for g in st["segments"] if g["id"] != sid]
+        return full(studio.save(st))
+
+    @app.post("/api/studio/{pid}/segments/{sid}/generate", dependencies=dep)
+    async def seg_gen(pid: str, sid: str):
+        st = get(pid)
+        g = _seg_or_404(st, sid)
+        if not (studio.cfg() or {}).get("video"):
+            raise HTTPException(400, "没有配置生视频接口（设置 → 模型 → 生视频接口）")
+        if not g["prompt"].strip():
+            raise HTTPException(400, "这一段还没有提示词")
+        key = f"{pid}:{sid}"
+        if key not in _JOBS:
+            g["status"], g["error"] = ("queued" if _lock().locked() else "running"), ""
+            studio.save(st)
+            _JOBS[key] = asyncio.create_task(studio.gen_segment(pid, sid))
+        return full(st)
+
+    def _slot_or_404(st, slot):
+        try:
+            return _slot(st, slot)
+        except KeyError:
+            raise HTTPException(404, "没有这个槽位")
+
+    def _seg_or_404(st, sid):
+        try:
+            return _seg(st, sid)
+        except KeyError:
+            raise HTTPException(404, "没有这个片段")
+
+    app.state.studio = studio
+    return studio

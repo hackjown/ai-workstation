@@ -920,7 +920,7 @@ class Chat:
                 route = {"route": "task", "title": ""}
             elif SKILL_RE.match(text):   # a skill picked with "/" (or the + menu) runs on the computer, like the old skills menu
                 route = {"route": "task", "title": "", "skill": True}
-            elif (wants_image_gen(text, attachments) or wants_image_edit(text, attachments)) and self._image_cfg():
+            elif (wants_image_gen(text, attachments) or wants_image_edit(text, attachments)) and (self._image_cfg() or {}).get("chain"):
                 route = {"route": "chat", "title": "", "image": True}   # v3.9.15: the image model, right in the chat
             elif mode == "auto" and self._script_automation(text, attachments):   # v4.0.0: 上传脚本 + 每天 8 点运行
                 route = {"route": "task", "title": "", "script_automation": True}
@@ -1225,7 +1225,8 @@ class Chat:
             out["ssh_exec"] = _sx.tool(self.store, self.secrets, self._ssh_pool, hcreds)
         except Exception as e:  # noqa: BLE001
             log.debug("chat ssh_exec unavailable: %s", e)
-        self._image_on = bool(self._image_cfg())
+        _icfg = self._image_cfg() or {}
+        self._image_on = bool(_icfg.get("chain") or _icfg.get("model"))
         if self._image_on:   # v3.9.15: pictures made right in the chat (default endpoint, the other as fallback)
             out["generate_image"] = ({"name": "generate_image", "description": "用 AI 生图模型按文字生成新图片（插画、海报、头像、"
                                       "壁纸、产品图、概念图）。生成的图片会直接显示给用户",

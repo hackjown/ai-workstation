@@ -1787,6 +1787,8 @@ class AgentLoop:
             return await self._image_edit(a)
         if t == "generate_image":
             return await self._generate_image(a)
+        if t == "generate_video":
+            return await self._generate_video(a)
         if t == "photopea":
             return await self._photopea(a, decision.thought)
         if t == "antigravity":   # v3.9.54 Antigravity CLI as a supervised coder
@@ -3380,9 +3382,16 @@ class AgentLoop:
         save = _ws_rel(save) if save else f"images/gen-{int(time.time())}.png"
         if not save.lower().endswith(".png"):
             save = str(Path(save).with_suffix(".png"))
+        refs = []
+        for rp in (a.get("refs") or [])[:3] if isinstance(a.get("refs"), list) else []:   # v3.9.50 reference pictures
+            rb = await self._ws_bytes(rp)
+            if rb is None:
+                await self.emit(EventType.ACTION_RESULT, tool="generate_image", success=False, error=f"cannot read {rp}", result={})
+                return f"FAILED: cannot read the reference picture {rp}"
+            refs.append(rb)
         try:
             outs, used = await _ie.generate_chain(cfg, prompt, _ie.gen_size(a.get("size")), n,
-                                                  float(os.environ.get("AIW_IMAGE_EDIT_TIMEOUT", "300")))
+                                                  float(os.environ.get("AIW_IMAGE_EDIT_TIMEOUT", "300")), refs)
         except Exception as e:  # noqa: BLE001
             await self.emit(EventType.ACTION_RESULT, tool="generate_image", success=False, error=str(e)[:200], result={})
             return f"FAILED: image generation (tried {', '.join(p['model'] for p in _ie.chain_of(cfg))}): {str(e)[:900]}"
@@ -3410,6 +3419,86 @@ class AgentLoop:
         return (f"generate_image OK with {used.get('model')} ({used.get('name')}): saved " + ", ".join(saved)
                 + ". read_image it to check it matches the request; if not, generate again with a sharper prompt. "
                   "send_file it to the user when it is what they asked for.")
+
+    async def _ws_bytes(self, path) -> Optional[bytes]:
+        """v3.9.50: a file under ~/workspace on the computer, as bytes (None when it cannot be read)."""
+        p = _ws_rel(str(path or "").strip())
+        if not p:
+            return None
+        f = await self.tools.run("send_file", {"path": p})
+        if not f.success or not isinstance(f.result, dict) or not f.result.get("content_b64"):
+            return None
+        return base64.b64decode(f.result["content_b64"])
+
+    async def _generate_video(self, a: dict) -> str:
+        """v3.9.50: one 3-15 s clip through the 生视频接口 (video_gen), with 0-3 reference pictures, saved as .mp4."""
+        from . import video_gen as _vg
+        vcfg = (self.image_cfg or {}).get("video")
+        prompt = str(a.get("prompt") or "").strip()
+        err = None
+        if not vcfg:
+            err = ("no video model is set up: the user picks one under 设置 → 模型 → 生视频接口 (e.g. omni-1.2-flash on "
+                   "a flow2api provider). Tell the user")
+        elif not prompt:
+            err = "generate_video needs `prompt`"
+        if err:
+            await self.emit(EventType.ACTION_RESULT, tool="generate_video", success=False, error=err[:200], result={})
+            return f"REFUSED: {err}"
+        slots, chosen, paths = [], [], []
+        smap = a.get("slots") if isinstance(a.get("slots"), dict) else {}
+        if smap:
+            for k, v in smap.items():
+                m = _vg.SLOT.search(str(k))
+                if not m:
+                    continue
+                key = f"@图片{int(m.group(1))}"
+                v = v if isinstance(v, dict) else {"path": v}
+                slots.append({"slot": key, "id": str(v.get("id") or key), "role": str(v.get("role") or ""),
+                              "desc": str(v.get("desc") or ""), "path": v.get("path")})
+            have = {s["slot"] for s in slots if s.get("path")}
+            chosen = _vg.pick_refs(prompt, slots, have)
+            paths = [next(s["path"] for s in slots if s["slot"] == c) for c in chosen]
+            prompt = _vg.bind_prompt(prompt, slots, chosen)
+        else:
+            paths = [p for p in (a.get("images") or []) if p][:_vg.MAX_REFS] if isinstance(a.get("images"), list) else []
+        pics = []
+        for p in paths:
+            b = await self._ws_bytes(p)
+            if b is None:
+                await self.emit(EventType.ACTION_RESULT, tool="generate_video", success=False, error=f"cannot read {p}", result={})
+                return f"FAILED: cannot read the reference picture {p}"
+            pics.append(b)
+        seconds = int(a.get("seconds") or _vg.seconds_of(prompt, 8))
+        orient = a.get("orientation") if a.get("orientation") in ("landscape", "portrait") else \
+            _vg.orientation_of((re.search(r"画幅[^\n]*", prompt) or [""])[0] or "16:9")
+        model = _vg.model_for(vcfg["model"], seconds, orient, len(pics))
+        save = _ws_rel(str(a.get("save") or "").strip()) or f"videos/clip-{int(time.time())}.mp4"
+        if not save.lower().endswith(".mp4"):
+            save = str(Path(save).with_suffix(".mp4"))
+        try:
+            raw, _src = await _vg.generate(vcfg["base_url"], vcfg["key"], model, prompt, pics,
+                                           float(os.environ.get("AIW_VIDEOGEN_TIMEOUT", "900")), vcfg.get("proxy") or None)
+        except Exception as e:  # noqa: BLE001
+            await self.emit(EventType.ACTION_RESULT, tool="generate_video", success=False, error=str(e)[:200], result={})
+            return f"FAILED: video generation with {model}: {str(e)[:900]}. Do not retry more than once; tell the user."
+        up = None
+        for _i in range(3):
+            up = await self.computer.execute("files.upload", {"path": save, "content_b64": base64.b64encode(raw).decode()},
+                                             observe=False, timeout=300)
+            if up.success or not _transient(up.error):
+                break
+            await asyncio.sleep(2 * (_i + 1))
+        if not up.success:
+            await self.emit(EventType.ACTION_RESULT, tool="generate_video", success=False, error=up.error, result={})
+            return f"FAILED: could not save {save} on the computer ({up.error})"
+        self._acted = True
+        await self.emit(EventType.ACTION_RESULT, tool="generate_video", success=True, error=None,
+                        result={"saved": save, "model": model, "refs": chosen or paths, "bytes": len(raw),
+                                "credits": _vg.flow_credits(model, seconds)})
+        cr = _vg.flow_credits(model, seconds)
+        return (f"generate_video OK with {model} ({vcfg.get('name')}{f', about {cr} Flow credits' if cr is not None else ''}): saved {save} ({len(raw) // 1024} KB, {seconds} s, "
+                f"{orient}, reference pictures: {', '.join(chosen) if chosen else (', '.join(paths) or 'none')}). "
+                "send_file it to the user. Do not generate it again unless the user asks.")
 
     async def _image_edit(self, a: dict) -> str:
         """AI image edit through the gateway's image model, then size restore + pasting original regions back."""
@@ -4379,7 +4468,7 @@ def _ws_rel(p: str) -> str:
 
 
 _GUESSED_HOME = re.compile(r"(/home/(?:user|aiw|ubuntu|debian)/)workspace(?=/|\b)")
-_NO_SCREEN_TOOLS = {"antigravity", "read_file", "grep", "glob", "todo_write", "files_patch", "verify_html", "read_image", "image_edit", "generate_image", "shell", "files_read", "files_write", "files_list", "files_download", "send_file", "delegate", "dispatch",
+_NO_SCREEN_TOOLS = {"antigravity", "read_file", "grep", "glob", "todo_write", "files_patch", "verify_html", "read_image", "image_edit", "generate_image", "generate_video", "shell", "files_read", "files_write", "files_list", "files_download", "send_file", "delegate", "dispatch",
                     # 3.8.9 (task-3fc): file-only drawing steps; a desktop look + vision description cost 12-15 s each
                     "drawing_auto", "drawing_build", "drawing_note", "drawing_read", "drawing_brief",
                     # v3.9.17: facts, remote commands and the request log never change the screen

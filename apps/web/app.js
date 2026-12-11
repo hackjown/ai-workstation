@@ -1661,6 +1661,7 @@ async function saveModels(e) {
   const v = (n) => (f[n].value === "__custom" ? "" : f[n].value);
   const body = { model: v("model"), vision_model: v("vision_model"), vision_fallback: v("vision_fallback"), fallback: v("fallback"), subagent_model: v("subagent_model"), video_model: v("video_model"), image_model: v("image_model"), base_url: f.base_url.value, thinking: f.thinking.value, chat_engine: f.chat_engine ? f.chat_engine.value : "" };
   if (f.image2_base_url) { body.image2_base_url = f.image2_base_url.value.trim(); body.image2_model = f.image2_model.value.trim(); body.image_default = (f.image_default && f.image_default.value) || ""; }
+  if (f.videogen_model) body.videogen_model = f.videogen_model.value.trim();   // v3.9.50 生视频接口
   if (f.omni_model) body.omni_model = v("omni_model");
   f.querySelectorAll("select.psel").forEach((s) => { body[s.name] = s.value; });   // v3.9.33 *_provider
   if (f.omni_voice) {   // v3.9.31 视频通话

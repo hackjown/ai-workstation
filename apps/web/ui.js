@@ -276,6 +276,12 @@ loadSettings = async function () {
         `<button type="button" class="btn sm" onclick="testImage(this)">测试</button>`)}
       <div class="rw out"><div class="k"></div><div class="v"><span class="small" id="imageTestOut"></span></div><div class="t"></div></div>
     </div>
+    <div class="rows" id="g-videogen">
+      <div class="rw head"><div class="k">生视频接口<small>v3.9.50 AI 生成视频（视频工作台、任务里的 generate_video）：OpenAI 兼容 /chat/completions，如 flow2api</small></div><div>${models.videogen_model ? '<span class="chip ok">已配置</span>' : '<span class="chip">未配置</span>'}</div></div>
+      ${row("供应商", "选 Flow2API 这类供应商；留默认就用主网关", provSelect("videogen_model_provider", models.videogen_model_provider))}
+      ${row("模型", "填系列名会按时长/横竖屏自动选：omni-1.2-flash（3–15 秒，1–3 张参考图；10 秒 30 积分，15 秒 60）、veo-3.1-lite（4/6/8 秒，每条 10 积分，备选）；也可填完整模型名", `<input name="videogen_model" value="${esc(models.videogen_model || "")}" placeholder="omni-1.2-flash" />`,
+        `<button type="button" class="btn sm" onclick="studioOpen()">打开工作台</button>`)}
+    </div>
     <div class="rows" id="g-call">
       <div class="rw head"><div class="k">视频通话<small>聊天顶部的电话按钮：和球球语音/视频通话，能看摄像头画面，能把事交给 aiw</small></div><div>${omniSt.enabled || models.omni_model ? '<span class="chip ok">已开启</span>' : '<span class="chip">未开启（先选通话模型或填 Gemini Key）</span>'}</div></div>
       ${row("音色", "Qwen3.5/3.8-Omni 默认 Tina；Cherry 只适用 Qwen3-Omni", `<select name="omni_voice">${[...new Set([models.omni_voice || "Tina", ...(omniSt.voices || ["Tina"])])].map((v) => `<option value="${esc(v)}" ${v === (models.omni_voice || "Tina") ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>`)}

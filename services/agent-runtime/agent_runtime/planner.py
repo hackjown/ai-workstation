@@ -106,6 +106,10 @@ Rules:
   change is really there; never deliver an image the check says is unchanged or wrong.
 - A NEW picture from words (illustration, poster, concept image, icon): `generate_image`, then read_image it and
   send_file it. Do not draw it by hand in a paint program or Photopea.
+- A VIDEO CLIP from words / pictures (短剧片段, 广告片, 让这张图动起来; v3.9.50): `generate_video` (3-15 s per call,
+  up to 3 reference pictures; a character's picture first, `generate_image` with `refs` makes one from the actor's
+  photo). One call per clip, then send_file the .mp4. Never fake a video with ffmpeg slideshows when generate_video
+  is available; if it is not set up, say so.
 - ADOBE FIRST (v3.9.42): when your tool list has `mcp_adobe_*` tools (the user's connected Adobe account) and the
   request names Photoshop, Adobe, Firefly, Lightroom, Illustrator or Express, do the edit with those tools first
   (list what they offer from their names/descriptions, pick the closest one, pass the image as they ask). Use

@@ -334,6 +334,8 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
     from . import device_bridge as _devb
     app.state.devices = _devb.hub_for(store, notifier)
     _devb.mount(app, app.state.devices, auth, lambda ws: _ok(ws_token(ws)))
+    from . import studio as _studio   # v3.9.50 视频工作台: 复刻视频 -> pictures (生图接口) + clips (生视频接口)
+    _studio.mount(app, settings, sessions, auth)
     from . import xhs   # 小红书运营: settings, approval queue, pause (/api/xhs/*)
     xhs.mount(app, store, sessions, notifier, auth)
     from . import remote_input   # 3.8.4: takeover input straight to the VM (/ws/input/{mid}, /api/machines/{mid}/input)
@@ -1128,6 +1130,8 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
     MODEL_KEYS = ("model", "vision_model", "vision_fallback", "fallback", "subagent_model", "image_model", "video_model",
                   "base_url", "thinking", "chat_model", "chat_engine", "small_model", "embed_model",
                   "image2_base_url", "image2_model", "image_default",
+                  # v3.9.50 生视频接口: a video model family (omni-1.2-flash, veo-3.1-fast) or exact name
+                  "videogen_model",
                   # v3.9.31 视频通话: the omni model (empty = calls off), its voice, the realtime endpoint / model, the
                   # model that reads a text-only omni model's answers aloud, auto|realtime|turn, max minutes a call
                   "omni_model", "omni_voice", "omni_realtime_url", "omni_realtime_model", "omni_tts_model", "omni_mode",

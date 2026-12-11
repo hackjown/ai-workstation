@@ -2123,8 +2123,28 @@ def image_cfg_from(m: dict, secrets=None, store=None) -> Optional[dict]:
         if c_model and c_key and c_base else None
     default = (m.get("image_default") or "").strip() or ("custom" if cu else "gateway")
     chain = [p for p in ((cu, gw) if default == "custom" else (gw, cu)) if p]
+    video = video_cfg_from(m, secrets, store)
     if not chain:
-        return None
+        return {"chain": [], "default": default, "video": video} if video else None
     first = chain[0]
     return {"model": first["model"], "key": first["key"], "base_url": first["base_url"], "chain": chain,
-            "default": default}
+            "default": default, "video": video}
+
+
+def video_cfg_from(m: dict, secrets=None, store=None) -> Optional[dict]:
+    """v3.9.50 生视频接口: videogen_model (a family such as omni-1.2-flash, or an exact name) on the provider picked
+    for it (videogen_model_provider; empty = the 默认 gateway). None when no model is set."""
+    m = m or {}
+    model = (m.get("videogen_model") or os.environ.get("AIW_VIDEOGEN_MODEL") or "").strip()
+    if not model:
+        return None
+    key = (secrets.get("openai_api_key") if secrets else None) or os.environ.get("OPENAI_API_KEY")
+    base = m.get("base_url") or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"
+    proxy, name = "", "主网关"
+    if store is not None:
+        from . import providers as _pv
+        c = _pv.slot_conn(store, secrets, "videogen_model", m)
+        key, base, proxy, name = c.get("key") or key, c.get("base_url") or base, c.get("proxy") or "", c.get("name") or name
+    if not key:
+        return None
+    return {"model": model, "key": key, "base_url": base.rstrip("/"), "proxy": proxy, "name": name}

@@ -151,7 +151,25 @@ TOOLS: list[ToolSpec] = [
                                                         "(portrait) or auto"},
               "n": {"type": "integer", "description": "how many versions, 1-4 (default 1)"},
               "save": {"type": "string", "description": "output .png, relative to ~/workspace (default "
-                                                        "images/gen-<time>.png; extra versions get -2, -3…)"}},
+                                                        "images/gen-<time>.png; extra versions get -2, -3…)"},
+              "refs": {"type": "array", "items": {"type": "string"},
+                       "description": "v3.9.50: up to 3 reference pictures (paths relative to ~/workspace) the new "
+                                      "picture must follow, e.g. the actor's photo for a character sheet"}},
+             ["prompt"]),
+    ToolSpec("generate_video", None,
+             "AI video generation (生视频接口, e.g. Google Flow Omni 1.2 / Veo 3.1 Lite through flow2api): ONE clip of 3-15 s from a "
+             "prompt and 0-3 reference pictures (characters / scene). A 复刻视频 prompt may keep its @图片N: pass "
+             "`slots` so each @图片N is bound to its picture (at most 3 are sent; the rest are described in words). "
+             "Takes 1-5 minutes and spends the user's Flow credits (Omni 720p: 10 s = 30, 15 s = 60): generate each clip once, check it, then send_file "
+             "it. Saved as .mp4 on this computer.",
+             {"prompt": {"type": "string", "description": "the clip: shots, actions, camera, light, sound"},
+              "images": {"type": "array", "items": {"type": "string"},
+                         "description": "reference pictures, paths relative to ~/workspace, in order (参考图1..3)"},
+              "slots": {"type": "object", "description": 'optional {"@图片1": "remake/x/images/a.png", ...} for a '
+                                                          "复刻 prompt; with names {\"@图片1\": {\"path\": ..., \"id\": \"主角A\"}}"},
+              "seconds": {"type": "integer", "description": "3-15 (default: the prompt's 时长, else 8)"},
+              "orientation": {"type": "string", "description": "landscape or portrait (default: the prompt's 画幅)"},
+              "save": {"type": "string", "description": "output .mp4, relative to ~/workspace (default videos/clip-<time>.mp4)"}},
              ["prompt"]),
     ToolSpec("antigravity", None,
              "Hand a coding job to Google Antigravity CLI (agy) on this computer and supervise it. agy works in its "
@@ -473,7 +491,7 @@ BY_NAME = {t.name: t for t in TOOLS}
 BOS_TOOLS = tuple(t.name for t in TOOLS if t.action == "browseros.call")
 
 
-LOOP_TOOLS = {"read_file", "grep", "glob", "todo_write", "verify_html", "done", "fail", "note_finding", "update_plan", "ask_user", "request_takeover", "remember", "delegate", "dispatch", "click_element", "cad_draw", "cad_command", "drawing_read", "drawing_build", "drawing_note", "drawing_auto", "drawing_brief", "read_image", "photopea", "image_edit", "generate_image", "antigravity"}
+LOOP_TOOLS = {"read_file", "grep", "glob", "todo_write", "verify_html", "done", "fail", "note_finding", "update_plan", "ask_user", "request_takeover", "remember", "delegate", "dispatch", "click_element", "cad_draw", "cad_command", "drawing_read", "drawing_build", "drawing_note", "drawing_auto", "drawing_brief", "read_image", "photopea", "image_edit", "generate_image", "generate_video", "antigravity"}
 SUBAGENT_TOOLS = ("shell", "files_list", "files_read", "files_write", "files_patch", "files_download", "done", "fail")
 
 

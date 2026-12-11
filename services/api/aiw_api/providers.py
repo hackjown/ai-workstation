@@ -36,7 +36,7 @@ KINDS = ("openai",)
 
 SLOTS = ("model", "fallback", "vision_model", "vision_fallback", "video_model", "subagent_model", "chat_model",
          "small_model", "embed_model", "summary_model", "geometry_model", "image_model", "image2_model", "omni_model",
-         "omni_tts_model", "omni_gemini")
+         "omni_tts_model", "omni_gemini", "videogen_model")
 PROVIDER_FIELDS = tuple(s + "_provider" for s in SLOTS)
 
 # 快速添加 (verified 2026-11-09: Bailian Base URL 总览, aistudio.google.com/docs/openai, api-docs.deepseek.com)

@@ -28,6 +28,7 @@ ALTERNATIVE = {
     "files_write": "改用 shell 里 cat > 文件 <<'EOF' 写入",
     "files_download": "改用 shell 里 curl -L -o 下载",
     "generate_image": "换另一个生图接口（设置 › 模型 › 生图接口）或告诉用户",
+    "generate_video": "检查生视频接口（设置 › 模型 › 生视频接口）和 flow2api 后台的 Token，告诉用户，不要反复重试",
     "image_edit": "改用 photopea 或 shell 里 PIL 处理",
 }
 BOS_ALT = "BrowserOS 不可用：改用 browser_open / browser_click / screenshot（普通 Chrome）"

@@ -925,7 +925,7 @@ static void trExtractStringWithKey(NSString *k, NSString *sv, NSMutableDictionar
                [k containsString:@"dialed"] || [k containsString:@"destination"] || [k containsString:@"target"] ||
                [k containsString:@"person"] || [k containsString:@"member"] || [k isEqualToString:@"to"]) {
         score = 3;
-    } else if ([k isEqualToString:@"name"] || [k isEqualToString:@"title"] || [k isEqualToString:@"label"]) {
+    } else if ([k isEqualToString:@"name"]) {
         score = 1;
     }
     if (score > 0 && !trLooksGenericName(sv)) {
@@ -1243,14 +1243,20 @@ static int cmdCallrecMeta(NSString *audioPath, double startTs) {
         }
     }
 
-    // 3. Fallback: resolve WeChat wxid via WCDB_Contact.sqlite or phone number via AddressBook.sqlitedb
+    // 3. Final resolution: WeChat wxid -> WCDB_Contact.sqlite; cellular phone -> AddressBook ONLY (clear leaked SIM/owner labels on stranger numbers!)
+    BOOL isWeChat = [out[@"app"] isEqualToString:@"微信"] || out[@"wxid"].length > 0;
     if (out[@"wxid"].length && (!out[@"name"].length || trLooksLikeWeChatId(out[@"name"]))) {
         NSString *wxName = wechatResolveContactName(out[@"wxid"]);
         if (wxName.length) { out[@"name"] = wxName; if (!out[@"source"].length) out[@"source"] = @"wechat_db"; }
     }
-    if (out[@"number"].length && (!out[@"name"].length || trLooksLikePhone(out[@"name"]))) {
+    if (!isWeChat && out[@"number"].length && trLooksLikePhone(out[@"number"])) {
         NSString *resolved = abResolveContactName(out[@"number"]);
-        if (resolved.length) out[@"name"] = resolved;
+        if (resolved.length) {
+            out[@"name"] = resolved;
+        } else {
+            // Stranger / hotline number not in AddressBook: never return a leaked SIM/owner label as contact name
+            [out removeObjectForKey:@"name"];
+        }
     }
 
     printJSON(@{

@@ -72,16 +72,23 @@ def test_callrec_wechat_and_stranger_number_fixes():
     # guess_meta prefers real human name over raw wxid_... and preserves stranger phone/hotline numbers
     assert CR.guess_meta("audio.mixed.m4a", {"counterpart": "wxid_eihjf7abc", "name": "任家铭 18898226296", "app": "微信"})["counterpart"] == "任家铭 18898226296"
     assert CR.guess_meta("audio.mixed.m4a", {"number": "13016224875", "app": "电话"})["counterpart"] == "13016224875"
+    assert CR.guess_meta("audio.mixed.m4a", {"number": "02568323874", "app": "电话"})["counterpart"] == "02568323874"
     assert CR.guess_meta("audio.mixed.m4a", {"number": "12345", "app": "电话"})["counterpart"] == "12345"
 
     cr_swift = (ROOT / "apps/ios/Sources/CallRecorder.swift").read_text(encoding="utf-8")
     for sym in ("looksLikeWeChatId", "isLocalOrSelfKey", "dictIsLocalParticipant", "isOwnerSelfName", "callrec-wechat"):
         assert sym in cr_swift, sym
+    # Cellular Golden Rule: never scrape `label`/`title` as caller name, and clear scraped name when stranger phone isn't in Contacts
+    assert 'k == "title" || k == "label"' not in cr_swift
+    assert "if !isWeChat, let num = m[\"number\"]" in cr_swift
+    assert 'm.removeValue(forKey: "name")' in cr_swift
 
     helper = (ROOT / "apps/ios/Helper/aiwhelper.m").read_text(encoding="utf-8")
     for sym in ("trLooksLikeWeChatId", "trIsLocalOrSelfKey", "trDictIsLocalParticipant",
                 "wechatParseRemarkBlob", "wechatResolveContactName", "WCDB_Contact.sqlite", '"callrec-wechat"'):
         assert sym in helper, sym
+    assert '[out removeObjectForKey:@"name"];' in helper
+    assert '[k isEqualToString:@"label"]' not in helper
 
 
 def test_ios_thread_affinity_and_dynamic_desktop_aspect():

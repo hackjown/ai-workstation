@@ -650,7 +650,7 @@ final class CallRecorder: ObservableObject {
             k.contains("dialed") || k.contains("destination") || k.contains("target") ||
             k.contains("person") || k.contains("member") || k == "to" {
             score = 3
-        } else if k == "name" || k == "title" || k == "label" {
+        } else if k == "name" {
             score = 1
         }
         if score > 0 && !looksGenericName(sv) {
@@ -905,8 +905,8 @@ final class CallRecorder: ObservableObject {
             }
         }
 
-        // 2. Embedded AVURLAsset metadata tags (title / artist / comment may hold caller name or JSON)
-        if (m["name"] ?? "").isEmpty {
+        // 2. Embedded AVURLAsset metadata tags: only parse structured JSON payloads (never blindly scrape MP4 artist/album/label as caller name)
+        if (m["name"] ?? "").isEmpty || (m["number"] ?? "").isEmpty {
             for item in asset.commonMetadata {
                 guard let sv = item.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !sv.isEmpty else { continue }
                 if sv.hasPrefix("{"), let jd = sv.data(using: .utf8), let parsed = try? JSONSerialization.jsonObject(with: jd) {
@@ -914,12 +914,8 @@ final class CallRecorder: ObservableObject {
                 } else if CallRecorder.looksLikeWeChatId(sv) {
                     if (m["wxid"] ?? "").isEmpty { m["wxid"] = sv }
                     if (m["app"] ?? "").isEmpty { m["app"] = "微信" }
-                } else if !CallRecorder.looksGenericName(sv) && !CallRecorder.isOwnerSelfName(sv) {
-                    if CallRecorder.looksLikePhone(sv) {
-                        if (m["number"] ?? "").isEmpty { m["number"] = sv; numScore = max(numScore, 1) }
-                    } else if nameScore < 2 {
-                        m["name"] = sv; nameScore = 2
-                    }
+                } else if CallRecorder.looksLikePhone(sv) && (m["number"] ?? "").isEmpty {
+                    m["number"] = sv; numScore = max(numScore, 1)
                 }
             }
         }
@@ -1001,29 +997,25 @@ final class CallRecorder: ObservableObject {
                         m["name"] = nm
                     }
                 } else if CallRecorder.looksLikePhone(num) {
-                    let prevDigits = CallRecorder.digitsOnly(m["number"] ?? "")
-                    let chDigits = CallRecorder.digitsOnly(num)
-                    // If TrollRecorder leaked a different number (e.g. local SIM), trust CallHistory's remote number and clear stale name
-                    if prevDigits.isEmpty || (chDigits != prevDigits && !chDigits.hasSuffix(prevDigits) && !prevDigits.hasSuffix(chDigits)) {
-                        m["number"] = num
-                        m.removeValue(forKey: "name")
-                    } else if (m["number"] ?? "").isEmpty {
-                        m["number"] = num
-                    }
-                    if (m["name"] ?? "").isEmpty && !nm.isEmpty && !CallRecorder.looksGenericName(nm) && !CallRecorder.isOwnerSelfName(nm) {
-                        m["name"] = nm
-                    }
+                    // For cellular calls, CallHistory.storedata ZADDRESS is always the authoritative remote number
+                    m["number"] = num
+                    m.removeValue(forKey: "name")
                 } else if !nm.isEmpty && !CallRecorder.looksGenericName(nm) && !CallRecorder.looksLikeWeChatId(nm) && !CallRecorder.isOwnerSelfName(nm) && (m["name"] ?? "").isEmpty {
                     m["name"] = nm
                 }
             }
         }
 
-        // 6. Final resolution: WeChat wxid -> WCDB_Contact.sqlite remark/nickname; phone number -> iOS Contacts / AddressBook
+        // 6. Final resolution:
+        //    - WeChat (wxid): resolve via WCDB_Contact.sqlite (remark -> nickname)
+        //    - Cellular phone call (has phone number, not WeChat/VoIP): GOLDEN RULE — ONLY trust Contacts / AddressBook
+        //      lookup for that exact remote number. If the number is NOT in Contacts (stranger/hotline like 02568323874,
+        //      13016224875, 12345), discard any scraped sidecar/SIM/owner label and display the exact remote number!
         if let nm = m["name"], (CallRecorder.looksGenericName(nm) || CallRecorder.looksLikeWeChatId(nm) || CallRecorder.isOwnerSelfName(nm)) {
             if CallRecorder.looksLikeWeChatId(nm) && (m["wxid"] ?? "").isEmpty { m["wxid"] = nm }
             m.removeValue(forKey: "name")
         }
+        let isWeChat = (m["app"] == "微信") || !(m["wxid"] ?? "").isEmpty
         if let wx = m["wxid"], !wx.isEmpty, (m["name"] ?? "").isEmpty {
             if let r = helper(["callrec-wechat", wx], timeout: 6), r.b("ok") {
                 let wxName = r.s("name")
@@ -1032,16 +1024,19 @@ final class CallRecorder: ObservableObject {
                 }
             }
         }
-        if let num = m["number"], !num.isEmpty, CallRecorder.looksLikePhone(num), ((m["name"] ?? "").isEmpty || CallRecorder.looksLikePhone(m["name"] ?? "")) {
+        if !isWeChat, let num = m["number"], !num.isEmpty, CallRecorder.looksLikePhone(num) {
             var resolved = CallRecorder.resolveContactName(forPhone: num)
             if resolved.isEmpty, let r = helper(["callrec-contact", num], timeout: 5), r.b("ok") {
                 resolved = r.s("name")
             }
             if !resolved.isEmpty && !CallRecorder.looksGenericName(resolved) && !CallRecorder.isOwnerSelfName(resolved) {
                 m["name"] = resolved
+            } else {
+                // Stranger / hotline number not in Contacts: NEVER let a leaked SIM/owner/local label replace the number!
+                m.removeValue(forKey: "name")
             }
         }
-        // Always set counterpart preferring resolved contact/WeChat name, then remote phone number (e.g. 13016224875 / 12345), then wxid
+        // Always set counterpart preferring resolved contact/WeChat name, then remote phone number, then wxid
         if let nm = m["name"], !nm.isEmpty, !CallRecorder.looksGenericName(nm), !CallRecorder.looksLikeWeChatId(nm), !CallRecorder.isOwnerSelfName(nm) {
             m["counterpart"] = nm
         } else if let num = m["number"], !num.isEmpty, !CallRecorder.looksGenericName(num) {
@@ -1049,6 +1044,10 @@ final class CallRecorder: ObservableObject {
         } else if let wx = m["wxid"], !wx.isEmpty {
             m["counterpart"] = wx
         }
+        let numTag = (m["number"] ?? "").isEmpty ? "none" : "phone(\((m["number"] ?? "").count)d)"
+        let wxTag = (m["wxid"] ?? "").isEmpty ? "none" : "wxid"
+        let nmTag = (m["name"] ?? "").isEmpty ? "none" : "contact"
+        AiwDiag.log("录音", "元数据：app=\(m["app"] ?? "") dir=\(m["direction"] ?? "") num=\(numTag) wx=\(wxTag) name=\(nmTag)")
 
         let json = (try? JSONSerialization.data(withJSONObject: m)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         return Meta(start: start, duration: dur, json: json)

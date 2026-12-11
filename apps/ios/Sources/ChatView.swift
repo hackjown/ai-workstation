@@ -383,7 +383,8 @@ struct ChatView: View {
         .onChange(of: m.threadId) { id in if let id = id { onThread(id) } }
         .sheet(item: $preview) { p in
             // .md / .json / text: rendered in-app (MarkdownPreview.swift); .html in a WKWebView (HtmlPreview.swift); else QuickLook
-            if isHtmlFile(p.url) { HtmlPreviewView(url: p.url, serverPath: p.path) }
+            if isRemakeFile(p.url), !p.path.isEmpty { StudioSheet(fromPath: p.path) }   // v4.0.34 复刻 -> 视频工作台
+            else if isHtmlFile(p.url) { HtmlPreviewView(url: p.url, serverPath: p.path) }
             else if !textPreviewKind(p.url).isEmpty, textPreviewPage() != nil { FilePreviewView(url: p.url, kind: textPreviewKind(p.url)) }
             else { QuickLookView(url: p.url).ignoresSafeArea() }
         }

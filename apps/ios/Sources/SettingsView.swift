@@ -93,6 +93,9 @@ struct SettingsView: View {
                 Section(footer: Text("点赞、回复评论、给兴趣相近的笔记写评论、发笔记；评论和笔记先给你审核")) {
                     NavigationLink { XhsView() } label: { Label("小红书运营", systemImage: "heart.text.square") }
                 }
+                Section(footer: Text("复刻视频的角色、场景生图，故事看板，一段一段生成 3–15 秒视频（v4.0.34）")) {
+                    NavigationLink { StudioView() } label: { Label("视频工作台", systemImage: "film.stack") }
+                }
                 Section(footer: Text("每天、每个模型用了多少 token（v3.9.24）")) {
                     NavigationLink { UsageView() } label: { Label("用量统计", systemImage: "chart.bar") }
                     NavigationLink { CheckinView() } label: { Label("自动签到", systemImage: "checkmark.seal") }

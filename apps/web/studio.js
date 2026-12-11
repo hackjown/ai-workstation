@@ -1,4 +1,4 @@
-/* v3.9.50 视频工作台 (loaded after app.js + ui.js).
+/* v3.9.50 视频工作台 (v4.0.34: 故事看板 per clip, layout fixed, iOS embed) (loaded after app.js + ui.js).
    A 复刻视频 deliverable (复刻_<名>.json / .md) -> slots (主角/配角/群像/场景: prompt + the user's reference photos ->
    「生成」 = 生图接口, e.g. Nano Banana 3 via flow2api) -> segments (one 3-15 s clip each: prompt with @图片N + up to 3
    slot pictures -> 「生成视频」 = 生视频接口, e.g. Omni 1.2 Flash). Also empty projects for standalone clips.
@@ -10,6 +10,10 @@
   const ASPECTS = ["16:9", "9:16", "3:4", "4:3", "1:1"];
   const STATUS = { idle: "", queued: "排队中（一次只生成一段）", running: "生成中…通常 1–5 分钟", done: "已生成", failed: "失败" };
   let CUR = null, POLL = null;
+  const BOARD = "看板";
+  // v4.0.34: inside the iOS app (WKWebView, ?embed=ios) 关闭 and 下载 go to the app (window.webkit.messageHandlers.studio)
+  const NATIVE = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.studio;
+  const toApp = (m) => { try { NATIVE.postMessage(m); return true; } catch (e) { return false; } };
 
   const st = document.createElement("style");
   st.textContent = `
@@ -38,13 +42,39 @@
   .stu-bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
   .stu-bar label.fl{cursor:pointer}
   .stu-bar label.fl input{display:none}
-  .stu-refs label{display:inline-flex;align-items:center;gap:4px;margin-right:10px;font-size:13px}
-  .stu-refs input{width:auto}
   .stu-seg video,.stu-vid video{width:100%;max-height:520px;border-radius:8px;background:#000}
   .stu-err{font-size:12px;color:var(--bad,#e05050);white-space:pre-wrap;word-break:break-all}
   .stu-list a{display:block;padding:10px 12px;border-radius:10px;border:1px solid var(--line,rgba(127,127,127,.25));margin:8px 0;cursor:pointer}
   .stu-open{margin:6px 0 10px}
   .stu-vid{margin:6px 0 10px;max-width:560px}
+  /* v4.0.34: the app's global input/select rules (width:100%, checkbox = switch) broke these rows */
+  .stu-ov input:not([type=checkbox]):not([type=radio]),.stu-ov select{width:auto;min-width:0;min-height:36px;padding:6px 10px;font-size:14px}
+  .stu-ov select{padding-right:30px}
+  .stu-ov textarea{box-sizing:border-box;padding:10px 12px}
+  .stu-slot .hd input.id{flex:1 1 90px}
+  .stu-slot .hd select{flex:0 0 auto}
+  .stu-segs{display:flex;flex-direction:column;gap:14px}
+  .stu-seg{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px 16px;padding:14px}
+  .stu-seg>.hd{grid-column:1/-1}
+  .stu-seg .hd input.ttl{flex:1 1 160px;font-weight:600}
+  .stu-seg .hd input.sec{width:70px;flex:none}
+  .stu-seg .hd .x{flex:none}
+  .stu-seg .col{display:flex;flex-direction:column;gap:8px;min-width:0}
+  .stu-seg .lbl{font-size:12px;font-weight:600;opacity:.85;margin-top:2px}
+  .stu-send{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+  .stu-send .c{border:1px solid var(--line,rgba(127,127,127,.25));border-radius:10px;padding:6px;display:flex;flex-direction:column;gap:4px;min-width:0}
+  .stu-send .c img,.stu-send .c .e{width:100%;aspect-ratio:1;object-fit:cover;border-radius:6px;background:rgba(127,127,127,.08)}
+  .stu-send .c .e{display:flex;align-items:center;justify-content:center;font-size:11px;opacity:.6;text-align:center;padding:4px;box-sizing:border-box}
+  .stu-send .c .n{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .stu-send .c .n b{color:var(--accent,var(--acc,#c87618));margin-right:3px}
+  .stu-pick{display:grid;grid-template-columns:auto minmax(0,1fr) auto minmax(0,1fr);gap:8px;align-items:center;font-size:13px}
+  .stu-ov .stu-pick select{width:100%}
+  .stu-board{width:100%;aspect-ratio:16/9;object-fit:contain;background:rgba(127,127,127,.08);border-radius:8px;cursor:zoom-in}
+  .stu-tip{font-size:12px;padding:8px 10px;border-radius:8px;background:var(--accBg,rgba(200,118,24,.12))}
+  .stu-ov .stu-refs{display:flex;flex-wrap:wrap;gap:8px 14px}
+  .stu-ov .stu-refs label{display:inline-flex;align-items:center;gap:6px;margin:0;font-size:13px;cursor:pointer}
+  .stu-ov details.man>summary{cursor:pointer;font-size:12px;opacity:.8}
+  @media (max-width:820px){.stu-seg{grid-template-columns:minmax(0,1fr)}.stu-ov .wrap{padding:12px 10px 80px}.stu-grid{grid-template-columns:minmax(0,1fr)!important}.stu-pick{grid-template-columns:auto minmax(0,1fr)}.stu-ov .box{padding:10px}.stu-seg{padding:10px}}
   `;
   document.head.appendChild(st);
 
@@ -79,7 +109,11 @@
     if (!o) { o = document.createElement("div"); o.id = "stuOv"; o.className = "stu-ov"; document.body.appendChild(o); }
     return o;
   }
-  window.studioClose = function () { const o = $("stuOv"); if (o) o.remove(); CUR = null; clearTimeout(POLL); };
+  window.studioClose = function () { if (NATIVE && toApp({ close: true })) return; const o = $("stuOv"); if (o) o.remove(); CUR = null; clearTimeout(POLL); };
+  window.stuSave = function (path) {   // 下载: the iOS app saves it to Photos; the browser downloads it
+    if (NATIVE) { toApp({ save: new URL(artUrl(path, true), location.href).href, name: path.split("/").pop() }); return false; }
+    return true;
+  };
   window.studioOpen = async function (pid) {
     if (pid) return studioLoad(pid);
     const o = ov();
@@ -142,9 +176,16 @@
   window.stuSegGen = (sid) => {
     const ta = $("stuS-" + sid), g = CUR.segments.find((x) => x.id === sid);
     const go = async () => { if (ta && ta.value !== g.prompt) await api("PATCH", P() + "/segments/" + sid, { prompt: ta.value }); call("POST", P() + "/segments/" + sid + "/generate"); };
-    if (g.missing && g.missing.length && !confirm(`${g.missing.join("、")} 没有参考图（没生成或超过 3 张），会只按文字描述。继续生成？`)) return;
+    if (g.missing && g.missing.length && !confirm(g.board_image ? `${g.missing.join("、")} 没有单独的参考图，会按故事看板里的造型。继续生成？`
+      : `${g.missing.join("、")} 没有参考图（没生成或超过 3 张），会只按文字描述。可以先「生成故事看板」把它们画进看板。继续生成？`)) return;
     go();
   };
+  window.stuBoardGen = (sid) => { const ta = $("stuS-" + sid); call("POST", P() + "/segments/" + sid + "/board/generate", { prompt: ta ? ta.value : undefined }); };
+  window.stuBoardFile = async (sid, input) => {
+    const f = (input.files || [])[0]; input.value = ""; if (!f) return;
+    try { render(await api("POST", P() + "/segments/" + sid + "/board", { data: await fileData(f) })); } catch (e) { toast(e.message); }
+  };
+  window.stuBoardPick = (sid, i) => call("PATCH", P() + "/segments/" + sid, { board: i });
   window.stuSegPick = (sid, i) => call("PATCH", P() + "/segments/" + sid, { current: i });
   window.stuSegDel = (sid) => { if (confirm("删除这一段？")) call("DELETE", P() + "/segments/" + sid); };
   window.stuSegAdd = () => call("POST", P() + "/segments", { prompt: "", seconds: 10 });
@@ -174,27 +215,57 @@
       ${s.error ? `<div class="stu-err">${Q(s.error)}</div>` : ""}</div>`;
   }
   function segHTML(g, v) {
-    const withPic = v.slots.filter((s) => s.image);
+    const sl = (k) => v.slots.find((s) => s.slot === k);
+    const id = Q(g.id);
     const auto = g.refs === null || g.refs === undefined;
-    const refsBox = `<div class="stu-refs" id="stuR-${Q(g.id)}"><label><input type="checkbox" data-auto ${auto ? "checked" : ""} onchange="stuSegRefs('${Q(g.id)}')"/>自动挑选</label>
-      ${withPic.map((s) => `<label><input type="checkbox" data-slot="${Q(s.slot)}" ${g.send.includes(s.slot) ? "checked" : ""} ${auto ? "disabled" : ""} onchange="stuSegRefs('${Q(g.id)}')"/>${Q(s.slot)} ${Q(s.id)}</label>`).join("")}</div>`;
-    const vid = g.current >= 0 && g.videos[g.current] ? `<video controls playsinline preload="metadata" src="${Q(artUrl(g.videos[g.current].path))}"></video>
-      <div class="stu-bar"><a class="btn sm" href="${Q(artUrl(g.videos[g.current].path, true))}" download>下载</a>
-      ${g.videos.length > 1 ? g.videos.map((x, i) => `<button class="btn sm ${i === g.current ? "primary" : ""}" onclick="stuSegPick('${Q(g.id)}',${i})">第 ${i + 1} 版</button>`).join("") : ""}</div>` : "";
     const busy = g.status === "running" || g.status === "queued";
+    const cell = (k, i) => {
+      if (k === BOARD) return `<div class="c">${g.board_image ? `<img src="${Q(artUrl(g.board_image))}"/>` : '<div class="e">故事看板</div>'}<div class="n"><b>${i + 1}</b>故事看板</div></div>`;
+      const s = sl(k) || {};
+      return `<div class="c">${s.image ? `<img src="${Q(artUrl(s.image))}"/>` : '<div class="e">无图</div>'}<div class="n"><b>${i + 1}</b>${Q(s.role_name || "")} ${Q(s.id || k)}</div></div>`;
+    };
+    const send = g.send.map(cell).join("") + Array.from({ length: Math.max(0, v.max_refs - g.send.length) }, () => '<div class="c"><div class="e">空</div><div class="n">—</div></div>').join("");
+    const used = v.slots.filter((s) => g.uses.includes(s.slot) && s.image);
+    const opt = (k, roles) => `<option value="">自动</option>` + used.filter((s) => roles.includes(s.role)).map((s) => `<option value="${Q(s.slot)}" ${g[k] === s.slot ? "selected" : ""}>${Q(s.slot)} ${Q(s.id)}</option>`).join("");
+    const pick = g.board_image && auto ? `<div class="stu-pick">主角图 <select onchange="stuSegSave('${id}','lead',this.value)">${opt("lead", ["lead", "supporting", "character", "group"])}</select>
+        场景图 <select onchange="stuSegSave('${id}','scene',this.value)">${opt("scene", ["scene", "prop"])}</select></div>` : "";
+    const boxes = (g.board_image ? [{ slot: BOARD, id: "故事看板" }] : []).concat(v.slots.filter((s) => s.image));
+    const manual = `<details class="man" ${auto ? "" : "open"}><summary>手动挑选参考图</summary><div class="stu-refs" id="stuR-${id}" style="margin-top:6px">
+      <label><input type="checkbox" data-auto ${auto ? "checked" : ""} onchange="stuSegRefs('${id}')"/>自动</label>
+      ${boxes.map((s) => `<label><input type="checkbox" data-slot="${Q(s.slot)}" ${g.send.includes(s.slot) ? "checked" : ""} ${auto ? "disabled" : ""} onchange="stuSegRefs('${id}')"/>${s.slot === BOARD ? "故事看板" : Q(s.slot) + " " + Q(s.id)}</label>`).join("")}</div></details>`;
+    const tip = !g.board_image && g.uses.length > v.max_refs ? `<div class="stu-tip">这段用到 ${g.uses.length} 个角色/场景，超过 ${v.max_refs} 张：先「生成故事看板」，参考图就用 主角 + 场景 + 看板，配角和群像画进看板里。</div>` : "";
+    const board = g.board_image ? `<img class="stu-board" src="${Q(artUrl(g.board_image))}" onclick="window.open('${Q(artUrl(g.board_image))}')"/>`
+      : `<div class="stu-ph">${g.board_busy ? '<span class="spin"></span>&nbsp;正在画故事看板…' : "还没有故事看板：用这段用到的全部角色图生成，或上传自己的"}</div>`;
+    const bh = g.boards.length > 1 ? `<div class="stu-th">${g.boards.map((x, i) => `<img src="${Q(artUrl(x.path))}" class="${i === g.board ? "on" : ""}" title="${x.from === "upload" ? "上传" : Q(x.model || "")}" onclick="stuBoardPick('${id}',${i})"/>`).join("")}</div>` : "";
+    const vid = g.current >= 0 && g.videos[g.current] ? `<video controls playsinline preload="metadata" src="${Q(artUrl(g.videos[g.current].path))}"></video>
+      <div class="stu-bar"><a class="btn sm" href="${Q(artUrl(g.videos[g.current].path, true))}" download onclick="return stuSave('${Q(g.videos[g.current].path)}')">${NATIVE ? "存到相册" : "下载"}</a>
+      ${g.videos.length > 1 ? g.videos.map((x, i) => `<button class="btn sm ${i === g.current ? "primary" : ""}" onclick="stuSegPick('${id}',${i})">第 ${i + 1} 版</button>`).join("") : ""}</div>` : "";
     return `<div class="stu-seg">
-      <div class="hd"><b style="flex:1"><input value="${Q(g.title)}" onchange="stuSegSave('${Q(g.id)}','title',this.value)" style="width:100%"/></b>
-        <input type="number" min="3" max="15" value="${g.seconds}" style="width:64px" onchange="stuSegSave('${Q(g.id)}','seconds',+this.value)"/> 秒
-        <select onchange="stuSegSave('${Q(g.id)}','orientation',this.value)"><option value="portrait" ${g.orientation === "portrait" ? "selected" : ""}>竖屏</option><option value="landscape" ${g.orientation === "landscape" ? "selected" : ""}>横屏</option></select>
-        <button class="btn sm" title="删除这一段" onclick="stuSegDel('${Q(g.id)}')">✕</button></div>
-      <textarea id="stuS-${Q(g.id)}" placeholder="视频提示词，用 @图片1 这样引用上面的角色和场景" onchange="stuSegSave('${Q(g.id)}','prompt',this.value)">${Q(g.prompt)}</textarea>
-      <div class="stu-note">用到：${g.uses.length ? g.uses.map((x) => Q(x)).join("、") : "无"} · 发送参考图（最多 ${v.max_refs}）：${g.send.length ? g.send.map((x) => Q(x)).join("、") : "无"}
-        ${g.missing.length ? ` · <span style="color:var(--bad,#e05050)">只按文字：${g.missing.map((x) => Q(x)).join("、")}</span>` : ""}${g.model ? ` · 模型 ${Q(g.model)}` : ""}${g.credits != null ? ` · 约 ${g.credits} 积分` : ""}</div>
-      ${refsBox}
-      <div class="stu-bar"><button class="btn sm primary" ${busy || !v.video_ready ? "disabled" : ""} title="${g.credits != null ? "每次约 " + g.credits + " 积分" : ""}" onclick="stuSegGen('${Q(g.id)}')">${busy ? '<span class="spin"></span> ' + STATUS[g.status] : g.videos.length ? "重新生成视频" : "生成视频"}</button>
-        ${g.status === "done" ? '<span class="chip ok">已生成</span>' : ""}${g.status === "failed" ? '<span class="chip bad">失败</span>' : ""}</div>
-      ${g.error ? `<div class="stu-err">${Q(g.error)}</div>` : ""}
-      ${vid}</div>`;
+      <div class="hd"><input class="ttl" value="${Q(g.title)}" onchange="stuSegSave('${id}','title',this.value)"/>
+        <input class="sec" type="number" min="3" max="15" value="${g.seconds}" onchange="stuSegSave('${id}','seconds',+this.value)"/><span>秒</span>
+        <select onchange="stuSegSave('${id}','orientation',this.value)"><option value="portrait" ${g.orientation === "portrait" ? "selected" : ""}>竖屏</option><option value="landscape" ${g.orientation === "landscape" ? "selected" : ""}>横屏</option></select>
+        <button class="btn sm x" title="删除这一段" onclick="stuSegDel('${id}')">✕</button></div>
+      <div class="col">
+        <textarea id="stuS-${id}" placeholder="视频提示词，用 @图片1 这样引用上面的角色和场景" onchange="stuSegSave('${id}','prompt',this.value)">${Q(g.prompt)}</textarea>
+        <div class="stu-note">用到：${g.uses.length ? g.uses.map((x) => Q(x)).join("、") : "无"}${g.missing.length ? ` · <span style="color:${g.board_image ? "inherit" : "var(--bad,#e05050)"}">${g.board_image ? "按看板" : "只按文字"}：${g.missing.map((x) => Q(x)).join("、")}</span>` : ""}${g.model ? ` · ${Q(g.model)}` : ""}${g.credits != null ? ` · 约 ${g.credits} 积分` : ""}</div>
+        ${tip}
+        <div class="lbl">发送的参考图（最多 ${v.max_refs} 张，按顺序）</div>
+        <div class="stu-send">${send}</div>
+        ${pick}${manual}
+      </div>
+      <div class="col">
+        <div class="lbl">故事看板</div>
+        ${board}${bh}
+        <div class="stu-bar"><button class="btn sm" ${g.board_busy ? "disabled" : ""} onclick="stuBoardGen('${id}')">${g.board_busy ? '<span class="spin"></span> 生成中' : g.board_image ? "重新生成看板" : "生成故事看板"}</button>
+          <label class="btn sm fl">上传看板<input type="file" accept="image/*" onchange="stuBoardFile('${id}',this)"/></label>
+          ${g.board_image ? `<button class="btn sm" onclick="stuBoardPick('${id}',-1)">不用看板</button>` : ""}</div>
+        ${g.board_error ? `<div class="stu-err">${Q(g.board_error)}</div>` : ""}
+        <div class="lbl">视频</div>
+        ${vid}
+        <div class="stu-bar"><button class="btn sm primary" ${busy || !v.video_ready ? "disabled" : ""} title="${g.credits != null ? "每次约 " + g.credits + " 积分" : ""}" onclick="stuSegGen('${id}')">${busy ? '<span class="spin"></span> ' + STATUS[g.status] : g.videos.length ? "重新生成视频" : "生成视频"}</button>
+          ${g.status === "done" ? '<span class="chip ok">已生成</span>' : ""}${g.status === "failed" ? '<span class="chip bad">失败</span>' : ""}</div>
+        ${g.error ? `<div class="stu-err">${Q(g.error)}</div>` : ""}
+      </div></div>`;
   }
   function render(v) {
     CUR = v;
@@ -215,8 +286,8 @@
         <div class="stu-grid">${v.slots.map(slotHTML).join("")}</div>
         <div class="stu-bar" style="margin-top:10px"><button class="btn sm" onclick="stuSlotAdd()">+ 角色/场景</button></div></div>
       <div class="box"><h3>② 片段（每段 3–15 秒，一次生成一段）</h3>
-        <div class="stu-note" style="margin-bottom:8px">提示词里的 @图片N 会换成「参考图1/2/3」并按顺序附上对应的图；超过 3 个时按 主角 → 配角 → 场景 → 群像 自动挑，也可以自己勾选。片段排队依次生成，间隔一会儿，避免触发风控。</div>
-        <div class="stu-grid" style="grid-template-columns:repeat(auto-fill,minmax(420px,1fr))">${v.segments.map((g) => segHTML(g, v)).join("")}</div>
+        <div class="stu-note" style="margin-bottom:8px">每段最多 3 张参考图：有故事看板时发 主角 + 场景 + 看板，配角和群像按看板里的造型；没有看板时按 主角 → 配角 → 场景 → 群像 自动挑，也可以手动挑。提示词里的 @图片N 会换成「参考图1/2/3」。片段排队依次生成，间隔一会儿，避免触发风控。</div>
+        <div class="stu-segs">${v.segments.map((g) => segHTML(g, v)).join("")}</div>
         <div class="stu-bar" style="margin-top:10px"><button class="btn sm" onclick="stuSegAdd()">+ 片段</button></div></div>
     </div>`;
     o.scrollTop = y;
@@ -232,5 +303,10 @@
     }
   }
 
-  if (/^#studio/.test(location.hash)) setTimeout(() => studioOpen((location.hash.split("/")[1]) || ""), 800);
+  // #studio, #studio/<id>, #studio/from/<复刻 file path> (the iOS app opens these in a WKWebView)
+  if (/^#studio/.test(location.hash)) setTimeout(() => {
+    const h = location.hash.split("/");
+    if (h[1] === "from" && h[2]) studioFrom(decodeURIComponent(h.slice(2).join("/")));
+    else studioOpen(h[1] || "");
+  }, 800);
 })();

@@ -18,6 +18,8 @@ flow_credits(): what one clip costs in Flow credits (Google Flow Help, checked 2
 Reference pictures and @图片N: the video model only sees "the 1st/2nd/3rd picture", so bind_prompt() rewrites a
 复刻视频 prompt: every @图片N that is sent becomes 参考图k (k = its position), and every @图片N that is not sent becomes
 its ID with its description, so the prompt never points at a picture the model does not have.
+v4.0.34 故事看板: board_refs() gives the 3 places to the lead, the scene and the clip's storyboard sheet (made by the
+image model from every slot picture the clip uses, see board_prompt()), so a clip with 5 slots still keeps them all.
 """
 from __future__ import annotations
 
@@ -33,6 +35,7 @@ _VIDEO_SRC = re.compile(r"""<video[^>]*\bsrc\s*=\s*['"]([^'"]+)['"]""", re.I)
 _HTTP = re.compile(r"https?://[^\s)\"'<>`]+")
 _DATA_VIDEO = re.compile(r"data:video/[a-zA-Z0-9.+-]+;base64,([A-Za-z0-9+/=\s]+)")
 # who gets one of the 3 picture places first when a clip names more slots than that
+ROLE_NAMES = {"lead": "主角", "supporting": "配角", "character": "人物", "group": "群像", "scene": "场景", "prop": "道具"}
 _ROLE_RANK = {"lead": 0, "supporting": 1, "character": 1, "scene": 2, "group": 3, "prop": 4}
 
 
@@ -104,12 +107,52 @@ def pick_refs(text: str, slots: list[dict], have: set, limit: int = MAX_REFS) ->
     return sorted(used, key=lambda s: (_ROLE_RANK.get(role.get(s), 5), first[s]))[:limit]
 
 
+BOARD = "看板"   # v4.0.34: the clip's 故事看板 (storyboard sheet) as one of the 3 pictures
+_CHAR_ROLES = ("lead", "supporting", "character")
+
+
+def board_refs(text: str, slots: list[dict], have: set, lead: Optional[str] = None,
+               scene: Optional[str] = None, limit: int = MAX_REFS) -> list[str]:
+    """v4.0.34 the 3 picture places with a storyboard: 1 the lead (the first 主角 the prompt uses, else the first other
+    character), 2 the scene (the first 场景 it uses), 3 the storyboard (BOARD). A place with nothing for it goes to the
+    next slot pick_refs() would choose. lead/scene: the user's pick for this clip."""
+    used = [s for s in slots_in(text) if s in have]
+    role = {s.get("slot"): s.get("role") or "character" for s in slots}
+    out: list[str] = []
+    ld = lead if lead in have else next((s for s in used if role.get(s) == "lead"), None) \
+        or next((s for s in used if role.get(s) in _CHAR_ROLES), None)
+    if ld:
+        out.append(ld)
+    sc = scene if scene in have else next((s for s in used if role.get(s) == "scene"), None)
+    if sc and sc not in out:
+        out.append(sc)
+    room = limit - 1 - len(out)
+    if room > 0:
+        out += [s for s in pick_refs(text, slots, have, limit) if s not in out][:room]
+    return out + [BOARD]
+
+
 def bind_prompt(text: str, slots: list[dict], chosen: list[str]) -> str:
-    """@图片N -> 参考图k for the chosen slots (k = 1-based position), -> 「ID（desc）」 for the rest."""
+    """@图片N -> 参考图k for the chosen slots (k = 1-based position), -> 「ID（desc）」 for the rest.
+    With BOARD among them (v4.0.34) the 参考图 list says what each picture is for, and the slots that are not sent are
+    drawn as in the storyboard."""
     pos = {s: i + 1 for i, s in enumerate(chosen)}
     info = {s.get("slot"): s for s in slots}
     described: set = set()
-    head = ["参考图对应关系（按上传顺序）"] + [f"参考图{pos[s]} = {info.get(s, {}).get('id') or s}" for s in chosen] if chosen else []
+    board = BOARD in pos
+    if board:
+        head = ["参考图对应关系（按上传顺序）"]
+        for s in chosen:
+            if s == BOARD:
+                head.append(f"参考图{pos[s]} = 本段的故事看板：从左到右是按时间顺序排列的分镜，每格下方写了时间段、画面、动作、"
+                            "镜头和情绪。视频按看板的顺序、节奏和运镜来拍；没有单独参考图的配角、群像，造型以看板里的人物为准。"
+                            "看板只作参考，视频画面里不要出现看板的版式、边框、编号和文字。")
+            else:
+                x = info.get(s, {})
+                what = "空间结构、陈设、光线与色调以此为准" if x.get("role") in ("scene", "prop") else "脸、发型、服装与体型以此为准"
+                head.append(f"参考图{pos[s]} = {ROLE_NAMES.get(x.get('role'), '')}{x.get('id') or s}：{what}")
+    else:
+        head = ["参考图对应关系（按上传顺序）"] + [f"参考图{pos[s]} = {info.get(s, {}).get('id') or s}" for s in chosen] if chosen else []
 
     def sub(m):
         k = f"@图片{int(m.group(1))}"
@@ -119,7 +162,7 @@ def bind_prompt(text: str, slots: list[dict], chosen: list[str]) -> str:
         name = s.get("id") or "人物"
         if k not in described and s.get("desc"):
             described.add(k)
-            return f"{name}（{s['desc']}，无参考图，按文字描述）"
+            return f"{name}（{s['desc']}，{'造型见故事看板' if board else '无参考图，按文字描述'}）"
         return name
     body = SLOT.sub(sub, text or "")
     return ("\n".join(head) + "\n\n" + body) if head else body
@@ -191,3 +234,45 @@ async def generate(base_url: str, key: str, model: str, prompt: str, refs: Optio
         if v.status_code >= 400 or len(v.content) < 1000:
             raise VideoGenError(f"download {src[:120]}: HTTP {v.status_code}, {len(v.content)} bytes")
         return v.content, src
+
+
+def board_panels(seconds: float) -> int:
+    """How many storyboard frames a clip gets: about one per 2 seconds, 3 to 6."""
+    return max(3, min(6, int(round(float(seconds or 8) / 2))))
+
+
+def board_prompt(text: str, slots: list[dict], sent: list[str], seconds: float, orientation: str,
+                 title: str = "") -> str:
+    """The image-model prompt for a clip's 故事看板 (layout after the user's sample: title row, a row of frames with
+    time range + 画面/动作/镜头/情绪/细节 under each, a 视觉风格/色彩方案/氛围关键词 row). sent = the slots whose pictures
+    go with it, in order."""
+    n = board_panels(seconds)
+    secs = int(round(float(seconds or 8)))
+    info = {s.get("slot"): s for s in slots}
+    step = secs / n
+    times = "、".join(f"{int(round(i * step))}-{int(round((i + 1) * step))}s" for i in range(n))
+    refs = [f"参考图{i + 1} = {ROLE_NAMES.get(info.get(k, {}).get('role'), '')}{info.get(k, {}).get('id') or k}"
+            for i, k in enumerate(sent)]
+    pos = {k: i + 1 for i, k in enumerate(sent)}
+
+    def sub(m):
+        k = f"@图片{int(m.group(1))}"
+        x = info.get(k) or {}
+        name = x.get("id") or k
+        return f"{name}（参考图{pos[k]}）" if k in pos else (f"{name}（{x['desc']}）" if x.get("desc") else name)
+
+    frame = "竖版" if orientation == "portrait" else "横版"
+    rows = "排成一行" if orientation == "portrait" else "排成两行"
+    return "\n".join([
+        "生成一张横版 16:9 的电影分镜故事看板（storyboard sheet），浅米白底，杂志感排版，干净留白。",
+        f"顶部左侧：本段中文标题（大号衬线字，{title or '按内容起一个 4-8 字的标题'}），下方一行英文手写体副标题；"
+        f"右侧小号大写字母「{secs}-SECOND CINEMATIC STORYBOARD」，中间一条细线。",
+        f"中部：{n} 个{frame}分镜画面从左到右按时间顺序{rows}，每格是电影级真人实拍质感的一个关键瞬间，"
+        "人物的脸、发型、服装和场景在每一格里保持一致。",
+        f"每格下方：两位序号（01、02…）、时间段（依次为 {times}）、一个 4-6 字的小标题，以及五行小表格："
+        "画面 / 动作 / 镜头（景别和运镜，如 35mm 跟拍、50mm 中近景）/ 情绪 / 细节。表格里的中文要清晰可读、不要乱码。",
+        "底部一行：视觉风格、色彩方案（6-7 个色块）、氛围关键词。",
+        ("参考图：" + "；".join(refs) + "。人物和场景以参考图为准。") if refs else "",
+        "本段内容（按时间顺序拆成上面的分镜）：",
+        SLOT.sub(sub, text or ""),
+    ]).replace("\n\n", "\n")

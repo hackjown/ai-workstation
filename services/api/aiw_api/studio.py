@@ -128,7 +128,12 @@ def project_from_deliverable(d: dict, source: str = "") -> dict:
 def _segment(title: str, prompt: str, seconds, orientation: str) -> dict:
     return {"id": uuid.uuid4().hex[:8], "title": title or "片段", "prompt": prompt, "seconds": max(3, min(15, int(seconds or 8))),
             "orientation": "portrait" if orientation == "portrait" else "landscape", "refs": None,
-            "status": "idle", "error": "", "videos": [], "current": -1}
+            "status": "idle", "error": "", "videos": [], "current": -1, **_board_fields()}
+
+
+def _board_fields() -> dict:
+    """v4.0.34 故事看板 of a clip + the user's pick of its lead / scene picture (None = automatic)."""
+    return {"boards": [], "board": -1, "board_busy": False, "board_error": "", "lead": None, "scene": None}
 
 
 # ------------------------------------------------------------------------------------------------ storage
@@ -151,8 +156,12 @@ class Studio:
         with open(p, encoding="utf-8") as f:
             st = json.load(f)
         for s in st["segments"]:   # a job the server lost (restart) is not running any more
+            for k, v in _board_fields().items():
+                s.setdefault(k, v)
             if s["status"] in ("running", "queued") and f"{pid}:{s['id']}" not in _JOBS:
                 s["status"], s["error"] = "failed", "服务器重启，生成被中断，请重新生成"
+            if s.get("board_busy") and f"{pid}:{s['id']}:board" not in _JOBS:
+                s["board_busy"], s["board_error"] = False, "服务器重启，看板生成被中断"
         for s in st["slots"]:
             if s.get("busy") and f"{pid}:{s['slot']}" not in _JOBS:
                 s["busy"], s["error"] = False, "服务器重启，生成被中断"
@@ -173,7 +182,7 @@ class Studio:
         st = {"id": pid, "title": base.get("title") or "视频片段", "source": base.get("source") or "",
               "aspect": base.get("aspect") or "9:16", "slots": base.get("slots") or [],
               "segments": base.get("segments") or [], "log": [], "created_at": time.time()}
-        for sub in ("refs", "images", "videos"):
+        for sub in ("refs", "images", "videos", "boards"):
             os.makedirs(os.path.join(self._dir(pid), sub), exist_ok=True)
         return self.save(st)
 
@@ -259,7 +268,7 @@ class Studio:
                     if not vcfg:
                         raise vg.VideoGenError("没有配置生视频接口（设置 → 模型 → 生视频接口）")
                     chosen = refs_for(st, g)
-                    pics = [open(_cur(_slot(st, s)), "rb").read() for s in chosen]
+                    pics = [open(_pic(st, g, s), "rb").read() for s in chosen]
                     prompt = vg.bind_prompt(g["prompt"], st["slots"], chosen)
                     model = vg.model_for(vcfg["model"], g["seconds"], g["orientation"], len(pics))
                     raw, src = await vg.generate(vcfg["base_url"], vcfg["key"], model, prompt, pics,
@@ -281,6 +290,43 @@ class Studio:
                               error=g["error"][:200], ms=int((time.time() - t0) * 1000))
                 self.save(st)
                 await asyncio.sleep(float(os.environ.get("AIW_VIDEOGEN_GAP", "20")))   # space clips out (Google 风控)
+        finally:
+            _JOBS.pop(key, None)
+
+
+    async def gen_board(self, pid: str, sid: str) -> None:
+        """v4.0.34: the clip's 故事看板 from every slot picture it uses (lead first), by the image model."""
+        from agent_runtime import image_edit as ie, video_gen as vg
+        key = f"{pid}:{sid}:board"
+        try:
+            async with _sem():
+                st = self.load(pid)
+                g = _seg(st, sid)
+                have = {s["slot"] for s in st["slots"] if _cur(s)}
+                sent = vg.pick_refs(g["prompt"], st["slots"], have, int(os.environ.get("AIW_BOARD_MAX_REFS", "6")))
+                refs = [open(_cur(_slot(st, k)), "rb").read() for k in sent]
+                prompt = vg.board_prompt(g["prompt"], st["slots"], sent, g["seconds"], g["orientation"], g.get("board_title") or "")
+                t0 = time.time()
+                try:
+                    outs, used = await ie.generate_chain(self.cfg(), prompt, "16:9", 1,
+                                                         float(os.environ.get("AIW_IMAGE_EDIT_TIMEOUT", "300")), refs)
+                    png = await asyncio.to_thread(ie.to_png, outs[0])
+                    path = self.write(pid, "boards", f"{_safe(g['title'])}-{int(time.time())}.png", png)
+                    st = self.load(pid)
+                    g = _seg(st, sid)
+                    g["boards"].append({"path": path, "at": time.time(), "model": used.get("model"), "from": "gen",
+                                        "refs": sent})
+                    g["board"], g["board_error"] = len(g["boards"]) - 1, ""
+                    self._log(st, kind="image", target=g["title"] + " 看板", model=used.get("model"),
+                              endpoint=used.get("name"), ok=True, ms=int((time.time() - t0) * 1000))
+                except Exception as e:  # noqa: BLE001
+                    st = self.load(pid)
+                    g = _seg(st, sid)
+                    g["board_error"] = str(e)[:400] or type(e).__name__
+                    self._log(st, kind="image", target=g["title"] + " 看板", ok=False, error=g["board_error"][:200],
+                              ms=int((time.time() - t0) * 1000))
+                g["board_busy"] = False
+                self.save(st)
         finally:
             _JOBS.pop(key, None)
 
@@ -310,12 +356,29 @@ def _cur(s: dict) -> Optional[str]:
     return None
 
 
+def _board_cur(g: dict) -> Optional[str]:
+    i = g.get("board", -1)
+    b = g.get("boards") or []
+    if 0 <= i < len(b) and os.path.isfile(b[i]["path"]):
+        return b[i]["path"]
+    return None
+
+
+def _pic(st: dict, g: dict, key: str) -> Optional[str]:
+    from agent_runtime import video_gen as vg
+    return _board_cur(g) if key == vg.BOARD else _cur(_slot(st, key))
+
+
 def refs_for(st: dict, g: dict) -> list[str]:
-    """The slots whose current picture goes with this clip: the user's pick (g.refs), else automatic."""
+    """What goes with this clip, in order: the user's pick (g.refs, may hold 看板), else with a 故事看板 the lead + the
+    scene + the board (v4.0.34), else the slots pick_refs() chooses."""
     from agent_runtime import video_gen as vg
     have = {s["slot"] for s in st["slots"] if _cur(s)}
+    board = bool(_board_cur(g))
     if g.get("refs") is not None:
-        return [s for s in g["refs"] if s in have][:vg.MAX_REFS]
+        return [s for s in g["refs"] if s in have or (s == vg.BOARD and board)][:vg.MAX_REFS]
+    if board:
+        return vg.board_refs(g["prompt"], st["slots"], have, g.get("lead"), g.get("scene"))
     return vg.pick_refs(g["prompt"], st["slots"], have)
 
 
@@ -333,6 +396,9 @@ def view(st: dict) -> dict:
         g["uses"], g["send"] = used, send
         g["missing"] = [u for u in used if u not in send]
         g["model"] = ""
+        g["board_image"] = _board_cur(g)
+        g["board_busy"] = bool(g.get("board_busy"))
+        g["with_pic"] = [u for u in used if u in {s["slot"] for s in st["slots"] if _cur(s)}]
     vcfg = None
     return {**out, "video_ready": vcfg, "max_refs": vg.MAX_REFS}
 
@@ -547,6 +613,47 @@ def mount(app, settings, sessions, auth) -> Studio:
             i = int(body["current"])
             if 0 <= i < len(g["videos"]):
                 g["current"] = i
+        if "board" in body:
+            i = int(body["board"])
+            if -1 <= i < len(g["boards"]):
+                g["board"] = i
+        for k in ("lead", "scene"):
+            if k in body:
+                g[k] = str(body[k]) if body[k] else None
+        if "board_title" in body:
+            g["board_title"] = str(body["board_title"] or "")[:30]
+        return full(studio.save(st))
+
+    @app.post("/api/studio/{pid}/segments/{sid}/board/generate", dependencies=dep)
+    async def board_gen(pid: str, sid: str, body: dict | None = None):
+        """v4.0.34: make this clip's 故事看板 with the image model."""
+        st = get(pid)
+        g = _seg_or_404(st, sid)
+        if not (studio.cfg() or {}).get("chain"):
+            raise HTTPException(400, "没有配置生图接口（设置 → 模型 → 生图接口）")
+        if (body or {}).get("prompt") is not None:
+            g["prompt"] = str(body["prompt"])
+        if not g["prompt"].strip():
+            raise HTTPException(400, "这一段还没有提示词")
+        key = f"{pid}:{sid}:board"
+        if key not in _JOBS:
+            g["board_busy"], g["board_error"] = True, ""
+            studio.save(st)
+            _JOBS[key] = asyncio.create_task(studio.gen_board(pid, sid))
+        return full(st)
+
+    @app.post("/api/studio/{pid}/segments/{sid}/board", dependencies=dep)
+    async def board_upload(pid: str, sid: str, body: dict):
+        """{data}: the user's own storyboard picture for this clip."""
+        st = get(pid)
+        g = _seg_or_404(st, sid)
+        try:
+            raw = _data(body.get("data"))
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(400, f"不是图片：{e}")
+        g["boards"].append({"path": studio.write(pid, "boards", f"{_safe(g['title'])}-up-{int(time.time())}.png", raw),
+                            "at": time.time(), "model": "", "from": "upload"})
+        g["board"], g["board_error"] = len(g["boards"]) - 1, ""
         return full(studio.save(st))
 
     @app.delete("/api/studio/{pid}/segments/{sid}", dependencies=dep)

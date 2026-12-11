@@ -443,6 +443,152 @@ static NSDictionary<NSNumber *, NSString *> *chLoadRemoteHandles(sqlite3 *db) {
     return map;
 }
 
+static BOOL trLooksLikeWeChatId(NSString *s) {
+    NSString *t = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (t.length < 6 || t.length > 80) return NO;
+    NSString *low = t.lowercaseString;
+    if ([low hasPrefix:@"wxid_"] || [low hasPrefix:@"gh_"]) return YES;
+    if ([low hasSuffix:@"@chatroom"] || [low hasSuffix:@"@openim"]) return YES;
+    return NO;
+}
+
+static BOOL trIsLocalOrSelfKey(NSString *k) {
+    if (k.length == 0) return NO;
+    if ([k containsString:@"local"] || [k containsString:@"senderidentity"] || [k containsString:@"sender_identity"] ||
+        [k containsString:@"owner"] || [k containsString:@"myphone"] || [k containsString:@"mynumber"] ||
+        [k containsString:@"myname"] || [k containsString:@"my_"] || [k containsString:@"self"] ||
+        [k containsString:@"sim"] || [k containsString:@"carrier"] || [k containsString:@"subscription"] ||
+        [k containsString:@"device"] || [k containsString:@"host"] || [k containsString:@"currentuser"] ||
+        [k containsString:@"loginuser"] || [k containsString:@"from_me"] || [k containsString:@"me_"]) {
+        return YES;
+    }
+    return [k isEqualToString:@"me"] || [k isEqualToString:@"my"] || [k isEqualToString:@"line"];
+}
+
+static BOOL trDictIsLocalParticipant(NSDictionary *dict) {
+    for (id rawKey in dict) {
+        if (![rawKey isKindOfClass:[NSString class]]) continue;
+        NSString *k = [(NSString *)rawKey lowercaseString];
+        id v = dict[rawKey];
+        if ([k isEqualToString:@"islocal"] || [k isEqualToString:@"is_local"] ||
+            [k isEqualToString:@"isme"] || [k isEqualToString:@"is_me"] ||
+            [k isEqualToString:@"isself"] || [k isEqualToString:@"is_self"]) {
+            if ([v isKindOfClass:[NSNumber class]] && [v boolValue]) return YES;
+            if ([v isKindOfClass:[NSString class]] && [@[@"1", @"true", @"yes"] containsObject:[(NSString *)v lowercaseString]]) return YES;
+        }
+        if (([k isEqualToString:@"role"] || [k isEqualToString:@"side"] || [k isEqualToString:@"type"]) &&
+            [v isKindOfClass:[NSString class]]) {
+            NSString *sv = [(NSString *)v lowercaseString];
+            if ([sv isEqualToString:@"local"] || [sv isEqualToString:@"me"] || [sv isEqualToString:@"self"]) return YES;
+        }
+    }
+    return NO;
+}
+
+// Parse WeChat WCDB_Contact.sqlite `dbContactRemark` protobuf (Field 3 = remark, Field 1 = nickname)
+static NSString *wechatParseRemarkBlob(const uint8_t *buf, size_t len) {
+    size_t i = 0;
+    NSString *remark = @"";
+    NSString *nick = @"";
+    while (i < len) {
+        uint64_t tag = 0;
+        int shift = 0;
+        while (i < len && shift < 64) {
+            uint8_t b = buf[i++];
+            tag |= (uint64_t)(b & 0x7F) << shift;
+            if ((b & 0x80) == 0) break;
+            shift += 7;
+        }
+        uint64_t field = tag >> 3;
+        uint64_t wire = tag & 0x7;
+        if (wire == 0) {
+            while (i < len && (buf[i++] & 0x80)) {}
+        } else if (wire == 1) {
+            if (i + 8 > len) break;
+            i += 8;
+        } else if (wire == 5) {
+            if (i + 4 > len) break;
+            i += 4;
+        } else if (wire == 2) {
+            uint64_t slen = 0;
+            shift = 0;
+            while (i < len && shift < 64) {
+                uint8_t b = buf[i++];
+                slen |= (uint64_t)(b & 0x7F) << shift;
+                if ((b & 0x80) == 0) break;
+                shift += 7;
+            }
+            if (slen > len - i) break;
+            if ((field == 1 || field == 3) && slen > 0 && slen <= 512) {
+                NSString *sv = [[NSString alloc] initWithBytes:(buf + i) length:(NSUInteger)slen encoding:NSUTF8StringEncoding];
+                sv = [sv stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (sv.length) {
+                    if (field == 3 && !remark.length) remark = sv;
+                    else if (field == 1 && !nick.length) nick = sv;
+                }
+            }
+            i += (size_t)slen;
+        } else {
+            break;
+        }
+    }
+    return remark.length ? remark : nick;
+}
+
+static NSString *wechatResolveContactName(NSString *rawWxid) {
+    NSString *wxid = [rawWxid stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (wxid.length < 4 || wxid.length > 100) return @"";
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *appsRoot = @"/var/mobile/Containers/Data/Application";
+    NSString *wxDocs = nil;
+    for (NSString *uuid in [fm contentsOfDirectoryAtPath:appsRoot error:nil] ?: @[]) {
+        NSString *meta = [[appsRoot stringByAppendingPathComponent:uuid] stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"];
+        NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:meta];
+        if ([[d objectForKey:@"MCMMetadataIdentifier"] isEqualToString:@"com.tencent.xin"]) {
+            wxDocs = [[appsRoot stringByAppendingPathComponent:uuid] stringByAppendingPathComponent:@"Documents"];
+            break;
+        }
+    }
+    if (!wxDocs.length) return @"";
+    NSMutableArray<NSDictionary *> *dbs = [NSMutableArray array];
+    for (NSString *sub in [fm contentsOfDirectoryAtPath:wxDocs error:nil] ?: @[]) {
+        if (sub.length != 32) continue;
+        NSString *dbp = [[[wxDocs stringByAppendingPathComponent:sub] stringByAppendingPathComponent:@"DB"] stringByAppendingPathComponent:@"WCDB_Contact.sqlite"];
+        NSDictionary *attr = [fm attributesOfItemAtPath:dbp error:nil];
+        if (attr) {
+            [dbs addObject:@{@"path": dbp, @"mtime": @([attr.fileModificationDate timeIntervalSince1970])}];
+        }
+    }
+    [dbs sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [b[@"mtime"] compare:a[@"mtime"]];
+    }];
+    for (NSDictionary *entry in dbs) {
+        NSString *dbp = entry[@"path"];
+        sqlite3 *db = NULL;
+        if (sqlite3_open_v2(dbp.UTF8String, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+            if (db) sqlite3_close(db);
+            continue;
+        }
+        NSString *found = @"";
+        sqlite3_stmt *stmt = NULL;
+        const char *sql = "SELECT dbContactRemark FROM Friend WHERE userName = ? LIMIT 1";
+        if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(stmt, 1, wxid.UTF8String, -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(stmt) == SQLITE_ROW) {
+                const void *blob = sqlite3_column_blob(stmt, 0);
+                int bsz = sqlite3_column_bytes(stmt, 0);
+                if (blob && bsz > 0) {
+                    found = wechatParseRemarkBlob((const uint8_t *)blob, (size_t)bsz);
+                }
+            }
+        }
+        if (stmt) sqlite3_finalize(stmt);
+        sqlite3_close(db);
+        if (found.length) return found;
+    }
+    return @"";
+}
+
 static NSString *trNormalizeApp(NSString *raw);
 static BOOL trLooksGenericName(NSString *s);
 static BOOL trLooksLikePhone(NSString *s);
@@ -513,9 +659,12 @@ static int cmdCallHistory(int limit, NSString *filter) {
         NSString *timeStr = unixTs > 0 ? [iso stringFromDate:[NSDate dateWithTimeIntervalSince1970:unixTs]] : @"";
         NSString *kind = originated ? @"outgoing" : (answered ? @"incoming" : @"missed");
         NSString *name = cName ? [[NSString stringWithUTF8String:(const char *)cName] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] : @"";
-        if (trLooksGenericName(name)) name = @"";
+        if (trLooksGenericName(name) || trLooksLikeWeChatId(name)) name = @"";
         if ((!name.length || trLooksLikePhone(name)) && addr.length && trLooksLikePhone(addr)) {
             NSString *resolved = abResolveContactName(addr);
+            if (resolved.length) name = resolved;
+        } else if (!name.length && addr.length && trLooksLikeWeChatId(addr)) {
+            NSString *resolved = wechatResolveContactName(addr);
             if (resolved.length) name = resolved;
         }
         NSString *svc = cSvc ? [NSString stringWithUTF8String:(const char *)cSvc] : @"";
@@ -672,8 +821,17 @@ static BOOL trLooksGenericName(NSString *s) {
 
 static BOOL trLooksLikePhone(NSString *s) {
     NSString *t = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (t.length < 5 || t.length > 26) return NO;
-    return [t rangeOfString:@"^\\+?[0-9][0-9\\s\\-()]{4,24}$" options:NSRegularExpressionSearch].location != NSNotFound;
+    if (t.length < 3 || t.length > 26) return NO;
+    if ([t rangeOfString:@"^\\+?[0-9][0-9\\s\\-()]{2,24}$" options:NSRegularExpressionSearch].location == NSNotFound) return NO;
+    NSString *d = abDigitsOnly(t);
+    if (d.length < 3 || d.length > 16) return NO;
+    // Reject 4-digit years (1900-2199) and Unix timestamps (10 or 13 digits starting with 15-19)
+    if (d.length == 4 && ([d hasPrefix:@"19"] || [d hasPrefix:@"20"] || [d hasPrefix:@"21"])) return NO;
+    if ((d.length == 10 || d.length == 13) && ![t hasPrefix:@"+"] && ![t containsString:@"-"] && ![t containsString:@" "]) {
+        unichar c0 = [d characterAtIndex:0], c1 = [d characterAtIndex:1];
+        if (c0 == '1' && c1 >= '5' && c1 <= '9') return NO;
+    }
+    return YES;
 }
 
 static NSString *trNormalizeApp(NSString *raw) {
@@ -709,23 +867,38 @@ static NSString *trNormalizeDir(NSString *keyLow, id val) {
     return @"";
 }
 
-static void trExtractStringWithKey(NSString *k, NSString *sv, NSMutableDictionary<NSString *, NSString *> *out, int *nameScore) {
+static void trExtractStringWithKey(NSString *k, NSString *sv, NSMutableDictionary<NSString *, NSString *> *out, int *nameScore, int *numScore) {
     if (sv.length == 0 || sv.length > 160) return;
+    // Never extract local / SIM / owner / device identity as the remote counterpart!
+    if (trIsLocalOrSelfKey(k)) return;
     // App / bundle feature
     if ([k containsString:@"bundle"] || [k containsString:@"app"] || [k containsString:@"provider"] ||
         [k containsString:@"source"] || [k containsString:@"service"] || [k containsString:@"process"] || [k containsString:@"client"]) {
         NSString *ap = trNormalizeApp(sv);
         if (ap.length && !out[@"app"].length) out[@"app"] = ap;
     }
-    // Phone / handle / dialed target feature (covers both incoming and outgoing calls)
-    if ([k containsString:@"phone"] || [k containsString:@"number"] || [k containsString:@"handle"] ||
-        [k containsString:@"address"] || [k containsString:@"tel"] || [k containsString:@"mobile"] ||
-        [k containsString:@"remote_id"] || [k containsString:@"callerid"] || [k containsString:@"calleeid"] ||
-        [k containsString:@"account"] || [k containsString:@"dialed"] || [k containsString:@"destination"] ||
-        [k containsString:@"recipient"] || [k containsString:@"receiver"] || [k isEqualToString:@"to"]) {
+    // WeChat internal ID (wxid_...): record in wxid, NEVER put into name so real display-name lookups keep running
+    if (trLooksLikeWeChatId(sv)) {
+        if (!out[@"wxid"].length) out[@"wxid"] = sv;
+        if (!out[@"app"].length) out[@"app"] = @"微信";
+        return;
+    }
+    // Phone / handle / dialed target feature (covers both incoming and outgoing calls, with priority scoring)
+    int nsc = 0;
+    if ([k containsString:@"remote"] || [k containsString:@"caller"] || [k containsString:@"callee"] ||
+        [k containsString:@"recipient"] || [k containsString:@"receiver"] || [k containsString:@"dialed"] ||
+        [k containsString:@"destination"] || [k containsString:@"target"] || [k containsString:@"peer"] ||
+        [k containsString:@"participant"] || [k isEqualToString:@"to"]) {
+        nsc = 4;
+    } else if ([k containsString:@"address"] || [k containsString:@"handle"]) {
+        nsc = 2;
+    } else if ([k containsString:@"phone"] || [k containsString:@"number"] || [k containsString:@"tel"] || [k containsString:@"mobile"]) {
+        nsc = 1;
+    }
+    if (nsc > 0) {
         if (trLooksLikePhone(sv)) {
-            if (!out[@"number"].length) out[@"number"] = sv;
-        } else if (!trLooksGenericName(sv) && *nameScore < 2) {
+            if (nsc > *numScore || !out[@"number"].length) { out[@"number"] = sv; *numScore = nsc; }
+        } else if (!trLooksGenericName(sv) && *nameScore < 2 && nsc >= 2) {
             out[@"name"] = sv; *nameScore = 2;
         }
     }
@@ -757,38 +930,41 @@ static void trExtractStringWithKey(NSString *k, NSString *sv, NSMutableDictionar
     }
     if (score > 0 && !trLooksGenericName(sv)) {
         if (trLooksLikePhone(sv)) {
-            if (!out[@"number"].length) out[@"number"] = sv;
+            if (score > *numScore || !out[@"number"].length) { out[@"number"] = sv; *numScore = score; }
         } else if (score > *nameScore) {
             out[@"name"] = sv; *nameScore = score;
         }
     }
 }
 
-static void trExtractFeaturesWithKey(id obj, NSString *parentKey, int depth, NSMutableDictionary<NSString *, NSString *> *out, int *nameScore) {
+static void trExtractFeaturesWithKey(id obj, NSString *parentKey, int depth, NSMutableDictionary<NSString *, NSString *> *out, int *nameScore, int *numScore) {
     if (!obj || depth > 5) return;
+    if (trIsLocalOrSelfKey(parentKey ?: @"")) return;
     if ([obj isKindOfClass:[NSArray class]]) {
         for (id item in (NSArray *)obj) {
             if ([item isKindOfClass:[NSString class]]) {
                 NSString *sv = [(NSString *)item stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
                 if (sv.length > 2 && ([sv hasPrefix:@"{"] || [sv hasPrefix:@"["])) {
                     id parsed = [NSJSONSerialization JSONObjectWithData:[sv dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
-                    if (parsed) { trExtractFeaturesWithKey(parsed, parentKey, depth + 1, out, nameScore); continue; }
+                    if (parsed) { trExtractFeaturesWithKey(parsed, parentKey, depth + 1, out, nameScore, numScore); continue; }
                 }
-                trExtractStringWithKey(parentKey ?: @"", sv, out, nameScore);
+                trExtractStringWithKey(parentKey ?: @"", sv, out, nameScore, numScore);
             } else {
-                trExtractFeaturesWithKey(item, parentKey, depth + 1, out, nameScore);
+                trExtractFeaturesWithKey(item, parentKey, depth + 1, out, nameScore, numScore);
             }
         }
         return;
     }
     if (![obj isKindOfClass:[NSDictionary class]]) return;
     NSDictionary *dict = (NSDictionary *)obj;
+    if (trDictIsLocalParticipant(dict)) return;
     for (id rawKey in dict) {
         if (![rawKey isKindOfClass:[NSString class]]) continue;
         NSString *k = [(NSString *)rawKey lowercaseString];
+        if (trIsLocalOrSelfKey(k)) continue;
         id v = dict[rawKey];
         if ([v isKindOfClass:[NSDictionary class]] || [v isKindOfClass:[NSArray class]]) {
-            trExtractFeaturesWithKey(v, k, depth + 1, out, nameScore);
+            trExtractFeaturesWithKey(v, k, depth + 1, out, nameScore, numScore);
             continue;
         }
         if ([k containsString:@"direction"] || [k containsString:@"outgoing"] || [k containsString:@"incoming"] || [k containsString:@"originated"]) {
@@ -802,14 +978,14 @@ static void trExtractFeaturesWithKey(id obj, NSString *parentKey, int depth, NSM
         if (sv.length == 0 || sv.length > 160) continue;
         if (sv.length > 2 && ([sv hasPrefix:@"{"] || [sv hasPrefix:@"["])) {
             id parsed = [NSJSONSerialization JSONObjectWithData:[sv dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
-            if (parsed) { trExtractFeaturesWithKey(parsed, k, depth + 1, out, nameScore); continue; }
+            if (parsed) { trExtractFeaturesWithKey(parsed, k, depth + 1, out, nameScore, numScore); continue; }
         }
-        trExtractStringWithKey(k, sv, out, nameScore);
+        trExtractStringWithKey(k, sv, out, nameScore, numScore);
     }
 }
 
-static void trExtractFeatures(id obj, int depth, NSMutableDictionary<NSString *, NSString *> *out, int *nameScore) {
-    trExtractFeaturesWithKey(obj, @"", depth, out, nameScore);
+static void trExtractFeatures(id obj, int depth, NSMutableDictionary<NSString *, NSString *> *out, int *nameScore, int *numScore) {
+    trExtractFeaturesWithKey(obj, @"", depth, out, nameScore, numScore);
 }
 
 static double trToUnixTs(double raw) {
@@ -821,7 +997,7 @@ static double trToUnixTs(double raw) {
 }
 
 static void trScanSqliteForMeta(NSString *dbPath, NSString *audioPath, NSString *folderId, double startTs,
-                                NSMutableDictionary<NSString *, NSString *> *out, int *nameScore) {
+                                NSMutableDictionary<NSString *, NSString *> *out, int *nameScore, int *numScore) {
     sqlite3 *db = NULL;
     if (sqlite3_open_v2(dbPath.UTF8String, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
         if (db) sqlite3_close(db);
@@ -988,15 +1164,16 @@ static void trScanSqliteForMeta(NSString *dbPath, NSString *audioPath, NSString 
             }
         }
         if (matchedRow) {
-            trExtractFeatures(matchedRow, 0, out, nameScore);
+            trExtractFeatures(matchedRow, 0, out, nameScore, numScore);
             // Also parse any embedded JSON string columns (e.g. metadata / info / extra)
             for (NSString *k in matchedRow) {
+                if (trIsLocalOrSelfKey(k.lowercaseString)) continue;
                 id v = matchedRow[k];
                 if ([v isKindOfClass:[NSString class]]) {
                     NSString *sv = [(NSString *)v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
                     if (sv.length > 2 && ([sv hasPrefix:@"{"] || [sv hasPrefix:@"["])) {
                         id parsed = [NSJSONSerialization JSONObjectWithData:[sv dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
-                        if (parsed) trExtractFeatures(parsed, 0, out, nameScore);
+                        if (parsed) trExtractFeatures(parsed, 0, out, nameScore, numScore);
                     }
                 }
             }
@@ -1010,6 +1187,7 @@ static int cmdCallrecMeta(NSString *audioPath, double startTs) {
     if (!underTR(audioPath)) { printJSON(@{@"ok": @NO, @"error": @"not a TrollRecorder path"}); return 1; }
     NSMutableDictionary<NSString *, NSString *> *out = [NSMutableDictionary dictionary];
     int nameScore = 0;
+    int numScore = 0;
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *dir = audioPath.stringByDeletingLastPathComponent;
     NSString *folderId = dir.lastPathComponent ?: @"";
@@ -1030,7 +1208,7 @@ static int cmdCallrecMeta(NSString *audioPath, double startTs) {
             : [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
         if (parsed) {
             int before = nameScore;
-            trExtractFeatures(parsed, 0, out, &nameScore);
+            trExtractFeatures(parsed, 0, out, &nameScore, &numScore);
             if (nameScore > before && !out[@"source"].length) out[@"source"] = [@"sidecar:" stringByAppendingString:fn];
         }
     }
@@ -1059,13 +1237,17 @@ static int cmdCallrecMeta(NSString *audioPath, double startTs) {
                 NSString *rp = realPath(dbp) ?: dbp;
                 if ([seenDb containsObject:rp]) continue;
                 [seenDb addObject:rp];
-                trScanSqliteForMeta(dbp, audioPath, folderId, startTs, out, &nameScore);
+                trScanSqliteForMeta(dbp, audioPath, folderId, startTs, out, &nameScore, &numScore);
                 if (out[@"name"].length) break;
             }
         }
     }
 
-    // 3. Fallback: resolve phone number to Contacts name via AddressBook.sqlitedb (works even when app Contacts permission is off)
+    // 3. Fallback: resolve WeChat wxid via WCDB_Contact.sqlite or phone number via AddressBook.sqlitedb
+    if (out[@"wxid"].length && (!out[@"name"].length || trLooksLikeWeChatId(out[@"name"]))) {
+        NSString *wxName = wechatResolveContactName(out[@"wxid"]);
+        if (wxName.length) { out[@"name"] = wxName; if (!out[@"source"].length) out[@"source"] = @"wechat_db"; }
+    }
     if (out[@"number"].length && (!out[@"name"].length || trLooksLikePhone(out[@"name"]))) {
         NSString *resolved = abResolveContactName(out[@"number"]);
         if (resolved.length) out[@"name"] = resolved;
@@ -1075,6 +1257,7 @@ static int cmdCallrecMeta(NSString *audioPath, double startTs) {
         @"ok": @YES,
         @"name": out[@"name"] ?: @"",
         @"number": out[@"number"] ?: @"",
+        @"wxid": out[@"wxid"] ?: @"",
         @"app": out[@"app"] ?: @"",
         @"direction": out[@"direction"] ?: @"",
         @"source": out[@"source"] ?: @""
@@ -1300,6 +1483,11 @@ int main(int argc, const char *argv[]) {
         }
         if ([cmd isEqualToString:@"callrec-contact"] && argc >= 3) {
             NSString *nm = abResolveContactName([NSString stringWithUTF8String:argv[2]]);
+            printJSON(@{@"ok": @YES, @"name": nm ?: @""});
+            return 0;
+        }
+        if ([cmd isEqualToString:@"callrec-wechat"] && argc >= 3) {
+            NSString *nm = wechatResolveContactName([NSString stringWithUTF8String:argv[2]]);
             printJSON(@{@"ok": @YES, @"name": nm ?: @""});
             return 0;
         }

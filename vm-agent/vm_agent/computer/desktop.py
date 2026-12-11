@@ -103,19 +103,29 @@ async def _run(cmd: str, env: Optional[dict] = None, timeout: float = 15) -> tup
     return proc.returncode, out.decode(errors="replace"), err.decode(errors="replace")
 
 
-def parse_xrandr_fb_mismatch(text: str) -> Optional[tuple[int, int]]:
-    """If the X11 root framebuffer is larger than the single active connected output (e.g. 1600x900 fb wrapping
-    a 1280x720 Xvnc output, producing dead black right/bottom borders), return the real output `(w, h)` to snap back to."""
+def parse_xrandr_fb_mismatch(text: str, workarea: Optional[tuple[int, int]] = None) -> Optional[tuple[int, int]]:
+    """Detect X11/Xvnc desktop mismatch causing dead black right/bottom borders:
+    1) Root framebuffer larger than the single active connected output (e.g. 1600x900 fb wrapping 1280x720 output), OR
+    2) Output was forced to a larger custom mode (e.g. 1600x900) while XFCE `_NET_WORKAREA` stayed stuck at the
+       smaller preferred native mode (e.g. 1280x720, marked with `+` in xrandr).
+    Returns the target `(w, h)` to snap back to, or `None` when healthy."""
     m_fb = re.search(r"current\s+(\d+)\s*x\s*(\d+)", text or "")
     if not m_fb:
         return None
     fb_w, fb_h = int(m_fb.group(1)), int(m_fb.group(2))
-    outs = re.findall(r"^\S+\s+connected\b.*?(\d+)x(\d+)\+(\d+)\+(\d+)\b", text or "", re.M)
+    outs = re.findall(r"^(\S+)\s+connected\b.*?(\d+)x(\d+)\+(\d+)\+(\d+)\b", text or "", re.M)
     if len(outs) != 1:
         return None
-    ow, oh, ox, oy = int(outs[0][0]), int(outs[0][1]), int(outs[0][2]), int(outs[0][3])
+    _name, ow, oh, ox, oy = outs[0][0], int(outs[0][1]), int(outs[0][2]), int(outs[0][3]), int(outs[0][4])
     if ox == 0 and oy == 0 and ow > 0 and oh > 0 and (fb_w > ow or fb_h > oh):
         return (ow, oh)
+    # Check case 2: XFCE workarea smaller than current output while xrandr has a smaller preferred (+) mode
+    if workarea and workarea[0] > 0 and workarea[1] > 0 and (workarea[0] < ow - 16 or workarea[1] < oh - 80):
+        m_pref = re.search(r"^\s+(\d+)x(\d+)\s+[^\n]*\+", text or "", re.M)
+        if m_pref:
+            pw, ph = int(m_pref.group(1)), int(m_pref.group(2))
+            if pw > 0 and ph > 0 and (pw < ow or ph < oh) and abs(workarea[0] - pw) <= 16:
+                return (pw, ph)
     return None
 
 
@@ -131,18 +141,36 @@ class X11Backend(DesktopBackend):
             raise RuntimeError("xdotool not installed (apt install xdotool)")
         self._heal_oversized_framebuffer()
 
+    def _query_workarea(self) -> Optional[tuple[int, int]]:
+        if not shutil.which("xprop"):
+            return None
+        try:
+            r = subprocess.run(["xprop", "-root", "_NET_WORKAREA"], env=self.env, capture_output=True, text=True, timeout=3)
+            m = re.search(r"=\s*\d+\s*,\s*\d+\s*,\s*(\d+)\s*,\s*(\d+)", r.stdout or "")
+            if m:
+                return (int(m.group(1)), int(m.group(2)))
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
     def _heal_oversized_framebuffer(self) -> None:
-        """Snap an oversized X11 framebuffer back to the real connected output so screenshots have no black borders."""
+        """Snap an oversized X11 framebuffer or stuck XFCE workarea back to the real native output (zero black borders)."""
         if not shutil.which("xrandr"):
             return
         try:
             r = subprocess.run(["xrandr", "--current"], env=self.env, capture_output=True, text=True, timeout=5)
             if r.returncode != 0:
                 return
-            fix = parse_xrandr_fb_mismatch(r.stdout)
+            fix = parse_xrandr_fb_mismatch(r.stdout, workarea=self._query_workarea())
             if fix:
-                subprocess.run(["xrandr", "--fb", f"{fix[0]}x{fix[1]}"], env=self.env,
-                               capture_output=True, text=True, timeout=5)
+                mode = f"{fix[0]}x{fix[1]}"
+                m_out = re.search(r"^(\S+)\s+connected\b", r.stdout or "", re.M)
+                if m_out:
+                    res = subprocess.run(["xrandr", "--output", m_out.group(1), "--mode", mode, "--fb", mode],
+                                         env=self.env, capture_output=True, text=True, timeout=5)
+                    if res.returncode == 0:
+                        return
+                subprocess.run(["xrandr", "--fb", mode], env=self.env, capture_output=True, text=True, timeout=5)
         except Exception:  # noqa: BLE001
             pass
 

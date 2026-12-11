@@ -47,11 +47,41 @@ def test_parse_xrandr_fb_mismatch():
     # Multi-monitor displays must NOT be shrunk
     assert parse_xrandr_fb_mismatch(dual) is None
 
+    # Case 2: xrandr forced to 1600x900 custom mode while XFCE _NET_WORKAREA stayed at 1280x720 preferred (+) mode
+    xfce_stuck = (
+        "Screen 0: minimum 320 x 200, current 1600 x 900, maximum 8192 x 8192\n"
+        "VNC-0 connected primary 1600x900+0+0 0mm x 0mm\n"
+        "   1280x720      60.00+\n"
+        "   1600x900      59.95*\n"
+    )
+    assert parse_xrandr_fb_mismatch(xfce_stuck, workarea=(1280, 695)) == (1280, 720)
+    assert parse_xrandr_fb_mismatch(xfce_stuck, workarea=(1600, 875)) is None
+
 
 def test_cloud_script_never_forces_fb_larger_than_output():
     sh = (ROOT / "deploy/cloud/aiw-cloud.sh").read_text(encoding="utf-8")
     assert '|| xrandr --fb "$SCREEN"' not in sh
-    assert 'xrandr --fb "$act"' in sh
+    assert 'SCREEN=${AIW_SCREEN:-}' in sh
+    assert 'xrandr --output "$out" --mode "$target" --fb "$target"' in sh
+    cloud = (ROOT / "services/api/aiw_api/cloud.py").read_text(encoding="utf-8")
+    assert "_script_synced" in cloud[cloud.index("async def desktop_url"):]
+
+
+def test_callrec_wechat_and_stranger_number_fixes():
+    from aiw_api import callrec as CR
+    # guess_meta prefers real human name over raw wxid_... and preserves stranger phone/hotline numbers
+    assert CR.guess_meta("audio.mixed.m4a", {"counterpart": "wxid_eihjf7abc", "name": "任家铭 18898226296", "app": "微信"})["counterpart"] == "任家铭 18898226296"
+    assert CR.guess_meta("audio.mixed.m4a", {"number": "13016224875", "app": "电话"})["counterpart"] == "13016224875"
+    assert CR.guess_meta("audio.mixed.m4a", {"number": "12345", "app": "电话"})["counterpart"] == "12345"
+
+    cr_swift = (ROOT / "apps/ios/Sources/CallRecorder.swift").read_text(encoding="utf-8")
+    for sym in ("looksLikeWeChatId", "isLocalOrSelfKey", "dictIsLocalParticipant", "isOwnerSelfName", "callrec-wechat"):
+        assert sym in cr_swift, sym
+
+    helper = (ROOT / "apps/ios/Helper/aiwhelper.m").read_text(encoding="utf-8")
+    for sym in ("trLooksLikeWeChatId", "trIsLocalOrSelfKey", "trDictIsLocalParticipant",
+                "wechatParseRemarkBlob", "wechatResolveContactName", "WCDB_Contact.sqlite", '"callrec-wechat"'):
+        assert sym in helper, sym
 
 
 def test_ios_thread_affinity_and_dynamic_desktop_aspect():

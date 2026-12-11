@@ -644,11 +644,17 @@ def guess_meta(name: str, meta: Optional[dict] = None) -> dict:
     meta = meta if isinstance(meta, dict) else {}
     base = os.path.splitext(os.path.basename(name or ""))[0]
     out = {"counterpart": "", "app": "", "direction": ""}
-    for k in ("counterpart", "name", "contact", "remark", "display_name", "number", "address", "handle"):
+    for k in ("name", "counterpart", "contact", "remark", "display_name", "number", "address", "handle", "wxid"):
         v = str(meta.get(k) or "").strip()
-        if v and not _is_generic_counterpart(v):
-            out["counterpart"] = v[:80]
-            break
+        if not v or _is_generic_counterpart(v):
+            continue
+        # Never pick a raw wxid_... when a human display name is available in another key
+        if v.lower().startswith(("wxid_", "gh_")) or v.lower().endswith(("@chatroom", "@openim")):
+            if not out["counterpart"]:
+                out["counterpart"] = v[:80]
+            continue
+        out["counterpart"] = v[:80]
+        break
     app = str(meta.get("app") or meta.get("bundle_id") or meta.get("provider") or "").lower()
     low = base.lower()
     if "tencent.xin" in app or "wechat" in app or "微信" in app or "wechat" in low or "微信" in base:

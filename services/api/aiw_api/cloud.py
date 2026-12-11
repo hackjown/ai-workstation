@@ -449,6 +449,11 @@ class CloudManager:
         ib = self.client(mid)
         rid = e["remote_id"]
         await self._ensure_desktop(ib, rid, mid)
+        # v4.0.31: sync latest aiw-cloud.sh & screen_size heal once per API process even when VM was already running
+        synced = self.__dict__.setdefault("_script_synced", set())
+        if rid not in synced:
+            with contextlib.suppress(Exception):
+                await self._ensure_agent(ib, rid, mid)
         return await ib.stream_url(rid, view_only=view_only, ttl=3600)
 
     async def exec_cmd(self, mid: str, cmd: str, cwd: str = "", timeout: int = 60) -> dict:

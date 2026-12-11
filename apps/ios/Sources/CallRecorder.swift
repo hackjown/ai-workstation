@@ -467,8 +467,71 @@ final class CallRecorder: ObservableObject {
         "telephony", "cellular", "wechat", "weixin", "qq", "whatsapp", "telegram", "dingtalk", "钉钉", "飞书",
         "去电", "来电", "呼出", "呼入", "已拨", "已接", "未接", "outgoing", "incoming", "missed", "dialed", "received"
     ]
-    private static let phonePattern = try! NSRegularExpression(pattern: "^\\+?[0-9][0-9\\s\\-()]{4,24}$")
+    private static let phonePattern = try! NSRegularExpression(pattern: "^\\+?[0-9][0-9\\s\\-()]{2,24}$")
     private static let uuidPattern = try! NSRegularExpression(pattern: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+    static func looksLikeWeChatId(_ s: String) -> Bool {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.count >= 6 && t.count <= 80 else { return false }
+        let low = t.lowercased()
+        return low.hasPrefix("wxid_") || low.hasPrefix("gh_") || low.hasSuffix("@chatroom") || low.hasSuffix("@openim")
+    }
+
+    static func isLocalOrSelfKey(_ k: String) -> Bool {
+        if k.isEmpty { return false }
+        if k.contains("local") || k.contains("senderidentity") || k.contains("sender_identity") ||
+            k.contains("owner") || k.contains("myphone") || k.contains("mynumber") ||
+            k.contains("myname") || k.contains("my_") || k.contains("self") ||
+            k.contains("sim") || k.contains("carrier") || k.contains("subscription") ||
+            k.contains("device") || k.contains("host") || k.contains("currentuser") ||
+            k.contains("loginuser") || k.contains("from_me") || k.contains("me_") {
+            return true
+        }
+        return k == "me" || k == "my" || k == "line"
+    }
+
+    static func dictIsLocalParticipant(_ dict: [String: Any]) -> Bool {
+        for (rawKey, v) in dict {
+            let k = rawKey.lowercased()
+            if k == "islocal" || k == "is_local" || k == "isme" || k == "is_me" || k == "isself" || k == "is_self" {
+                if let b = v as? Bool, b { return true }
+                if let n = v as? NSNumber, n.boolValue { return true }
+                if let s = v as? String, ["1", "true", "yes"].contains(s.lowercased()) { return true }
+            }
+            if (k == "role" || k == "side" || k == "type"), let s = v as? String {
+                let low = s.lowercased()
+                if low == "local" || low == "me" || low == "self" { return true }
+            }
+        }
+        return false
+    }
+
+    /// Derive the device owner's own name from UIDevice.current.name (e.g. "庹正伟的iPhone" -> "庹正伟") so we never
+    /// mistakenly label a stranger call with the owner's own name from local SIM/device/Me-card metadata.
+    private static func ownerNameFromDevice() -> String {
+        let dev = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        for sep in ["的iPhone", "的 iPhone", "的iPad", "的 iPad", "'s iPhone", "’s iPhone", "'s iPad"] {
+            if let r = dev.range(of: sep, options: .caseInsensitive) {
+                let prefix = String(dev[..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if prefix.count >= 2 && prefix.count <= 20 { return prefix }
+            }
+        }
+        return ""
+    }
+
+    static func isOwnerSelfName(_ s: String) -> Bool {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return false }
+        let owner = ownerNameFromDevice()
+        if !owner.isEmpty && t.caseInsensitiveCompare(owner) == .orderedSame { return true }
+        let dev = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !dev.isEmpty && t.caseInsensitiveCompare(dev) == .orderedSame { return true }
+        return false
+    }
+
+    private static func digitsOnly(_ s: String) -> String {
+        String(s.filter { $0.isASCII && $0.isNumber })
+    }
 
     static func looksGenericName(_ s: String) -> Bool {
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -484,8 +547,15 @@ final class CallRecorder: ObservableObject {
 
     static func looksLikePhone(_ s: String) -> Bool {
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard t.count >= 5 && t.count <= 26 else { return false }
-        return match(phonePattern, t)
+        guard t.count >= 3 && t.count <= 26 else { return false }
+        guard match(phonePattern, t) else { return false }
+        let d = digitsOnly(t)
+        guard d.count >= 3 && d.count <= 16 else { return false }
+        if d.count == 4 && (d.hasPrefix("19") || d.hasPrefix("20") || d.hasPrefix("21")) { return false }
+        if (d.count == 10 || d.count == 13) && !t.hasPrefix("+") && !t.contains("-") && !t.contains(" ") {
+            if let c0 = d.first, c0 == "1", let c1 = d.dropFirst().first, c1 >= "5" && c1 <= "9" { return false }
+        }
+        return true
     }
 
     static func normalizeAppName(_ raw: String) -> String {
@@ -526,21 +596,35 @@ final class CallRecorder: ObservableObject {
         return ""
     }
 
-    private static func extractString(key k: String, value sv: String, into out: inout [String: String], nameScore: inout Int) {
+    private static func extractString(key k: String, value sv: String, into out: inout [String: String], nameScore: inout Int, numScore: inout Int) {
         if sv.isEmpty || sv.count > 160 { return }
+        if isLocalOrSelfKey(k) { return }
         if k.contains("bundle") || k.contains("app") || k.contains("provider") ||
             k.contains("source") || k.contains("service") || k.contains("process") || k.contains("client") {
             let ap = normalizeAppName(sv)
             if !ap.isEmpty && (out["app"] ?? "").isEmpty { out["app"] = ap }
         }
-        if k.contains("phone") || k.contains("number") || k.contains("handle") ||
-            k.contains("address") || k.contains("tel") || k.contains("mobile") ||
-            k.contains("remote_id") || k.contains("callerid") || k.contains("calleeid") ||
-            k.contains("account") || k.contains("dialed") || k.contains("destination") ||
-            k.contains("recipient") || k.contains("receiver") || k == "to" {
+        // WeChat internal ID (wxid_...): save as wxid and never treat as final display name
+        if looksLikeWeChatId(sv) {
+            if (out["wxid"] ?? "").isEmpty { out["wxid"] = sv }
+            if (out["app"] ?? "").isEmpty { out["app"] = "微信" }
+            return
+        }
+        var nsc = 0
+        if k.contains("remote") || k.contains("caller") || k.contains("callee") ||
+            k.contains("recipient") || k.contains("receiver") || k.contains("dialed") ||
+            k.contains("destination") || k.contains("target") || k.contains("peer") ||
+            k.contains("participant") || k == "to" {
+            nsc = 4
+        } else if k.contains("address") || k.contains("handle") {
+            nsc = 2
+        } else if k.contains("phone") || k.contains("number") || k.contains("tel") || k.contains("mobile") {
+            nsc = 1
+        }
+        if nsc > 0 {
             if looksLikePhone(sv) {
-                if (out["number"] ?? "").isEmpty { out["number"] = sv }
-            } else if !looksGenericName(sv) && nameScore < 2 {
+                if nsc > numScore || (out["number"] ?? "").isEmpty { out["number"] = sv; numScore = nsc }
+            } else if !looksGenericName(sv) && !isOwnerSelfName(sv) && nameScore < 2 && nsc >= 2 {
                 out["name"] = sv; nameScore = 2
             }
         }
@@ -571,15 +655,16 @@ final class CallRecorder: ObservableObject {
         }
         if score > 0 && !looksGenericName(sv) {
             if looksLikePhone(sv) {
-                if (out["number"] ?? "").isEmpty { out["number"] = sv }
-            } else if score > nameScore {
+                if score > numScore || (out["number"] ?? "").isEmpty { out["number"] = sv; numScore = score }
+            } else if !isOwnerSelfName(sv) && score > nameScore {
                 out["name"] = sv; nameScore = score
             }
         }
     }
 
-    static func extractFeatures(from obj: Any, parentKey: String = "", depth: Int = 0, into out: inout [String: String], nameScore: inout Int) {
+    static func extractFeatures(from obj: Any, parentKey: String = "", depth: Int = 0, into out: inout [String: String], nameScore: inout Int, numScore: inout Int) {
         guard depth <= 5 else { return }
+        if isLocalOrSelfKey(parentKey) { return }
         if let arr = obj as? [Any] {
             for it in arr {
                 if let rawStr = it as? String {
@@ -587,21 +672,23 @@ final class CallRecorder: ObservableObject {
                     if sv.count > 2 && (sv.hasPrefix("{") || sv.hasPrefix("[")),
                        let jd = sv.data(using: .utf8),
                        let parsed = try? JSONSerialization.jsonObject(with: jd) {
-                        extractFeatures(from: parsed, parentKey: parentKey, depth: depth + 1, into: &out, nameScore: &nameScore)
+                        extractFeatures(from: parsed, parentKey: parentKey, depth: depth + 1, into: &out, nameScore: &nameScore, numScore: &numScore)
                     } else {
-                        extractString(key: parentKey, value: sv, into: &out, nameScore: &nameScore)
+                        extractString(key: parentKey, value: sv, into: &out, nameScore: &nameScore, numScore: &numScore)
                     }
                 } else {
-                    extractFeatures(from: it, parentKey: parentKey, depth: depth + 1, into: &out, nameScore: &nameScore)
+                    extractFeatures(from: it, parentKey: parentKey, depth: depth + 1, into: &out, nameScore: &nameScore, numScore: &numScore)
                 }
             }
             return
         }
         guard let dict = obj as? [String: Any] else { return }
+        if dictIsLocalParticipant(dict) { return }
         for (rawKey, v) in dict {
             let k = rawKey.lowercased()
+            if isLocalOrSelfKey(k) { continue }
             if v is [String: Any] || v is [Any] {
-                extractFeatures(from: v, parentKey: k, depth: depth + 1, into: &out, nameScore: &nameScore)
+                extractFeatures(from: v, parentKey: k, depth: depth + 1, into: &out, nameScore: &nameScore, numScore: &numScore)
                 continue
             }
             if k.contains("direction") || k.contains("outgoing") || k.contains("incoming") || k.contains("originated") {
@@ -617,10 +704,10 @@ final class CallRecorder: ObservableObject {
             if sv.count > 2 && (sv.hasPrefix("{") || sv.hasPrefix("[")),
                let jd = sv.data(using: .utf8),
                let parsed = try? JSONSerialization.jsonObject(with: jd) {
-                extractFeatures(from: parsed, parentKey: k, depth: depth + 1, into: &out, nameScore: &nameScore)
+                extractFeatures(from: parsed, parentKey: k, depth: depth + 1, into: &out, nameScore: &nameScore, numScore: &numScore)
                 continue
             }
-            extractString(key: k, value: sv, into: &out, nameScore: &nameScore)
+            extractString(key: k, value: sv, into: &out, nameScore: &nameScore, numScore: &numScore)
         }
     }
 
@@ -665,7 +752,7 @@ final class CallRecorder: ObservableObject {
     }
 
     private func scanTRSqlite(_ dbPath: String, audioPath: String, folderId: String, startTs: Double,
-                              into out: inout [String: String], nameScore: inout Int) {
+                              into out: inout [String: String], nameScore: inout Int, numScore: inout Int) {
         var db: OpaquePointer?
         guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db = db else {
             if let db = db { sqlite3_close(db) }
@@ -762,7 +849,7 @@ final class CallRecorder: ObservableObject {
                 }
             }
             if let row = matched {
-                CallRecorder.extractFeatures(from: row, into: &out, nameScore: &nameScore)
+                CallRecorder.extractFeatures(from: row, into: &out, nameScore: &nameScore, numScore: &numScore)
                 if !(out["name"] ?? "").isEmpty { return }
             }
         }
@@ -798,6 +885,7 @@ final class CallRecorder: ObservableObject {
         let start = dur > 0 ? mtime - dur : mtime
         var m: [String: String] = [:]
         var nameScore = 0
+        var numScore = 0
         let fm = FileManager.default
         let dir = (path as NSString).deletingLastPathComponent
         let folderId = (dir as NSString).lastPathComponent
@@ -813,7 +901,7 @@ final class CallRecorder: ObservableObject {
                 let obj: Any? = ext == "plist"
                     ? (try? PropertyListSerialization.propertyList(from: data, format: nil))
                     : (try? JSONSerialization.jsonObject(with: data))
-                if let obj = obj { CallRecorder.extractFeatures(from: obj, into: &m, nameScore: &nameScore) }
+                if let obj = obj { CallRecorder.extractFeatures(from: obj, into: &m, nameScore: &nameScore, numScore: &numScore) }
             }
         }
 
@@ -822,10 +910,13 @@ final class CallRecorder: ObservableObject {
             for item in asset.commonMetadata {
                 guard let sv = item.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !sv.isEmpty else { continue }
                 if sv.hasPrefix("{"), let jd = sv.data(using: .utf8), let parsed = try? JSONSerialization.jsonObject(with: jd) {
-                    CallRecorder.extractFeatures(from: parsed, into: &m, nameScore: &nameScore)
-                } else if !CallRecorder.looksGenericName(sv) {
+                    CallRecorder.extractFeatures(from: parsed, into: &m, nameScore: &nameScore, numScore: &numScore)
+                } else if CallRecorder.looksLikeWeChatId(sv) {
+                    if (m["wxid"] ?? "").isEmpty { m["wxid"] = sv }
+                    if (m["app"] ?? "").isEmpty { m["app"] = "微信" }
+                } else if !CallRecorder.looksGenericName(sv) && !CallRecorder.isOwnerSelfName(sv) {
                     if CallRecorder.looksLikePhone(sv) {
-                        if (m["number"] ?? "").isEmpty { m["number"] = sv }
+                        if (m["number"] ?? "").isEmpty { m["number"] = sv; numScore = max(numScore, 1) }
                     } else if nameScore < 2 {
                         m["name"] = sv; nameScore = 2
                     }
@@ -855,61 +946,109 @@ final class CallRecorder: ObservableObject {
                     let norm = CallRecorder.normPath(dbp)
                     if seenDb.contains(norm) { continue }
                     seenDb.insert(norm)
-                    scanTRSqlite(dbp, audioPath: path, folderId: folderId, startTs: start, into: &m, nameScore: &nameScore)
+                    scanTRSqlite(dbp, audioPath: path, folderId: folderId, startTs: start, into: &m, nameScore: &nameScore, numScore: &numScore)
                     if !(m["name"] ?? "").isEmpty { break }
                 }
             }
         }
 
         // 4. Root-helper feature scan fallback (when TrollRecorder's sidecars / SQLite DB are root-only)
-        if (m["name"] ?? "").isEmpty || (m["app"] ?? "").isEmpty {
+        if (m["name"] ?? "").isEmpty || (m["app"] ?? "").isEmpty || (m["number"] ?? "").isEmpty {
             if let r = helper(["callrec-meta", path, String(format: "%.0f", start)], timeout: 12), r.b("ok") {
-                let hn = r.s("name"), hnum = r.s("number"), hap = r.s("app"), hdir = r.s("direction")
-                if !hn.isEmpty && (m["name"] ?? "").isEmpty { m["name"] = hn }
+                let hn = r.s("name"), hnum = r.s("number"), hwx = r.s("wxid"), hap = r.s("app"), hdir = r.s("direction")
+                if !hn.isEmpty && !CallRecorder.looksGenericName(hn) && !CallRecorder.looksLikeWeChatId(hn) && !CallRecorder.isOwnerSelfName(hn) && (m["name"] ?? "").isEmpty {
+                    m["name"] = hn
+                }
                 if !hnum.isEmpty && (m["number"] ?? "").isEmpty { m["number"] = hnum }
+                if !hwx.isEmpty && (m["wxid"] ?? "").isEmpty { m["wxid"] = hwx }
                 if !hap.isEmpty && (m["app"] ?? "").isEmpty { m["app"] = hap }
                 if !hdir.isEmpty && (m["direction"] ?? "").isEmpty { m["direction"] = hdir }
             }
         }
 
-        // 5. System call history fallback: pick closest call within 180 s (checks both start time and end time for outgoing ring delay)
-        if (m["name"] ?? "").isEmpty || (m["number"] ?? "").isEmpty {
+        // 5. Authoritative CallHistory.storedata cross-check (picks closest call within 180s, weighting duration agreement).
+        //    iOS ZCALLRECORD.ZADDRESS / REMOTEPARTICIPANTHANDLES always holds the REMOTE party (never local SIM),
+        //    and CallKit calls (WeChat) carry either ZNAME or wxid_... handle.
+        do {
             let h = PhoneControl.shared.callHistory(limit: 80, filter: "all")
             var bestIt: JSON?
-            var bestDiff = 181.0
+            var bestScore = 181.0
             for it in (h["items"] as? [JSON]) ?? [] {
                 let ts = it.d("timestamp")
                 guard ts > 0 else { continue }
                 let callDur = it.d("duration")
                 let diffStart = abs(ts - start)
                 let diffEnd = (callDur > 0 && mtime > 0) ? abs((ts + callDur) - mtime) : diffStart
-                let diff = min(diffStart, diffEnd)
-                if diff < bestDiff {
-                    bestDiff = diff
+                let timeDiff = min(diffStart, diffEnd)
+                guard timeDiff < 180 else { continue }
+                // Reward matching duration so adjacent calls never get swapped
+                let durPenalty = (dur > 0 && callDur > 0) ? min(40.0, abs(dur - callDur) * 0.5) : 0.0
+                let score = timeDiff + durPenalty
+                if score < bestScore {
+                    bestScore = score
                     bestIt = it
                 }
             }
             if let it = bestIt {
                 let nm = it.s("name"), num = it.s("number"), ap = it.s("app")
-                if (m["name"] ?? "").isEmpty && !nm.isEmpty && !CallRecorder.looksGenericName(nm) { m["name"] = nm }
-                if (m["number"] ?? "").isEmpty && !num.isEmpty { m["number"] = num }
-                if (m["direction"] ?? "").isEmpty { m["direction"] = it.b("originated") ? "outgoing" : "incoming" }
+                let chDir = it.b("originated") ? "outgoing" : "incoming"
+                if (m["direction"] ?? "").isEmpty { m["direction"] = chDir }
                 if (m["app"] ?? "").isEmpty { m["app"] = ap.isEmpty ? "电话" : ap }
+                if CallRecorder.looksLikeWeChatId(num) {
+                    m["wxid"] = num
+                    if (m["app"] ?? "").isEmpty { m["app"] = "微信" }
+                    if !nm.isEmpty && !CallRecorder.looksGenericName(nm) && !CallRecorder.looksLikeWeChatId(nm) && !CallRecorder.isOwnerSelfName(nm) {
+                        m["name"] = nm
+                    }
+                } else if CallRecorder.looksLikePhone(num) {
+                    let prevDigits = CallRecorder.digitsOnly(m["number"] ?? "")
+                    let chDigits = CallRecorder.digitsOnly(num)
+                    // If TrollRecorder leaked a different number (e.g. local SIM), trust CallHistory's remote number and clear stale name
+                    if prevDigits.isEmpty || (chDigits != prevDigits && !chDigits.hasSuffix(prevDigits) && !prevDigits.hasSuffix(chDigits)) {
+                        m["number"] = num
+                        m.removeValue(forKey: "name")
+                    } else if (m["number"] ?? "").isEmpty {
+                        m["number"] = num
+                    }
+                    if (m["name"] ?? "").isEmpty && !nm.isEmpty && !CallRecorder.looksGenericName(nm) && !CallRecorder.isOwnerSelfName(nm) {
+                        m["name"] = nm
+                    }
+                } else if !nm.isEmpty && !CallRecorder.looksGenericName(nm) && !CallRecorder.looksLikeWeChatId(nm) && !CallRecorder.isOwnerSelfName(nm) && (m["name"] ?? "").isEmpty {
+                    m["name"] = nm
+                }
             }
         }
 
-        // 6. If we only have a phone number (or name is a phone number), resolve via iOS Contacts (or root AddressBook fallback)
-        if let nm = m["name"], CallRecorder.looksGenericName(nm) { m.removeValue(forKey: "name") }
-        if let num = m["number"], !num.isEmpty, ((m["name"] ?? "").isEmpty || CallRecorder.looksLikePhone(m["name"] ?? "")) {
+        // 6. Final resolution: WeChat wxid -> WCDB_Contact.sqlite remark/nickname; phone number -> iOS Contacts / AddressBook
+        if let nm = m["name"], (CallRecorder.looksGenericName(nm) || CallRecorder.looksLikeWeChatId(nm) || CallRecorder.isOwnerSelfName(nm)) {
+            if CallRecorder.looksLikeWeChatId(nm) && (m["wxid"] ?? "").isEmpty { m["wxid"] = nm }
+            m.removeValue(forKey: "name")
+        }
+        if let wx = m["wxid"], !wx.isEmpty, (m["name"] ?? "").isEmpty {
+            if let r = helper(["callrec-wechat", wx], timeout: 6), r.b("ok") {
+                let wxName = r.s("name")
+                if !wxName.isEmpty && !CallRecorder.looksGenericName(wxName) && !CallRecorder.looksLikeWeChatId(wxName) {
+                    m["name"] = wxName
+                }
+            }
+        }
+        if let num = m["number"], !num.isEmpty, CallRecorder.looksLikePhone(num), ((m["name"] ?? "").isEmpty || CallRecorder.looksLikePhone(m["name"] ?? "")) {
             var resolved = CallRecorder.resolveContactName(forPhone: num)
             if resolved.isEmpty, let r = helper(["callrec-contact", num], timeout: 5), r.b("ok") {
                 resolved = r.s("name")
             }
-            if !resolved.isEmpty && !CallRecorder.looksGenericName(resolved) { m["name"] = resolved }
+            if !resolved.isEmpty && !CallRecorder.looksGenericName(resolved) && !CallRecorder.isOwnerSelfName(resolved) {
+                m["name"] = resolved
+            }
         }
-        // Always set counterpart preferring TrollRecorder/Contacts name, falling back to phone number
-        if let nm = m["name"], !nm.isEmpty, !CallRecorder.looksGenericName(nm) { m["counterpart"] = nm }
-        else if let num = m["number"], !num.isEmpty { m["counterpart"] = num }
+        // Always set counterpart preferring resolved contact/WeChat name, then remote phone number (e.g. 13016224875 / 12345), then wxid
+        if let nm = m["name"], !nm.isEmpty, !CallRecorder.looksGenericName(nm), !CallRecorder.looksLikeWeChatId(nm), !CallRecorder.isOwnerSelfName(nm) {
+            m["counterpart"] = nm
+        } else if let num = m["number"], !num.isEmpty, !CallRecorder.looksGenericName(num) {
+            m["counterpart"] = num
+        } else if let wx = m["wxid"], !wx.isEmpty {
+            m["counterpart"] = wx
+        }
 
         let json = (try? JSONSerialization.data(withJSONObject: m)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         return Meta(start: start, duration: dur, json: json)

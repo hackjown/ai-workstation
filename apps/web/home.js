@@ -740,6 +740,7 @@ function hSkChoose(id) {
   if (String(id).startsWith("pack:")) { HK.pack = id.slice(5) || null; HK.sel = 0; hSkOpen(); $("hprompt").focus(); return; }   // v3.9.56
   const el = $("hprompt"), pos = el.selectionStart == null ? el.value.length : el.selectionStart;
   if (HK.start >= 0 && el.value[HK.start] === "/") { el.value = el.value.slice(0, HK.start) + el.value.slice(pos); el.selectionStart = el.selectionEnd = HK.start; }
+  if (skillOpens(id)) { HK.start = -1; hSkClose(); autoGrow(el); localStorage.setItem("aiw_hdraft", el.value); return; }   // v4.0.38 视频工作台
   if (!HS.skills.includes(id)) HS.skills.push(id);
   HK.start = -1; hSkClose(); hRenderTokens(); autoGrow(el); el.focus();
   localStorage.setItem("aiw_hdraft", el.value);

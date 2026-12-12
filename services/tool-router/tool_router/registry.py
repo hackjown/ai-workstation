@@ -169,6 +169,9 @@ TOOLS: list[ToolSpec] = [
                                                           "复刻 prompt; with names {\"@图片1\": {\"path\": ..., \"id\": \"主角A\"}}"},
               "seconds": {"type": "integer", "description": "3-15 (default: the prompt's 时长, else 8)"},
               "orientation": {"type": "string", "description": "landscape or portrait (default: the prompt's 画幅)"},
+              "video": {"type": "string", "description": "v4.0.38 参考视频: a source clip (.mp4, path relative to "
+                                                         "~/workspace) to EDIT with Omni: keeps its motion and camera, swaps "
+                                                         "the people for the reference pictures; up to 10 s, no one talking in it"},
               "save": {"type": "string", "description": "output .mp4, relative to ~/workspace (default videos/clip-<time>.mp4)"}},
              ["prompt"]),
     ToolSpec("antigravity", None,

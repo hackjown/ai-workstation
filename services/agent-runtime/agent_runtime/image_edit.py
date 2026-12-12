@@ -264,10 +264,10 @@ def aspect_of(size: Optional[str]) -> Optional[str]:
 async def _gen_chat(c, base, key, model, prompt: str, size: Optional[str], n: int, refs=None) -> list[bytes]:
     text = prompt + (f"\n画幅：{size}" if size else "") + "\nReturn the picture itself as an image."
     content = text
-    if refs:   # v3.9.50: reference pictures (a face, an outfit) as image parts after the words
-        content = [{"type": "text", "text": text}] + [
+    if refs:   # v3.9.50 reference pictures (a face, an outfit) as image parts; v4.0.38 before the words (likeness holds better)
+        content = [
             {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(_png(r)).decode()}}
-            for r in refs]
+            for r in refs] + [{"type": "text", "text": text}]
     body = {"model": model, "modalities": ["image", "text"], "messages": [{"role": "user", "content": content}]}
     ar = aspect_of(size)
     if ar:   # v3.9.50: Gemini-style aspect (flow2api, Gemini OpenAI-compat); dropped if the gateway refuses it

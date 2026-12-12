@@ -510,6 +510,7 @@ function btSkChoose(id) {
   if (String(id).startsWith("pack:")) { BK.pack = id.slice(5) || null; BK.sel = 0; btSkOpen(); el.focus(); return; }
   const pos = el.selectionStart == null ? el.value.length : el.selectionStart;
   if (BK.start >= 0 && el.value[BK.start] === "/") { el.value = el.value.slice(0, BK.start) + el.value.slice(pos); el.selectionStart = el.selectionEnd = BK.start; }
+  if (skillOpens(id)) { BK.start = -1; btSkClose(); autoGrow(el); return; }   // v4.0.38 视频工作台
   if (!BT.skills.includes(id)) BT.skills.push(id);
   BK.start = -1; btSkClose(); btRenderTokens(); autoGrow(el); el.focus();
 }

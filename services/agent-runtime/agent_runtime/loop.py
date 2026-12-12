@@ -3472,12 +3472,23 @@ class AgentLoop:
         orient = a.get("orientation") if a.get("orientation") in ("landscape", "portrait") else \
             _vg.orientation_of((re.search(r"画幅[^\n]*", prompt) or [""])[0] or "16:9")
         model = _vg.model_for(vcfg["model"], seconds, orient, len(pics))
+        extra = {}
+        if str(a.get("video") or "").strip():   # v4.0.38 参考视频: Omni video edit of this clip
+            src = await self._ws_bytes(str(a["video"]).strip())
+            edit = _vg.edit_model_for(vcfg["model"], orient)
+            if src is None or not edit:
+                err = f"cannot read {a['video']}" if src is None else f"{vcfg['model']} has no video edit (Omni only)"
+                await self.emit(EventType.ACTION_RESULT, tool="generate_video", success=False, error=err, result={})
+                return f"FAILED: {err}"
+            model, extra = edit, {"video": src}
+            seconds = min(seconds, _vg.EDIT_MAX_SECONDS)
         save = _ws_rel(str(a.get("save") or "").strip()) or f"videos/clip-{int(time.time())}.mp4"
         if not save.lower().endswith(".mp4"):
             save = str(Path(save).with_suffix(".mp4"))
         try:
             raw, _src = await _vg.generate(vcfg["base_url"], vcfg["key"], model, prompt, pics,
-                                           float(os.environ.get("AIW_VIDEOGEN_TIMEOUT", "900")), vcfg.get("proxy") or None)
+                                           float(os.environ.get("AIW_VIDEOGEN_TIMEOUT", "900")), vcfg.get("proxy") or None,
+                                           **extra)
         except Exception as e:  # noqa: BLE001
             await self.emit(EventType.ACTION_RESULT, tool="generate_video", success=False, error=str(e)[:200], result={})
             return f"FAILED: video generation with {model}: {str(e)[:900]}. Do not retry more than once; tell the user."

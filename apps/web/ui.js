@@ -501,6 +501,13 @@ matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => { i
 
 /* ======================================================= composer "+": upload a file or pick installed skills */
 S.skills = [];
+/* v4.0.38: a skill with "open" is a page in the app (video-studio -> 视频工作台): choosing it opens the page, no token */
+function skillOpens(id) {
+  const s = (S.skillList || (typeof HK !== "undefined" && HK.list) || []).find((x) => x.id === id) || (id === "video-studio" ? { open: "studio" } : null);
+  if (!s || !s.open) return false;
+  if (s.open === "studio" && typeof studioOpen === "function") { studioOpen(); return true; }
+  return false;
+}
 async function loadSkillList() { try { S.skillList = await api("GET", "/api/skills"); } catch (e) { S.skillList = S.skillList || []; } return S.skillList; }
 (function setupPlus() {
   const clip = document.querySelector('#v-chat .composer button[aria-label="附件"]'); if (!clip) return;
@@ -524,6 +531,7 @@ async function togglePlus(e) {
     + `<button onclick="$('plusMenu').classList.remove('open');go('settings');setTimeout(()=>{const g=document.getElementById('g-skill');g&&g.scrollIntoView()},400)"><span class="pi">${icon("settings")}</span><b>管理技能</b><span class="ck"></span><small>添加你自己装在电脑上的技能</small></button>`;
 }
 function pickSkill(id) {
+  if (!S.skills.includes(id) && skillOpens(id)) { $("plusMenu").classList.remove("open"); return; }   // v4.0.38
   S.skills = S.skills.includes(id) ? S.skills.filter((x) => x !== id) : S.skills.concat(id);
   document.querySelectorAll("#pmSkills button").forEach((b) => { const on = b.getAttribute("onclick") === `pickSkill('${id}')`; if (on) b.classList.toggle("on", S.skills.includes(id)); });
   renderSkillChips(); $("prompt").focus();

@@ -33,6 +33,28 @@ log = logging.getLogger("aiw.studio")
 
 ROLES = {"lead": "主角", "supporting": "配角", "character": "人物", "group": "群像", "scene": "场景", "prop": "道具"}
 MAX_REF_UPLOAD = 15 * 1024 * 1024
+MAX_SOURCE_VIDEO = int(os.environ.get("AIW_STUDIO_MAX_SOURCE_MB", "60")) * 1024 * 1024
+
+
+def ref_prompt(role: str, prompt: str, n: int) -> str:
+    """v4.0.38: the words that go with a slot's uploaded reference pictures. People: an identity lock before and after
+    the slot's own words (the photo wins over any looks the words describe; the words only set outfit, pose, setting),
+    and the lead/supporting sheet is a front half-body on a clean background. Scenes and props keep the space."""
+    many = f"这 {n} 张参考照片是同一个人" if n > 1 else "这张参考照片里的人"
+    if role in ("scene", "prop"):
+        return ("【参考图锁定】以上传的参考图为准：空间结构、陈设、材质与色调保持一致，不要换成别的地方。按下面的要求生成。\n"
+                + prompt + "\n【再次强调】空间和陈设必须与参考图一致。")
+    sheet = ("构图：单人，正面或微侧，胸部以上到半身，表情自然，柔和均匀的光，干净的浅色纯背景，清晰对焦脸部。"
+             if role in ("lead", "supporting", "character") else "")
+    head = (f"【身份锁定】{many}，生成的必须是同一个人，像证件照一样一眼认得出。"
+            "严格保持参考照片的：脸型轮廓、五官（眼型、双眼皮、眉形、鼻型、嘴型、耳朵）、发际线与发型、肤色与肤质、"
+            "痣或斑等特征、年龄感、体型。"
+            "不要美化、不要磨皮、不要瘦脸、不要换脸、不要改年龄或性别、不要网红脸。"
+            "下面文字里如果有长相、年龄、发型、肤色的描写与照片冲突，一律以照片为准；"
+            "文字只决定服装、姿态、道具、场景和画风。" + sheet
+            + "除非文字明确要求动漫/插画/3D 风格，否则用写实照片风格。\n")
+    tail = "\n【再次强调】人物必须与参考照片是同一个人，五官和脸型不变。"
+    return head + "要求：" + prompt + tail
 _VIDEO_LOCK: Optional[asyncio.Lock] = None
 _IMG_SEM: Optional[asyncio.Semaphore] = None
 _JOBS: dict = {}
@@ -133,7 +155,8 @@ def _segment(title: str, prompt: str, seconds, orientation: str) -> dict:
 
 def _board_fields() -> dict:
     """v4.0.34 故事看板 of a clip + the user's pick of its lead / scene picture (None = automatic)."""
-    return {"boards": [], "board": -1, "board_busy": False, "board_error": "", "lead": None, "scene": None}
+    return {"boards": [], "board": -1, "board_busy": False, "board_error": "", "lead": None, "scene": None,
+            "source": None}   # v4.0.38 参考视频 {path, name, bytes, at}: the clip is an Omni video edit of it
 
 
 # ------------------------------------------------------------------------------------------------ storage
@@ -233,9 +256,7 @@ class Studio:
                 refs = [open(p, "rb").read() for p in s.get("refs") or [] if os.path.isfile(p)][:3]
                 prompt = s["prompt"].strip() or f"{ROLES.get(s['role'], '')}{s['id']}设定参考图"
                 if refs:
-                    prompt = ("以上传的参考图为准：人物的脸型、五官、发型、肤色、体型保持与参考图一致"
-                              if s["role"] not in ("scene", "prop") else "以上传的参考图为准：空间结构、陈设与色调保持一致") \
-                        + "，按下面的要求生成。\n" + prompt
+                    prompt = ref_prompt(s["role"], prompt, len(refs))
                 t0 = time.time()
                 try:
                     outs, used = await ie.generate_chain(self.image_cfg(st, s.get("image_pick")), prompt, s.get("aspect") or "16:9", 1,
@@ -275,19 +296,32 @@ class Studio:
                     if not vcfg:
                         raise vg.VideoGenError("没有配置生视频接口（设置 → 模型 → 生视频接口）")
                     chosen = refs_for(st, g)
+                    srcv = _source(g)
+                    extra = {}
+                    if srcv:   # v4.0.38 参考视频: Omni video edit, the board is not sent
+                        chosen = [k for k in chosen if k != vg.BOARD]
+                        model = vg.edit_model_for(vcfg["model"], g["orientation"]) or ""
+                        if not model:
+                            raise vg.VideoGenError(f"参考视频只支持 Omni 模型，当前生视频接口是 {vcfg['model']}")
+                        extra["video"] = open(srcv, "rb").read()
                     pics = [open(_pic(st, g, s), "rb").read() for s in chosen]
                     prompt = vg.bind_prompt(g["prompt"], st["slots"], chosen)
-                    model = vg.model_for(vcfg["model"], g["seconds"], g["orientation"], len(pics))
+                    if srcv:
+                        prompt = edit_prompt(prompt, len(pics))
+                    else:
+                        model = vg.model_for(vcfg["model"], g["seconds"], g["orientation"], len(pics))
                     raw, src = await vg.generate(vcfg["base_url"], vcfg["key"], model, prompt, pics,
-                                                 float(os.environ.get("AIW_VIDEOGEN_TIMEOUT", "900")), vcfg.get("proxy") or None)
+                                                 float(os.environ.get("AIW_VIDEOGEN_TIMEOUT", "900")), vcfg.get("proxy") or None,
+                                                 **extra)
                     path = self.write(pid, "videos", f"{_safe(g['title'])}-{int(time.time())}.mp4", raw)
                     st = self.load(pid)
                     g = _seg(st, sid)
-                    g["videos"].append({"path": path, "at": time.time(), "model": model, "seconds": g["seconds"],
-                                        "refs": chosen, "bytes": len(raw)})
+                    secs = _clip_seconds(g)
+                    g["videos"].append({"path": path, "at": time.time(), "model": model, "seconds": secs,
+                                        "refs": chosen, "bytes": len(raw), "edit": bool(srcv)})
                     g["current"], g["status"], g["error"] = len(g["videos"]) - 1, "done", ""
                     self._log(st, kind="video", target=g["title"], model=model, endpoint=vcfg.get("name"),
-                              seconds=g["seconds"], credits=vg.flow_credits(model, g["seconds"]), ok=True,
+                              seconds=secs, credits=vg.flow_credits(model, secs), ok=True,
                               ms=int((time.time() - t0) * 1000))
                 except Exception as e:  # noqa: BLE001
                     st = self.load(pid)
@@ -372,6 +406,27 @@ def _board_cur(g: dict) -> Optional[str]:
     return None
 
 
+def _source(g: dict) -> Optional[str]:
+    src = g.get("source") or {}
+    p = src.get("path") if isinstance(src, dict) else None
+    return p if p and os.path.isfile(p) else None
+
+
+def _clip_seconds(g: dict) -> int:
+    """A clip's length: a 参考视频 edit gives at most 10 s."""
+    from agent_runtime import video_gen as vg
+    s = int(g.get("seconds") or 8)
+    return min(s, vg.EDIT_MAX_SECONDS) if _source(g) else s
+
+
+def edit_prompt(prompt: str, n: int) -> str:
+    """v4.0.38 the words for an Omni video edit: keep the uploaded clip's motion, camera and timing, swap who is in it."""
+    who = (f"把视频里的人物按上面的对应关系换成参考图里的人物（共 {n} 张参考图），脸、发型、服装以参考图为准；"
+           if n else "按下面的要求修改视频；")
+    return ("【视频编辑】以上传的视频为底：" + who + "人物的动作、走位、表情节奏，镜头的景别、运镜和剪辑节奏都保持和原视频一致，"
+            "不要新增或删掉人物。\n" + prompt)
+
+
 def _pic(st: dict, g: dict, key: str) -> Optional[str]:
     from agent_runtime import video_gen as vg
     return _board_cur(g) if key == vg.BOARD else _cur(_slot(st, key))
@@ -406,6 +461,10 @@ def view(st: dict) -> dict:
         g["model"] = ""
         g["board_image"] = _board_cur(g)
         g["board_busy"] = bool(g.get("board_busy"))
+        g["source_video"] = _source(g)
+        g["edit"] = bool(g["source_video"])
+        if g["edit"]:   # the board is not sent with a 参考视频
+            g["send"] = [k for k in send if k != vg.BOARD]
         g["with_pic"] = [u for u in used if u in {s["slot"] for s in st["slots"] if _cur(s)}]
         # v4.0.36 the three fixed places: 1 lead, 2 scene, 3 storyboard (drawn from 1 + 2)
         ld, sc = vg.plan_slots(g["prompt"], st["slots"], g.get("lead"), g.get("scene"))
@@ -457,8 +516,13 @@ def mount(app, settings, sessions, auth) -> Studio:
         for g in v["segments"]:
             if vc:
                 from agent_runtime import video_gen as vg
-                g["model"] = vg.model_for(vc["model"], g["seconds"], g["orientation"], len(g["send"]))
-                g["credits"] = vg.flow_credits(g["model"], g["seconds"])
+                if g.get("edit"):
+                    g["model"] = vg.edit_model_for(vc["model"], g["orientation"]) or ""
+                    secs = min(int(g["seconds"]), vg.EDIT_MAX_SECONDS)
+                    g["credits"] = vg.flow_credits(g["model"], secs) if g["model"] else None
+                else:
+                    g["model"] = vg.model_for(vc["model"], g["seconds"], g["orientation"], len(g["send"]))
+                    g["credits"] = vg.flow_credits(g["model"], g["seconds"])
         lg = [x for x in v.get("log") or [] if x.get("kind") == "video" and x.get("ok")]
         v["credits_used"] = sum(x.get("credits") or 0 for x in lg)
         v["credits_unknown"] = sum(1 for x in lg if x.get("credits") is None)
@@ -687,6 +751,46 @@ def mount(app, settings, sessions, auth) -> Studio:
         g["boards"].append({"path": studio.write(pid, "boards", f"{_safe(g['title'])}-up-{int(time.time())}.png", raw),
                             "at": time.time(), "model": "", "from": "upload"})
         g["board"], g["board_error"] = len(g["boards"]) - 1, ""
+        return full(studio.save(st))
+
+    @app.post("/api/studio/{pid}/segments/{sid}/source", dependencies=dep)
+    async def source_upload(pid: str, sid: str, body: dict):
+        """v4.0.38 {data, name}: the 参考视频 for this clip (mp4 / mov / webm). The clip then goes to Omni video edit."""
+        st = get(pid)
+        g = _seg_or_404(st, sid)
+        try:
+            raw = base64.b64decode(re.sub(r"^data:[^,]*,", "", str(body.get("data") or "")))
+        except Exception:  # noqa: BLE001
+            raise HTTPException(400, "不是视频")
+        if not raw:
+            raise HTTPException(400, "视频是空的")
+        if len(raw) > MAX_SOURCE_VIDEO:
+            raise HTTPException(400, f"视频超过 {MAX_SOURCE_VIDEO // 1024 // 1024}MB")
+        if raw[4:8] != b"ftyp" and raw[:4] != b"\x1a\x45\xdf\xa3":
+            raise HTTPException(400, "只支持 mp4 / mov / webm 视频")
+        ext = ".webm" if raw[:4] == b"\x1a\x45\xdf\xa3" else ".mov" if raw[4:12] == b"ftypqt  " else ".mp4"
+        old = _source(g)
+        name = str(body.get("name") or "参考视频")[:80]
+        g["source"] = {"path": studio.write(pid, "sources", f"{_safe(g['title'])}-{int(time.time())}{ext}", raw),
+                       "name": name, "bytes": len(raw), "at": time.time()}
+        if old and old != g["source"]["path"]:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+        return full(studio.save(st))
+
+    @app.delete("/api/studio/{pid}/segments/{sid}/source", dependencies=dep)
+    async def source_del(pid: str, sid: str):
+        st = get(pid)
+        g = _seg_or_404(st, sid)
+        old = _source(g)
+        g["source"] = None
+        if old:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
         return full(studio.save(st))
 
     @app.delete("/api/studio/{pid}/segments/{sid}", dependencies=dep)

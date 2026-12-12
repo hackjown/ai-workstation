@@ -10,6 +10,9 @@ family into the exact flow2api name for the clip's length and orientation:
   veo-3.1-lite    -> veo-3.1-lite-{4,6,8}s-<o> (text), veo-3.1-lite-r2v-8s-<o> (1-3 pictures)
   veo-3.1-fast / -quality were retired in Google Flow on 2026-12-05: they map to veo-3.1-lite (v3.9.51).
 Anything else (an exact name, another vendor) is used as it is.
+v4.0.38 参考视频 (Omni 视频编辑): edit_model_for() -> omni-1.2-flash-edit-<o>; generate(video=...) adds the clip as a
+video_url part (flow2api nb3 patch: upload + jIps6, model key macaron_cookie_edit). Keeps the clip's motion and camera,
+swaps people / things for the reference pictures; output up to 10 s; a clip with someone talking is refused by Google.
 
 flow_credits(): what one clip costs in Flow credits (Google Flow Help, checked 2026-12-11): Omni Flash 1.2 at 720p
 3 credits a second up to 10 s, then 6 a second for seconds 11-15 (10 s = 30, 15 s = 60); Veo 3.1 Lite 10 a clip
@@ -74,10 +77,22 @@ def model_for(base: str, seconds: float, orientation: str, n_refs: int = 0) -> s
     return b
 
 
+EDIT_MAX_SECONDS = 10
+
+
+def edit_model_for(base: str, orientation: str) -> Optional[str]:
+    """v4.0.38 the 参考视频 (video edit) model for a family, None when the family has no edit (only Omni)."""
+    o = "portrait" if orientation == "portrait" else "landscape"
+    m = re.match(r"^(omni-\d+(?:\.\d+)?-flash)", (base or "").strip(), re.I)
+    return f"{m.group(1)}-edit-{o}" if m else None
+
+
 def flow_credits(model: str, seconds: float = 0) -> Optional[int]:
     """Flow credits one generation of this exact model costs (720p), None when unknown."""
     import os
     m = (model or "").lower()
+    if m.startswith("omni-") and "-edit-" in m:   # 10 s edit = 30 credits (captured 2026-12-12)
+        return 3 * max(1, min(EDIT_MAX_SECONDS, int(round(float(seconds or EDIT_MAX_SECONDS)))))
     if m.startswith("omni-"):
         s = re.search(r"-(\d+)s-", m)
         n = int(s.group(1)) if s else int(round(float(seconds or 8)))
@@ -214,18 +229,25 @@ def _video_in(msg) -> Optional[str]:
     return None
 
 
+def video_mime(b: bytes) -> str:
+    return "video/quicktime" if b[4:12] == b"ftypqt  " else "video/webm" if b[:4] == b"\x1a\x45\xdf\xa3" else "video/mp4"
+
+
 async def generate(base_url: str, key: str, model: str, prompt: str, refs: Optional[list] = None,
-                   timeout: float = 900, proxy: Optional[str] = None) -> tuple[bytes, str]:
-    """One clip. Returns (video bytes, where it came from)."""
+                   timeout: float = 900, proxy: Optional[str] = None, video: Optional[bytes] = None) -> tuple[bytes, str]:
+    """One clip. Returns (video bytes, where it came from). video (v4.0.38): the source clip for an edit model."""
     refs = list(refs or [])[:MAX_REFS]
     if not prompt.strip():
         raise VideoGenError("empty prompt")
     content: list = [{"type": "text", "text": prompt}]
+    if video:
+        content.append({"type": "video_url", "video_url": {
+            "url": f"data:{video_mime(video)};base64,{base64.b64encode(video).decode()}"}})
     for r in refs:
         mime = "image/png" if r[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
         content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{base64.b64encode(r).decode()}"}})
     body = {"model": model, "stream": False,
-            "messages": [{"role": "user", "content": content if refs else prompt}]}
+            "messages": [{"role": "user", "content": content if (refs or video) else prompt}]}
     base = (base_url or "").rstrip("/")
     kw = {"timeout": httpx.Timeout(timeout, connect=20), "follow_redirects": True}
     if proxy:

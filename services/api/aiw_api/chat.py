@@ -108,6 +108,27 @@ def wants_image_edit(text: str, attachments: Optional[list] = None) -> bool:
     return bool(IMG_EDIT_RE.search(t)) and not NOT_IMG_RE.search(t)
 
 
+# v4.0.38: 文生视频 / 图生视频 / 按参考视频换人, made right here with the 生视频接口 (no computer). Cutting, joining,
+# subtitles, format jobs on an existing video still go to the computer.
+VIDEO_GEN_RE = re.compile(r"文生视频|图生视频|视频生成|生视频|(生成|做|来|出|拍|制作|创作)(一|几|两|个|段|条|支|下)*.{0,30}?(视频|短片|短视频|动画片段)"
+                          r"|(让|把).{0,20}(图|照片|画面|图片).{0,10}动起来|(参考|按|照着|用).{0,12}视频.{0,30}(换|替换|换成|重新生成|重新做)"
+                          r"|(换|替换).{0,20}(视频里|视频中)|text.?to.?video|image.?to.?video|generate (an? )?video", re.I)
+NOT_VIDEO_RE = re.compile(r"剪辑|剪成|剪掉|剪一下|拼接|合并|压缩|转码|转成|转为|格式|字幕|配音|下载|去水印|加水印|倒放|加速|慢放|"
+                          r"gif|GIF|录屏|截取|裁剪|提取|抽帧|复刻|仿拍|拉片|提示词", re.I)
+_VID_EXT = re.compile(r"\.(mp4|mov|webm|m4v)$", re.I)
+
+
+def wants_video_gen(text: str, attachments: Optional[list] = None) -> bool:
+    """A clip to make with the video model: text only, or 1-3 pictures, or one reference clip (+ up to 3 pictures)."""
+    t = (text or "").strip()
+    if not t or not VIDEO_GEN_RE.search(t) or NOT_VIDEO_RE.search(t):
+        return False
+    names = [str(a.get("name") or a.get("vm_path") or a.get("path") or "") for a in (attachments or [])]
+    vids = [n for n in names if _VID_EXT.search(n)]
+    pics = [n for n in names if _IMG_EXT.search(n)]
+    return len(vids) <= 1 and len(pics) <= 3 and len(vids) + len(pics) == len(names)
+
+
 OFFER_RE = re.compile(r"\[\[\s*交给电脑\s*[:：]\s*(.+?)\s*\]\]", re.S)
 
 ROUTE_PROMPT = """你是消息分流器（ROUTE）。用户在和私人助理聊天；助理背后有一台能操作的电脑（浏览器、文件、软件、下单、注册、画图、做视频、批量处理等）。
@@ -726,6 +747,10 @@ class Chat:
         if getattr(self, "_image_on", False):
             tools.append("AI 生成图片（generate_image）、AI 改用户发来的图片（edit_image）——用户只是要一张图或改图时直接用它们，"
                          "不要交给电脑；生成后用一句话说明，图片会自动显示")
+        if getattr(self, "_video_on", False):   # v4.0.38
+            tools.append("AI 生成视频（generate_video：文生视频；用户发来 1-3 张图就是图生视频，填 images；发来一段视频并要求按它换人"
+                         "或重做就填 video，保留原视频的动作和镜头）——不要交给电脑，也不用选技能；它在后台生成，约 2-5 分钟，"
+                         "调用后告诉用户正在生成、好了会自动发到聊天里，不要说已经生成好")
         if getattr(self, "_ha_on", False):   # v3.9.94
             tools.append("控制家里 Home Assistant 的设备（ha_control）、查设备和温湿度状态（ha_devices）、看摄像头画面（ha_camera）")
         from agent_runtime import prompts as _prompts   # v3.9.24: the user's edited chat prompt, if any
@@ -920,6 +945,8 @@ class Chat:
                 route = {"route": "task", "title": ""}
             elif SKILL_RE.match(text):   # a skill picked with "/" (or the + menu) runs on the computer, like the old skills menu
                 route = {"route": "task", "title": "", "skill": True}
+            elif wants_video_gen(text, attachments) and (self._image_cfg() or {}).get("video"):
+                route = {"route": "chat", "title": "", "video": True}   # v4.0.38: the video model, right in the chat
             elif (wants_image_gen(text, attachments) or wants_image_edit(text, attachments)) and (self._image_cfg() or {}).get("chain"):
                 route = {"route": "chat", "title": "", "image": True}   # v3.9.15: the image model, right in the chat
             elif mode == "auto" and self._script_automation(text, attachments):   # v4.0.0: 上传脚本 + 每天 8 点运行
@@ -1125,6 +1152,7 @@ class Chat:
 
     async def reply(self, text: str, on_delta=None, on_status=None, attachments: Optional[list] = None) -> dict:
         self._made_files = []   # v3.9.15: pictures generate_image / edit_image made in this reply
+        self._cur_att = list(attachments or [])   # v4.0.38: generate_video falls back to the pictures / clip just sent
         chat_eng = self._chat_engine()
         if chat_eng and self._home_request(text):   # v3.9.94: an engine has no Home Assistant tools
             chat_eng = None
@@ -1173,8 +1201,9 @@ class Chat:
                     res = await self.run_tool(tools, c["name"], c.get("args") or {})
                     messages.append({"role": "tool", "tool_call_id": c["id"], "content": res[:6000]})
             body = "\n\n".join(p for p in parts if p).strip()
-            if self._made_files:   # the picture is made: no 交给电脑去做 under it
+            if self._made_files or getattr(self, "_video_started", False):   # made here: no 交给电脑去做 under it
                 offer = None
+            self._video_started = False
             if not body and offer:
                 body = "这件事需要在电脑上动手，我可以交给电脑去做。"
             if not body:
@@ -1241,6 +1270,18 @@ class Chat:
                                       "path": {"type": "string", "description": "要改的图片：附件的文件名或路径"},
                                       "prompt": {"type": "string", "description": "只写要改什么，其余保持不变"}},
                                       "required": ["path", "prompt"]}}, self._edit_image)
+        self._video_on = bool((_icfg or {}).get("video"))
+        if self._video_on:   # v4.0.38 文生视频 / 图生视频 / 参考视频, in the background
+            out["generate_video"] = ({"name": "generate_video", "description": "用 AI 生视频模型生成一段 3-15 秒的视频（文生视频、"
+                                      "图生视频；给 video 时按参考视频换人/重做，最长 10 秒）。在后台生成，好了自动发给用户",
+                                      "parameters": {"type": "object", "properties": {
+                                          "prompt": {"type": "string", "description": "画面、人物、动作、镜头、风格；有参考图时用 参考图1/2/3 指代"},
+                                          "seconds": {"type": "integer", "description": "时长 3-15 秒，默认 8；有参考视频时最多 10"},
+                                          "orientation": {"type": "string", "description": "portrait（竖屏，默认）或 landscape（横屏）"},
+                                          "images": {"type": "array", "items": {"type": "string"},
+                                                     "description": "参考图：附件的文件名，最多 3 张，按 参考图1/2/3 的顺序"},
+                                          "video": {"type": "string", "description": "参考视频：附件的文件名（要按它换人或重做时）"}},
+                                          "required": ["prompt"]}}, self._gen_video)
         disp = getattr(self, "engines", None)
         if disp is not None and getattr(disp.bots, "sh", None) is not None:
             import base64 as _b64
@@ -1562,7 +1603,7 @@ class Chat:
         if name in (getattr(self, "_search_names", None) or []):
             return "正在搜索…"
         return {"read_url": "正在读网页…", "read_file": "正在读文件…", "task_status": "正在查任务…", "make_automation": "正在建自动化…",
-                "session_search": "正在翻以前的记录…", "generate_image": "正在画图…",
+                "session_search": "正在翻以前的记录…", "generate_image": "正在画图…", "generate_video": "正在提交生视频…",
                 "edit_image": "正在改图…", "doc_ask": "正在读文档…", "engine_task": "正在交给引擎…",
                 "engine_convs": "正在翻引擎的对话…", "engine_status": "正在看引擎进度…", "engine_config": "正在改引擎设置…",
                 "local_shell": "正在电脑上执行命令…", "read_local_file": "正在读电脑文件…", "write_local_file": "正在写电脑文件…",
@@ -1612,6 +1653,76 @@ class Chat:
             return f"生图失败（两个接口都试过）：{str(e)[:500]}"
         names = [os.path.basename(self._save_image(await asyncio.to_thread(_ie.to_png, o), "gen")) for o in outs]
         return f"已生成 {len(names)} 张（{used.get('model')} · {used.get('name')}），会自动显示给用户：{'、'.join(names)}"
+
+    async def _gen_video(self, a: dict) -> str:
+        """v4.0.38: start one clip in the background; the finished .mp4 lands in the chat as a new message."""
+        from agent_runtime import video_gen as _vg
+        vcfg = (self._image_cfg() or {}).get("video")
+        prompt = str(a.get("prompt") or "").strip()
+        if not vcfg:
+            return "没有配置生视频接口（设置 → 模型 → 生视频接口，如 Flow2API · omni-1.2-flash）"
+        if not prompt:
+            return "缺少 prompt"
+        att = [str(x.get("name") or x.get("vm_path") or x.get("path") or "") for x in (getattr(self, "_cur_att", None) or [])]
+        names = [str(x) for x in (a.get("images") or []) if x] if isinstance(a.get("images"), list) else []
+        if not names:
+            names = [n for n in att if _IMG_EXT.search(n)]
+        vname = str(a.get("video") or "").strip() or next((n for n in att if _VID_EXT.search(n)), "")
+        pics = []
+        for n in names[:_vg.MAX_REFS]:
+            real = self._allowed(n)
+            if not real or not _IMG_EXT.search(real):
+                return f"找不到参考图 {n}（给附件的文件名）"
+            pics.append(open(real, "rb").read())
+        orient = a.get("orientation") if a.get("orientation") in ("landscape", "portrait") else \
+            ("landscape" if re.search(r"横屏|横版|16[:：]9|landscape", prompt) else "portrait")
+        seconds = max(3, min(15, int(a.get("seconds") or _vg.seconds_of(prompt, 8))))
+        extra, model = {}, ""
+        if vname:
+            real = self._allowed(vname)
+            if not real or not _VID_EXT.search(real):
+                return f"找不到参考视频 {vname}（给附件的文件名）"
+            cap = float(os.environ.get("AIW_STUDIO_MAX_SOURCE_MB", "60")) * 1024 * 1024
+            if os.path.getsize(real) > cap:
+                return f"参考视频太大（上限 {int(cap / 1024 / 1024)}MB），剪短一点再发"
+            model = _vg.edit_model_for(vcfg["model"], orient) or ""
+            if not model:
+                return f"参考视频只支持 Omni 模型，当前生视频接口是 {vcfg['model']}"
+            extra["video"] = open(real, "rb").read()
+            seconds = min(seconds, _vg.EDIT_MAX_SECONDS)
+            from .studio import edit_prompt
+            prompt = edit_prompt(prompt, len(pics))
+        else:
+            model = _vg.model_for(vcfg["model"], seconds, orient, len(pics))
+        credits = _vg.flow_credits(model, seconds)
+        self._video_started = True
+        self.background(self._video_job(vcfg, model, prompt, pics, seconds, extra))
+        kind = "参考视频换人" if vname else ("图生视频" if pics else "文生视频")
+        return (f"已开始在后台生成（{kind} · {model} · {seconds} 秒{f' · 约 {credits} Flow 积分' if credits else ''}），"
+                "通常 2-5 分钟，好了会自动发到聊天里。告诉用户在生成，不要说已经好了")
+
+    async def _video_job(self, vcfg: dict, model: str, prompt: str, pics: list, seconds: int, extra: dict) -> None:
+        from agent_runtime import video_gen as _vg
+        from .studio import _lock
+        t0 = time.time()
+        try:
+            async with _lock():   # one clip at a time, shared with the 视频工作台 (Google 风控)
+                raw, _src = await _vg.generate(vcfg["base_url"], vcfg["key"], model, prompt, pics,
+                                               float(os.environ.get("AIW_VIDEOGEN_TIMEOUT", "900")),
+                                               vcfg.get("proxy") or None, **extra)
+            root = (self.settings.artifacts_dir if self.settings else None) or "workspace/artifacts"
+            d = os.path.join(root, "chat-videos")
+            os.makedirs(d, exist_ok=True)
+            path = os.path.join(d, f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.mp4")
+            with open(path, "wb") as f:
+                f.write(raw)
+            mins = max(1, round((time.time() - t0) / 60))
+            self.add("assistant", "text", f"视频好了（{seconds} 秒，用时约 {mins} 分钟）。", {"files": files_of([path]), "video_gen": model})
+        except Exception as e:  # noqa: BLE001
+            msg = str(e)
+            why = ("Google 拒绝了：参考视频里有人在说话，换一段没人说话的" if "SPEECH_EDIT" in msg else msg[:300] or type(e).__name__)
+            log.warning("chat generate_video: %s", msg[:300])
+            self.add("assistant", "text", f"视频没生成出来：{why}", {"error": True, "video_gen": model})
 
     async def _edit_image(self, a: dict) -> str:
         from agent_runtime import image_edit as _ie

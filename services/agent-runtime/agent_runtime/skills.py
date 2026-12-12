@@ -208,6 +208,12 @@ CATALOG: list[dict] = [
               "template.md, run `remake.py check 复刻_<name>.md --duration <s>` until OK, `remake.py json … --analysis "
               "analysis.json > 复刻_<name>.json`, send_file both, done with the slot table and the check result. "
               "Reference images only when the user asks for them.")},
+    # v4.0.38: picking this skill with "/" (or the + menu) opens the 视频工作台 itself instead of becoming a token.
+    {"id": "video-studio", "title": "视频工作台", "icon": "film", "open": "studio",
+     "desc": "打开视频工作台：角色和场景出图、按片段生成视频、上传参考视频换人重新生成",
+     "note": ("This skill is a page in the app, not something to run on the computer. If it reaches a task, tell the user "
+              "to open 视频工作台 (type / and pick 视频工作台, or 设置 → 视频工作台 on iOS). For a one-off clip you may "
+              "still call generate_video (with video= for a reference clip, refs= for up to 3 pictures).")},
     {"id": "scan-3d", "title": "扫描建模", "icon": "cube",
      "desc": "iPhone「3D Model Anything」扫描的房间 zip → GLB 模型 + 手机能打开的 3D 网页 + 尺寸摘要；可瘦身，可精修成可编辑场景",
      "path": "~/.claude/skills/scan-3d", "auto": SCAN3D_AUTO,

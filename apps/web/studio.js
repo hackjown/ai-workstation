@@ -126,6 +126,7 @@
   .stu-ov .stu-refs{display:flex;flex-wrap:wrap;gap:8px 14px;margin-top:8px}
   .stu-ov .stu-refs label{display:inline-flex;align-items:center;gap:6px;margin:0;font-size:13px;cursor:pointer}
 
+  .stu-src{width:100%;max-height:260px;background:#000;border-radius:var(--r-md);display:block}
   .stu-board{width:100%;aspect-ratio:16/9;object-fit:contain;background:var(--panel2);border:1px solid var(--line);border-radius:var(--r-md);cursor:zoom-in}
   .stu-ph{width:100%;aspect-ratio:16/9;border-radius:var(--r-md);border:1px dashed var(--line2);display:flex;align-items:center;justify-content:center;gap:8px;font-size:12px;color:var(--dim);text-align:center;padding:12px}
   .stu-ph.v{aspect-ratio:auto;min-height:120px}
@@ -246,6 +247,15 @@
   }
 
   /* ---------------- actions */
+  // v4.0.38 参考视频: upload a clip, the segment becomes an Omni video edit of it
+  window.stuSrcFile = async (sid, input) => {
+    const f = (input.files || [])[0]; input.value = "";
+    if (!f) return;
+    if (f.size > 60 * 1024 * 1024) { toast("视频超过 60MB，先剪短或压缩"); return; }
+    toast("上传参考视频…");
+    try { render(await api("POST", P() + "/segments/" + sid + "/source", { data: await fileData(f), name: f.name })); } catch (e) { toast(e.message); }
+  };
+  window.stuSrcDel = (sid) => { if (confirm("去掉参考视频？这一段会改回按提示词和参考图生成。")) call("DELETE", P() + "/segments/" + sid + "/source"); };
   window.stuSlotSave = (slot, k, v) => call("PATCH", SP(slot), { [k]: v });
   window.stuSlotGen = (slot) => { const ta = $("stuP-" + slot); call("POST", SP(slot) + "/generate", { prompt: ta ? ta.value : undefined }); };
   window.stuSlotPick = (slot, i) => call("PATCH", SP(slot), { current: i });
@@ -389,9 +399,14 @@
         <div class="stu-bar"><label class="btn sm fl">上传看板<input type="file" accept="image/*" onchange="stuBoardFile('${id}',this)"/></label>
           ${g.board_image ? `<button class="btn sm ghost" onclick="stuBoardPick('${id}',-1)">不用看板</button>` : ""}</div>
         ${g.board_error ? `<div class="stu-err">${Q(g.board_error)}</div>` : ""}
+        <div class="stu-lbl">参考视频（可选）</div>
+        ${g.source_video ? `<video class="stu-src" controls playsinline muted preload="metadata" src="${Q(artUrl(g.source_video))}"></video>
+          <div class="stu-tip">有参考视频：按它的动作和镜头生成，把里面的人换成上面的 1 主角、2 场景（看板不发）。最长 10 秒；视频里有人说话会被 Google 拒绝。</div>` : ""}
+        <div class="stu-bar"><label class="btn sm fl">${g.source_video ? "换参考视频" : "+ 上传参考视频"}<input type="file" accept="video/mp4,video/quicktime,video/webm,video/*" onchange="stuSrcFile('${id}',this)"/></label>
+          ${g.source_video ? `<button class="btn sm ghost" onclick="stuSrcDel('${id}')">去掉参考视频</button>` : ""}</div>
         <div class="stu-lbl">视频</div>
         ${vid || `<div class="stu-ph v">${busy ? '<span class="spin"></span> ' + STATUS[g.status] : "还没有视频"}</div>`}
-        <div class="stu-go"><button class="btn primary" ${busy || !v.video_ready ? "disabled" : ""} title="${g.credits != null ? "每次约 " + g.credits + " 积分" : ""}" onclick="stuSegGen('${id}')">${busy ? '<span class="spin"></span> ' + STATUS[g.status] : g.videos.length ? "重新生成视频" : "生成视频"}</button>
+        <div class="stu-go"><button class="btn primary" ${busy || !v.video_ready ? "disabled" : ""} title="${g.credits != null ? "每次约 " + g.credits + " 积分" : ""}" onclick="stuSegGen('${id}')">${busy ? '<span class="spin"></span> ' + STATUS[g.status] : g.videos.length ? "重新生成视频" : g.source_video ? "按参考视频生成" : "生成视频"}</button>
           ${g.credits != null ? `<span class="stu-meta">约 ${g.credits} 积分</span>` : ""}
           ${g.status === "done" ? '<span class="chip ok">已生成</span>' : ""}${g.status === "failed" ? '<span class="chip bad">失败</span>' : ""}</div>
         ${g.error ? `<div class="stu-err">${Q(g.error)}</div>` : ""}

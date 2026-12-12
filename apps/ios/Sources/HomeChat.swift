@@ -347,6 +347,7 @@ struct HomeChatView: View {
     @State private var linkText = ""
     @State private var skills: [JSON] = []
     @State private var picked: [String] = []
+    @State private var showStudio = false   // v4.0.38 "/" 视频工作台
     @State private var engines: [JSON] = []          // v3.9.82: GET /api/bots engines, for the "@" picker
     @State private var pickedEng: [String] = []      // sent as 「@agy …」: only then does the message go to an engine
     @State private var pct: Double = 0
@@ -656,6 +657,7 @@ struct HomeChatView: View {
         .sheet(item: $cardAsk) { a in
             TaskTextSheet(ask: a.ask) { text in await m.cardText(a, text) }
         }
+        .sheet(isPresented: $showStudio) { StudioSheet() }
         .sheet(item: $preview) { p in
             if isRemakeFile(p.url), !p.path.isEmpty { StudioSheet(fromPath: p.path) }   // v4.0.34 复刻 -> 视频工作台
             else if isHtmlFile(p.url) { HtmlPreviewView(url: p.url, serverPath: p.path) }
@@ -917,6 +919,7 @@ struct HomeChatView: View {
     }
     func chooseSkill(_ id: String) {
         if let r = text.range(of: "/[^\\s/]*$", options: .regularExpression) { text.removeSubrange(r) }
+        if skills.first(where: { $0.s("id") == id })?.s("open") == "studio" { showStudio = true; return }   // v4.0.38 视频工作台
         if !picked.contains(id) { picked.append(id) }
         focused = true
     }

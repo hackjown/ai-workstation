@@ -154,7 +154,8 @@ def test_image_generate_refs_go_through_chat_with_aspect(monkeypatch):
     path, body = seen[0]
     assert path.endswith("/chat/completions")   # refs go through chat (v4.0.35: gpt-image ones through /images/edits)
     assert body["generationConfig"] == {"imageConfig": {"aspectRatio": "9:16"}}
-    assert body["messages"][0]["content"][1]["type"] == "image_url"
+    parts = body["messages"][0]["content"]
+    assert parts[0]["type"] == "image_url" and parts[-1]["type"] == "text"   # v4.0.38: pictures first
 
 
 def test_image_generate_drops_generation_config_when_refused(monkeypatch):
@@ -269,7 +270,7 @@ def test_routes_flow(tmp_path, monkeypatch):
     asyncio.run(run_all())
     v = c.get(f"/api/studio/{pid}").json()
     assert all(s["image"] for s in v["slots"])
-    assert seen["img"][0][0].startswith("以上传的参考图为准") and seen["img"][0][2] == 1
+    assert seen["img"][0][0].startswith("【身份锁定】") and seen["img"][0][2] == 1
     assert seen["img"][2][1] == "9:16"   # the scene takes the video's aspect
     seg2 = v["segments"][1]
     assert seg2["send"] == ["@图片1", "@图片2", "@图片3"] and seg2["model"] == "omni-1.2-flash-12s-portrait"

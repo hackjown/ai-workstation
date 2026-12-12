@@ -572,6 +572,7 @@ struct EngineConvView: View {
     @State private var pct: Double = 0
     @State private var skills: [JSON] = []
     @State private var picked: [String] = []
+    @State private var showStudio = false   // v4.0.38 "/" 视频工作台
     @State private var showAttach = false
     @State private var pending: AttachKind? = nil
     @State private var camera: CamMode? = nil
@@ -700,6 +701,7 @@ struct EngineConvView: View {
             }
         }
         .environment(\.aiwOpenFile, { p in Task { await openFile(p) } })
+        .sheet(isPresented: $showStudio) { StudioSheet() }
         .sheet(item: $preview) { p in
             if isRemakeFile(p.url), !p.path.isEmpty { StudioSheet(fromPath: p.path) }   // v4.0.34 复刻 -> 视频工作台
             else if isHtmlFile(p.url) { HtmlPreviewView(url: p.url, serverPath: p.path) }
@@ -989,6 +991,7 @@ struct EngineConvView: View {
     }
     func chooseSkill(_ id: String) {
         if let r = text.range(of: "/[^\\s/]*$", options: .regularExpression) { text.removeSubrange(r) }
+        if skills.first(where: { $0.s("id") == id })?.s("open") == "studio" { showStudio = true; return }   // v4.0.38 视频工作台
         if !picked.contains(id) { picked.append(id) }
         focused = true
     }

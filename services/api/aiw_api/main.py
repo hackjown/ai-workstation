@@ -455,7 +455,7 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
                 # Keep VM threads pinned to their VM even if client sent global "auto:..." or sticky "iphone:..."
                 req_mid = thread_own_mid
         elif thread_own_mid and _pt.is_phone(thread_own_mid):
-            if not _pt.explicit_vm(body.prompt) and not _pt.named_machine(store, body.prompt):
+            if not _pt.needs_computer(body.prompt) and not _pt.named_machine(store, body.prompt):
                 req_mid = thread_own_mid
         if _pt.is_auto(req_mid) or _pt.is_phone(req_mid):
             default_mid = (_mf.configured_default(store, settings) or (store.machines()[0]["id"] if store.machines() else (settings.machines[0].id if settings.machines else "ai-linux-001")))

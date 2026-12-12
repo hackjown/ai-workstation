@@ -342,6 +342,14 @@ def test_auto_keyword_routing_rules(tmp_path):
     # Normal phone prompt while locked on iPhone still stays on iPhone
     assert pt.resolve_target(store, "帮我看看设置里有什么", "iphone:ts", fallback_machine="ai-linux-001") == ("iphone:ts", True)
 
+    # Computer skills (picked with 【技能：...】 or auto computer-only) and computer files escape sticky iPhone target
+    assert pt.resolve_target(store, "【技能：video-remake】\n复刻这个视频", "iphone:ts", fallback_machine="ai-linux-001") == ("ai-linux-001", False)
+    assert pt.resolve_target(store, "复刻这个视频", "iphone:ts", fallback_machine="ai-linux-001") == ("ai-linux-001", False)
+    assert pt.resolve_target(store, "帮我处理一下这个文件", "iphone:ts", fallback_machine="ai-linux-001",
+                             attachments=[{"name": "demo.mp4"}]) == ("ai-linux-001", False)
+    # Explicitly naming iPhone still wins over casual words
+    assert pt.resolve_target(store, "在我的 iPhone 上打开设置", "iphone:ts", fallback_machine="ai-linux-001") == ("iphone:ts", True)
+
     store.kv_set("models", {"ui_control": "off"})
     assert pt.resolve_target(store, "打开微信", "auto:ai-linux-001") == ("ai-linux-001", False)
 
@@ -357,3 +365,10 @@ async def test_auto_target_chat_and_tasks_end_to_end(stack):
     # Explicit VM keywords with auto target stay on VM (not iphone)
     r = await stack["client"].post("/api/tasks", json={"prompt": "在我的 iPhone 上打开设置截个图", "machine_id": "auto:ai-linux-001"})
     assert r.status_code == 200 and r.json()["task"]["machine_id"] == "iphone:ts"
+
+    # Computer skill picked while client picker is stuck on iPhone must route to a computer (not iphone:ts)
+    stack["provs"].append([("done", {"summary": "remade"})])
+    out2 = await chat.send("【技能：video-remake】\n复刻这个视频", machine_id="iphone:ts")
+    assert out2["route"] == "task"
+    card2 = out2["messages"][-1]
+    assert not str(card2["data"]["machine_id"]).startswith("iphone:"), card2["data"]

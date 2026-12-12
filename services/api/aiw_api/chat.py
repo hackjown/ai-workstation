@@ -922,12 +922,15 @@ class Chat:
                 await say("route", {"route": "engine_offer"})
                 await say("message", m)
                 return {"route": "engine_offer", "user": user, "messages": [m]}
-            from . import phone_target as _pt
+            from . import phone_target as _pt, machine_fallback as _mf
             if _pt.is_auto(machine_id) or _pt.is_phone(machine_id):
                 if _pt.is_auto(machine_id) and (mode == "chat" or (mode == "auto" and self.phone_fast(text, attachments)) or SKILL_RE.match(text)):
                     machine_id = _pt.auto_fallback(machine_id)
                 else:
-                    machine_id, _ = _pt.resolve_target(self.store, text, machine_id)
+                    _fb_mid = (_mf.configured_default(self.store, self.settings)
+                               or (self.settings.machines[0].id if self.settings and self.settings.machines else None))
+                    machine_id, _ = _pt.resolve_target(self.store, text, machine_id,
+                                                       fallback_machine=_fb_mid, attachments=attachments)
             phone = _pt.is_phone(machine_id)   # v4.0.8: explicit or auto-detected 「我的 iPhone」 target
             # v4.0.31: still allow matching recent/running VM task follow-ups unless the user explicitly named iPhone/手机
             cands = self.recent_tasks() if mode == "auto" and not SKILL_RE.match(text) and not _pt.explicit_phone(text) else []
@@ -1998,9 +2001,12 @@ class Chat:
                          fast: Optional[str] = None, machine_note: Optional[dict] = None) -> dict:
         prompt = (prompt or "").strip()
         notice = None
-        from . import phone_target as _pt
+        from . import phone_target as _pt, machine_fallback as _mf
         if _pt.is_auto(machine_id) or _pt.is_phone(machine_id):
-            machine_id, _ = _pt.resolve_target(self.store, prompt, machine_id)
+            _fb_mid = (_mf.configured_default(self.store, self.settings)
+                       or (self.settings.machines[0].id if self.settings and self.settings.machines else None))
+            machine_id, _ = _pt.resolve_target(self.store, prompt, machine_id,
+                                               fallback_machine=_fb_mid, attachments=attachments)
         phone = _pt.is_phone(machine_id)   # v4.0.8 「我的 iPhone」: no fast path, no role routing, no file push
         if fast and not phone:   # v3.9.28 手机快通道: the phone does it, no computer is picked, woken or queued
             return await self._start_fast_task(prompt, title, machine_id, origin, source, fast)

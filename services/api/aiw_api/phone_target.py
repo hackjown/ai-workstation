@@ -180,8 +180,53 @@ def _default_computer(store, fallback_machine: Optional[str] = None) -> Optional
         return None
 
 
+# v4.0.39: built-in skills & file types that require a computer (shell/filesystem/ffmpeg/CAD/Office) and can NEVER
+# run on an iPhone-only target (NoComputer, no attachments).
+_COMPUTER_ONLY_SKILLS = frozenset({
+    "video-remake", "huashu-motion", "officecli", "reverse-engineer-anything", "dev",
+    "librecad", "house-plan-designer", "cad-drawing", "photocraft", "scan-3d",
+    "skill-creator", "webapp-testing", "frontend-design", "photopea",
+})
+_COMPUTER_FILE_RE = re.compile(
+    r"\.(mp4|mov|webm|m4v|mkv|avi|pptx?|docx?|xlsx?|pdf|dxf|dwg|zip|psd|csv|py|js|ts|html|json)$",
+    re.I,
+)
+
+
+def _has_computer_attachment(attachments: Optional[list]) -> bool:
+    for a in attachments or []:
+        name = str((a.get("name") or a.get("vm_path") or a.get("path") or "") if isinstance(a, dict) else a)
+        if name and _COMPUTER_FILE_RE.search(name):
+            return True
+    return False
+
+
+def needs_computer(text: str, attachments: Optional[list] = None) -> bool:
+    """True when the request clearly needs a computer (explicit VM words, a picked/computer-only skill, or a
+    computer file attachment such as video/deck/CAD/zip) and does not explicitly ask to operate the iPhone itself."""
+    s = (text or "").strip()
+    if _HARD_PHONE_DEVICE_RE.search(s):
+        return False
+    if explicit_vm(s):
+        return True
+    if _has_computer_attachment(attachments):
+        return True
+    if s:
+        try:
+            from agent_runtime import skills as _sk
+            if _sk.picked(s):
+                return True
+            if any(k in _COMPUTER_ONLY_SKILLS for k in (_sk.auto(s) + _sk.mentioned(s))):
+                return True
+        except Exception:  # noqa: BLE001
+            if re.search(r"【技能[:：][^】]+】", s):
+                return True
+    return False
+
+
 def resolve_target(store, text: str, machine_id: Optional[str], hub=None,
-                   fallback_machine: Optional[str] = None) -> tuple[Optional[str], bool]:
+                   fallback_machine: Optional[str] = None,
+                   attachments: Optional[list] = None) -> tuple[Optional[str], bool]:
     """Resolve `machine_id` (explicit phone, explicit computer, or 'auto[:<computer>]') for `text`.
     Returns `(resolved_machine_id, is_phone)`."""
     s = (text or "").strip()
@@ -190,9 +235,10 @@ def resolve_target(store, text: str, machine_id: Optional[str], hub=None,
         named = named_machine(store, s)
         if named and (is_auto(machine_id) or is_phone(machine_id)):
             return named, False
-    # 2) Explicit iPhone picker: stay on iPhone UNLESS user explicitly asked for a VM/desktop/Linux tool
+    # 2) Explicit iPhone picker: stay on iPhone UNLESS user asked for a VM/desktop tool, picked a computer skill,
+    #    or attached a computer-only file (video/doc/CAD/zip) that iPhone cannot process
     if is_phone(machine_id):
-        if explicit_vm(s):
+        if needs_computer(s, attachments):
             comp = _default_computer(store, fallback_machine)
             if comp:
                 return comp, False
@@ -200,7 +246,7 @@ def resolve_target(store, text: str, machine_id: Optional[str], hub=None,
     # 3) Auto routing: pick iPhone only when text clearly targets phone/mobile apps; otherwise VM
     if is_auto(machine_id):
         comp = auto_fallback(machine_id) or _default_computer(store, fallback_machine)
-        if wants_phone(s):
+        if not needs_computer(s, attachments) and wants_phone(s):
             pid = pick_phone(store, hub)
             if pid:
                 return pid, True
@@ -310,5 +356,5 @@ def online(store, machine_id: str, hub=None) -> bool:
 
 
 __all__ = ["PREFIX", "AUTO_PREFIX", "LABEL", "is_phone", "device_of", "is_auto", "auto_fallback", "wants_phone",
-           "explicit_vm", "explicit_phone", "pick_phone", "resolve_target", "PhoneTargetError", "NoComputerProvider",
-           "computer", "targets", "check", "label", "task_tools", "startup_extras", "online"]
+           "explicit_vm", "explicit_phone", "needs_computer", "pick_phone", "resolve_target", "PhoneTargetError",
+           "NoComputerProvider", "computer", "targets", "check", "label", "task_tools", "startup_extras", "online"]

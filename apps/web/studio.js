@@ -28,10 +28,18 @@
   st.textContent = `
   .stu-ov{position:fixed;inset:0;z-index:60;background:var(--bg);color:var(--text);overflow-x:hidden;overflow-y:auto;
     -webkit-overflow-scrolling:touch;overscroll-behavior:contain;font:14px/1.55 var(--sans,inherit)}
+  /* v4.0.39 tap a picture: it opens full screen over the studio (no new window); pinch / double-tap / wheel zoom */
+  .stu-zoom{position:fixed;inset:0;z-index:80;background:rgba(0,0,0,.92);display:flex;align-items:center;justify-content:center;
+    overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
+  .stu-zoom img{max-width:100vw;max-height:100vh;object-fit:contain;transform-origin:0 0;will-change:transform;-webkit-user-drag:none}
+  .stu-zoom .x{position:absolute;top:calc(12px + env(safe-area-inset-top,0px));right:14px;z-index:2;width:38px;height:38px;border-radius:50%;
+    border:0;background:rgba(255,255,255,.16);color:#fff;font-size:22px;line-height:38px;text-align:center;cursor:pointer}
+  .stu-zoom .h{position:absolute;bottom:calc(14px + env(safe-area-inset-bottom,0px));left:0;right:0;text-align:center;color:rgba(255,255,255,.55);font-size:12px}
+  .stu-ov img[onclick]{cursor:zoom-in}
   .stu-ov *{box-sizing:border-box;min-width:0}
   .stu-ov img,.stu-ov video{max-width:100%;display:block}
   html.stu-embed,html.stu-embed body{overflow:hidden!important;position:fixed;inset:0;width:100%;height:100%;overscroll-behavior:none}
-  html.stu-embed body>*:not(#stuOv):not(.toast):not(#toast){display:none!important}
+  html.stu-embed body>*:not(#stuOv):not(#stuZoom):not(.toast):not(#toast){display:none!important}
   html.stu-embed .stu-ov{touch-action:pan-y}
   html.stu-embed .stu-hide-embed{display:none!important}
 
@@ -246,6 +254,70 @@
     return new Promise((ok, bad) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = bad; r.readAsDataURL(file); });
   }
 
+  // v4.0.39 picture viewer inside the studio: tap = open over the page, × / tap the dark area / Esc / back = close,
+  // pinch or double-tap (wheel on desktop) to zoom, drag to pan when zoomed. Lives outside #stuOv so a re-render keeps it.
+  window.stuZoom = function (src) {
+    stuZoomClose();
+    const box = document.createElement("div");
+    box.id = "stuZoom"; box.className = "stu-zoom";
+    box.innerHTML = `<button class="x" aria-label="关闭">×</button><img alt=""/><div class="h">双指或双击放大，点空白处关闭</div>`;
+    const img = box.querySelector("img"); img.src = src;
+    document.body.appendChild(box);
+    let k = 1, x = 0, y = 0, base = null;
+    const apply = () => { img.style.transform = `translate(${x}px,${y}px) scale(${k})`; };
+    const clamp = () => {
+      if (k <= 1) { k = 1; x = 0; y = 0; return; }
+      const w = img.offsetWidth, h = img.offsetHeight, mx = (w * k - w), my = (h * k - h);
+      x = Math.min(Math.max(x, -mx), 0); y = Math.min(Math.max(y, -my), 0);
+    };
+    // zoom about a point given in viewport coordinates
+    const zoomAt = (nk, cx, cy) => {
+      nk = Math.min(Math.max(nk, 1), 6);
+      const r = img.getBoundingClientRect(), ox = r.left - x, oy = r.top - y;
+      const px = (cx - ox - x) / k, py = (cy - oy - y) / k;
+      x = cx - ox - px * nk; y = cy - oy - py * nk; k = nk; clamp(); apply();
+    };
+    const dist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+    const mid = (t) => [(t[0].clientX + t[1].clientX) / 2, (t[0].clientY + t[1].clientY) / 2];
+    let lastTap = 0, moved = false;
+    box.addEventListener("touchstart", (e) => {
+      moved = false;
+      if (e.touches.length === 2) base = { d: dist(e.touches), k };
+      else if (e.touches.length === 1) base = { px: e.touches[0].clientX - x, py: e.touches[0].clientY - y };
+    }, { passive: true });
+    box.addEventListener("touchmove", (e) => {
+      e.preventDefault(); moved = true;
+      if (e.touches.length === 2 && base && base.d) { const [cx, cy] = mid(e.touches); zoomAt(base.k * dist(e.touches) / base.d, cx, cy); }
+      else if (e.touches.length === 1 && base && base.px !== undefined && k > 1) {
+        x = e.touches[0].clientX - base.px; y = e.touches[0].clientY - base.py; clamp(); apply();
+      }
+    }, { passive: false });
+    box.addEventListener("touchend", (e) => {
+      if (e.touches.length === 1) base = { px: e.touches[0].clientX - x, py: e.touches[0].clientY - y };
+      if (e.touches.length || moved) return;
+      const t = e.changedTouches[0], now = Date.now();
+      if (e.target === img && now - lastTap < 300) { e.preventDefault(); k > 1 ? (k = 1, clamp(), apply()) : zoomAt(2.5, t.clientX, t.clientY); lastTap = 0; }
+      else lastTap = now;
+    });
+    box.addEventListener("dblclick", (e) => { if (e.target === img) { k > 1 ? (k = 1, clamp(), apply()) : zoomAt(2.5, e.clientX, e.clientY); } });
+    box.addEventListener("wheel", (e) => { e.preventDefault(); zoomAt(k * (e.deltaY < 0 ? 1.15 : 1 / 1.15), e.clientX, e.clientY); }, { passive: false });
+    let drag = null;
+    img.addEventListener("mousedown", (e) => { if (k > 1) { e.preventDefault(); drag = { px: e.clientX - x, py: e.clientY - y }; } });
+    box.addEventListener("mousemove", (e) => { if (drag) { moved = true; x = e.clientX - drag.px; y = e.clientY - drag.py; clamp(); apply(); } });
+    box.addEventListener("mouseup", () => { drag = null; });
+    box.addEventListener("click", (e) => { if (e.target !== img && !moved) stuZoomClose(); moved = false; });
+    box.querySelector(".x").addEventListener("click", (e) => { e.stopPropagation(); stuZoomClose(); });
+    history.pushState({ stuZoom: 1 }, "");
+  };
+  function stuZoomClose(fromPop) {
+    const b = document.getElementById("stuZoom"); if (!b) return;
+    b.remove();
+    if (!fromPop && history.state && history.state.stuZoom) history.back();
+  }
+  window.stuZoomClose = stuZoomClose;
+  window.addEventListener("keydown", (e) => { if (e.key === "Escape" && document.getElementById("stuZoom")) { e.stopPropagation(); stuZoomClose(); } }, true);
+  window.addEventListener("popstate", () => stuZoomClose(true));
+
   /* ---------------- actions */
   // v4.0.38 参考视频: upload a clip, the segment becomes an Omni video edit of it
   window.stuSrcFile = async (sid, input) => {
@@ -317,7 +389,7 @@
 
   /* ---------------- render */
   function slotHTML(s) {
-    const big = s.image ? `<img src="${Q(artUrl(s.image))}" onclick="window.open('${Q(artUrl(s.image))}')"/>`
+    const big = s.image ? `<img src="${Q(artUrl(s.image))}" onclick="stuZoom('${Q(artUrl(s.image))}')\"/>`
       : `<div class="e">${s.busy ? '<span class="spin"></span> 生成中…' : "还没有图：写好提示词点「生成」，或上传自己的图"}</div>`;
     const hist = s.images.length > 1 ? `<div class="stu-th">${s.images.map((x, i) => `<img src="${Q(artUrl(x.path))}" class="${i === s.current ? "on" : ""}" title="${x.from === "upload" ? "上传" : Q(x.model || "")}" onclick="stuSlotPick('${Q(s.slot)}',${i})"/>`).join("")}</div>` : "";
     const refs = s.refs.length ? `<div class="stu-note">参考照片（生成时一起发给生图模型）</div><div class="stu-th">${s.refs.map((p, i) => `<span class="t"><img src="${Q(artUrl(p))}"/><button class="x" title="移除" onclick="stuSlotDropRef('${Q(s.slot)}',${i})">×</button></span>`).join("")}</div>` : "";
@@ -348,13 +420,13 @@
     const place = (k, n, what) => {
       const s = k ? sl(k) : null;
       if (!s) return `<div class="c"><div class="e">提示词里没有${what}</div><div class="n"><b>${n}</b>${what}</div></div>`;
-      return `<div class="c ${s.image ? "on" : ""}">${s.image ? `<img src="${Q(artUrl(s.image))}" onclick="window.open('${Q(artUrl(s.image))}')"/>` : `<div class="e">${s.busy ? '<span class="spin"></span>' : "还没生成"}</div>`}
+      return `<div class="c ${s.image ? "on" : ""}">${s.image ? `<img src="${Q(artUrl(s.image))}" onclick="stuZoom('${Q(artUrl(s.image))}')\"/>` : `<div class="e">${s.busy ? '<span class="spin"></span>' : "还没生成"}</div>`}
         <div class="n"><b>${n}</b>${what} ${Q(s.id)}</div>
         ${modelSel(v, s.image_pick, `stuSlotModel('${Q(s.slot)}',this.value)`)}
         <button class="btn sm ${s.image ? "" : "primary"}" ${s.busy ? "disabled" : ""} onclick="stuSlotGen('${Q(s.slot)}')">${s.busy ? "生成中" : s.image ? "重新生成" : "生成"}</button></div>`;
     };
     const needs = g.board_needs || [];
-    const boardCell = `<div class="c ${g.board_image ? "on" : ""}">${g.board_image ? `<img src="${Q(artUrl(g.board_image))}" onclick="window.open('${Q(artUrl(g.board_image))}')"/>` : `<div class="e">${g.board_busy ? '<span class="spin"></span>' : needs.length ? "先生成 1 和 2" : "还没生成"}</div>`}
+    const boardCell = `<div class="c ${g.board_image ? "on" : ""}">${g.board_image ? `<img src="${Q(artUrl(g.board_image))}" onclick="stuZoom('${Q(artUrl(g.board_image))}')\"/>` : `<div class="e">${g.board_busy ? '<span class="spin"></span>' : needs.length ? "先生成 1 和 2" : "还没生成"}</div>`}
         <div class="n"><b>3</b>故事看板</div>
         ${modelSel(v, g.board_pick, `stuBoardModel('${id}',this.value)`)}
         <button class="btn sm ${g.board_image ? "" : "primary"}" ${g.board_busy || needs.length ? "disabled" : ""} title="${needs.length ? "先生成" + Q(needs.join("和")) : "用第 1、2 张和这段的其他角色图画看板"}" onclick="stuBoardGen('${id}')">${g.board_busy ? "生成中" : g.board_image ? "重新生成" : "生成看板"}</button></div>`;
@@ -371,7 +443,7 @@
       <label><input type="checkbox" data-auto ${auto ? "checked" : ""} onchange="stuSegRefs('${id}')"/>自动</label>
       ${boxes.map((s) => `<label><input type="checkbox" data-slot="${Q(s.slot)}" ${g.send.includes(s.slot) ? "checked" : ""} ${auto ? "disabled" : ""} onchange="stuSegRefs('${id}')"/>${s.slot === BOARD ? "故事看板" : Q(s.slot) + " " + Q(s.id)}</label>`).join("")}</div></details>`;
     const tip = !g.board_image && g.uses.length > v.max_refs ? `<div class="stu-tip">这段用到 ${g.uses.length} 个角色/场景，超过 ${v.max_refs} 张：按 1 → 2 → 3 生成，配角和群像会画进看板里。</div>` : "";
-    const board = g.board_image ? `<img class="stu-board" src="${Q(artUrl(g.board_image))}" onclick="window.open('${Q(artUrl(g.board_image))}')"/>`
+    const board = g.board_image ? `<img class="stu-board" src="${Q(artUrl(g.board_image))}" onclick="stuZoom('${Q(artUrl(g.board_image))}')\"/>`
       : `<div class="stu-ph">${g.board_busy ? '<span class="spin"></span> 正在画故事看板…' : (g.board_needs || []).length ? "先生成 1 主角、2 场景，再生成故事看板" : "点第 3 张的「生成看板」，或上传自己的"}</div>`;
     const bh = g.boards.length > 1 ? `<div class="stu-th">${g.boards.map((x, i) => `<img src="${Q(artUrl(x.path))}" class="${i === g.board ? "on" : ""}" title="${x.from === "upload" ? "上传" : Q(x.model || "")}" onclick="stuBoardPick('${id}',${i})"/>`).join("")}</div>` : "";
     const vid = g.current >= 0 && g.videos[g.current] ? `<video controls playsinline preload="metadata" src="${Q(artUrl(g.videos[g.current].path))}"></video>

@@ -83,6 +83,7 @@ struct StudioWebView: UIViewRepresentable {
         w.scrollView.isDirectionalLockEnabled = true
         w.scrollView.pinchGestureRecognizer?.isEnabled = false
         w.scrollView.delegate = context.coordinator
+        w.uiDelegate = context.coordinator   // v4.0.39 the page's confirm() / prompt() / alert() / window.open
         w.load(URLRequest(url: url))
         return w
     }
@@ -94,7 +95,7 @@ struct StudioWebView: UIViewRepresentable {
         w.configuration.userContentController.removeScriptMessageHandler(forName: "studio")
     }
 
-    final class Coordinator: NSObject, WKScriptMessageHandler, UIScrollViewDelegate {
+    final class Coordinator: NSObject, WKScriptMessageHandler, UIScrollViewDelegate, WKUIDelegate {
         var parent: StudioWebView
         init(_ p: StudioWebView) { parent = p }
 
@@ -110,6 +111,47 @@ struct StudioWebView: UIViewRepresentable {
             if let s = d["save"] as? String, let u = URL(string: s) {
                 save(u, name: (d["name"] as? String) ?? "clip.mp4")
             }
+        }
+
+        // v4.0.39 WKWebView drops confirm() / prompt() / alert() without a UI delegate: confirm() came back false
+        // and prompt() null, so 生成视频 (its 继续生成？ check), + 角色/场景, 新建 and every 删除 did nothing on iOS.
+        private func presenter(_ w: WKWebView) -> UIViewController? {
+            var vc = w.window?.rootViewController
+            while let p = vc?.presentedViewController, !p.isBeingDismissed { vc = p }
+            return vc
+        }
+        private func show(_ a: UIAlertController, in w: WKWebView, otherwise fallback: () -> Void) {
+            guard let vc = presenter(w) else { fallback(); return }
+            vc.present(a, animated: true)
+        }
+        func webView(_ w: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                     initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+            let a = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+            a.addAction(UIAlertAction(title: "好", style: .default) { _ in completionHandler() })
+            show(a, in: w, otherwise: completionHandler)
+        }
+        func webView(_ w: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                     initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+            let a = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+            a.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(false) })
+            a.addAction(UIAlertAction(title: "确定", style: .default) { _ in completionHandler(true) })
+            show(a, in: w, otherwise: { completionHandler(false) })
+        }
+        func webView(_ w: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?,
+                     initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
+            let a = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
+            a.addTextField { $0.text = defaultText; $0.clearButtonMode = .whileEditing }
+            a.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(nil) })
+            a.addAction(UIAlertAction(title: "确定", style: .default) { [weak a] _ in
+                completionHandler(a?.textFields?.first?.text ?? "")
+            })
+            show(a, in: w, otherwise: { completionHandler(nil) })
+        }
+        // window.open (tap a picture to see it full size): open it in Safari instead of dropping it
+        func webView(_ w: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                     for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if let u = action.request.url { UIApplication.shared.open(u) }
+            return nil
         }
 
         /// Downloads the clip and adds it to Photos (add-only permission).

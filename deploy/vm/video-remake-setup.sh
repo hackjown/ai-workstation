@@ -3,7 +3,10 @@
 # ~/.claude/skills/video-remake; makes sure ffmpeg/ffprobe are there.  Usage: bash video-remake-setup.sh [check]
 set -euo pipefail
 D="$HOME/.claude/skills/video-remake"
-if [ "${1:-}" = "check" ]; then test -f "$D/remake.py" && command -v ffprobe >/dev/null && exit 0 || exit 1; fi
+VER="2.0"
+if [ "${1:-}" = "check" ]; then
+  test -f "$D/remake.py" && grep -q "VERSION = \"$VER\"" "$D/remake.py" && command -v ffprobe >/dev/null && exit 0 || exit 1
+fi
 BASE="${AIW_RAW:-https://raw.githubusercontent.com/hackjown/ai-workstation/main}/skills/video-remake"
 LOCAL="$HOME/ai-workstation/skills/video-remake"
 mkdir -p "$D"

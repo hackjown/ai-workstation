@@ -41,6 +41,7 @@ MARK = re.compile(r"【技能[:：]\s*([^】]+)】")
 
 # v3.9.51: upstream ZWD11/house-plan-designer commit vendored in skills/house-plan-designer (NOTICE.md, setup check)
 HPD_REV = "dd5a610"
+VIDEO_REMAKE_VER = "2.0"
 SEARCH_DIRS = "~/.claude/skills ~/.workbuddy/skills ~/.codebuddy/skills ~/.agents/skills"
 
 CATALOG: list[dict] = [
@@ -182,8 +183,11 @@ CATALOG: list[dict] = [
               "up by D} → layer.flattenImage --out. Keep posters/objects in front outside both regions, then crop-compare "
               "before/after at the junction and send both.")},
     {"id": "video-remake", "title": "复刻视频", "icon": "film",
-     "desc": "复刻/仿拍一条参考视频：逐镜抽帧分析，出人物和场景参考图提示词（绑定 @图片N），再写可直接生成的逐秒视频提示词",
+     "desc": "复刻/仿拍一条参考视频（支持原样复刻或替换主体）：逐镜抽帧与音轨节拍分析，出参考图提示词（@图片N）与逐秒/多片段视频提示词，支持原生生图对比验收与成片对比 QA",
      "path": "~/.claude/skills/video-remake",
+     "check": (f"test -f ~/.claude/skills/video-remake/remake.py && "
+               f"grep -q 'VERSION = \"{VIDEO_REMAKE_VER}\"' ~/.claude/skills/video-remake/remake.py && "
+               "command -v ffprobe >/dev/null"),
      "auto": (r"(复刻|仿拍|翻拍|照着拍|拍同款|做同款)[\s\S]{0,80}(视频|视屏|短片|片子|\.mp4|\.mov|\.webm|\.m4v)"
               r"|(视频|视屏|短片)\S{0,8}(复刻|仿拍|翻拍)"
               r"|(分析|反推|拆解|拉片)[\s\S]{0,30}(视频|视屏|短片)[\s\S]{0,30}提示词"
@@ -192,22 +196,27 @@ CATALOG: list[dict] = [
      "setup": ("curl -fsSL https://raw.githubusercontent.com/hackjown/ai-workstation/main/deploy/vm/video-remake-setup.sh "
                "-o /tmp/vrs.sh && bash /tmp/vrs.sh"),
      "note": ("SKILL.md asks you to read its template.md and example-麻将局.md as well; do. Deliver a remake kit, not a "
-              "description. A) `python3 ~/.claude/skills/video-remake/remake.py frames "
-              "<video> --out ~/workspace/remake/<name>` (probe, hard cuts, one frame per second, a frame after each cut, "
-              "sheet.jpg; printed paths are already relative to ~/workspace for read_image); read sheet.jpg, then each "
-              "shot's frames with read_image paths=[...] (<= 8 per call) and log timing, shot size, camera move, action "
-              "per second. B) one character slot per recurring person (群像 slot for a background group): a standalone "
-              "reference-image prompt (age range, face, hair, outfit colour+material, accessories, neutral standing pose, "
-              "front + three-quarter view, plain light-grey background; props seen only in some seconds stay out). "
-              "C) one scene slot per location, no people, same camera angle and aspect as the video. Slots are "
-              "@图片1.. in order, characters first, scenes last. D) the final prompt exactly in the user's cleaned format "
-              "(example-麻将局.md): 参考图绑定 (`@图片N是<ID>（…）`) / 参考图使用规则 / 全片统一设定 (with 时长与画幅) / "
-              "逐秒提示词 (`第 N 秒（0:00–0:01）· 标题`, every person and place as @图片N, never 男子/女主/aliases) / 输出约束 "
-              "(outfit locks, prop time windows, 无文字无字幕无水印); no vague words (等等/之类/大概/一些…), timings "
-              "contiguous and adding up to the duration, > 15 s split into 片段. Write remake/<name>/复刻_<name>.md by "
-              "template.md, run `remake.py check 复刻_<name>.md --duration <s>` until OK, `remake.py json … --analysis "
-              "analysis.json > 复刻_<name>.json`, send_file both, done with the slot table and the check result. "
-              "Reference images only when the user asks for them.")},
+              "description. 0) Mode A (1:1 remake, default) vs Mode B (subject-swap when the user also uploaded their own "
+              "character/product/scene image: bind the user image directly to @图片N, read_image it to log features, do "
+              "not regenerate over it). A) `python3 ~/.claude/skills/video-remake/remake.py frames "
+              "<video> --out ~/workspace/remake/<name>` (probe, hard cuts, 1 frame/s, pre-cut + post-cut frames, "
+              "sheet.jpg, audio.wav + beat/accent peaks, and cut-aligned >15 s suggested_clips; printed paths are already "
+              "relative to ~/workspace for read_image). Read sheet.jpg first, then read frames in batches (<= 8 per call "
+              "with 1-frame overlap between adjacent batches), and use `read_image paths=[frameA, frameB] compare=true` "
+              "on camera moves and pre/cut/maybe boundaries. Log audio peaks/subtitles. B/C) one slot per recurring "
+              "person/product with slot table 类型 = 主角 / 配角 / 群像 / 场景 (for 视频工作台 priority: lead -> supporting -> "
+              "scene -> group), then one empty-scene slot per location (same angle and aspect, no people), numbered "
+              "@图片1.. in order (keep <= 3 per clip when possible; add anti-twin rule when using dual-view turnarounds; "
+              "keep timed props out of reference images). D) final prompt in the exact 5-section format "
+              "(example-麻将局.md): 参考图绑定 / 参考图使用规则 / 全片统一设定 (with 时长与画幅) / 逐秒提示词 (or 镜头 N "
+              "concise mode when requested; every bound subject/place as @图片N, never aliases or 男子/女主) / 输出约束; "
+              "no vague words; > 15 s split into `### 片段 1（0:00–...）` along hard cuts (or note @首帧 bridge), each with "
+              "its own 5 sections from 0:00. Write remake/<name>/复刻_<name>.md by template.md, run `remake.py check "
+              "复刻_<name>.md --duration <s>` until OK, `remake.py json … --analysis analysis.json > 复刻_<name>.json`, "
+              "send_file both, done with mode, slot table, check result, and how to open 视频工作台. Optional: generate "
+              "reference images / video only when asked — use `generate_image` (scene size matching video aspect) with "
+              "`read_image paths=[orig_frame, ref_img] compare=true` QA, ask_user to confirm images before "
+              "`generate_video`, and QA finished clips with `remake.py compare <orig> <gen>` + `read_image compare=true`.")},
     # v4.0.38: picking this skill with "/" (or the + menu) opens the 视频工作台 itself instead of becoming a token.
     {"id": "video-studio", "title": "视频工作台", "icon": "film", "open": "studio",
      "desc": "打开视频工作台：角色和场景出图、按片段生成视频、上传参考视频换人重新生成",

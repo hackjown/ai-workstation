@@ -168,3 +168,197 @@ def test_frames_end_to_end(tmp_path):
     assert a["cuts"] == [2.0] and len(a["shots"]) == 2 and len(a["seconds"]) == 4
     assert all((out / "frames" / Path(f["frame"]).name).exists() for f in a["seconds"])
     assert re.search(r"cut02_", " ".join(a["shots"][1]["frames"]))
+    assert re.search(r"pre01_", " ".join(a["shots"][0]["frames"]))
+
+
+def test_version_and_preflight_check():
+    assert remake.VERSION == "2.0"
+    pf = skills.preflight("复刻这个视频")
+    vr = next(x for x in pf if x["id"] == "video-remake")
+    assert 'VERSION = "2.0"' in vr["check"]
+    script = (ROOT / "deploy" / "vm" / "video-remake-setup.sh").read_text(encoding="utf-8")
+    assert 'VER="2.0"' in script
+
+
+def test_ratio_not_flagged_as_alternative():
+    r = _broken("黑色丝绒旗袍+珍珠项链+复古盘发红唇", "3/4袖黑色丝绒旗袍+珍珠项链+复古盘发红唇")
+    assert r["ok"] and not any("二选一" in w for w in r["warnings"]), r["warnings"]
+    r2 = _broken("黑色丝绒旗袍+珍珠项链+复古盘发红唇", "黑色丝绒旗袍/白衬衫+珍珠项链+复古盘发红唇")
+    assert any("二选一" in w for w in r2["warnings"])
+
+
+def test_suggest_clips_cut_aligned():
+    short = remake.suggest_clips([4.0], 12.0)
+    assert len(short) == 1 and short[0]["start"] == 0.0 and short[0]["end"] == 12.0
+
+    aligned = remake.suggest_clips([5.0, 12.0, 19.0], 24.0)
+    assert [(c["start"], c["end"], c["at_cut"], c["bridge_from_prev"]) for c in aligned] == [
+        (0.0, 12.0, True, False),
+        (12.0, 24.0, False, False),
+    ]
+
+    unaligned = remake.suggest_clips([], 24.0)
+    assert [(c["start"], c["end"], c["at_cut"], c["bridge_from_prev"]) for c in unaligned] == [
+        (0.0, 15.0, False, False),
+        (15.0, 24.0, False, True),
+    ]
+
+
+def test_shot_level_concise_mode():
+    prompt = """参考图绑定
+@图片1是人物A（28岁女性，黑色齐肩直发，米白亚麻衬衫配深蓝牛仔裤）
+@图片2是场景1（木质咖啡馆吧台，暖黄吊灯，无人物）
+
+参考图使用规则
+所有角色按参考图执行，不得变装；@图片2仅参考空间陈设与色调。
+
+全片统一设定
+时长与画幅：12 秒，16:9，30 fps。
+风格：写实自然光，色温约 3400K。
+声音：无对白，轻柔咖啡馆环境音。
+
+逐秒提示词
+镜头 1（0:00–0:06）· 开场中景推镜
+中景，平视机位，缓慢前推，场景@图片2。画面中央@图片1站在木质吧台后微笑倒咖啡，左手扶稳玻璃壶，右手持瓷杯，暖黄吊灯在肩头形成轮廓光，浅景深，全程不得移出画框。
+
+镜头 2（0:06–0:12）· 切：近景递杯
+近景，平视微仰，固定机位，场景@图片2。@图片1将装满拿铁的白色瓷杯轻推向镜头前景桌面，眼神温和注视镜头，嘴角自然上扬，右侧窗光勾勒发丝，背景咖啡机虚化。
+
+输出约束
+@图片1米白亚麻衬衫配深蓝牛仔裤全程不得变装，面部一致。
+全程无文字、无字幕、无水印。
+"""
+    r = remake.check_text(prompt, 12)
+    assert r["ok"], r["errors"]
+    assert r["shots"] == 2 and r["total"] == 12 and not r["warnings"], r["warnings"]
+
+
+def test_multi_clip_check_and_json():
+    doc = """# 复刻视频：双段示例
+
+## 二、图片槽位表
+
+| 槽位 | ID | 类型 | 需要准备的参考图 | 提示词 |
+|---|---|---|---|---|
+| @图片1 | 人物A | 人物 | 28岁女性米白衬衫设定图，纯浅灰背景 | 见 三、@图片1 |
+| @图片2 | 场景1 | 场景 | 咖啡馆吧台空景，16:9，无人物 | 见 四、@图片2 |
+
+## 三、人物生成提示词
+
+### @图片1 · 人物A
+```text
+角色设定参考图，女性，28岁，黑色齐肩直发，米白亚麻衬衫，纯浅灰背景。
+```
+
+## 四、场景生成提示词
+
+### @图片2 · 场景1
+```text
+空场景参考图，木质咖啡馆吧台，16:9，画面中没有任何人物。
+```
+
+## 五、最终视频提示词
+
+### 片段 1（0:00–0:10）· 上半段
+
+```text
+参考图绑定
+@图片1是人物A（28岁女性，黑色齐肩直发，米白亚麻衬衫配深蓝牛仔裤）
+@图片2是场景1（木质咖啡馆吧台，暖黄吊灯，无人物）
+
+参考图使用规则
+所有角色按参考图执行，不得变装；@图片2仅参考空间陈设与色调。
+
+全片统一设定
+时长与画幅：10 秒，16:9，30 fps。
+
+逐秒提示词
+镜头 1（0:00–0:10）· 吧台冲煮
+中景，平视机位，缓慢前推，场景@图片2。画面中央@图片1站在木质吧台后微笑倒咖啡，左手扶稳玻璃壶，暖黄吊灯照亮肩头，浅景深，全程不得移出画框。
+
+输出约束
+@图片1米白亚麻衬衫配深蓝牛仔裤全程不得变装。
+全程无文字、无字幕、无水印。
+```
+
+### 片段 2（0:10–0:20）· 下半段
+
+```text
+参考图绑定
+@图片1是人物A（28岁女性，黑色齐肩直发，米白亚麻衬衫配深蓝牛仔裤）
+@图片2是场景1（木质咖啡馆吧台，暖黄吊灯，无人物）
+
+参考图使用规则
+所有角色按参考图执行，不得变装；@图片2仅参考空间陈设与色调。
+
+全片统一设定
+时长与画幅：10 秒，16:9，30 fps。
+
+逐秒提示词
+镜头 1（0:00–0:10）· 切：近景递杯
+近景，平视固定机位，场景@图片2。@图片1将白色瓷杯轻推向镜头前景桌面，眼神温和注视镜头，背景咖啡机自然虚化，不得出现多余手部。
+
+输出约束
+@图片1米白亚麻衬衫配深蓝牛仔裤全程不得变装。
+全程无文字、无字幕、无水印。
+```
+"""
+    r = remake.check_text(doc, 20)
+    assert r["ok"], r["errors"]
+    assert r["clips"] == 2 and r["total"] == 20 and r["shots"] == 2 and not r["warnings"], r["warnings"]
+    j = remake.to_json(doc, 20)
+    assert len(j["clips"]) == 2 and j["duration"] == 20 and j["check"]["ok"]
+    assert j["clips"][0]["start"] == 0 and j["clips"][1]["start"] == 10 and j["clips"][1]["end"] == 20
+
+    # Gap between clips is caught
+    bad_gap = doc.replace("片段 2（0:10–0:20）", "片段 2（0:12–0:22）")
+    rg = remake.check_text(bad_gap, 20)
+    assert not rg["ok"] and any("不衔接" in e for e in rg["errors"])
+
+    # Slot ID mismatch across clips is caught
+    bad_id = doc.replace("@图片1是人物A", "@图片1是人物B", 1)
+    ri = remake.check_text(bad_id, 20)
+    assert not ri["ok"] and any("不一致" in e for e in ri["errors"])
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not installed")
+def test_audio_peaks_and_compare_end_to_end(tmp_path):
+    import json
+    orig = tmp_path / "orig.mp4"
+    gen = tmp_path / "gen.mp4"
+    # 4s video with quiet background and a sharp 0.3s 440Hz beep at t=1.5s
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y",
+        "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25:duration=4",
+        "-f", "lavfi", "-i", "aevalsrc='if(between(t,1.45,1.75),0.8*sin(2*PI*440*t),0.01*sin(2*PI*100*t))':s=16000:d=4",
+        "-shortest", "-c:v", "libx264", "-c:a", "aac", str(orig),
+    ], check=True, timeout=60)
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=blue:size=320x180:rate=25:duration=3.5",
+        str(gen),
+    ], check=True, timeout=60)
+
+    out_f = tmp_path / "frames_out"
+    assert remake.main(["frames", str(orig), "--out", str(out_f)]) == 0
+    a = json.loads((out_f / "analysis.json").read_text(encoding="utf-8"))
+    assert a["version"] == "2.0"
+    assert a["audio"]["has_sound"] is True
+    assert (out_f / "audio.wav").exists()
+    assert any(1.2 <= p["t"] <= 2.0 for p in a["audio"]["peaks"]), a["audio"]["peaks"]
+
+    out_c = tmp_path / "cmp_out"
+    assert remake.main(["compare", str(orig), str(gen), "--out", str(out_c)]) == 0
+    c = json.loads((out_c / "compare.json").read_text(encoding="utf-8"))
+    assert c["aspect_match"] is True and abs(c["duration_diff"] - (-0.5)) < 0.2
+    assert (out_c / "orig_sheet.jpg").exists() and (out_c / "gen_sheet.jpg").exists() and (out_c / "compare.jpg").exists()
+
+
+def test_loop_remake_skips_huashu_brief():
+    from agent_runtime.loop import AgentLoop
+    from aiw_protocols import Task
+    loop = AgentLoop(task=Task(id="t1", prompt="复刻这个讲解视频，给我逐秒提示词\n~/workspace/uploads/a.mp4"),
+                     session_id="s1", computer=None, llm=None, tools=None)
+    assert loop._remake_task is True
+    assert not any("huashu-motion" in h for h in loop.history)
+

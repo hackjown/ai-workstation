@@ -157,6 +157,8 @@ class AgentLoop:
         self._image_task = bool(_IMAGE_TASK.search(task.prompt or "")) and not self._cad_task and not self._phone
         if self._image_task and config is None and self.cfg.timeout_s > 0:  # task-4e2 ran out at 900 s
             self.cfg.timeout_s = max(self.cfg.timeout_s, float(os.environ.get("AIW_IMAGE_TIMEOUT", "2400")))
+        from .skills import used as _skills_used
+        self._remake_task = "video-remake" in _skills_used(task.prompt or "")
         self._video_task = bool(_VIDEO_TASK.search(task.prompt or "")) and not self._cad_task and not self._phone
         if self._video_task and config is None:  # task-247: reading a 16-page deck alone took 15 min
             if self.cfg.max_steps > 0:
@@ -178,7 +180,7 @@ class AgentLoop:
         self.recovery = Recovery(computer)
         self._emit_fn = emit
         self.history: list[str] = []
-        if self._video_task and re.search(r"huashu-motion|\bom\s|讲解|explainer", task.prompt or ""):
+        if self._video_task and not self._remake_task and re.search(r"huashu-motion|\bom\s|讲解|explainer", task.prompt or ""):
             self.history.append(_video.brief(task.prompt))
         self._video_rejects = 0
         self._desktop_free = (not self._cad_task and not _GUI_TASK.search(_gui_text(task.prompt or ""))
@@ -1065,7 +1067,7 @@ class AgentLoop:
                 continue
             if decision.tool != "fail":
                 self._nocall = 0
-            if (decision.tool == "send_file" and self._video_task and self._video_rejects < 3
+            if (decision.tool == "send_file" and self._video_task and not self._remake_task and self._video_rejects < 3
                     and re.search(r"\.(mp4|mov|webm)$", str(decision.args.get("path") or ""), re.I)):
                 note = await self._video_qa(str(decision.args.get("path")))
                 if note:

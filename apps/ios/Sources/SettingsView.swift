@@ -18,7 +18,6 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                CallRecorderEntrySection()   // v4.0.42: used most, so first
                 Section("服务器") {
                     LabeledContent("地址", value: api.server)
                     Button("退出登录", role: .destructive) { api.signOut(); dismiss() }
@@ -111,6 +110,7 @@ struct SettingsView: View {
                 Section(header: Text("这台 iPhone").textCase(nil), footer: Text("让 Agent 用这台手机的日历、提醒事项、通讯录、健康、定位、闹钟、快捷指令和 Siri 唤醒球球；写操作先确认（v3.9.27）")) {
                     NavigationLink { DeviceCapsView() } label: { Label("设备能力", systemImage: "iphone.gen3.radiowaves.left.and.right") }
                 }
+                CallRecorderEntrySection()   // v4.0.43: back with the iPhone group (quick entries cover fast access)
                 DirectPushSection()
                 Section(header: Text("显示 · 外观").textCase(nil), footer: Text("跟随系统时，白天浅色、晚上深色，随 iPhone 的设置自动切换")) {
                     Picker("外观", selection: $appearance) {

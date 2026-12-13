@@ -18,6 +18,7 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                CallRecorderEntrySection()   // v4.0.42: used most, so first
                 Section("服务器") {
                     LabeledContent("地址", value: api.server)
                     Button("退出登录", role: .destructive) { api.signOut(); dismiss() }
@@ -81,11 +82,22 @@ struct SettingsView: View {
                     }
                     .tint(amber).disabled(!thinkingLoaded || thinkingSaving)
                 }
-                Section(footer: Text("球球记得的你：画像、事实和决定，聊天和每个任务都会参考；可以查看、修改、删除")) {
+                // v4.0.42: grouped — 模型与大脑 / 自动化 / 创作 / 这台 iPhone / 显示 / 关于;
+                // every row keeps its old title, icon and footer
+                Section(header: Text("大脑").textCase(nil), footer: Text("球球记得的你：画像、事实和决定，聊天和每个任务都会参考；可以查看、修改、删除")) {
                     NavigationLink { MemoryView() } label: { Label("记忆", systemImage: "brain.head.profile") }
                 }
                 Section(footer: Text("做过的任务里遇到的问题和解决办法，下次直接用；不对的可以删掉")) {
                     NavigationLink { LessonsView() } label: { Label("Aiw 学到的经验", systemImage: "lightbulb") }
+                }
+                Section(footer: Text("每天、每个模型用了多少 token（v3.9.24）")) {
+                    NavigationLink { UsageView() } label: { Label("用量统计", systemImage: "chart.bar") }
+                }
+                Section(header: Text("自动化").textCase(nil), footer: Text("定时在 iPhone 上按步骤操作 App（如每天签到）、录制操作、自动解锁与后台保活，以及全部例程（v4.0.23）")) {
+                    NavigationLink { PhoneAutomationSettingsView() } label: { Label("📱 手机自动化 / 例程", systemImage: "arrow.triangle.2.circlepath") }
+                }
+                Section {
+                    NavigationLink { CheckinView() } label: { Label("自动签到", systemImage: "checkmark.seal") }
                 }
                 Section(footer: Text("降价提醒，可自动下单到付款前，等你确认")) {
                     NavigationLink { ShopWatchView() } label: { Label("京东/淘宝价格监控", systemImage: "tag") }
@@ -93,33 +105,25 @@ struct SettingsView: View {
                 Section(footer: Text("点赞、回复评论、给兴趣相近的笔记写评论、发笔记；评论和笔记先给你审核")) {
                     NavigationLink { XhsView() } label: { Label("小红书运营", systemImage: "heart.text.square") }
                 }
-                Section(footer: Text("复刻视频的角色、场景生图，故事看板，一段一段生成 3–15 秒视频（v4.0.34）")) {
+                Section(header: Text("创作").textCase(nil), footer: Text("复刻视频的角色、场景生图，故事看板，一段一段生成 3–15 秒视频（v4.0.34）")) {
                     NavigationLink { StudioView() } label: { Label("视频工作台", systemImage: "film.stack") }
                 }
-                Section(footer: Text("每天、每个模型用了多少 token（v3.9.24）")) {
-                    NavigationLink { UsageView() } label: { Label("用量统计", systemImage: "chart.bar") }
-                    NavigationLink { CheckinView() } label: { Label("自动签到", systemImage: "checkmark.seal") }
-                }
-                CallRecorderEntrySection()
-                Section(footer: Text("让 Agent 用这台手机的日历、提醒事项、通讯录、健康、定位、闹钟、快捷指令和 Siri 唤醒球球；写操作先确认（v3.9.27）")) {
+                Section(header: Text("这台 iPhone").textCase(nil), footer: Text("让 Agent 用这台手机的日历、提醒事项、通讯录、健康、定位、闹钟、快捷指令和 Siri 唤醒球球；写操作先确认（v3.9.27）")) {
                     NavigationLink { DeviceCapsView() } label: { Label("设备能力", systemImage: "iphone.gen3.radiowaves.left.and.right") }
                 }
-                Section(footer: Text("定时在 iPhone 上按步骤操作 App（如每天签到）、录制操作、自动解锁与后台保活，以及全部例程（v4.0.23）")) {
-                    NavigationLink { PhoneAutomationSettingsView() } label: { Label("📱 手机自动化 / 例程", systemImage: "arrow.triangle.2.circlepath") }
-                }
                 DirectPushSection()
+                Section(header: Text("显示 · 外观").textCase(nil), footer: Text("跟随系统时，白天浅色、晚上深色，随 iPhone 的设置自动切换")) {
+                    Picker("外观", selection: $appearance) {
+                        Text("跟随系统").tag("system"); Text("浅色").tag("light"); Text("深色").tag("dark")
+                    }.pickerStyle(.segmented)
+                }
                 Section(footer: Text("对话标题旁的球球随任务状态变表情：接收、思考、操作、等你、完成、出错（形象仅供个人学习研究，非商用）")) {
                     Toggle("表情助手", isOn: $mate)
                 }
                 Section(footer: Text("ProMotion 屏幕空闲时也保持高刷（80–120Hz），更耗电；低电量模式或手机发热时 iOS 仍会降频，无法真正强制")) {
                     Toggle("强制 120Hz", isOn: $force120)
                 }
-                Section(header: Text("外观"), footer: Text("跟随系统时，白天浅色、晚上深色，随 iPhone 的设置自动切换")) {
-                    Picker("外观", selection: $appearance) {
-                        Text("跟随系统").tag("system"); Text("浅色").tag("light"); Text("深色").tag("dark")
-                    }.pickerStyle(.segmented)
-                }
-                Section(footer: Text("模型、连接器、运维主机等完整设置在网页里")) {
+                Section(header: Text("关于").textCase(nil), footer: Text("模型、连接器、运维主机等完整设置在网页里")) {
                     if let u = api.url("/") { Link(destination: u) { Label("打开网页设置", systemImage: "safari") } }
                 }
                 Section { LabeledContent("版本", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "") }

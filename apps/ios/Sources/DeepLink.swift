@@ -7,6 +7,7 @@ import UserNotifications
 //   aiw://takeover/<machine>?task=<task id> that task in takeover (no task: that computer's desktop, takeover)
 //   aiw://monitor/<watch id>                追踪 with that price / page watch highlighted, 立即重试 on top
 //   aiw://chat[?m=<message id>]             the home chat at the newest message, or scrolled to that message (v3.9.14)
+//   aiw://calls                             the 通话记录 list (v4.0.42)
 //   aiw://call[?video=1] / aiw://voice      open voice (default) or video call immediately (v4.0.11; Shortcuts / Back Tap / Action Button)
 // aiw://import… stays the share extension's (Import.swift). A cold launch works the same way: onOpenURL (or the
 // notification tap) stores the target here, and RootView takes it as soon as it is on screen (after sign-in).
@@ -19,6 +20,7 @@ enum DeepTarget: Equatable {
     case bots(conv: String?, group: String?)
     case call(video: Bool)
     case callrec(String)
+    case callrecs
     case translate(mode: String, target: String?)
 
     init?(_ url: URL) {
@@ -49,8 +51,9 @@ enum DeepTarget: Equatable {
         case "video":
             self = .call(video: true)
         case "callrec":
-            guard let id = parts.first, !id.isEmpty else { return nil }
-            self = .callrec(id)
+            if let id = parts.first, !id.isEmpty { self = .callrec(id) } else { self = .callrecs }
+        case "calls", "callrecs":   // v4.0.42 通话记录 list (Shortcuts / 轻点背面)
+            self = .callrecs
         case "translate":
             let m = (param("mode") ?? parts.first ?? "simultaneous").lowercased()
             self = .translate(mode: (m == "f2f" || m == "face_to_face") ? "face_to_face" : "simultaneous",

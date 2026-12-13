@@ -19,6 +19,7 @@ enum Route: Hashable {
     case task(String, takeover: Bool)   // a task's thread
     case newTask                       // a blank task view (files shared from other apps land here)
     case callrec(String)               // a call recording detail page (aiw://callrec/<id>)
+    case callrecs                      // v4.0.42 通话记录 list (aiw://calls, "+" menu, 长按图标)
 }
 
 final class HomeChat: ObservableObject {
@@ -575,6 +576,7 @@ struct HomeChatView: View {
                 Menu {
                     Button { mode = "task"; focused = true } label: { Label("新建任务", systemImage: "square.and.pencil") }
                     Button { openSheet(.history) } label: { Label("任务", systemImage: "list.bullet.rectangle") }
+                    Button { path.append(.callrecs) } label: { Label("通话记录", systemImage: "phone.arrow.down.left") }   // v4.0.42
                     Button { openSheet(.archive) } label: { Label("归档", systemImage: "archivebox") }
                     Button { openSheet(.tracking) } label: { Label("追踪", systemImage: "scope") }
                     Button { openSheet(.routine) } label: { Label("例程", systemImage: "arrow.triangle.2.circlepath") }

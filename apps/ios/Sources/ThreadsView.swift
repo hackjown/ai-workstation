@@ -36,6 +36,7 @@ struct RootView: View {
                     case .task(let id, let take): TaskPage(threadId: id, takeover: take)
                     case .newTask: ChatView(threadId: nil)
                     case .callrec(let id): CallRecordDetail(id: id)
+                    case .callrecs: CallRecordsView()
                     }
                 }
         }
@@ -92,6 +93,9 @@ struct RootView: View {
         case .callrec(let id):
             sheet = nil
             path = [.callrec(id)]
+        case .callrecs:
+            sheet = nil
+            path = [.callrecs]
         case .translate(let mode, let target):
             sheet = nil; path = []
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {

@@ -312,6 +312,10 @@ final class QuickActionSceneDelegate: NSObject, UIWindowSceneDelegate {
             DispatchQueue.main.async { DeepLinks.shared.pending = .call(video: true) }
             return true
         }
+        if t == "com.hackjown.aiworkstation.calls" {   // v4.0.42
+            DispatchQueue.main.async { DeepLinks.shared.pending = .callrecs }
+            return true
+        }
         return false
     }
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {

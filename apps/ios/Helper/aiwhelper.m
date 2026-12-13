@@ -1390,19 +1390,26 @@ static int cmdKeepaliveWatch(pid_t targetPid, NSString *bundleId) {
         printJSON(@{@"ok": @NO, @"error": @"only com.hackjown.aiworkstation allowed"});
         return 1;
     }
-    // Single-instance guard: terminate any previous watcher
+    // Single-instance guard. v4.0.45: a live watcher is KEPT (it finds the new aiw by itself via findAiwPid).
+    // Before, every relaunched aiw started a fresh watcher that SIGTERMed the old one, so the crash-loop counters and
+    // the backoff were reset each time and aiw got relaunched every 60 s forever (field log 12-14 06:25-06:40).
     NSString *oldStr = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:kWatchPidFile]
                                                  encoding:NSUTF8StringEncoding error:nil];
     pid_t oldPid = (pid_t)[oldStr intValue];
-    if (oldPid > 1 && oldPid != getpid()) {
-        kill(oldPid, SIGTERM);
+    if (oldPid > 1 && oldPid != getpid() && kill(oldPid, 0) == 0) {
+        char oname[64] = {0};
+        proc_name(oldPid, oname, sizeof(oname));
+        if (strstr(oname, "aiwhelper") != NULL) {
+            printJSON(@{@"ok": @YES, @"reused": @(oldPid)});
+            return 0;
+        }
     }
     [[NSString stringWithFormat:@"%d\n", getpid()] writeToFile:[NSString stringWithUTF8String:kWatchPidFile]
                                                     atomically:YES encoding:NSUTF8StringEncoding error:nil];
     chmod(kWatchPidFile, 0666);
 
     time_t lastLaunch = 0;
-    int backoff = 30;
+    int backoff = 60;   // v4.0.45: 60 -> 120 -> 300 -> 600 -> 1800 s; back to 60 only after aiw stayed up 10 min
     time_t launches[6] = {0};   // v4.0.40: crash-loop guard - the last relaunch times
     int nLaunch = 0;
     time_t holdUntil = 0;
@@ -1430,7 +1437,9 @@ static int cmdKeepaliveWatch(pid_t targetPid, NSString *bundleId) {
                 }
             }
             if (!dead && !frozen) {
-                backoff = 30;
+                // v4.0.45: aiw usually still looks alive at the first 30 s tick after a relaunch and then dies, which
+                // used to reset the backoff every time. Only a long, healthy run earns the short interval back.
+                if (lastLaunch == 0 || time(NULL) - lastLaunch >= 600) backoff = 60;
                 boostJetsam(getpid(), "守护");
                 NSString *fb = helperFrontBundle();
                 if (![fb isEqualToString:bundleId]) boostJetsam(cur, "aiw");
@@ -1449,6 +1458,7 @@ static int cmdKeepaliveWatch(pid_t targetPid, NSString *bundleId) {
             for (int i = 0; i < 6; i++) if (launches[i] && now - launches[i] < 600) recent++;
             if (recent >= 4) {
                 holdUntil = now + 600;
+                backoff = 1800;
                 memset(launches, 0, sizeof(launches));
                 watchNote([NSString stringWithFormat:@"10 分钟内已拉起 %d 次仍反复退出，暂停 10 分钟（%@）", recent,
                            dead ? @"进程已不在" : @"心跳停了"]);
@@ -1460,7 +1470,8 @@ static int cmdKeepaliveWatch(pid_t targetPid, NSString *bundleId) {
                 // Touch heartbeat so we give freshly launched Aiw time to boot and take over
                 FILE *fp = fopen(kWatchHbFile, "w");
                 if (fp) { fprintf(fp, "%ld\n", (long)now); fclose(fp); chmod(kWatchHbFile, 0666); }
-                backoff = (backoff < 120) ? backoff * 2 : 120;
+                backoff = backoff < 120 ? 120 : (backoff < 300 ? 300 : (backoff < 600 ? 600 : 1800));
+                watchNote([NSString stringWithFormat:@"已在后台拉起 aiw（%@），下次最早 %d 秒后", dead ? @"进程已不在" : @"心跳停了", backoff]);
             }
         }
     }

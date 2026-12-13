@@ -2013,6 +2013,31 @@ final class KeepAlive {
         hbTimer = t
     }
 
+    /// v4.0.45: after a background relaunch aiw died within a minute with no crash or memory report. Log every 10 s
+    /// for 90 s (state, whether the native assertion still holds, background time left, memory) and snapshot each
+    /// tick, so the last line and 退出原因 show the exact moment it froze or was ended.
+    private var probeTimer: DispatchSourceTimer?
+    func startLaunchProbe() {
+        guard probeTimer == nil else { return }
+        var n = 0
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 10, repeating: 10, leeway: .seconds(1))
+        timer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            n += 1
+            let app = UIApplication.shared
+            let st = app.applicationState == .active ? "前台" : (app.applicationState == .inactive ? "切换中" : "后台")
+            let remain = app.backgroundTimeRemaining
+            let rs = remain > 100_000 ? "不限" : String(format: "%.0f 秒", remain)
+            let valid = AIWNativeBackgroundAssertionValid()
+            AiwDiag.log("保活", "拉起后 \(n * 10) 秒：\(st)，原生断言\(valid ? "有效" : "已失效")，后台剩余 \(rs)，内存 \(ExitDiagnosis.footprintMB()) MB")
+            ExitDiagnosis.snapshot("拉起后 \(n * 10) 秒")
+            if n >= 9 || st == "前台" { timer.cancel(); self.probeTimer = nil }
+        }
+        probeTimer = timer
+        timer.resume()
+    }
+
     private func stopHeartbeatTimer() {
         hbTimer?.invalidate()
         hbTimer = nil
@@ -2024,6 +2049,14 @@ final class KeepAlive {
         lastHbAt = 0
         touchHeartbeatIfNeeded()
         guard !helperArmed else { return }
+        // v4.0.45: keep a watcher that is already running (its crash-loop counters and backoff live in it)
+        let cur = (try? String(contentsOfFile: "/tmp/aiw-keepalive-watch.pid", encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let old = pid_t(cur), old > 1, kill(old, 0) == 0 || errno == EPERM {
+            helperArmed = true
+            AiwDiag.log("保活", "沿用已在运行的后台守护（aiwhelper pid=\(old)）")
+            return
+        }
         let path = Bundle.main.bundleURL.appendingPathComponent("aiwhelper").path
         guard FileManager.default.fileExists(atPath: path) else { return }
         let bid = Bundle.main.bundleIdentifier ?? "com.hackjown.aiworkstation"

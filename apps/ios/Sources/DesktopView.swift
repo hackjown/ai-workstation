@@ -344,6 +344,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                 Hub.shared.setBackground(true)
                 DeviceBridge.shared.enterBackground()
                 KeepAlive.shared.start()
+                KeepAlive.shared.startLaunchProbe()   // v4.0.45
             }
         }
         return true

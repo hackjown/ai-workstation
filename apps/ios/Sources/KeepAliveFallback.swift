@@ -16,7 +16,7 @@ enum AiwDiag {
         lock.lock(); defer { lock.unlock() }
         var lines = UserDefaults.standard.stringArray(forKey: key) ?? []
         lines.append(line)
-        if lines.count > 200 { lines.removeFirst(lines.count - 200) }
+        if lines.count > 400 { lines.removeFirst(lines.count - 400) }   // v4.0.40: 200 -> 400
         UserDefaults.standard.set(lines, forKey: key)
     }
     static func lines(_ area: String? = nil, last n: Int = 60) -> [String] {

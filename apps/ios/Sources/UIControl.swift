@@ -2005,6 +2005,8 @@ final class KeepAlive {
                 }
             }
             self.touchHeartbeatIfNeeded()
+            self.ensureHelperAlive()
+            ExitDiagnosis.snapshot()   // v4.0.40: the last alive moment, for the next launch's 退出原因
         }
         t.tolerance = 15
         RunLoop.main.add(t, forMode: .common)
@@ -2029,6 +2031,30 @@ final class KeepAlive {
         if pid > 0 {
             helperArmed = true
             AiwDiag.log("保活", "已启用后台自拉起守护（aiwhelper pid=\(pid)）")
+        }
+    }
+
+    /// v4.0.40: helperArmed stayed true after iOS killed the detached aiwhelper, so nothing ever started it again
+    /// (03:27–09:12 had no relaunch at all). Each heartbeat checks the watcher's pid and starts a new one when it is gone.
+    private var lastHelperCheck: TimeInterval = 0
+    func ensureHelperAlive() {
+        guard wanted, UIControl.shared.available else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastHelperCheck >= 50 else { return }
+        lastHelperCheck = now
+        let s = (try? String(contentsOfFile: "/tmp/aiw-keepalive-watch.pid", encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let pid = pid_t(s) ?? 0
+        let alive = pid > 1 && (kill(pid, 0) == 0 || errno == EPERM)
+        if !alive {
+            if helperArmed { AiwDiag.log("保活", "后台守护 aiwhelper 已不在（被系统结束），重新启动") }
+            helperArmed = false
+            armHelperWatchdog()
+        }
+        if let note = try? String(contentsOfFile: "/tmp/aiw-keepalive-note", encoding: .utf8),
+           !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            try? FileManager.default.removeItem(atPath: "/tmp/aiw-keepalive-note")
+            for l in note.split(separator: "\n").suffix(5) { AiwDiag.log("保活", "守护：\(l)") }
         }
     }
 

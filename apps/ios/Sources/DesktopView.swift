@@ -326,6 +326,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     /// 3.8: the notification delegate is set before launch finishes, so a tap that cold-launches Aiw reaches it.
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = NotifyDelegate.shared
+        // v4.0.40: what ended the previous process (crash / jetsam / reclaimed), before anything else touches memory
+        ExitDiagnosis.checkPreviousExit(backgroundLaunch: application.applicationState == .background)
         // v4.0.29: when silently revived in the background by aiwhelper keepalive-watch after a WeChat/phone call exit,
         // SwiftUI's WindowGroup.onAppear / scenePhase transition may not run yet — bootstrap DeviceBridge + KeepAlive here!
         if API.shared.configured {
@@ -342,6 +344,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         }
         return true
     }
+    func applicationWillTerminate(_ application: UIApplication) { ExitDiagnosis.markCleanExit() }   // v4.0.40
     func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession, options: UIScene.ConnectionOptions) -> UISceneConfiguration {
         _ = QuickActionSceneDelegate.route(options.shortcutItem)
         let cfg = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)

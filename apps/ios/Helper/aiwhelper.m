@@ -5,6 +5,7 @@
 #import <limits.h>
 #import <dlfcn.h>
 #import <signal.h>
+#import <errno.h>
 #import <objc/message.h>
 
 // TrollStore root helper for safe iPhone system & app cache scanning and cleaning.
@@ -1337,6 +1338,33 @@ static BOOL relaunchAiwBackground(NSString *bundleId) {
     return launched;
 }
 
+// v4.0.40: jetsam band for a background keep-alive. aiw was cold-launched every minute at night (iOS maintenance
+// window = memory pressure): an app held only by a background assertion sits in a low jetsam band and is the first
+// thing killed. The watcher (root) lifts aiw - and itself - to the band iOS gives background audio apps, every tick
+// (RunningBoard may put it back on its next state change). Foreground aiw is left as RunningBoard sets it.
+#define AIW_MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES 2
+#define AIW_JETSAM_PRIORITY_AUDIO_AND_ACCESSORY 12
+typedef struct { int32_t priority; uint64_t user_data; } aiw_memorystatus_priority_properties_t;
+extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);
+static int gBoostErr = 0;
+static void boostJetsam(pid_t pid, const char *who) {
+    if (pid <= 1) return;
+    aiw_memorystatus_priority_properties_t props = { AIW_JETSAM_PRIORITY_AUDIO_AND_ACCESSORY, 0 };
+    int r = memorystatus_control(AIW_MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES, pid, 0, &props, sizeof(props));
+    int e = errno;
+    if (r != 0 && gBoostErr != e) {
+        gBoostErr = e;
+        FILE *fp = fopen("/tmp/aiw-keepalive-note", "a");
+        if (fp) { fprintf(fp, "提升 %s 内存优先级失败 errno=%d\n", who, e); fclose(fp); chmod("/tmp/aiw-keepalive-note", 0666); }
+    } else if (r == 0) {
+        gBoostErr = 0;
+    }
+}
+static void watchNote(NSString *msg) {
+    FILE *fp = fopen("/tmp/aiw-keepalive-note", "a");
+    if (fp) { fprintf(fp, "%s\n", msg.UTF8String); fclose(fp); chmod("/tmp/aiw-keepalive-note", 0666); }
+}
+
 static const char *kWatchPidFile = "/tmp/aiw-keepalive-watch.pid";
 static const char *kWatchWantFile = "/tmp/aiw-keepalive-want";
 static const char *kWatchHbFile = "/tmp/aiw-keepalive-hb";
@@ -1375,6 +1403,10 @@ static int cmdKeepaliveWatch(pid_t targetPid, NSString *bundleId) {
 
     time_t lastLaunch = 0;
     int backoff = 30;
+    time_t launches[6] = {0};   // v4.0.40: crash-loop guard - the last relaunch times
+    int nLaunch = 0;
+    time_t holdUntil = 0;
+    boostJetsam(getpid(), "守护");
     for (;;) {
         // v4.0.31 power: wake every 30s instead of 5s (6x fewer wakeups/day)
         sleep(30);
@@ -1399,6 +1431,9 @@ static int cmdKeepaliveWatch(pid_t targetPid, NSString *bundleId) {
             }
             if (!dead && !frozen) {
                 backoff = 30;
+                boostJetsam(getpid(), "守护");
+                NSString *fb = helperFrontBundle();
+                if (![fb isEqualToString:bundleId]) boostJetsam(cur, "aiw");
                 continue;
             }
             // Do not relaunch while system phone call screen is active
@@ -1407,7 +1442,20 @@ static int cmdKeepaliveWatch(pid_t targetPid, NSString *bundleId) {
 
             time_t now = time(NULL);
             if (now - lastLaunch < backoff) continue;
+            if (now < holdUntil) continue;
+            // v4.0.40: 4 relaunches within 10 minutes = aiw dies right after each start (a crash loop or memory):
+            // stop for 10 minutes instead of burning battery, and say so in the app's log
+            int recent = 0;
+            for (int i = 0; i < 6; i++) if (launches[i] && now - launches[i] < 600) recent++;
+            if (recent >= 4) {
+                holdUntil = now + 600;
+                memset(launches, 0, sizeof(launches));
+                watchNote([NSString stringWithFormat:@"10 分钟内已拉起 %d 次仍反复退出，暂停 10 分钟（%@）", recent,
+                           dead ? @"进程已不在" : @"心跳停了"]);
+                continue;
+            }
             lastLaunch = now;
+            launches[nLaunch++ % 6] = now;
             if (relaunchAiwBackground(bundleId)) {
                 // Touch heartbeat so we give freshly launched Aiw time to boot and take over
                 FILE *fp = fopen(kWatchHbFile, "w");

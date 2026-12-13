@@ -785,10 +785,21 @@ class Chat:
                     lines.append(f"{'用户' if r['role'] == 'user' else '助理'}：{t[:200]}")
             system += "\n\n再早一点的聊天（摘要还没整理进去）：\n" + "\n".join(lines)
         msgs = [{"role": "system", "content": system}]
-        for r in win:
+        for i, r in enumerate(win):
             t = self.render(r)
             if not t:
                 continue
+            if r["role"] == "user" and i < len(win) - 1:   # v4.0.40: what an earlier picture said stays in view
+                try:
+                    from . import chat_vision as _cv
+                    for a in ((r.get("data") or {}).get("attachments") or [])[:_cv.MAX_IMAGES]:
+                        if isinstance(a, dict) and _cv.is_image(a):
+                            seen = (_cv.cache_get(self.store, a.get("artifact") or "")
+                                    or _cv.cache_get(self.store, a.get("name") or ""))
+                            if seen:
+                                t += f"\n［图片 {a.get('name') or ''} 的内容］{seen[:1500]}"
+                except Exception as e:  # noqa: BLE001
+                    log.info("picture history: %s", e)
             role = "user" if r["role"] == "user" else "assistant"
             if msgs[-1]["role"] == role and len(msgs) > 1:   # some gateways refuse two turns of one role in a row
                 msgs[-1]["content"] += "\n\n" + t
@@ -1000,6 +1011,55 @@ class Chat:
         self.background(self.after_exchange(user, out["messages"]))
         return out
 
+    # ------------------------------------------------------------------ v4.0.40: pictures in the chat
+    def _earlier_images(self) -> list:
+        """The image attachments of the user's previous message (within 30 min), for 「看看这张图」 with none attached."""
+        rows = [_row(x) for x in self.store._x("SELECT * FROM chat_messages WHERE conv=? ORDER BY seq DESC LIMIT 8",
+                                                (CONV,))]
+        users = [r for r in rows if r["role"] == "user"]
+        for r in users[1:3]:   # users[0] is the message being answered
+            if time.time() - float(r.get("created_at") or 0) > 1800:
+                break
+            att = (r.get("data") or {}).get("attachments") or []
+            if att:
+                return att
+        return []
+
+    async def _with_pictures(self, messages: list, text: str, attachments: Optional[list], llm):
+        """(messages, fallback): the pictures of this turn put in front of the chat model. A model that reads images
+        gets them as image_url parts and fallback() gives the text-read version if the call fails; any other model
+        gets the vision model's reading as text right away (fallback None)."""
+        from . import chat_vision as _cv
+        try:
+            picked = _cv.pick(attachments, text, self._earlier_images)
+            items = []
+            for a in picked:
+                p = _cv.local_of(a, self._allowed)
+                b = _cv.jpeg_b64(p) if p else None
+                if b:
+                    items.append((a.get("name") or os.path.basename(p), p, b))
+            if not items:
+                return messages, None
+            from agent_runtime.grounding import model_name as _mn
+
+            eyes = None
+            try:
+                eyes = self.sessions._vision_llm() if self.sessions and hasattr(self.sessions, "_vision_llm") else None
+            except Exception as e:  # noqa: BLE001
+                log.warning("chat eyes: %s", e)
+
+            async def as_text():
+                return _cv.with_text(messages, await _cv.read_all(self.store, eyes, items, text))
+
+            # no separate vision model configured: the chat model is the eyes (vision_chain is empty exactly when
+            # the main model looks itself), so it gets the pictures; a refusal still ends in the plain-text note
+            if eyes is None or _cv.main_sees(self.store, _mn(llm)):
+                return _cv.with_images(messages, [b for _, _, b in items]), as_text
+            return await as_text(), None
+        except Exception as e:  # noqa: BLE001  never lose the reply over a picture
+            log.warning("chat pictures: %s", e)
+            return messages, None
+
     async def _reply_cancellable(self, text: str, say, attachments: Optional[list] = None) -> dict:
         """The reply runs as its own task so 停止 (POST /api/chat/cancel) can end it; what streamed so far is kept."""
         shown: list[str] = []
@@ -1125,6 +1185,19 @@ class Chat:
             fb = _B.files_block([a for a in attachments if isinstance(a, dict)])
             if fb:
                 parts.append(fb)
+        try:   # v4.0.40: an engine is told what the pictures say too (it may not open image files itself)
+            from . import chat_vision as _cv
+            pics = []
+            for a in _cv.pick(attachments, text, self._earlier_images):
+                p = _cv.local_of(a, self._allowed)
+                b = _cv.jpeg_b64(p) if p else None
+                if b:
+                    pics.append((a.get("name") or os.path.basename(p), p, b))
+            eyes = self.sessions._vision_llm() if pics and hasattr(self.sessions, "_vision_llm") else None
+            if pics and eyes is not None:
+                parts.append(await _cv.read_all(self.store, eyes, pics, text))
+        except Exception as e:  # noqa: BLE001
+            log.warning("engine pictures: %s", e)
         parts.append(text)
         prompt = "\n\n".join(p for p in parts if p)
         try:
@@ -1174,6 +1247,7 @@ class Chat:
         parts, offer = [], None
         try:
             llm = await self._chat_llm(text)
+            messages, pic_fallback = await self._with_pictures(messages, text, attachments, llm)
             for rnd in range(TOOL_ROUNDS + 1):
                 flt = OfferFilter()
 
@@ -1181,7 +1255,16 @@ class Chat:
                     vis = _f.feed(piece)
                     if vis and on_delta:
                         await on_delta(vis)
-                r = await llm.chat(messages, schemas if (schemas and rnd < TOOL_ROUNDS) else None, 1500, cb)
+                try:
+                    r = await llm.chat(messages, schemas if (schemas and rnd < TOOL_ROUNDS) else None, 1500, cb)
+                except Exception as e:  # noqa: BLE001  v4.0.40: a gateway that refuses image parts gets the text read
+                    if rnd != 0 or pic_fallback is None:
+                        raise
+                    log.warning("chat with pictures failed, retrying with the vision model's text: %s", e)
+                    messages, pic_fallback = await pic_fallback(), None
+                    flt = OfferFilter()
+                    r = await llm.chat(messages, schemas if (schemas and rnd < TOOL_ROUNDS) else None, 1500,
+                                       lambda piece, _f=flt: cb(piece, _f))
                 if not flt.raw:   # the provider gave the answer without calling back
                     flt.feed(r.get("content") or "")
                 vis, off = flt.finish()

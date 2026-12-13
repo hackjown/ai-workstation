@@ -555,8 +555,19 @@ struct AutoUnlockSettingsView: View {
         let modes = (info["UIBackgroundModes"] as? [String]) ?? []
         out.append("后台模式：\(modes.joined(separator: ", "))")
         out.append("")
-        out.append("—— 最近记录 ——")
-        out += AiwDiag.lines(last: 60)
+        // v4.0.40: each area keeps its own tail, so a busy keep-alive log can no longer push the unlock failures out
+        let exits = ExitDiagnosis.history.suffix(10)
+        out.append("—— 最近退出原因（\(exits.count)）——")
+        out += exits.isEmpty ? ["（还没有记录：升级后的下一次退出才会记下）"] : Array(exits)
+        out.append("")
+        out.append("—— 解锁记录 ——")
+        out += AiwDiag.lines("解锁", last: 30)
+        out.append("")
+        out.append("—— 保活记录 ——")
+        out += AiwDiag.lines("保活", last: 40)
+        out.append("")
+        out.append("—— 其他记录 ——")
+        out += AiwDiag.lines(last: 400).filter { !$0.contains("[解锁]") && !$0.contains("[保活]") && !$0.contains("[退出]") }.suffix(20)
         return out.joined(separator: "\n")
     }
 }

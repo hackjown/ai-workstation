@@ -8,4 +8,6 @@
   <key>com.apple.springboard.launchapplications</key><true/>
   <key>com.apple.frontboard.launchapplications</key><true/>
   <key>com.apple.backboardd.launchapplications</key><true/>
+  <!-- v4.0.40: memorystatus_control (jetsam band of aiw and the watcher) -->
+  <key>com.apple.private.memorystatus</key><true/>
 </dict></plist>

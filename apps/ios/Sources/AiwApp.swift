@@ -55,6 +55,7 @@ struct AiwApp: App {
                     DeviceBridge.shared.enterBackground()
                 }
                 HighRefresh.shared.update(enabled: force120, foreground: p == .active)   // invalidated in the background
+                if p != .inactive { ExitDiagnosis.snapshot(p == .active ? "回到前台" : "退到后台") }   // v4.0.40
             }
         }
     }

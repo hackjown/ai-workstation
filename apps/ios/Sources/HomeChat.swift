@@ -554,10 +554,10 @@ struct HomeChatView: View {
             }
             ToolbarItem(placement: .principal) { MateTitle(title: m.agent, status: liveStatus, threadId: nil, showMate: !m.staged) }
             ToolbarItemGroup(placement: .navigationBarTrailing) {
-                // v4.0.11 / v4.0.29: 通话弹窗菜单（语音通话 / 视频通话 / 实时翻译）
+                // v4.0.11 / v4.0.29 / v4.0.44: 通话弹窗菜单（语音通话 / 视频通话 / 实时翻译 / 通话记录）
                 Menu {
                     Button { callVideo = false; showCall = true } label: {
-                        Label("语音通话（聊天 / 操控 iPhone）", systemImage: "mic.fill")
+                        Label("语音通话", systemImage: "mic.fill")
                     }
                     Button { callVideo = true; showCall = true } label: {
                         Label("视频通话", systemImage: "video.fill")
@@ -566,6 +566,8 @@ struct HomeChatView: View {
                     Button { translateMode = "simultaneous"; translateTarget = nil; showTranslate = true } label: {
                         Label("实时翻译（同声传译）", systemImage: "globe")
                     }
+                    // v4.0.44: 通话记录 moved here from the "+" menu, under 实时翻译
+                    Button { path.append(.callrecs) } label: { Label("通话记录", systemImage: "phone.arrow.down.left") }
                 } label: {
                     Image(systemName: "phone").font(.system(size: 17))
                 }
@@ -576,7 +578,6 @@ struct HomeChatView: View {
                 Menu {
                     Button { mode = "task"; focused = true } label: { Label("新建任务", systemImage: "square.and.pencil") }
                     Button { openSheet(.history) } label: { Label("任务", systemImage: "list.bullet.rectangle") }
-                    Button { path.append(.callrecs) } label: { Label("通话记录", systemImage: "phone.arrow.down.left") }   // v4.0.42
                     Button { openSheet(.archive) } label: { Label("归档", systemImage: "archivebox") }
                     Button { openSheet(.tracking) } label: { Label("追踪", systemImage: "scope") }
                     Button { openSheet(.routine) } label: { Label("例程", systemImage: "arrow.triangle.2.circlepath") }

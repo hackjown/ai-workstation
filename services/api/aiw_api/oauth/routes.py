@@ -10,6 +10,8 @@
   PATCH  /api/connections/{id}                  v3.9.41 preset options without re-authorizing: {proxy, expose, allow_tools,
                                                 resource_mode, scopes} (scopes / resource_mode apply at the next 授权)
   GET    /api/oauth/callback                    the redirect URI (no API token: the single-use state is the proof)
+  POST   /api/oauth/callback-paste              v4.0.44 {url}: the callback address pasted from the browser's address bar
+                                                when the loopback redirect could not reach aiw (no SSH tunnel needed)
   GET    /api/oauth/settings                    {public_url, redirect_uri, providers:{id:{configured, client_id, help}}}
   PUT    /api/oauth/settings                    {public_url?, providers?:{id:{client_id, client_secret}}}
 """
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import html
 import re
+from urllib.parse import parse_qs, urlparse
 
 from fastapi import Body, Depends, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -37,6 +40,19 @@ def _page(ok: bool, title: str, msg: str) -> HTMLResponse:
             "<script>try{window.opener&&window.opener.postMessage({aiwOAuth:%s},'*')}catch(e){}"
             "setTimeout(function(){try{window.close()}catch(e){}},1500)</script></body>" % ("true" if ok else "false"))
     return HTMLResponse(body, status_code=200 if ok else 400)
+
+
+def parse_pasted_callback(text: str) -> dict:
+    """v4.0.44: code/state/error from a pasted callback URL, a bare query string, or text that contains one."""
+    t = (text or "").strip()
+    m = re.search(r"https?://\S+", t)
+    if m:
+        t = m.group(0)
+    query = urlparse(t).query if "://" in t else t.lstrip("?")
+    if "#" in query:
+        query = query.split("#", 1)[0]
+    q = parse_qs(query, keep_blank_values=False)
+    return {k: v[0].strip() for k, v in q.items() if k in ("code", "state", "error", "error_description") and v}
 
 
 def mount(app, store, secrets, notifier, auth) -> None:
@@ -176,6 +192,28 @@ def mount(app, store, secrets, notifier, auth) -> None:
         except Exception:  # noqa: BLE001
             pass
         return _page(True, f"{rec.get('name') or rec['id']} 已连接", "授权成功，Agent 现在可以直接调用它了。")
+
+    @app.post("/api/oauth/callback-paste", dependencies=[Depends(auth)])
+    async def oauth_callback_paste(body: dict = Body(...)):
+        """v4.0.44: the browser was sent to http://127.0.0.1:<port>/api/oauth/callback?code=…&state=… and that page
+        did not open (aiw runs on another machine). The user pastes that address; we finish the same callback here.
+        The single-use state still proves the request came from an authorization aiw started."""
+        q = parse_pasted_callback(str(body.get("url") or ""))
+        if not q.get("state"):
+            raise HTTPException(400, "没找到授权信息：请复制授权后打不开的那个页面的完整地址（包含 code= 和 state=）")
+        try:
+            rec = await conns.callback(q["state"], q.get("code", ""), q.get("error", ""), q.get("error_description", ""))
+        except core.OAuthError as e:
+            raise HTTPException(400, str(e))
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f"连接失败：{type(e).__name__}: {str(e)[:200]}")
+        if rec.get("retry_url"):
+            return {"ok": False, "retry_url": rec["retry_url"]}
+        try:
+            await notifier.broadcast({"type": "connection", "id": rec["id"], "status": "ok"})
+        except Exception:  # noqa: BLE001
+            pass
+        return {"ok": True, "id": rec["id"], "name": rec.get("name") or rec["id"]}
 
     @app.get("/api/oauth/settings", dependencies=[Depends(auth)])
     async def oauth_settings():

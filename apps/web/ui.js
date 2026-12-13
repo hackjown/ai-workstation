@@ -819,7 +819,7 @@ function connSection(mcp) {
         ${row("要登记的重定向 URI", "在各家开发者控制台创建 OAuth 客户端时，把这个地址填进「重定向 URI / Callback URL」", `<span class="mono" id="connRedirect">${esc(cfg.redirect_uri || "")}</span>`)}
         ${row("连接器代理", "连接器的授权和调用走这个代理（http:// / socks5://），比如从国内访问 Adobe；单个连接器里填的优先", `<input name="conn_proxy" autocomplete="off" placeholder="留空 = 不用代理（或环境变量 HTTPS_PROXY）" value="${esc(cfg.proxy || "")}" />`)}
         ${provRows}
-        <div class="savebar"><span class="note">client_secret 加密保存；用回环地址时只能在 aiw 服务器本机的浏览器里完成登录</span><button class="btn sm primary">保存</button></div>
+        <div class="savebar"><span class="note">client_secret 加密保存；用回环地址时，授权完跳到 127.0.0.1 打不开也没关系：把地址栏的完整地址粘回连接器里点「完成授权」</span><button class="btn sm primary">保存</button></div>
       </details>
     </form></section>`;
 }
@@ -893,7 +893,16 @@ async function connOAuthResult(r, label, st) {
   if (r.status !== "authorize") { if (st) { st.textContent = r.message || "连接失败"; st.style.color = "var(--bad)"; } return; }
   const w = window.open(r.authorize_url, "_blank");
   if (!w) location.href = r.authorize_url;
-  if (st) st.textContent = "在新页面里登录并授权…（回调地址 " + (r.redirect_uri || "") + "）";
+  if (st) {
+    // v4.0.44: with the loopback callback the last page usually does not open (aiw is on another machine):
+    // paste its address here instead of opening an SSH tunnel
+    const loop = /^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(r.redirect_uri || "");
+    if (loop) {
+      st.innerHTML = `在新页面里登录并授权。最后跳到 <span class="mono">127.0.0.1</span> 打不开时，复制地址栏里的完整地址，粘到这里：
+        <span class="inl"><input id="cp_${esc(r.id)}" autocomplete="off" placeholder="http://127.0.0.1:…/api/oauth/callback?state=…&code=…" />
+        <button type="button" class="btn sm primary" onclick="connPasteCallback('${esc(r.id)}','${esc(label)}')">完成授权</button></span>`;
+    } else st.textContent = "在新页面里登录并授权…（回调地址 " + (r.redirect_uri || "") + "）";
+  }
   const t0 = Date.now();
   const poll = async () => {
     let lst = {}; try { lst = await api("GET", "/api/connections"); } catch (e) { return; }
@@ -903,6 +912,15 @@ async function connOAuthResult(r, label, st) {
     if (Date.now() - t0 < 5 * 60 * 1000) setTimeout(poll, 2000);
   };
   setTimeout(poll, 2000);
+}
+async function connPasteCallback(cid, label) {
+  const i = $("cp_" + cid); const url = ((i && i.value) || "").trim();
+  if (!url) { toast("先粘贴授权后那个页面的地址"); return; }
+  try {
+    const r = await api("POST", "/api/oauth/callback-paste", { url });
+    if (r.retry_url) { window.open(r.retry_url, "_blank"); toast("权限范围有变，请在新页面里再授权一次"); return; }
+    toast(`${r.name || label} 已连接`); loadSettings();
+  } catch (err) { toast("授权失败：" + err.message); }
 }
 async function connOAuth(id, extra) {
   const c = CONNECTORS.find((x) => x.id === id); const st = $("cs_" + id); st.style.color = "";

@@ -46,3 +46,50 @@ async def test_chat_model_gets_the_picture(stack, tmp_path):
     user = [m for m in fake.chats[-1]["messages"] if m["role"] == "user"][-1]
     assert isinstance(user["content"], list)
     assert any(p.get("type") == "image_url" for p in user["content"])
+
+
+# ---------------------------------------------------------------- v4.0.41 videos
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+
+import pytest  # noqa: E402
+
+
+def test_frame_times_and_pick():
+    assert cv.frame_times(60, 12)[0] == 2.5 and len(cv.frame_times(60, 12)) == 12
+    assert len(cv.frame_times(3, 12)) == 3
+    assert cv.pick_videos([{"name": "a.mov"}, {"name": "b.jpg"}], "", lambda: []) == [{"name": "a.mov"}]
+    assert cv.pick_videos([], "视频里说了什么", lambda: [{"name": "c.mp4"}]) == [{"name": "c.mp4"}]
+    assert cv.pick([{"name": "a.mov"}], "看看", lambda: []) == []
+
+
+def test_video_block_words():
+    b = cv.video_block("a.mov", {"duration": 75, "frames": 12, "visual": "[00:01] 一只猫", "transcript": "你好",
+                                 "audio": True})
+    assert "01:15" in b and "一只猫" in b and "你好" in b
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="no ffmpeg")
+async def test_digest_real_clip(tmp_path):
+    clip = tmp_path / "c.mp4"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=6:size=320x240:rate=10",
+                    "-pix_fmt", "yuv420p", str(clip)], check=True)
+    rec = await cv.digest_video(None, None, str(clip))
+    assert rec["frames"] == 5 and rec["sheet"] and not rec["audio"] and rec["duration"] > 5
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="no ffmpeg")
+async def test_chat_model_gets_the_video_sheet(stack, tmp_path):
+    client, app, scripts, fake = stack
+    up = tmp_path / "artifacts" / "uploads"
+    up.mkdir(parents=True, exist_ok=True)
+    clip = up / "1700000000-v.mp4"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=4:size=320x240:rate=10",
+                    "-pix_fmt", "yuv420p", str(clip)], check=True)
+    fake.route = "chat"
+    fake.replies = ["是测试画面。"]
+    await client.post("/api/chat/send", json={"text": "这是什么", "attachments": [
+        {"name": "v.mp4", "artifact": str(clip), "kind": "video"}], "stream": False})
+    user = [m for m in fake.chats[-1]["messages"] if m["role"] == "user"][-1]
+    assert any(p.get("type") == "image_url" for p in user["content"])
+    assert any("视频 v.mp4" in (p.get("text") or "") for p in user["content"])

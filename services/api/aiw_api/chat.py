@@ -798,6 +798,10 @@ class Chat:
                                     or _cv.cache_get(self.store, a.get("name") or ""))
                             if seen:
                                 t += f"\n［图片 {a.get('name') or ''} 的内容］{seen[:1500]}"
+                        elif isinstance(a, dict) and _cv.is_video(a):   # v4.0.41
+                            v = _cv.video_cache_get(self.store, a.get("name") or "")
+                            if v:
+                                t += "\n" + _cv.video_block(a.get("name") or "", v)[:2000]
                 except Exception as e:  # noqa: BLE001
                     log.info("picture history: %s", e)
             role = "user" if r["role"] == "user" else "assistant"
@@ -1026,19 +1030,24 @@ class Chat:
         return []
 
     async def _with_pictures(self, messages: list, text: str, attachments: Optional[list], llm):
-        """(messages, fallback): the pictures of this turn put in front of the chat model. A model that reads images
-        gets them as image_url parts and fallback() gives the text-read version if the call fails; any other model
-        gets the vision model's reading as text right away (fallback None)."""
+        """(messages, fallback): the pictures and videos of this turn put in front of the chat model. A model that
+        reads images gets them (a video as one time-labelled frame grid + its transcript) as image_url parts and
+        fallback() gives the text-read version if the call fails; any other model gets the vision model's reading as
+        text right away (fallback None). v4.0.40 pictures, v4.0.41 videos."""
         from . import chat_vision as _cv
         try:
-            picked = _cv.pick(attachments, text, self._earlier_images)
             items = []
-            for a in picked:
+            for a in _cv.pick(attachments, text, self._earlier_images):
                 p = _cv.local_of(a, self._allowed)
                 b = _cv.jpeg_b64(p) if p else None
                 if b:
                     items.append((a.get("name") or os.path.basename(p), p, b))
-            if not items:
+            vids = []   # (name, path, rec)
+            for a in _cv.pick_videos(attachments, text, self._earlier_images):
+                p = _cv.local_of(a, self._allowed)
+                if p:
+                    vids.append((a.get("name") or os.path.basename(p), p))
+            if not items and not vids:
                 return messages, None
             from agent_runtime.grounding import model_name as _mn
 
@@ -1047,14 +1056,55 @@ class Chat:
                 eyes = self.sessions._vision_llm() if self.sessions and hasattr(self.sessions, "_vision_llm") else None
             except Exception as e:  # noqa: BLE001
                 log.warning("chat eyes: %s", e)
+            direct = eyes is None or _cv.main_sees(self.store, _mn(llm))
+            secrets = getattr(self.sessions, "secrets", None)
+
+            recs = []
+            for name, p in vids:
+                cached = _cv.video_cache_get(self.store, name) or _cv.video_cache_get(self.store, p) or {}
+                need_frames = direct or not cached.get("visual")
+                if need_frames or "transcript" not in cached:
+                    rec = await _cv.digest_video(self.store, secrets, p, want_asr="transcript" not in cached)
+                    if not rec.get("error"):
+                        for k in ("transcript", "visual"):
+                            if k in cached and not rec.get(k):
+                                rec[k] = cached[k]
+                else:
+                    rec = dict(cached)
+                recs.append((name, p, rec))
+
+            async def video_text_blocks(read_now: bool) -> list[str]:
+                out = []
+                for name, p, rec in recs:
+                    r = dict(rec)
+                    if read_now and not r.get("visual") and r.get("sheet"):
+                        r["visual"] = await _cv.read_sheet(eyes, r["sheet"], text)
+                    if not r.get("error"):
+                        _cv.video_cache_put(self.store, [name, p], r)
+                    out.append(_cv.video_block(name, r))
+                return out
 
             async def as_text():
-                return _cv.with_text(messages, await _cv.read_all(self.store, eyes, items, text))
+                blocks = []
+                if items:
+                    blocks.append(await _cv.read_all(self.store, eyes, items, text))
+                blocks += await video_text_blocks(True)
+                return _cv.with_text(messages, "\n\n".join(b for b in blocks if b))
 
-            # no separate vision model configured: the chat model is the eyes (vision_chain is empty exactly when
-            # the main model looks itself), so it gets the pictures; a refusal still ends in the plain-text note
-            if eyes is None or _cv.main_sees(self.store, _mn(llm)):
-                return _cv.with_images(messages, [b for _, _, b in items]), as_text
+            if direct:
+                sheets = []
+                vblocks = []
+                for name, p, rec in recs:
+                    r = dict(rec)
+                    if r.get("sheet"):
+                        sheets.append(r["sheet"])
+                        r["sheet_sent"] = True
+                    if not r.get("error"):
+                        _cv.video_cache_put(self.store, [name, p], r)
+                    vblocks.append(_cv.video_block(name, r))
+                msgs = _cv.with_text(messages, "\n\n".join(vblocks)) if vblocks else messages
+                imgs = [b for _, _, b in items] + sheets
+                return (_cv.with_images(msgs, imgs) if imgs else msgs), as_text
             return await as_text(), None
         except Exception as e:  # noqa: BLE001  never lose the reply over a picture
             log.warning("chat pictures: %s", e)

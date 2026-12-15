@@ -842,7 +842,12 @@ struct RealtimeScreenControlSection: View {
         await MainActor.run { saving = true }
         do {
             let m = try await API.shared.obj("PATCH", "/api/settings/models", patch)
-            await MainActor.run { apply(m); saving = false; err = "" }
+            // a server older than 4.0.48 answers 200 but drops keys it does not know, so the switch would snap back
+            let dropped = patch.keys.contains { m[$0] == nil || m[$0] is NSNull }
+            await MainActor.run {
+                apply(m); saving = false
+                err = dropped ? "服务器还不认识这个设置：需要把 aiw 服务端升级到 4.0.48 后才能打开。" : ""
+            }
         } catch {
             await MainActor.run { saving = false; err = "没能保存：" + error.localizedDescription }
         }

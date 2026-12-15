@@ -191,6 +191,45 @@ TOOLS: dict[str, tuple] = {
     "phone_history": ("phone.control", False, "通过巨魔底层辅助程序读取 iPhone 最近的系统通话记录（号码、联系人、时间、时长、归属地、已接/未接/呼出）",
                       {"limit": {"type": "integer", "description": "返回条数 1-100，默认 20"},
                        "filter": {"type": "string", "enum": ["all", "missed", "incoming", "outgoing"], "description": "筛选类型，默认 all"}}, []),
+    # v4.0.48 「我的 Mac」(aiw 版 Skydive): the aiw menu-bar app on the user's Mac (apps/mac) registers as a device with
+    # platform "mac" and capability mac.control. It reads the frontmost window's accessibility tree (AXUIElement),
+    # presses elements (AXPress, else a click at their center), posts mouse / keyboard events (CGEvent), opens apps /
+    # links (NSWorkspace) and grabs the screen with ScreenCaptureKit. Coordinates are screen points of the main display,
+    # origin top-left (the tree's frame units). mac_safety.py + the app itself refuse banking / payment apps.
+    "mac_open": ("mac.control", True, "在 Mac 上打开 App 或链接并切到前台：链接优先（url：https 链接或 App 的 scheme deep link），"
+                 "其次 bundle_id（如 com.apple.Safari、com.tencent.xinWeChat），其次 app（App 名称，如「备忘录」「Safari」）。"
+                 "返回前台 App 和新的控件树。会先请用户确认",
+                 {"url": {"type": "string", "description": "可选：要打开的链接（https://… 或 scheme://…），能直达页面时优先用"},
+                  "bundle_id": {"type": "string", "description": "可选：App 的 bundle id"},
+                  "app": {"type": "string", "description": "可选：App 名称（找不到时会用 Spotlight 搜）"}}, []),
+    "mac_tree": ("mac.control", False, "读取 Mac 当前最前面窗口的无障碍控件树（精简文本：[序号] 角色 标题/值 (x,y,w,h) 是否可按）。"
+                 "先用它找元素，再用 mac_press 的 index；树为空或看不懂时用 mac_screenshot",
+                 {"max_nodes": {"type": "integer", "description": "最多返回多少个节点 10-600，默认 250"},
+                  "max_depth": {"type": "integer", "description": "最大层数 1-60，默认 30"}}, []),
+    "mac_press": ("mac.control", True, "按下 Mac 控件树里的一个元素：index 是 mac_tree / 上一步返回的 tree 里的序号；先做 AXPress，"
+                  "不支持时在元素中心点击。返回 changed、前台 App 和新控件树。会先请用户确认",
+                  {"index": {"type": "integer", "description": "mac_tree 最近一次返回的元素序号"}}, ["index"]),
+    "mac_click": ("mac.control", True, "在 Mac 屏幕坐标点击：x、y 是屏幕点坐标（主屏左上角为原点，截图像素 ÷ scale），"
+                  "button 左/右键，count 点击次数（2 = 双击）。会先请用户确认",
+                  {"x": {"type": "number"}, "y": {"type": "number"},
+                   "button": {"type": "string", "enum": ["left", "right"]},
+                   "count": {"type": "integer", "description": "1-3，默认 1"}}, ["x", "y"]),
+    "mac_type": ("mac.control", True, "在 Mac 上输入文字：给 index 先聚焦该输入框（否则输入到当前焦点），enter=true 输入后按回车。"
+                 "会先请用户确认",
+                 {"text": {"type": "string", "description": "要输入的文字，最长 4000 字"},
+                  "index": {"type": "integer", "description": "输入框在 mac_tree 里的序号，可选"},
+                  "enter": {"type": "boolean", "description": "输入后按回车（发送/提交），默认否"}}, ["text"]),
+    "mac_key": ("mac.control", True, "在 Mac 上按快捷键或单键：如 cmd+t（新标签页）、cmd+l（地址栏）、cmd+space（Spotlight）、"
+                "return、escape、tab、up/down/left/right、cmd+shift+4。会先请用户确认",
+                {"keys": {"type": "string", "description": "快捷键，用 + 连接，如 cmd+t"}}, ["keys"]),
+    "mac_scroll": ("mac.control", True, "在 Mac 上滚动：direction up/down/left/right，amount 1-20 格（默认 5），"
+                   "可给 x、y 先把鼠标移到那里再滚。会先请用户确认",
+                   {"direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+                    "amount": {"type": "integer"}, "x": {"type": "number"}, "y": {"type": "number"}}, ["direction"]),
+    "mac_screenshot": ("mac.control", False, "截 Mac 主屏（ScreenCaptureKit，缩放后的 JPEG），图片附在下一步给你看。坐标按图片像素 ÷ scale "
+                       "换算成屏幕点。平时靠 mac_tree 和动作返回的 tree",
+                       {"max_side": {"type": "integer", "description": "长边像素上限 400-2400，默认 1440"},
+                        "quality": {"type": "number", "description": "JPEG 质量 0.3-0.95，默认 0.6"}}, []),
 }
 
 UI_TOOLS = tuple(t for t, v in TOOLS.items() if v[0] == "ui.control")
@@ -320,6 +359,166 @@ def validate_ui(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dict
             out["ids"] = ids[:60]
         return None, out
     return None, a
+
+
+# v4.0.48 「我的 Mac」 tools
+MAC_TOOLS = tuple(t for t, v in TOOLS.items() if v[0] == "mac.control")
+MAC_ACTIONS = ("mac_open", "mac_press", "mac_click", "mac_type", "mac_key", "mac_scroll")
+MAC_MODS = {"cmd": "cmd", "command": "cmd", "⌘": "cmd", "ctrl": "ctrl", "control": "ctrl", "⌃": "ctrl",
+            "opt": "opt", "option": "opt", "alt": "opt", "⌥": "opt", "shift": "shift", "⇧": "shift", "fn": "fn"}
+MAC_NAMED_KEYS = ("return", "enter", "tab", "space", "escape", "esc", "delete", "backspace", "forwarddelete",
+                  "up", "down", "left", "right", "home", "end", "pageup", "pagedown",
+                  *(f"f{i}" for i in range(1, 13)))
+# keys a model must never send (log out / force quit / power): refused by the server and by the app
+MAC_DENIED_COMBOS = ("cmd+opt+escape", "cmd+shift+q", "cmd+opt+shift+q", "ctrl+cmd+q", "cmd+ctrl+q",
+                     "ctrl+opt+cmd+eject", "ctrl+cmd+eject")
+
+
+def normalize_mac_keys(keys: Any) -> tuple[Optional[str], str]:
+    """'Cmd + T' -> (None, 'cmd+t'). Modifiers first in a fixed order, one main key (letter, digit, punctuation or a
+    named key)."""
+    raw = str(keys or "").strip().lower().replace(" ", "")
+    if not raw:
+        return "keys 不能为空（如 cmd+t）", ""
+    parts = [p for p in re.split(r"\+(?=.)", raw) if p != ""]
+    mods, main = [], ""
+    for p in parts:
+        if p in MAC_MODS:
+            m = MAC_MODS[p]
+            if m not in mods:
+                mods.append(m)
+        elif not main:
+            main = {"enter": "return", "esc": "escape", "backspace": "delete"}.get(p, p)
+        else:
+            return f"一次只能按一个主键：{keys}", ""
+    if not main:
+        return f"缺少主键：{keys}（如 cmd+t）", ""
+    if not (main in MAC_NAMED_KEYS or (len(main) == 1 and main.isprintable())):
+        return f"不认识的键 {main}", ""
+    order = ["ctrl", "opt", "shift", "cmd", "fn"]
+    combo = "+".join([m for m in order if m in mods] + [main])
+    return None, combo
+
+
+def validate_mac(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dict]:
+    """v4.0.48: check / normalise mac.* arguments before they reach the Mac. (error, clean args)."""
+    a = dict(a or {})
+    if tool == "mac_open":
+        out: dict = {}
+        u = str(a.get("url") or "").strip()
+        if u:
+            if len(u) > 2000 or not re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*:", u) or re.match(r"^(javascript|data|file):", u, re.I):
+                return "url 要是 https 链接或 App 的 scheme 链接", a
+            out["url"] = u
+        b = str(a.get("bundle_id") or "").strip()
+        if b:
+            if len(b) > 155 or not re.match(r"^[A-Za-z0-9][A-Za-z0-9.\-_]*$", b):
+                return "bundle_id 不对（形如 com.apple.Safari）", a
+            out["bundle_id"] = b
+        n = str(a.get("app") or a.get("name") or "").strip()
+        if n:
+            if len(n) > 80 or re.search(r"[/\\\x00]", n):
+                return "app 名称不对", a
+            out["app"] = n
+        if not out:
+            return "mac_open 要给 url、bundle_id 或 app 之一", a
+        return None, out
+    if tool == "mac_tree":
+        d, n = _num(a.get("max_depth")), _num(a.get("max_nodes"))
+        return None, {"max_depth": int(min(60, max(1, d))) if d is not None else 30,
+                      "max_nodes": int(min(600, max(10, n))) if n is not None else 250}
+    if tool == "mac_press":
+        i = _num(a.get("index"))
+        if i is None or i < 0 or i != int(i):
+            return "index 要是 mac_tree 返回的非负整数序号", a
+        return None, {"index": int(i)}
+    if tool == "mac_click":
+        x, y = _num(a.get("x")), _num(a.get("y"))
+        if x is None or y is None:
+            return "mac_click 要给 x 和 y（屏幕点）", a
+        if not (-10000 <= x <= 20000 and -10000 <= y <= 20000):
+            return "x / y 超出屏幕范围", a
+        btn = str(a.get("button") or "left").strip().lower()
+        if btn not in ("left", "right"):
+            return "button 只能是 left / right", a
+        c = _num(a.get("count"))
+        return None, {"x": x, "y": y, "button": btn, "count": int(min(3, max(1, c))) if c is not None else 1}
+    if tool == "mac_type":
+        t = a.get("text")
+        if not isinstance(t, str) or not t:
+            return "text 不能为空", a
+        if len(t) > 4000:
+            return "text 最长 4000 字", a
+        out = {"text": t, "enter": bool(a.get("enter"))}
+        if a.get("index") is not None:
+            i = _num(a.get("index"))
+            if i is None or i < 0 or i != int(i):
+                return "index 要是 mac_tree 返回的非负整数序号", a
+            out["index"] = int(i)
+        if search_target(tree, out.get("index")):
+            out["text"] = clean_search_query(t)
+        return None, out
+    if tool == "mac_key":
+        err, combo = normalize_mac_keys(a.get("keys") or a.get("key"))
+        if err:
+            return err, a
+        if combo in {normalize_mac_keys(x)[1] for x in MAC_DENIED_COMBOS} - {""}:
+            return f"不允许按 {combo}（强制退出/注销/关机类快捷键）", a
+        return None, {"keys": combo}
+    if tool == "mac_scroll":
+        d = str(a.get("direction") or "").strip().lower()
+        if d not in ("up", "down", "left", "right"):
+            return "direction 只能是 up/down/left/right", a
+        n = _num(a.get("amount"))
+        out = {"direction": d, "amount": int(min(20, max(1, n))) if n is not None else 5}
+        x, y = _num(a.get("x")), _num(a.get("y"))
+        if x is not None and y is not None:
+            out["x"], out["y"] = x, y
+        return None, out
+    if tool == "mac_screenshot":
+        m, q = _num(a.get("max_side")), _num(a.get("quality"))
+        return None, {"max_side": int(min(2400, max(400, m))) if m is not None else 1440,
+                      "quality": round(min(0.95, max(0.3, q)), 2) if q is not None else 0.6}
+    return f"未知的 Mac 工具 {tool}", a
+
+
+def mac_action_result(tool: str, r: dict) -> dict:
+    """v4.0.48: what the agent sees of a Mac action's result (mac_open: ok only when something opened)."""
+    if not isinstance(r, dict):
+        return r
+    out = dict(r)
+    if tool == "mac_open" and out.get("opened") is False:
+        tried = "；".join(str(x) for x in (out.get("tried") or []))
+        return {"ok": False, "error": f"没有打开：当前前台是 {out.get('foreground') or '未知'}" + (f"（尝试过：{tried}）" if tried else ""),
+                **({"tree": out["tree"]} if out.get("tree") else {})}
+    if tool == "mac_type" and out.get("enter") and out.get("changed") is False and out.get("sent") is True:
+        out["changed"] = True
+    if tool in MAC_ACTIONS and out.get("changed") is False and tool not in ("mac_key", "mac_scroll"):
+        out["warning"] = NO_CHANGE_NOTE
+        out.setdefault("note", NO_CHANGE_NOTE)
+    return out
+
+
+def mac_screenshot_result(r: dict) -> dict:
+    """The Mac's {jpeg_b64, width, height, scale} -> a tool result whose image the agent loop attaches to the next step."""
+    out = {k: v for k, v in r.items() if k != "jpeg_b64"}
+    b64 = r.get("jpeg_b64") or ""
+    if not b64:
+        return {"ok": False, "error": "Mac 没有返回截图", **out}
+    out["image_b64"], out["image_mime"] = b64, "image/jpeg"
+    w, h, sc = out.get("width"), out.get("height"), out.get("scale") or 1
+    out["image_note"] = ("text:The image is the user's Mac screen from device_mac_screenshot (" + f"{w}x{h} px, scale {sc}"
+                         + "), NOT the Linux computer. To click something seen here use device_mac_click with "
+                         "x = px_x / scale, y = px_y / scale (screen points, origin top-left).")
+    out["text"] = f"Mac 截图 {w}x{h}，scale={sc}"
+    return out
+
+
+def mac_settings(store) -> dict:
+    """v4.0.48 设置 › 进阶 › Mac 控制: kv models.mac_control (on | off; empty = on, the Mac app's own switch is the
+    opt-in); confirmation follows ui_control_confirm (each | task)."""
+    m = store.kv_get("models", {}) or {}
+    return {"enabled": (m.get("mac_control") or "on") != "off", "confirm": m.get("ui_control_confirm") or "each"}
 
 
 def _screen_of(screen, tree: str) -> tuple:
@@ -534,6 +733,8 @@ HIGH_RISK_RE = re.compile(
     r"删除|清空|卸载|注销|解绑|退出登录|恢复出厂|抹掉|"
     r"\bpay\b|payment|purchase|checkout|transfer|delete|erase|uninstall", re.I)
 _PIN_RE = re.compile(r"^\s*\d{4,8}\s*$")
+# v4.0.48: a send / submit button (messages, mail, posts): a direct voice-call action asks the user first
+SEND_RE = re.compile(r"(?:^|[\s\"“'])(?:发送|发布|发表|提交|Send|Post|Submit)(?:$|[\s\"”'])", re.I)
 _TREE_LINE_RE = re.compile(r"^\[(\d+)\]\s*(.*?)(?:\((-?\d+),(-?\d+),(\d+),(\d+)\))?(?:\s+tap)?\s*$")
 
 
@@ -668,6 +869,20 @@ def device_risk(tool: str, args: Any, tree: str = "") -> tuple:
         if lab and HIGH_RISK_RE.search(lab):
             return RISK_HIGH, f"点击高风险按钮 {lab[:40]}"
         return RISK_MEDIUM, "点击"
+    if t in ("mac_press", "mac_click"):   # v4.0.48
+        lab = _tree_label(tree, a.get("index"), a.get("x"), a.get("y"))
+        if lab and (HIGH_RISK_RE.search(lab) or SEND_RE.search(lab)):
+            return RISK_HIGH, f"点击高风险按钮 {lab[:40]}"
+        return RISK_MEDIUM, "点击"
+    if t == "mac_type":
+        text = str(a.get("text") or "")
+        if _PIN_RE.match(text):
+            return RISK_HIGH, "输入疑似密码"
+        if a.get("enter"):
+            return RISK_HIGH, "输入并回车提交（可能是发送消息）"
+        return RISK_MEDIUM, "输入文字"
+    if t == "mac_key" and str(a.get("keys") or "").endswith(("return", "enter")) and "cmd" in str(a.get("keys") or ""):
+        return RISK_HIGH, "cmd+回车（常用于发送）"
     return RISK_MEDIUM, "界面操作"
 
 
@@ -823,6 +1038,17 @@ class DeviceHub:
             if shot and res.get("ok") and isinstance(res.get("result"), dict):
                 res = {**res, "result": crop_region(res["result"], shot["region"], shot["grid"], self.last_tree(device_id))}
             return res
+        if cap == "mac.control":   # v4.0.48 「我的 Mac」
+            if not mac_settings(self.store)["enabled"]:
+                return {"ok": False, "error": "「Mac 控制」已在 设置 › 进阶 里关闭"}
+            err, args = validate_mac(tool, args or {}, self.last_tree(device_id) if tool == "mac_type" else "")
+            if err:
+                return {"ok": False, "error": err, "bad_args": True}
+            res = await self._call(tool, args, ttl, device_id, fast)
+            if tool != "mac_screenshot":
+                self._ui_last(tool, res)
+            self._keep_tree(device_id, res)
+            return res
         if cap == "phone.control":
             err, args = validate_phone(tool, args or {})
             if err:
@@ -895,10 +1121,11 @@ class DeviceHub:
                     cap: Optional[str] = None) -> dict:
         cap = cap or TOOLS[tool][0]
         from . import phone_safety as _psf   # v4.0.23 安全限制: no bank / payment / securities app, in every mode
-        refused = _psf.precheck(self, tool, args, device_id)
+        from . import mac_safety as _msf   # v4.0.48: the same list for the Mac
+        refused = _psf.precheck(self, tool, args, device_id) or _msf.precheck(self, tool, args, device_id)
         if refused:
             return refused
-        args = _psf.with_extras(self.store, tool, args)
+        args = _msf.with_extras(self.store, tool, _psf.with_extras(self.store, tool, args))
         if not any(cap in (d.get("caps") or []) for d in self.known()):
             return {"ok": False, "error": f"还没有设备授权「{cap}」：在手机 aiw App › 设置 › 设备能力 里打开"}
         ttl = (self.fast_ttl if fast else self.ttl) if ttl is None else ttl
@@ -967,6 +1194,61 @@ class DeviceHub:
                     return {"ok": False, "dispatched": False, "error": f"下发失败：{e}"}
         return {"ok": True, "dispatched": True, "device_id": did, "message": "好，正在唤醒球球"}
 
+    # ------------------------------------------------------------- v4.0.48 通话中控制屏幕
+    async def capture(self, tool: str, args: dict, device_id: str = "", ttl: float = 6.0) -> dict:
+        """A screen frame / tree for a call's screen control (ui_screenshot, ui_tree, mac_screenshot, mac_tree): the
+        same checks and safety as call(), without writing kv ui_control_last a second at a time."""
+        if tool not in ("ui_screenshot", "ui_tree", "mac_screenshot", "mac_tree"):
+            return {"ok": False, "error": f"不能用来截取画面：{tool}"}
+        if tool.startswith("ui_"):
+            if not ui_settings(self.store)["enabled"]:
+                return {"ok": False, "error": "「iPhone 界面控制」已在 设置 › 进阶 里关闭"}
+            err, a = validate_ui(tool, args or {})
+        else:
+            if not mac_settings(self.store)["enabled"]:
+                return {"ok": False, "error": "「Mac 控制」已在 设置 › 进阶 里关闭"}
+            err, a = validate_mac(tool, args or {})
+        if err:
+            return {"ok": False, "error": err, "bad_args": True}
+        cap = TOOLS[tool][0]
+        if not self._pick(cap, device_id):   # never a wake push per frame: offline is just "no frame now"
+            return {"ok": False, "error": "设备不在线", "offline": True}
+        res = await self._call(tool, a, ttl, device_id, True)
+        self._keep_tree(device_id, res)
+        return res
+
+    # ------------------------------------------------------------- v4.0.48 stop / Mac status
+    async def cancel_device(self, device_id: str = "", reason: str = "") -> int:
+        """Barge-in: tell the device(s) to drop the action they are running ({"type":"cancel"}); the waiting calls to
+        that device end at once with ok=false cancelled. Returns how many calls were cancelled."""
+        n = 0
+        for did, d in list(self.online.items()):
+            if device_id and did != device_id:
+                continue
+            try:
+                await d["send"]({"type": "cancel", "reason": reason[:80]})
+            except Exception as e:  # noqa: BLE001
+                log.info("device %s cancel send: %s", did, e)
+        for cid, p in list(self.pending.items()):
+            if _done(p) or (device_id and p.get("sent_to") not in (device_id, None) and p.get("device_id") != device_id):
+                continue
+            if p.get("cap") not in ("ui.control", "mac.control"):
+                continue
+            self._finish(cid, {"ok": False, "error": "已按用户要求停止", "cancelled": True})
+            n += 1
+        return n
+
+    def macs(self) -> list[dict]:
+        return [d for d in self.devices() if "mac.control" in (d.get("caps") or [])]
+
+    def mac_status(self) -> dict:
+        return {**mac_settings(self.store), "devices": [
+            {"id": d["id"], "name": d.get("name") or "", "online": d["online"], "last_seen": d.get("last_seen"),
+             "macos": (d.get("features") or {}).get("macos") or "", "version": (d.get("features") or {}).get("version") or "",
+             "permissions": (d.get("features") or {}).get("permissions") or {},
+             "stopped": bool((d.get("features") or {}).get("stopped"))} for d in self.macs()],
+            "tools": list(MAC_TOOLS)}
+
     # ------------------------------------------------------------- v4.0.9 界面控制自检
     async def selftest(self, device_id: str = "", ttl: float = 90.0) -> dict:
         """Run the phone's 界面控制自检 remotely (the phone brings aiw to the front, shows its test window, injects a
@@ -1012,6 +1294,8 @@ class DeviceHub:
             return False
         from . import phone_safety as _psf   # v4.0.23: a denied app's tree / screenshot never goes further
         msg = _psf.scrub(self.store, str(p.get("tool") or ""), msg, device_id)
+        from . import mac_safety as _msf   # v4.0.48
+        msg = _msf.scrub(self.store, str(p.get("tool") or ""), msg, device_id)
         if msg.get("refused"):
             self._finish(cid, {"ok": False, "error": msg["error"], "refused": True, "safety": True, "device": device_id})
             return True
@@ -1043,6 +1327,8 @@ class DeviceHub:
                 continue
             if cap == "ui.control" and (fast or not ui["enabled"]):   # v4.0.7: not on the 8 s phone fast path
                 continue
+            if cap == "mac.control" and (fast or not device_id or not mac_settings(self.store)["enabled"]):
+                continue   # v4.0.48: only a task bound to that Mac (「我的 Mac」 target) gets device_mac_*
             name = "device_" + tool
             schema = {"name": name, "description": desc + "（在用户手机上执行，手机不在线时排队等待）",
                       "parameters": {"type": "object", "properties": props, "required": req}}
@@ -1051,9 +1337,22 @@ class DeviceHub:
                 r = await self.call(_t, a or {}, fast=fast, device_id=device_id)
                 if _t == "ui_screenshot" and r.get("ok") and isinstance(r.get("result"), dict):
                     return ui_screenshot_result(r["result"])
+                if _t == "mac_screenshot" and r.get("ok") and isinstance(r.get("result"), dict):
+                    return mac_screenshot_result(r["result"])
+                if TOOLS[_t][0] == "mac.control" and r.get("ok") and isinstance(r.get("result"), dict):
+                    return mac_action_result(_t, r["result"])
                 if r.get("ok") and isinstance(r.get("result"), dict):
                     return ui_action_result(_t, r["result"]) if TOOLS[_t][0] == "ui.control" else r["result"]
                 return r
+            if cap == "mac.control":   # v4.0.48: same confirm modes as the iPhone (each / task); high risk always asks
+                fn.needs_confirm = (lambda a, _w=write, _m=ui["confirm"], _t=tool: (   # type: ignore[attr-defined]
+                    (True if device_risk(_t, a, self.last_tree(device_id))[0] >= RISK_HIGH else
+                     ("once" if _m == "task" else True)) if _w else False))
+                fn.confirm_scope = (lambda a: "mac_control")   # type: ignore[attr-defined]
+                fn.confirm_reason = "会在你的 Mac 上操作（打开 App/点击/输入/按键/滚动）"   # type: ignore[attr-defined]
+                fn.max_result = 12000 if tool == "mac_tree" else 5000   # type: ignore[attr-defined]
+                out[name] = (schema, fn)
+                continue
             if cap == "ui.control":
                 # v4.0.7: 每步确认 (each) or 本任务内确认一次 (task: the confirm card's scope, asked once per task)
                 fn.needs_confirm = (lambda a, _w=write, _m=ui["confirm"]: ("once" if _m == "task" else True) if _w else False)   # type: ignore[attr-defined]
@@ -1135,6 +1434,17 @@ def mount(app, hub: DeviceHub, auth, ws_ok) -> None:
         """v4.0.7 设置 › 进阶 › iPhone 界面控制（巨魔）: switch, confirm mode, phones that offer it, last call."""
         return hub.ui_status()
 
+    @app.get("/api/mac_control", dependencies=[Depends(auth)])
+    async def mac_control_status():
+        """v4.0.48 「我的 Mac」: switch, the Macs that offer mac.control (online, permissions, stopped)."""
+        return hub.mac_status()
+
+    @app.post("/api/devices/cancel", dependencies=[Depends(auth)])
+    async def devices_cancel(body: Optional[dict] = None):
+        """v4.0.48: stop what a device is doing now ({device_id?}); the device drops its running action."""
+        b = body or {}
+        return {"ok": True, "cancelled": await hub.cancel_device(str(b.get("device_id") or ""), "api")}
+
     @app.post("/api/ui_control/selftest", dependencies=[Depends(auth)])
     async def ui_control_selftest(body: Optional[dict] = None):
         """v4.0.9: run 界面控制自检 on the phone now ({device_id?, ttl?}); waits for the phone (default ≤90 s)."""
@@ -1148,11 +1458,11 @@ def mount(app, hub: DeviceHub, auth, ws_ok) -> None:
         return {"last": hub.last_selftest()}
 
     @app.get("/api/task_targets", dependencies=[Depends(auth)])
-    async def task_targets():
+    async def task_targets(mac: int = 0):
         """v4.0.8: the 「我的 iPhone」 entries for the new-task pickers (empty unless iPhone 界面控制 is on and a phone
-        announced ui.control; an offline phone is listed with online=false)."""
+        announced ui.control; an offline phone is listed with online=false). v4.0.48: ?mac=1 adds 「我的 Mac」."""
         from . import phone_target
-        return {"targets": phone_target.targets(hub.store, hub)}
+        return {"targets": phone_target.targets(hub.store, hub, mac=bool(mac))}
 
     @app.get("/api/devices/wake_call", dependencies=[Depends(auth)])
     async def wake_call_get(device_id: str = "", video: Optional[str] = None,
@@ -1211,6 +1521,12 @@ def mount(app, hub: DeviceHub, auth, ws_ok) -> None:
                     hub.save_selftest(did, msg["result"], "phone")
                 elif t == "phone_event" and did and isinstance(msg.get("event"), dict):   # v4.0.12 blocked / auto-answered call
                     await hub.on_phone_event(did, msg["event"])
+                elif t == "status" and did and isinstance(msg.get("features"), dict):   # v4.0.48 the Mac's Stop / permissions
+                    cur = hub.online.get(did)
+                    if cur is not None:
+                        cur["features"] = {**(cur.get("features") or {}), **msg["features"]}
+                        hub.store.kv_set("devices", [({**d, "features": cur["features"]} if d.get("id") == did else d)
+                                                     for d in hub.known()])
                 elif t == "ping":
                     await send({"type": "pong", "t": time.time()})
         except WebSocketDisconnect:
@@ -1220,7 +1536,8 @@ def mount(app, hub: DeviceHub, auth, ws_ok) -> None:
                 hub.unregister(did, send)
 
 
-__all__ = ["DeviceHub", "TOOLS", "UI_TOOLS", "CANVAS_TOOLS", "prepare_canvas", "crop_region", "canvas_of", "PHONE_TOOLS", "validate_ui", "validate_phone", "ui_settings",
+__all__ = ["MAC_TOOLS", "MAC_ACTIONS", "validate_mac", "mac_action_result", "mac_screenshot_result", "mac_settings",
+           "normalize_mac_keys", "SEND_RE", "DeviceHub", "TOOLS", "UI_TOOLS", "CANVAS_TOOLS", "prepare_canvas", "crop_region", "canvas_of", "PHONE_TOOLS", "validate_ui", "validate_phone", "ui_settings",
            "ui_screenshot_result", "ui_action_result", "SELFTEST_TOOL", "NO_CHANGE_NOTE", "hub_for",
            "existing_hub", "mount", "Any", "iphone_auto_mode", "iphone_auto_approve", "mark_call_task", "is_call_task", "device_risk",
            "IPHONE_AUTO_MODES", "HIGH_RISK_RE", "RISK_LOW", "RISK_MEDIUM", "RISK_HIGH"]

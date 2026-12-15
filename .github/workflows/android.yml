@@ -47,6 +47,8 @@ jobs:
           name: AIWorkstation-apk
           path: AIWorkstation.apk
       - name: Publish to "latest" release
+        # only main / tags replace apk-latest; a branch run (workflow_dispatch) keeps its APK as the artifact only
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: apk-latest

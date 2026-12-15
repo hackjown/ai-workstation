@@ -302,6 +302,9 @@ loadSettings = async function () {
       ${row("Gemini 打断（barge-in）", "开 = 你一说话就打断球球（API 默认）；关 = 球球把话说完，免提时回声不会把它打断（v3.9.37）", `<select name="omni_gemini_barge_in">${[["", "自动（开）"], ["on", "开"], ["off", "关（不打断）"]].map(([k, t]) => `<option value="${k}" ${(models.omni_gemini_barge_in || "") === k ? "selected" : ""}>${t}</option>`).join("")}</select>`)}
       ${row("Gemini 主动看画面", "Gemini 4 Live：开着摄像头/共享屏幕时，画面有变化且值得提醒就主动开口（会多用 token）；旧模型不支持，不会发送", `<select name="omni_gemini_proactive_video">${[["", `自动（${gem.gemini4 === false ? "当前模型不支持" : "gemini-4 开"}）`], ["on", "开"], ["off", "关"]].map(([k, t]) => `<option value="${k}" ${(models.omni_gemini_proactive_video || "") === k ? "selected" : ""}>${t}</option>`).join("")}</select>`)}
       ${row("防回声", "球球说话时手机/浏览器先压住麦克风（只放过明显比回声大的声音），防止免提时自己打断自己；关 = 一直原样发送麦克风", `<select name="omni_echo_gate">${[["", "默认（开）"], ["on", "开"], ["off", "关"]].map(([k, t]) => `<option value="${k}" ${(models.omni_echo_gate || "") === k ? "selected" : ""}>${t}</option>`).join("")}</select>`)}
+      ${row("通话中控制屏幕", "v4.0.48：通话里说「帮我在手机上打开飞猪」「在 Mac 上开个新标签」时，球球直接看手机/Mac 的屏幕画面并点击、输入、滑动（链接优先），边说边做；说「停」「不对」立刻停下。银行/支付类 App 不操作，发送/提交前先口头确认", `<select name="omni_screen_control">${[["", "关闭（默认）"], ["on", "开启"], ["off", "关闭"]].map(([k, t]) => `<option value="${k}" ${(models.omni_screen_control || "") === k ? "selected" : ""}>${t}</option>`).join("")}</select>`)}
+      ${row("控制屏幕画面帧率", "每秒发几张屏幕画面给通话模型：iPhone 默认 1，Mac 默认 1.5（0.2-2）；上一张还没截完就跳过", `<input name="omni_screen_fps" value="${esc(models.omni_screen_fps || "")}" placeholder="1" inputmode="decimal" style="max-width:80px" /> iPhone　<input name="omni_screen_mac_fps" value="${esc(models.omni_screen_mac_fps || "")}" placeholder="1.5" inputmode="decimal" style="max-width:80px" /> Mac`)}
+      ${row("控制屏幕画面上限", "分钟：每通电话最多发多少分钟屏幕画面（1-60，默认 10），超过后只发控件文字", `<input name="omni_screen_minutes" value="${esc(models.omni_screen_minutes || "")}" placeholder="10" inputmode="numeric" style="max-width:120px" />`)}
       ${row("通话诊断", "最近 20 次通话的连接时间线和计数：接通了却没回应时看这里；服务器日志 docker logs aiw-api 2&gt;&amp;1 | grep aiw.omni", `<button type="button" class="btn sm" onclick="omniCallsDiag()">通话诊断</button>`)}
     </div>
     <div class="rows">
@@ -1413,4 +1416,33 @@ function uiCtlMount(sec) {
   if (!sec || $("g-uictl")) return;
   const box = document.createElement("div"); box.className = "rows"; box.id = "g-uictl";
   sec.appendChild(box); uiCtlLoad(box);  // sec is not in the document yet, so pass the box itself
+  if (!$("g-macctl")) {   // v4.0.48 「我的 Mac」
+    const mb = document.createElement("div"); mb.className = "rows"; mb.id = "g-macctl";
+    sec.appendChild(mb); macCtlLoad(mb);
+  }
+}
+/* v4.0.48 设置 › 进阶 › Mac 控制（aiw 菜单栏 App）: kv models.mac_control on|off (empty = on); GET /api/mac_control
+   lists the Macs that announced mac.control (online, permissions, stopped). Confirmation follows 确认方式 above. */
+function macCtlHTML(st) {
+  st = st || {};
+  const devs = st.devices || [];
+  const devRows = devs.length ? devs.map((d) => {
+    const p = d.permissions || {};
+    const flags = [p.accessibility ? "辅助功能✓" : "辅助功能✗", p.screen ? "屏幕录制✓" : "屏幕录制✗"].join(" · ");
+    return row(esc(d.name || d.id), `macOS ${esc(d.macos || "?")} · aiw ${esc(d.version || "?")} · ${flags}`,
+      `<span class="small">${d.online ? (d.stopped ? "在线（已按停止，暂停执行）" : "在线") : "离线：打开 Mac 上的 aiw 菜单栏 App"}</span>`, pill(!!d.online, "在线", "离线"));
+  }).join("") : row("Mac", "", `<span class="small">还没有 Mac 连接：下载 aiw Mac App（GitHub Actions 的 AIW-mac 构建产物），打开后填服务器地址和 Token</span>`);
+  return `<div class="rw head"><div class="k">Mac 控制（aiw 菜单栏 App）<small>让 Agent 和通话操作你的 Mac：打开 App/链接、读控件、点击、输入、快捷键、截屏；说「在我的 Mac 上…」</small></div><div>${pill(!!st.enabled, "已允许", "已关闭")}</div></div>
+    ${row("允许 Agent 使用", "关闭后服务器不再给 Agent / 通话这些工具；确认方式同上（发送/提交类操作始终先确认）", `<label class="v24-sw"><input type="checkbox" id="macOn" ${st.enabled ? "checked" : ""} onchange="macCtlSave()"/>开启</label>`)}
+    ${devRows}`;
+}
+async function macCtlLoad(el) {
+  const box = el || $("g-macctl"); if (!box) return;
+  try { box.innerHTML = macCtlHTML(await api("GET", "/api/mac_control")); }
+  catch (e) { box.innerHTML = row("Mac 控制", "", `<span class="small">${esc(e.message)}</span>`); }
+}
+async function macCtlSave() {
+  const on = $("macOn");
+  try { await api("PATCH", "/api/settings/models", { mac_control: on && on.checked ? "on" : "off" }); toast("已保存"); macCtlLoad(); }
+  catch (e) { toast(e.message); }
 }

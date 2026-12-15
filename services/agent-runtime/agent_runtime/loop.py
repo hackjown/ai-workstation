@@ -213,7 +213,7 @@ class AgentLoop:
         from . import prompts as _prompts   # v3.9.24: the user's edited task prompt, when they made one
         self.system = _prompts.get("task_agent", SYSTEM_PROMPT) + (("\n" + system_extra) if system_extra else "")
         if self._phone:   # v4.0.8: last, so it overrides the computer wording above
-            self.system += "\n" + _ph.PROMPT
+            self.system += "\n" + _ph.prompt_for(task)   # v4.0.48: the Mac target has its own
         # v4.0.9 iPhone: consecutive no-change actions end the task; the step cap; whether the main model reads images
         # itself (set by the session manager from the model probes: then a phone screenshot skips the vision call)
         # v4.0.23 画面模式 (canvas mode): detected from the task words now and from every result's tree / foreground
@@ -887,7 +887,7 @@ class AgentLoop:
             if self._phone:   # v4.0.8: no computer screen; a device_ui_screenshot image comes in as _ext_image below
                 before, shown = None, self._last_shown
                 if self.step == 1:
-                    note = ((note + "\n") if note else "") + _ph.FIRST_NOTE
+                    note = ((note + "\n") if note else "") + _ph.first_note(self.task)
                     await self._canvas_events()   # v4.0.23: 画面模式 from the task words, announced up front
             elif blind:  # a shell/file step does not change the screen: skip the screenshot and the vision call
                 before, shown = None, self._last_shown
@@ -1198,7 +1198,7 @@ class AgentLoop:
                             reasoning=(getattr(decision, "reasoning", "") or "")[-4000:] or None)
             if self._phone and decision.tool and not _ph.allowed(decision.tool, self.extra_tools):
                 # v4.0.8: an iPhone task never runs a computer tool (the tool list hides them; this catches a guess)
-                msg = _ph.REFUSE.format(tool=decision.tool)
+                msg = _ph.refuse_text(self.task, decision.tool)
                 await self.emit(EventType.ACTION_RESULT, tool=decision.tool, success=False, error="本任务目标是 iPhone，没有电脑",
                                 result={})
                 self.history.append(f"{self.step}. {decision.tool} REFUSED: no computer in an iPhone task")
@@ -1687,6 +1687,8 @@ class AgentLoop:
         crop = bool(getattr(self, "_ext_is_crop", False))
         prompt = (_ph.canvas_vision_prompt(self.task.prompt or "", last) if crop else
                   _ph.vision_prompt(self.task.prompt or "", last, self._eyes_mode, (iw, ih), (sw, sh)))
+        if _ph.is_mac_task(self.task):   # v4.0.48: the same brief for a Mac screenshot (screen points)
+            prompt = prompt.replace("iPhone", "Mac")
         try:
             await self.emit(EventType.THINKING, phase="vision")
             desc = (await _vg.read(self, self.vision_llm, "You are the eyes of an iPhone-control agent.", prompt, shot, 700,

@@ -284,7 +284,7 @@ function renderTask(t) {
   const evs = S.evs[t.id] || [];
   // 3.8.5: a 继续 / 修改 run of the task above is the same task (tasks.continues), labelled as such
   const runTag = t.continues ? ({ edit: "修改后接着做", retry: "接着上次继续", resume: "自动接着做" }[t.run_mode] || "接着上次继续") : "";
-  const user = `<div class="u"><div><div class="bubble">${runTag ? `<span class="chip run-tag">↻ ${runTag}</span> ` : ""}${esc(t.prompt)}</div><div class="meta">${when(t.created_at)}${isPhoneTarget(t.machine_id) ? " · 📱 " + PHONE_LABEL : ""}${!t.continues && t.source && t.source !== "chat" ? " · " + ({ routine: "例程", retry: "重试", resume: "自动恢复", dispatch: "主任务分派" }[t.source] || t.source) : ""}</div></div></div>`;
+  const user = `<div class="u"><div><div class="bubble">${runTag ? `<span class="chip run-tag">↻ ${runTag}</span> ` : ""}${esc(t.prompt)}</div><div class="meta">${when(t.created_at)}${isPhoneTarget(t.machine_id) ? (/^mac:/.test(t.machine_id) ? " · 💻 我的 Mac" : " · 📱 " + PHONE_LABEL) : ""}${!t.continues && t.source && t.source !== "chat" ? " · " + ({ routine: "例程", retry: "重试", resume: "自动恢复", dispatch: "主任务分派" }[t.source] || t.source) : ""}</div></div></div>`;
   if (t.status === "sending") return user + `<div class="a"><div class="small" style="margin-left:8px">正在发送…</div></div>`;
   if (t.status === "queued") return user + `<div class="a"><div class="small" style="margin-left:8px">排队中，前面的任务完成后自动开始</div></div>`;
   let plan = t.plan && t.plan.steps && t.plan.steps.length ? t.plan : null;
@@ -1145,7 +1145,7 @@ const PHONE_LABEL = "我的 iPhone";
 let TARGET = localStorage.getItem("aiw_target");
 if (TARGET === null) TARGET = "auto";
 let TARGETS = [];
-function isPhoneTarget(id) { return /^iphone:./.test(String(id || "")); }
+function isPhoneTarget(id) { return /^(iphone|mac):./.test(String(id || "")); }   // v4.0.48: a Mac target has no computer either
 function taskMachine() {
   if (TARGET === "auto" && TARGETS.length) return "auto:" + MID;
   return TARGET && TARGETS.some((t) => t.id === TARGET) ? TARGET : MID;
@@ -1154,10 +1154,15 @@ function bestPhoneTarget() {
   const on = TARGETS.find((t) => t.online);
   return on || TARGETS[0] || null;
 }
+let MAC_TARGETS = [];   // v4.0.48 「我的 Mac」 (aiw Mac app): only by name (「在我的 Mac 上…」), never the default
 async function loadTargets() {
-  try { TARGETS = (await api("GET", "/api/task_targets")).targets || []; } catch (e) { TARGETS = []; }
+  try {
+    const all = (await api("GET", "/api/task_targets?mac=1")).targets || [];
+    TARGETS = all.filter((t) => t.kind !== "mac"); MAC_TARGETS = all.filter((t) => t.kind === "mac");
+  } catch (e) { TARGETS = []; MAC_TARGETS = []; }
   renderTargetSel();
 }
+const _W_MAC_RE = /(?:在|用|我的|到)\s*(?:mac|macbook)(?:\s*(?:air|pro))?\s*(?:上|里|电脑)?|(?<![a-z0-9])mac\s*上|macbook\s*上|苹果电脑上/i;
 /* Web composer stays minimal: never render a cluttered "在哪做" dropdown bar above the input.
    Explicit keywords route silently; ambiguous tasks open a clean choice card modal. */
 function renderTargetSel() {
@@ -1182,6 +1187,9 @@ const _W_ACT_RE = /打开|启动|切到|切回|进入|进一下|点(击|一下)?
 async function resolveWebTarget(text, opts = {}) {
   const s = String(text || "").trim();
   const base = taskMachine();
+  if (MAC_TARGETS.length && opts.mode !== "chat" && !opts.hasAttach && _W_MAC_RE.test(s)) {
+    return (MAC_TARGETS.find((t) => t.online) || MAC_TARGETS[0]).id;
+  }
   if (!TARGETS.length || opts.mode === "chat" || /^@/.test(s) || /^【技能/.test(s)) return base;
   if (opts.hasAttach) return MID;
   if (TARGET !== "auto") return base;
@@ -1668,6 +1676,10 @@ async function saveModels(e) {
     body.omni_voice = f.omni_voice.value; body.omni_realtime_url = f.omni_realtime_url.value.trim(); body.omni_realtime_model = f.omni_realtime_model.value.trim();
     body.omni_tts_model = f.omni_tts_model.value.trim(); body.omni_mode = (f.querySelector("[name=omni_mode]:checked") || {}).value || "auto";
     body.omni_max_minutes = f.omni_max_minutes.value.trim();
+    if (f.omni_screen_control) {   // v4.0.48 通话中控制屏幕
+      body.omni_screen_control = f.omni_screen_control.value; body.omni_screen_fps = f.omni_screen_fps.value.trim();
+      body.omni_screen_mac_fps = f.omni_screen_mac_fps.value.trim(); body.omni_screen_minutes = f.omni_screen_minutes.value.trim();
+    }
     if (f.omni_key && f.omni_key.value) await api("PUT", "/api/secrets/omni_realtime_key", { value: f.omni_key.value });
     if (f.omni_gemini_model) {   // v3.9.32 Gemini Live
       body.omni_gemini_model = f.omni_gemini_model.value.trim(); body.omni_gemini_voice = f.omni_gemini_voice.value.trim();

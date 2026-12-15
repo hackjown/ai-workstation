@@ -1,0 +1,510 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+import ScreenCaptureKit
+
+/// v4.0.48 「我的 Mac」 tools (services/api/aiw_api/device_bridge.py TOOLS mac_*): the frontmost window's accessibility tree
+/// (AXUIElement), AXPress / clicks / keys / scrolling (CGEvent), opening apps and links (NSWorkspace) and screenshots
+/// (ScreenCaptureKit on macOS 14+, CGWindowList on 13). Coordinates are screen points of the main display, origin top-left
+/// (the same space CGEvent and AX frames use). Every action returns the frontmost app, `changed` and the new tree.
+final class MacControl: ObservableObject {
+    static let shared = MacControl()
+
+    struct Node {
+        let el: AXUIElement
+        let role: String
+        let label: String
+        let value: String
+        let frame: CGRect
+        let depth: Int
+        let pressable: Bool
+    }
+
+    @Published var stopped = UserDefaults.standard.bool(forKey: "stopped")
+    @Published var lastAction = ""
+    private var lastNodes: [Node] = []
+    private let nodesLock = NSLock()
+    private var generation = 0            // bumped by cancel(): a running action checks it between steps
+
+    static let actionTools: Set<String> = ["mac_open", "mac_press", "mac_click", "mac_type", "mac_key", "mac_scroll"]
+
+    // MARK: permissions
+    static var accessibilityOK: Bool { AXIsProcessTrusted() }
+    static var screenOK: Bool { CGPreflightScreenCaptureAccess() }
+    static func askAccessibility() {
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(opts)
+    }
+    static func askScreen() { _ = CGRequestScreenCaptureAccess() }
+
+    // MARK: stop / cancel
+    func setStopped(_ on: Bool) {
+        DispatchQueue.main.async {
+            self.stopped = on
+            UserDefaults.standard.set(on, forKey: "stopped")
+        }
+        if on { cancel() }
+    }
+    func cancel() { generation &+= 1 }
+    private func check(_ gen: Int) throws {
+        if generation != gen || Task.isCancelled { throw MacError("已按用户要求停止") }
+    }
+
+    // MARK: entry
+    func run(_ tool: String, _ a: JSON) async throws -> JSON {
+        if stopped && tool != "mac_screenshot" && tool != "mac_tree" {
+            throw MacError("用户在 Mac 菜单栏按了「停止」：现在不执行任何操作（在菜单栏点「继续」后再试）")
+        }
+        if (tool == "mac_screenshot") ? !Self.screenOK : !Self.accessibilityOK {
+            throw MacError(tool == "mac_screenshot"
+                           ? "Mac 没有授权「屏幕录制」：系统设置 › 隐私与安全性 › 屏幕与系统音频录制 里打开 aiw"
+                           : "Mac 没有授权「辅助功能」：系统设置 › 隐私与安全性 › 辅助功能 里打开 aiw")
+        }
+        let gen = generation
+        DispatchQueue.main.async { self.lastAction = tool }
+        switch tool {
+        case "mac_tree": return try tree(maxDepth: a.i("max_depth") ?? 30, maxNodes: a.i("max_nodes") ?? 250)
+        case "mac_screenshot": return try await screenshot(maxSide: a.i("max_side") ?? 1440, quality: a.d("quality") ?? 0.6)
+        case "mac_open": return try await openAction(a, gen)
+        case "mac_press": return try await press(a.i("index") ?? -1, gen)
+        case "mac_click": return try await click(a, gen)
+        case "mac_type": return try await typeAction(a, gen)
+        case "mac_key": return try await keyAction(a.s("keys"), gen)
+        case "mac_scroll": return try await scroll(a, gen)
+        default: throw MacError("这台 Mac 不支持 \(tool)")
+        }
+    }
+
+    // MARK: AX helpers
+    private func attr(_ el: AXUIElement, _ name: String) -> AnyObject? {
+        var v: AnyObject?
+        return AXUIElementCopyAttributeValue(el, name as CFString, &v) == .success ? v : nil
+    }
+    private func str(_ el: AXUIElement, _ name: String) -> String {
+        guard let v = attr(el, name) else { return "" }
+        if let s = v as? String { return s }
+        if let n = v as? NSNumber { return n.stringValue }
+        return ""
+    }
+    private func frameOf(_ el: AXUIElement) -> CGRect {
+        var p = CGPoint.zero, sz = CGSize.zero
+        if let v = attr(el, kAXPositionAttribute as String), CFGetTypeID(v) == AXValueGetTypeID() {
+            AXValueGetValue(v as! AXValue, .cgPoint, &p)
+        }
+        if let v = attr(el, kAXSizeAttribute as String), CFGetTypeID(v) == AXValueGetTypeID() {
+            AXValueGetValue(v as! AXValue, .cgSize, &sz)
+        }
+        return CGRect(origin: p, size: sz)
+    }
+    private func actions(_ el: AXUIElement) -> [String] {
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(el, &names) == .success, let arr = names as? [String] else { return [] }
+        return arr
+    }
+    private func children(_ el: AXUIElement) -> [AXUIElement] {
+        (attr(el, kAXChildrenAttribute as String) as? [AXUIElement]) ?? []
+    }
+    private static let skipRoles: Set<String> = ["AXUnknown", "AXGrowArea", "AXLayoutItem"]
+    private static let containerRoles: Set<String> = ["AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea", "AXSplitter",
+                                                      "AXUnknown", "AXList", "AXOutline", "AXTable", "AXRow", "AXColumn", "AXCell"]
+
+    private func role(_ r: String) -> String {
+        var s = r.hasPrefix("AX") ? String(r.dropFirst(2)) : r
+        if let f = s.first { s = f.lowercased() + s.dropFirst() }
+        return s
+    }
+
+    private func frontApp() -> NSRunningApplication? { NSWorkspace.shared.frontmostApplication }
+
+    private func readNodes(maxDepth: Int, maxNodes: Int) -> ([Node], String) {
+        guard let app = frontApp() else { return ([], "") }
+        let ax = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(ax, 1.5)
+        var root: AXUIElement = ax
+        var title = ""
+        if let w = attr(ax, kAXFocusedWindowAttribute as String), CFGetTypeID(w) == AXUIElementGetTypeID() {
+            root = (w as! AXUIElement)
+            title = str(root, kAXTitleAttribute as String)
+        } else if let ws = attr(ax, kAXWindowsAttribute as String) as? [AXUIElement], let w = ws.first {
+            root = w
+            title = str(root, kAXTitleAttribute as String)
+        }
+        var out: [Node] = []
+        let deadline = Date().addingTimeInterval(2.5)
+        func walk(_ el: AXUIElement, _ depth: Int) {
+            if out.count >= maxNodes || depth > maxDepth || Date() > deadline { return }
+            let r = str(el, kAXRoleAttribute as String)
+            if Self.skipRoles.contains(r) && depth > 0 { return }
+            var label = str(el, kAXTitleAttribute as String)
+            if label.isEmpty { label = str(el, kAXDescriptionAttribute as String) }
+            if label.isEmpty { label = str(el, kAXHelpAttribute as String) }
+            if label.isEmpty { label = str(el, "AXPlaceholderValue") }
+            var value = ""
+            if let v = attr(el, kAXValueAttribute as String) {
+                if let s = v as? String { value = s } else if let n = v as? NSNumber { value = n.stringValue }
+            }
+            let acts = actions(el)
+            let pressable = acts.contains(kAXPressAction as String) || acts.contains("AXConfirm") || acts.contains("AXOpen")
+            let f = frameOf(el)
+            let informative = !label.isEmpty || !value.isEmpty || pressable
+                || ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXCheckBox", "AXRadioButton",
+                    "AXPopUpButton", "AXMenuButton", "AXLink", "AXImage", "AXWebArea"].contains(r)
+            let visible = f.width > 1 && f.height > 1
+            if (informative && visible) || depth == 0 {
+                out.append(Node(el: el, role: role(r), label: label, value: value, frame: f, depth: depth, pressable: pressable))
+            }
+            for c in children(el) { walk(c, depth + 1); if out.count >= maxNodes { return } }
+        }
+        walk(root, 0)
+        return (out, title)
+    }
+
+    private func render(_ nodes: [Node]) -> String {
+        var lines: [String] = []
+        for (i, n) in nodes.enumerated() {
+            var line = "[\(i)] \(String(repeating: " ", count: min(n.depth, 12)))\(n.role)"
+            if !n.label.isEmpty { line += " \"\(clean(n.label, 80))\"" }
+            if !n.value.isEmpty && n.value != n.label {
+                let entry = ["textField", "textArea", "searchField", "comboBox"].contains(n.role)
+                line += entry ? " value=\"\(clean(n.value, 60))\"" : " value=\"\(clean(n.value, 40))\""
+            } else if n.value.isEmpty && ["textField", "textArea", "searchField"].contains(n.role) {
+                line += " (空)"
+            }
+            line += " (\(Int(n.frame.minX)),\(Int(n.frame.minY)),\(Int(n.frame.width)),\(Int(n.frame.height)))"
+            if n.pressable { line += " tap" }
+            lines.append(line)
+        }
+        return lines.joined(separator: "\n")
+    }
+    private func clean(_ s: String, _ n: Int) -> String {
+        String(s.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\"", with: "'").prefix(n))
+    }
+
+    private func screenPoints() -> [Int] {
+        let f = NSScreen.screens.first?.frame ?? .zero
+        return [Int(f.width), Int(f.height)]
+    }
+
+    func tree(maxDepth: Int = 30, maxNodes: Int = 250) throws -> JSON {
+        let (nodes, title) = readNodes(maxDepth: maxDepth, maxNodes: maxNodes)
+        nodesLock.lock(); lastNodes = nodes; nodesLock.unlock()
+        let app = frontApp()
+        return ["tree": render(nodes), "nodes": nodes.count, "foreground": app?.bundleIdentifier ?? "",
+                "foreground_name": app?.localizedName ?? "", "window_title": title, "screen": screenPoints()]
+    }
+
+    /// after an action: wait a moment, read the tree again, say whether anything changed
+    private func after(_ before: String, _ extra: JSON = [:], wait: Double = 0.45) async -> JSON {
+        try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+        var r = (try? tree()) ?? [:]
+        let now = r.s("tree") + "|" + r.s("foreground") + "|" + r.s("window_title")
+        r["changed"] = now != before
+        for (k, v) in extra { r[k] = v }
+        return r
+    }
+    private func snapshot() -> String {
+        let r = (try? tree()) ?? [:]
+        return r.s("tree") + "|" + r.s("foreground") + "|" + r.s("window_title")
+    }
+
+    // MARK: open
+    private func openAction(_ a: JSON, _ gen: Int) async throws -> JSON {
+        let before = snapshot()
+        var tried: [String] = []
+        let url = a.s("url"), bid = a.s("bundle_id"), name = a.s("app")
+        let startFront = frontApp()?.bundleIdentifier ?? ""
+        if !url.isEmpty, let u = URL(string: url) {
+            tried.append("url")
+            let ok = await MainActor.run { NSWorkspace.shared.open(u) }
+            if ok { return await after(before, ["opened": true, "method": "url", "tried": tried], wait: 1.2) }
+        }
+        try check(gen)
+        if !bid.isEmpty, let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
+            tried.append("bundle_id")
+            if await openApp(appURL) { return await after(before, ["opened": true, "method": "bundle_id", "tried": tried], wait: 1.0) }
+        }
+        try check(gen)
+        if !name.isEmpty {
+            tried.append("name")
+            if let appURL = findApp(name), await openApp(appURL) {
+                return await after(before, ["opened": true, "method": "name", "tried": tried], wait: 1.0)
+            }
+            // Spotlight: cmd+space, the name, return
+            tried.append("spotlight")
+            try post(keyCombo: "cmd+space")
+            try await Task.sleep(nanoseconds: 600_000_000)
+            try check(gen)
+            typeText(name)
+            try await Task.sleep(nanoseconds: 700_000_000)
+            try check(gen)
+            try post(keyCombo: "return")
+            let r = await after(before, ["method": "spotlight", "tried": tried], wait: 1.5)
+            var out = r
+            out["opened"] = (r.s("foreground") != startFront) || (r["changed"] as? Bool ?? false)
+            return out
+        }
+        var r = await after(before, ["tried": tried], wait: 0.2)
+        r["opened"] = false
+        return r
+    }
+    private func openApp(_ url: URL) async -> Bool {
+        await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            NSWorkspace.shared.openApplication(at: url, configuration: cfg) { app, err in c.resume(returning: app != nil && err == nil) }
+        }
+    }
+    private func findApp(_ name: String) -> URL? {
+        let fm = FileManager.default
+        let dirs = ["/Applications", "/System/Applications", "/System/Applications/Utilities", "/Applications/Utilities",
+                    NSHomeDirectory() + "/Applications"]
+        let want = name.lowercased().replacingOccurrences(of: ".app", with: "")
+        for d in dirs {
+            guard let items = try? fm.contentsOfDirectory(atPath: d) else { continue }
+            for it in items where it.hasSuffix(".app") {
+                let base = String(it.dropLast(4))
+                let url = URL(fileURLWithPath: d).appendingPathComponent(it)
+                let disp = (Bundle(url: url)?.localizedInfoDictionary?["CFBundleDisplayName"] as? String)
+                    ?? (Bundle(url: url)?.infoDictionary?["CFBundleDisplayName"] as? String) ?? ""
+                if base.lowercased() == want || disp.lowercased() == want || FileManager.default.displayName(atPath: url.path).lowercased()
+                    .replacingOccurrences(of: ".app", with: "") == want {
+                    return url
+                }
+            }
+        }
+        return nil
+    }
+
+    // MARK: press / click
+    private func node(_ i: Int) -> Node? {
+        nodesLock.lock(); defer { nodesLock.unlock() }
+        return i >= 0 && i < lastNodes.count ? lastNodes[i] : nil
+    }
+    private func press(_ index: Int, _ gen: Int) async throws -> JSON {
+        if node(index) == nil { _ = try tree() }
+        guard let n = node(index) else { throw MacError("没有序号 \(index) 的元素：先 mac_tree 再按") }
+        let before = snapshot()
+        try check(gen)
+        var method = "ax_press"
+        let err = AXUIElementPerformAction(n.el, kAXPressAction as CFString)
+        if err != .success {
+            method = "click"
+            try clickAt(CGPoint(x: n.frame.midX, y: n.frame.midY), button: "left", count: 1)
+        }
+        var r = await after(before, ["method": method, "pressed": "\(n.role) \(n.label)".trimmingCharacters(in: .whitespaces)])
+        if (r["changed"] as? Bool) == false && method == "ax_press" {   // an AXPress that did nothing: a real click
+            try check(gen)
+            try clickAt(CGPoint(x: n.frame.midX, y: n.frame.midY), button: "left", count: 1)
+            r = await after(before, ["method": "ax_press+click"])
+        }
+        return r
+    }
+    private func click(_ a: JSON, _ gen: Int) async throws -> JSON {
+        guard let x = a.d("x"), let y = a.d("y") else { throw MacError("mac_click 要给 x、y") }
+        let before = snapshot()
+        try check(gen)
+        try clickAt(CGPoint(x: x, y: y), button: a.s("button").isEmpty ? "left" : a.s("button"), count: max(1, min(3, a.i("count") ?? 1)))
+        return await after(before)
+    }
+    private func clickAt(_ p: CGPoint, button: String, count: Int) throws {
+        let right = button == "right"
+        let down: CGEventType = right ? .rightMouseDown : .leftMouseDown
+        let up: CGEventType = right ? .rightMouseUp : .leftMouseUp
+        let btn: CGMouseButton = right ? .right : .left
+        guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: btn) else {
+            throw MacError("不能生成鼠标事件")
+        }
+        move.post(tap: .cghidEventTap)
+        usleep(30_000)
+        for c in 1...count {
+            guard let d = CGEvent(mouseEventSource: nil, mouseType: down, mouseCursorPosition: p, mouseButton: btn),
+                  let u = CGEvent(mouseEventSource: nil, mouseType: up, mouseCursorPosition: p, mouseButton: btn) else { continue }
+            d.setIntegerValueField(.mouseEventClickState, value: Int64(c))
+            u.setIntegerValueField(.mouseEventClickState, value: Int64(c))
+            d.post(tap: .cghidEventTap)
+            usleep(40_000)
+            u.post(tap: .cghidEventTap)
+            usleep(60_000)
+        }
+    }
+
+    // MARK: type / keys
+    private func typeAction(_ a: JSON, _ gen: Int) async throws -> JSON {
+        let text = a.s("text")
+        guard !text.isEmpty else { throw MacError("text 不能为空") }
+        let before = snapshot()
+        if let i = a.i("index"), let n = node(i) {
+            AXUIElementSetAttributeValue(n.el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            if ["textField", "textArea", "searchField", "comboBox"].contains(n.role) {
+                // replace what is in the field (like the iPhone's ui_type): select all, then type over it
+                try post(keyCombo: "cmd+a")
+                usleep(60_000)
+            } else {
+                try clickAt(CGPoint(x: n.frame.midX, y: n.frame.midY), button: "left", count: 1)
+            }
+            usleep(120_000)
+        }
+        try check(gen)
+        typeText(text, gen: gen)
+        try check(gen)
+        var extra: JSON = ["typed": text.count]
+        if a.b("enter") {
+            usleep(150_000)
+            try post(keyCombo: "return")
+            extra["enter"] = true
+        }
+        return await after(before, extra)
+    }
+
+    /// unicode text through keyboard events (works for CJK and every layout), in small chunks
+    private func typeText(_ text: String, gen: Int? = nil) {
+        let units = Array(text.utf16)
+        var i = 0
+        while i < units.count {
+            if let g = gen, g != generation { return }
+            var end = min(i + 16, units.count)
+            if end < units.count, UTF16.isLeadSurrogate(units[end - 1]) { end -= 1 }   // never split a surrogate pair
+            var chunk = Array(units[i..<end])
+            if let d = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+               let u = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
+                d.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                u.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                d.post(tap: .cghidEventTap)
+                u.post(tap: .cghidEventTap)
+            }
+            usleep(25_000)
+            i = end
+        }
+    }
+
+    private func keyAction(_ keys: String, _ gen: Int) async throws -> JSON {
+        let before = snapshot()
+        try check(gen)
+        try post(keyCombo: keys)
+        return await after(before, ["keys": keys], wait: 0.5)
+    }
+
+    static let keyCodes: [String: CGKeyCode] = [
+        "a": 0x00, "s": 0x01, "d": 0x02, "f": 0x03, "h": 0x04, "g": 0x05, "z": 0x06, "x": 0x07, "c": 0x08, "v": 0x09,
+        "b": 0x0B, "q": 0x0C, "w": 0x0D, "e": 0x0E, "r": 0x0F, "y": 0x10, "t": 0x11, "1": 0x12, "2": 0x13, "3": 0x14,
+        "4": 0x15, "6": 0x16, "5": 0x17, "=": 0x18, "9": 0x19, "7": 0x1A, "-": 0x1B, "8": 0x1C, "0": 0x1D, "]": 0x1E,
+        "o": 0x1F, "u": 0x20, "[": 0x21, "i": 0x22, "p": 0x23, "l": 0x25, "j": 0x26, "'": 0x27, "k": 0x28, ";": 0x29,
+        "\\": 0x2A, ",": 0x2B, "/": 0x2C, "n": 0x2D, "m": 0x2E, ".": 0x2F, "`": 0x32,
+        "return": 0x24, "enter": 0x24, "tab": 0x30, "space": 0x31, "delete": 0x33, "backspace": 0x33, "escape": 0x35,
+        "esc": 0x35, "forwarddelete": 0x75, "home": 0x73, "end": 0x77, "pageup": 0x74, "pagedown": 0x79,
+        "left": 0x7B, "right": 0x7C, "down": 0x7D, "up": 0x7E,
+        "f1": 0x7A, "f2": 0x78, "f3": 0x63, "f4": 0x76, "f5": 0x60, "f6": 0x61, "f7": 0x62, "f8": 0x64, "f9": 0x65,
+        "f10": 0x6D, "f11": 0x67, "f12": 0x6F,
+    ]
+    static let denied: Set<String> = ["ctrl+cmd+q", "opt+cmd+escape", "shift+cmd+q", "opt+shift+cmd+q"]
+
+    func post(keyCombo: String) throws {
+        var flags: CGEventFlags = []
+        var main = ""
+        var mods: [String] = []
+        for p in keyCombo.lowercased().replacingOccurrences(of: " ", with: "").split(separator: "+", omittingEmptySubsequences: false) {
+            let s = String(p)
+            switch s {
+            case "cmd", "command": flags.insert(.maskCommand); mods.append("cmd")
+            case "ctrl", "control": flags.insert(.maskControl); mods.append("ctrl")
+            case "opt", "option", "alt": flags.insert(.maskAlternate); mods.append("opt")
+            case "shift": flags.insert(.maskShift); mods.append("shift")
+            case "fn": flags.insert(.maskSecondaryFn); mods.append("fn")
+            case "": main = "+"   // "cmd++"
+            default: main = s
+            }
+        }
+        let order = ["ctrl", "opt", "shift", "cmd", "fn"]
+        let norm = (order.filter { mods.contains($0) } + [main]).joined(separator: "+")
+        if Self.denied.contains(norm) { throw MacError("不允许按 \(norm)") }
+        let code: CGKeyCode
+        if let c = Self.keyCodes[main] {
+            code = c
+        } else if main == "+" {
+            code = 0x18; flags.insert(.maskShift)
+        } else {
+            throw MacError("不认识的键 \(main)")
+        }
+        guard let d = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+              let u = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else { throw MacError("不能生成按键事件") }
+        d.flags = flags
+        u.flags = flags
+        d.post(tap: .cghidEventTap)
+        usleep(30_000)
+        u.post(tap: .cghidEventTap)
+    }
+
+    // MARK: scroll
+    private func scroll(_ a: JSON, _ gen: Int) async throws -> JSON {
+        let before = snapshot()
+        let n = Int32(max(1, min(20, a.i("amount") ?? 5)))
+        if let x = a.d("x"), let y = a.d("y"),
+           let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: x, y: y), mouseButton: .left) {
+            move.post(tap: .cghidEventTap)
+            usleep(40_000)
+        }
+        // direction = the content the user wants to see: down = what is below (the wheel goes negative)
+        var dy: Int32 = 0, dx: Int32 = 0
+        switch a.s("direction") {
+        case "down": dy = -1
+        case "up": dy = 1
+        case "right": dx = -1
+        case "left": dx = 1
+        default: throw MacError("direction 只能是 up/down/left/right")
+        }
+        for _ in 0..<n {
+            try check(gen)
+            if let e = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: dy * 3, wheel2: dx * 3, wheel3: 0) {
+                e.post(tap: .cghidEventTap)
+            }
+            usleep(35_000)
+        }
+        return await after(before, ["direction": a.s("direction"), "amount": Int(n)], wait: 0.35)
+    }
+
+    // MARK: screenshot
+    private func screenshot(maxSide: Int, quality: Double) async throws -> JSON {
+        guard let img = try await capture() else { throw MacError("截屏失败（检查「屏幕录制」授权）") }
+        let screen = NSScreen.screens.first?.frame.size ?? CGSize(width: img.width, height: img.height)
+        let side = CGFloat(max(img.width, img.height))
+        let k = min(1.0, CGFloat(max(400, min(2400, maxSide))) / side)
+        let w = Int(CGFloat(img.width) * k), h = Int(CGFloat(img.height) * k)
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+            throw MacError("截屏缩放失败")
+        }
+        ctx.interpolationQuality = .medium
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let scaled = ctx.makeImage() else { throw MacError("截屏缩放失败") }
+        let rep = NSBitmapImageRep(cgImage: scaled)
+        guard let data = rep.representation(using: .jpeg, properties: [.compressionFactor: max(0.3, min(0.95, quality))]) else {
+            throw MacError("JPEG 编码失败")
+        }
+        let app = frontApp()
+        return ["jpeg_b64": data.base64EncodedString(), "width": w, "height": h,
+                "scale": Double(w) / Double(max(1, screen.width)), "screen": [Int(screen.width), Int(screen.height)],
+                "foreground": app?.bundleIdentifier ?? "", "foreground_name": app?.localizedName ?? ""]
+    }
+
+    private func capture() async throws -> CGImage? {
+        if #available(macOS 14.0, *) {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else { return nil }
+            // never show aiw's own menu-bar panel in the frame
+            let mine = content.applications.filter { $0.bundleIdentifier == Bundle.main.bundleIdentifier }
+            let filter = SCContentFilter(display: display, excludingApplications: mine, exceptingWindows: [])
+            let cfg = SCStreamConfiguration()
+            cfg.width = display.width * 2
+            cfg.height = display.height * 2
+            cfg.showsCursor = true
+            return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        }
+        return legacyCapture()
+    }
+
+    @available(macOS, deprecated: 14.0)
+    private func legacyCapture() -> CGImage? {
+        CGWindowListCreateImage(CGRect.infinite, .optionOnScreenOnly, kCGNullWindowID, [.bestResolution])
+    }
+}

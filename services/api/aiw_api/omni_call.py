@@ -948,6 +948,7 @@ class ToolBridge:
         self.on_status: Optional[Callable[[dict], Awaitable[None]]] = None  # 「陪聊中：张三」 to the app
         self.voice_tasks: dict = {}   # v4.0.23: task id -> goal of a 语音转文字 task (its end reads the transcript out)
         self.voice_told: set = set()  # v4.0.23: those whose end was already read out (once per task)
+        self.screen = None            # v4.0.48 通话中控制屏幕: screen_control.ScreenControl when the setting is on
 
     async def prepare(self) -> str:
         """Prepare Home Assistant and iPhone UI control capabilities for this call (never fatal)."""
@@ -1003,6 +1004,9 @@ class ToolBridge:
             out.extend(PHONE_TOOL_SPECS)
             if self.wechat_on():
                 out.append(WECHAT_CHAT_SPEC)
+        if self.screen is not None:   # v4.0.48 通话中控制屏幕
+            from . import screen_control as _sc
+            out.extend(_sc.SCREEN_TOOL_SPECS)
         return out
 
     def wechat_on(self) -> bool:
@@ -1100,6 +1104,8 @@ class ToolBridge:
                 return await self._iphone_quick(args)
             if name == "wechat_chat":
                 return await self._wechat(args)
+            if name.startswith("screen_") and self.screen is not None:   # v4.0.48 通话中控制屏幕
+                return await self.screen.run_tool(name, args)
             if name.startswith("ha_") and self.ha is not None:
                 from . import home_assistant as _ha
                 return await _ha.run_tool(self.ha, name, args)
@@ -1478,6 +1484,8 @@ class RealtimeBackend:
         self.closed = False
         self.audio_out = True
         self.jobs: set = set()
+        self.images_sent = 0
+        self.video_rejected = False   # v4.0.48: the endpoint refused input_image_buffer.append (screen control: tree only)
 
     def session(self, tools: bool, asr: bool = True) -> dict:
         v = self.cfg["voice"]
@@ -1503,6 +1511,14 @@ class RealtimeBackend:
                           "item": {"type": "message", "role": "user",
                                    "content": [{"type": "input_text", "text": notice_prefix(text) + text}]}})
         await self._send({"type": "response.create"})
+        return True
+
+    async def send_context(self, text: str) -> bool:
+        """v4.0.48: background context (the screen's element tree) without asking for an answer."""
+        if self.ws is None or self.closed or not text:
+            return False
+        await self._send({"type": "conversation.item.create",
+                          "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}})
         return True
 
     async def _recv(self, timeout: float) -> dict:
@@ -1595,6 +1611,8 @@ class RealtimeBackend:
         elif t == "error":
             err = ev.get("error") or {}
             msg = str(err.get("message") if isinstance(err, dict) else err)[:200]
+            if self.images_sent and re.search(r"image|video|vision|modalit", msg, re.I):   # v4.0.48
+                self.video_rejected = True
             if "no active response" not in msg.lower() and "cancel" not in msg.lower():
                 await self.emit({"type": "error", "message": "模型报错：" + msg})
 
@@ -1618,6 +1636,9 @@ class RealtimeBackend:
         if not self.audio_sent:
             self.pending_frame = jpeg_b64
             return
+        if self.video_rejected:
+            return
+        self.images_sent += 1
         await self._send({"type": "input_image_buffer.append", "image": jpeg_b64})
 
     async def interrupt(self):
@@ -1864,6 +1885,7 @@ class GeminiBackend:
         self.quick_drops = 0
         self.pending: list[str] = []
         self.flushing = False
+        self.ctx_pending = ""      # v4.0.48: screen-control context held while the model speaks
         self.opened: set = set()   # every upstream connection not yet closed by us (closed at hang-up)
         self.log: list[str] = []   # what happened to the connection (tests / debugging)
         self.last_close = ""
@@ -2046,6 +2068,18 @@ class GeminiBackend:
                                                        "parts": [{"text": notice_prefix(text, gemini=True) + text}]}],
                                             "turnComplete": True}})
         return True
+
+    async def send_context(self, text: str) -> bool:
+        """v4.0.48: background context (the screen's element tree), never a turn of its own: clientContent with
+        turnComplete false, held while the model is speaking (a clientContent then would cut its answer)."""
+        if self.ws is None or self.closed or not text:
+            return False
+        if self.responding or self.flushing:
+            self.ctx_pending = text
+            return True
+        self.ctx_pending = ""
+        return await self._send({"clientContent": {"turns": [{"role": "user", "parts": [{"text": text}]}],
+                                                   "turnComplete": False}})
 
     def _reconnect_done(self, t: asyncio.Task):
         if t.cancelled():
@@ -2262,6 +2296,8 @@ class GeminiBackend:
             self.drop_audio_until = 0.0
             await self._end_heard()
             await self._end_said()
+            if getattr(self, "ctx_pending", ""):   # v4.0.48: the screen tree that waited for the answer to end
+                await self.send_context(self.ctx_pending)
 
     async def _end_heard(self):
         txt, self.heard = self.heard.strip(), ""
@@ -2424,6 +2460,11 @@ class TurnBackend:
     async def frame(self, jpeg_b64: str):
         self.jpeg, self.jpeg_at = jpeg_b64, time.time()
 
+    async def send_context(self, text: str) -> bool:
+        """v4.0.48: the screen's element tree rides along with the next utterance (system message)."""
+        self.screen_text = str(text or "")[-4000:]
+        return True
+
     async def interrupt(self):
         j, self.job = self.job, None
         if j and not j.done():
@@ -2466,9 +2507,10 @@ class TurnBackend:
             self.side.add(j)
             j.add_done_callback(self.side.discard)
         content: list = [{"type": "input_audio", "input_audio": {"data": "data:;base64," + wav_b64, "format": "wav"}}]
-        if self.video and self.jpeg and time.time() - self.jpeg_at < 10:
+        if (self.video or getattr(self, "screen_video", False)) and self.jpeg and time.time() - self.jpeg_at < 10:
             content.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + self.jpeg}})
-        msgs = [{"role": "system", "content": self.instructions}] + hist + [{"role": "user", "content": content}]
+        sys_text = self.instructions + (("\n\n" + self.screen_text) if getattr(self, "screen_text", "") else "")
+        msgs = [{"role": "system", "content": sys_text}] + hist + [{"role": "user", "content": content}]
         try:
             text = await self._answer(msgs, turn)
             turn["assistant"] = text
@@ -2711,6 +2753,8 @@ class OmniCall:
         self._last_progress_at: dict[str, float] = {}
         self._hangup_task: Optional[asyncio.Task] = None
         self.instructions = instructions_for(chat, video)
+        self.screen = None        # v4.0.48 通话中控制屏幕 (screen_control.ScreenControl)
+        self.frames_shadowed = 0  # camera frames dropped while the call streams a device screen
 
     def schedule_hangup(self, farewell: str = ""):
         """v4.0.16: called by end_call tool; waits briefly for the goodbye speech to finish, then hangs up cleanly."""
@@ -2737,6 +2781,76 @@ class OmniCall:
     def _die(self, reason: str):
         self.dead = reason
         self.dead_evt.set()
+
+    # ---------------------------------------------------------------- v4.0.48 通话中控制屏幕
+    def _prepare_screen(self):
+        """The setting is on and an iPhone (ui.control) or a Mac (mac.control) is there: the call gets the screen_*
+        tools, the note, and a ScreenControl whose frames / tree text go into the backend."""
+        st = getattr(self.chat, "store", None) if self.chat is not None else None
+        if st is None or self.bridge.screen is not None:
+            return
+        try:
+            from . import device_bridge as _db, screen_control as _sc
+            cfg = _sc.settings(st)
+            if not cfg["enabled"]:
+                return
+            hub = _db.existing_hub(st)
+            if hub is None:
+                return
+            sc = _sc.ScreenControl(st, hub, self._screen_frame, self._screen_context, self._screen_video_ok,
+                                   diag=self.diag, cfg=cfg)
+            avail = sc.available()
+            if not avail:
+                self.diag.ev("screen control on, but no iPhone / Mac to control")
+                return
+            self.screen = self.bridge.screen = sc
+            self.instructions += _sc.NOTE + "（可控制：" + "、".join("iPhone" if k == "iphone" else "Mac" for k in avail) + "）"
+            self.diag.ev(f"screen control ready: {', '.join(avail)} fps={cfg['fps']}/{cfg['mac_fps']} "
+                         f"budget={cfg['max_video_s'] / 60:.0f}min")
+        except Exception as e:  # noqa: BLE001  never blocks the call
+            self.diag.ev(f"screen control prepare: {type(e).__name__}: {e}", warn=True)
+
+    def _screen_video_ok(self) -> bool:
+        b = self.backend
+        return b is not None and not getattr(b, "video_rejected", False)
+
+    async def _screen_frame(self, jpeg_b64: str) -> bool:
+        b = self.backend
+        if b is None or self.ended:
+            return False
+        if hasattr(b, "screen_video") or getattr(b, "mode", "") == "turn":
+            b.screen_video = True
+        await b.frame(jpeg_b64)
+        self.diag.bump("screen_frames")
+        return True
+
+    async def _screen_context(self, text: str) -> bool:
+        b = self.backend
+        if b is None or self.ended or not hasattr(b, "send_context"):
+            return False
+        try:
+            return bool(await b.send_context(text))
+        except Exception as e:  # noqa: BLE001
+            self.diag.ev(f"screen context: {type(e).__name__}: {e}", warn=True)
+            return False
+
+    def _screen_barge(self, text: str):
+        """The user's words say stop: cancel the running device action now (does not wait for the model)."""
+        sc = self.screen
+        if sc is None or not sc.active:
+            return
+        from . import screen_control as _sc
+        if not _sc.is_stop(text):
+            return
+        if time.time() - getattr(self, "_barge_at", 0.0) < 1.0:
+            return
+        self._barge_at = time.time()
+        try:
+            j = asyncio.create_task(sc.cancel("用户说：" + str(text)[:20]))
+            self._bg.add(j)
+            j.add_done_callback(self._bg.discard)
+        except RuntimeError:
+            pass
 
     def start_ticker(self):
         """v3.9.35: once a second the backend's tick (Gemini: audioStreamEnd, watchdog); every AIW_OMNI_STATS_S (15)
@@ -2818,6 +2932,8 @@ class OmniCall:
         elif t == "transcript":
             if ev.get("role") == "user":
                 self.diag.last_user_tr = time.time()
+                if self.screen is not None:   # v4.0.48 barge-in: 「停」「不对」 stops the device action at once
+                    self._screen_barge(str(ev.get("text") or ""))
             else:
                 self.diag.last_bot_tr = time.time()
             if ev.get("final") and str(ev.get("text") or "").strip():
@@ -2905,6 +3021,7 @@ class OmniCall:
         if home and home not in self.instructions:
             self.instructions += home
             self.diag.ev(f"home assistant on ({len(self.bridge.home)} chars of devices)")
+        self._prepare_screen()   # v4.0.48 通话中控制屏幕 (before the backend: its tools and note go into setup)
         for kind in self.plan():
             if kind == "turn":
                 self.diag.ev(f"backend turn: model {cfg['model']} base {cfg['base_url']}")
@@ -3055,6 +3172,10 @@ class OmniCall:
         """≤ max_fps frames a second and ≤256 KB each; accepts frames even if call started voice-only (mid-call video toggle)."""
         if self.backend is None or not isinstance(data, str):
             return False
+        if self.screen is not None and self.screen.streaming:   # v4.0.48: the model watches the device screen now
+            self.frames_shadowed += 1
+            self.diag.bump("frames_shadowed")
+            return False
         if not self.video:
             self.video = True
         now = time.time()
@@ -3100,6 +3221,12 @@ class OmniCall:
         self.diag.reason = reason
         if self.ticker is not None and self.ticker is not asyncio.current_task():
             self.ticker.cancel()
+        if self.screen is not None:   # v4.0.48: no frame loop / device action outlives the call
+            try:
+                await self.screen.close()
+                self.diag.ev(f"screen control stats {self.screen.stats}")
+            except Exception as e:  # noqa: BLE001
+                self.diag.ev(f"screen close: {type(e).__name__}: {e}", warn=True)
         try:   # v4.0.19: no 陪聊 poller outlives the call
             await self.bridge.close()
         except Exception as e:  # noqa: BLE001

@@ -1302,9 +1302,19 @@ class SessionManager:
                 if phone:   # v4.0.8: only device_ui_* (this phone) + side-effect free tools; a clear end when none
                     extra, perr = _pt.task_tools(self.store, task.machine_id, extra, self._device_hub())
                     if perr:
-                        await emit(AgentEvent(session_id=sid, type=EventType.MESSAGE, data={"text": f"没法在 iPhone 上做：{perr}", "target": "iphone"}))
+                        _dev = "Mac" if _pt.is_mac(task.machine_id) else "iPhone"   # v4.0.48
+                        await emit(AgentEvent(session_id=sid, type=EventType.MESSAGE, data={"text": f"没法在 {_dev} 上做：{perr}", "target": _dev.lower()}))
                         raise _pt.PhoneTargetError(perr)
-                    if not _pt.online(self.store, task.machine_id, self._device_hub()):
+                    if _pt.is_mac(task.machine_id):   # v4.0.48 「我的 Mac」
+                        _on = _pt.online(self.store, task.machine_id, self._device_hub())
+                        if _on:
+                            _mark(task.id, "ready")
+                        await emit(AgentEvent(session_id=sid, type=EventType.MESSAGE, data={
+                            "text": ("目标：我的 Mac（通过 aiw 菜单栏 App，不使用虚拟机）" if _on else
+                                     "你的 Mac 现在不在线：请在 Mac 上打开 aiw 菜单栏 App 并保持连接；每一步最多等 "
+                                     f"{int(getattr(self._device_hub(), 'ttl', 300))} 秒"),
+                            "target": "mac", **({"startup_ms": startup_ms(task.id)} if _on else {"offline": True})}))
+                    elif not _pt.online(self.store, task.machine_id, self._device_hub()):
                         await emit(AgentEvent(session_id=sid, type=EventType.MESSAGE, data={
                             "text": "你的 iPhone 现在不在线：已发通知，请在 iPhone 上打开 aiw App 并保持前台；每一步最多等 "
                                     f"{int(getattr(self._device_hub(), 'ttl', 300))} 秒", "target": "iphone", "offline": True}))

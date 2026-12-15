@@ -1,0 +1,626 @@
+"""v4.0.48 通话中控制屏幕 (aiw 版 Skydive): during a voice / video call the realtime model itself sees the iPhone or the
+Mac screen and acts on it with function calls, instead of handing the work to a background agent (create_aiw_task).
+
+  setting   kv models.omni_screen_control on | off (empty = off: nothing here runs), omni_screen_fps (iPhone frames a
+            second, default 1), omni_screen_mac_fps (Mac, default 1.5), omni_screen_minutes (most minutes of screen video
+            a call sends, default 10; after that only the element tree goes to the model).
+  start     the model calls screen_control(action="start", device="iphone" | "mac") when the user asks to operate the
+            phone / Mac (any screen_* action starts it too). From then on a frame loop captures the device's screen
+            (ui_screenshot / mac_screenshot through DeviceHub.capture: the same safety as every device call) at most fps
+            times a second, skips a frame while the previous capture is still running, and feeds it to the backend as
+            video input (Gemini realtimeInput.video, DashScope input_image_buffer.append, the turn backend's latest
+            image). The compact indexed element tree goes in as context text every few seconds when it changed, and
+            every action's result carries the new tree. A backend that refuses images (video_rejected) or a call past its
+            video budget gets the tree text only.
+  actions   screen_open (url first, then app / bundle id), screen_tap (index or x,y), screen_type, screen_scroll,
+            screen_key, screen_look; routed to ui_* on the iPhone and mac_* on the Mac. Every action goes through
+            DeviceHub.call → phone_safety / mac_safety (bank / payment apps and payment screens are refused, their frames
+            are never sent). A send / submit / payment-like action (device_risk high, typing with enter, a 「发送」 button)
+            returns "ask first" until the model calls it again with confirmed=true after the user said yes out loud
+            (the iPhone 「全部放行」 setting skips that, as for wechat_chat).
+  barge-in  the user saying 「停」「不对」「等等」「别点」… (OmniCall watches the user's transcript) cancels the running action,
+            tells the device to drop it ({"type":"cancel"}) and refuses new actions for a moment.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import hashlib
+import io
+import logging
+import re
+import time
+from typing import Any, Awaitable, Callable, Optional
+
+log = logging.getLogger("aiw.omni.screen")
+
+DEFAULT_FPS = 1.0
+DEFAULT_MAC_FPS = 1.5
+DEFAULT_MINUTES = 10.0
+MAX_FPS = 2.0
+TREE_EVERY_S = 6.0          # tree context while frames go out
+TREE_ONLY_EVERY_S = 2.5     # tree context when the backend takes no images / the video budget is spent
+TREE_MAX_CHARS = 2500
+MAX_FRAME_B64 = 256 * 1024  # DashScope: one image ≤256 KB after base64 (Gemini takes more; the same cap keeps it cheap)
+HALT_S = 2.5                # after 「停」: new actions are refused this long
+ACTION_TTL = 20.0
+
+STOP_RE = re.compile(r"(?:^|[，,。.!！\s])(?:停|停下|停止|停一下|先停|快停|别点|别动|别按|别打开|不对|不是这个|错了|等等|等一下|取消|"
+                     r"stop|wait|cancel)(?:$|[，,。.!！\s吧啊了])|^\s*(?:停|别)\s*$", re.I)
+
+IPHONE_APPS = {
+    "微信": "com.tencent.xin", "wechat": "com.tencent.xin", "飞猪": "com.taobao.travel", "飞猪旅行": "com.taobao.travel",
+    "淘宝": "com.taobao.taobao4iphone", "京东": "com.360buy.jdmobile", "美团": "com.meituan.imeituan",
+    "抖音": "com.ss.iphone.ugc.Aweme", "小红书": "com.xingin.discover", "哔哩哔哩": "tv.danmaku.bilianime",
+    "b站": "tv.danmaku.bilianime", "高德": "com.autonavi.amap", "高德地图": "com.autonavi.amap", "百度地图": "com.baidu.map",
+    "携程": "ctrip.com", "大众点评": "com.dianping.dpscope", "饿了么": "me.ele.ios.eleme", "拼多多": "com.xunmeng.pinduoduo",
+    "滴滴": "com.xiaojukeji.didi", "网易云音乐": "com.netease.cloudmusic", "qq": "com.tencent.mqq",
+    "钉钉": "com.laiwang.DingTalk", "飞书": "com.bytedance.ee.lark", "企业微信": "com.tencent.ww",
+    "设置": "com.apple.Preferences", "settings": "com.apple.Preferences", "safari": "com.apple.mobilesafari",
+    "浏览器": "com.apple.mobilesafari", "相册": "com.apple.mobileslideshow", "照片": "com.apple.mobileslideshow",
+    "备忘录": "com.apple.mobilenotes", "信息": "com.apple.MobileSMS", "短信": "com.apple.MobileSMS",
+    "地图": "com.apple.Maps", "日历": "com.apple.mobilecal", "相机": "com.apple.camera", "app store": "com.apple.AppStore",
+    "支付宝": "com.alipay.iphoneclient",   # listed so the safety check names it (always refused)
+}
+# scheme -> bundle id, so a link-only open on the iPhone knows which app should end up in front
+IPHONE_SCHEMES = {"weixin": "com.tencent.xin", "fliggy": "com.taobao.travel", "taobao": "com.taobao.taobao4iphone",
+                  "openapp.jdmobile": "com.360buy.jdmobile", "imeituan": "com.meituan.imeituan",
+                  "snssdk1128": "com.ss.iphone.ugc.Aweme", "xhsdiscover": "com.xingin.discover",
+                  "bilibili": "tv.danmaku.bilianime", "iosamap": "com.autonavi.amap", "baidumap": "com.baidu.map",
+                  "ctrip": "ctrip.com", "dianping": "com.dianping.dpscope", "eleme": "me.ele.ios.eleme",
+                  "pinduoduo": "com.xunmeng.pinduoduo", "diditaxi": "com.xiaojukeji.didi", "orpheus": "com.netease.cloudmusic",
+                  "mqq": "com.tencent.mqq", "dingtalk": "com.laiwang.DingTalk", "lark": "com.bytedance.ee.lark",
+                  "wxwork": "com.tencent.ww", "maps": "com.apple.Maps", "sms": "com.apple.MobileSMS",
+                  "prefs": "com.apple.Preferences", "app-prefs": "com.apple.Preferences",
+                  "http": "com.apple.mobilesafari", "https": "com.apple.mobilesafari"}
+IPHONE_KEYS = ("home", "back", "app_switcher", "volume_up", "volume_down", "enter", "delete")
+
+_DEV = {"type": "string", "enum": ["iphone", "mac"], "description": "要操作的设备；不填 = 正在控制的那台"}
+SCREEN_TOOL_SPECS = [
+    {"type": "function", "function": {
+        "name": "screen_control",
+        "description": "通话中直接控制屏幕：用户让你在 iPhone 或 Mac 上操作（打开 App/网页、点、输入、滑动）时先调用 start，"
+                       "之后你会持续看到那台设备的屏幕画面和带序号的控件列表，再用 screen_open / screen_tap / screen_type / "
+                       "screen_scroll / screen_key 一步步直接做，边做边简短告诉用户。做完或用户说不用了就 stop。",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["start", "stop", "status"]}, "device": _DEV}, "required": ["action"]}}},
+    {"type": "function", "function": {
+        "name": "screen_open",
+        "description": "在正在控制的设备上打开 App 或链接，链接优先：能直达页面时给 url（https 链接或 App 的 scheme deep link，"
+                       "不确定参数时只给 scheme 如 fliggy://），否则给 app（App 名称，如 微信、飞猪、Safari、备忘录）或 bundle_id。",
+        "parameters": {"type": "object", "properties": {
+            "url": {"type": "string"}, "app": {"type": "string"}, "bundle_id": {"type": "string"}, "device": _DEV},
+            "required": []}}},
+    {"type": "function", "function": {
+        "name": "screen_tap",
+        "description": "点屏幕上的元素：优先 index（控件列表里的 [序号]），否则 x、y（屏幕点坐标，左上角原点）。"
+                       "要点「发送/提交/付款」类按钮时，先口头问用户，用户同意后带 confirmed=true。",
+        "parameters": {"type": "object", "properties": {
+            "index": {"type": "integer"}, "x": {"type": "number"}, "y": {"type": "number"},
+            "confirmed": {"type": "boolean", "description": "用户已口头同意这一步（发送/提交类）"}, "device": _DEV},
+            "required": []}}},
+    {"type": "function", "function": {
+        "name": "screen_type",
+        "description": "在输入框里输入文字（index = 输入框序号，不给则输入到当前焦点）。搜索框只写关键词本身。enter=true 会回车/发送："
+                       "发消息前先口头复述内容问用户，同意后带 confirmed=true。",
+        "parameters": {"type": "object", "properties": {
+            "text": {"type": "string"}, "index": {"type": "integer"}, "enter": {"type": "boolean"},
+            "confirmed": {"type": "boolean"}, "device": _DEV}, "required": ["text"]}}},
+    {"type": "function", "function": {
+        "name": "screen_scroll",
+        "description": "滚动/翻页：direction 是想看的内容方向（down = 看下面的内容，up = 看上面的，left/right 横向翻）。",
+        "parameters": {"type": "object", "properties": {
+            "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+            "amount": {"type": "integer", "description": "Mac 滚动格数 1-20，默认 5"}, "device": _DEV},
+            "required": ["direction"]}}},
+    {"type": "function", "function": {
+        "name": "screen_key",
+        "description": "按键：iPhone 用 home（回桌面）/back（返回）/app_switcher/enter/delete；Mac 用快捷键如 cmd+t、cmd+l、"
+                       "cmd+space、return、escape、tab。",
+        "parameters": {"type": "object", "properties": {"key": {"type": "string"}, "device": _DEV}, "required": ["key"]}}},
+    {"type": "function", "function": {
+        "name": "screen_look",
+        "description": "重新读取当前屏幕的控件列表（带序号），画面看不清或刚切换页面时用。",
+        "parameters": {"type": "object", "properties": {"device": _DEV}, "required": []}}},
+]
+SCREEN_TOOLS = tuple(t["function"]["name"] for t in SCREEN_TOOL_SPECS)
+
+NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac 上直接操作（「帮我打开飞猪查一下」「在 Mac 上新开个标签搜…」「点那个」）时，"
+        "先调用 screen_control(action=\"start\", device=\"iphone\" 或 \"mac\")，之后你会持续看到那台设备的屏幕画面（视频）和"
+        "【屏幕控件】列表（[序号] 角色 \"标题\" (x,y,w,h) tap）。然后自己一步步做：screen_open 打开（链接优先：能用 https/scheme 链接"
+        "直达就给 url，否则给 App 名称）→ 看画面和控件 → screen_tap(index) / screen_type / screen_scroll / screen_key。"
+        "每步做完用半句话说做了什么（「打开了飞猪」「点了机票」），不用等用户说完才动手，但不确定用户要什么时先问。"
+        "用户说「停」「不对」「等等」时立刻停下听用户说。发送消息、提交订单、付款类操作必须先口头确认，用户同意后带 confirmed=true；"
+        "银行/支付类 App 和支付界面一律不操作（工具会返回 REFUSED 安全限制，照实告诉用户，不要重试）。"
+        "很长的多步任务或用户说「交给 aiw」「后台做」时仍用 create_aiw_task。做完调用 screen_control(action=\"stop\")。")
+
+
+# --------------------------------------------------------------------------- settings
+def settings(store) -> dict:
+    m = (store.kv_get("models", {}) or {}) if store is not None else {}
+
+    def f(k: str, d: float, lo: float, hi: float) -> float:
+        try:
+            v = float(m.get(k) or d)
+        except (TypeError, ValueError):
+            v = d
+        return max(lo, min(hi, v))
+    return {"enabled": str(m.get("omni_screen_control") or "off").strip().lower() == "on",
+            "fps": f("omni_screen_fps", DEFAULT_FPS, 0.2, MAX_FPS),
+            "mac_fps": f("omni_screen_mac_fps", DEFAULT_MAC_FPS, 0.2, MAX_FPS),
+            "max_video_s": f("omni_screen_minutes", DEFAULT_MINUTES, 1, 60) * 60.0}
+
+
+def is_stop(text: Any) -> bool:
+    """The user's words (partial or final transcript) say stop / that's wrong — short utterances only, so
+    「停车场在哪」 is not a stop."""
+    t = str(text or "").strip()
+    if not t or len(t) > 24:
+        return False
+    if re.search(r"停车|停留|不停", t):
+        return False
+    return bool(STOP_RE.search(t))
+
+
+# --------------------------------------------------------------------------- frame throttle
+class FrameThrottle:
+    """At most fps frames a second, never two captures at once (a capture still running = skip), and at most
+    max_video_s seconds of video per call (each sent frame counts 1/fps seconds)."""
+
+    def __init__(self, fps: float, max_video_s: float):
+        self.fps = max(0.05, min(MAX_FPS, float(fps)))
+        self.interval = 1.0 / self.fps
+        self.max_video_s = float(max_video_s)
+        self.inflight = False
+        self.last = 0.0
+        self.sent = 0
+        self.skipped = 0
+        self.failed = 0
+
+    @property
+    def used_s(self) -> float:
+        return self.sent / self.fps
+
+    def exhausted(self) -> bool:
+        return self.used_s >= self.max_video_s
+
+    def ready(self, now: float) -> bool:
+        if self.exhausted():
+            return False
+        if now - self.last < self.interval:
+            return False
+        if self.inflight:   # the previous capture is not back yet: this tick's frame is skipped
+            self.skipped += 1
+            return False
+        return True
+
+    def begin(self, now: float) -> None:
+        self.inflight, self.last = True, now
+
+    def end(self, sent: bool) -> None:
+        self.inflight = False
+        if sent:
+            self.sent += 1
+        else:
+            self.failed += 1
+
+    def nudge(self) -> None:
+        """Right after an action: the next tick captures at once (the user wants to see the result)."""
+        self.last = 0.0
+
+
+def shrink_jpeg(b64: str, limit: int = MAX_FRAME_B64) -> Optional[str]:
+    """A frame over the backend's size cap is re-encoded smaller (Pillow); None when it cannot be made to fit."""
+    if len(b64) <= limit:
+        return b64
+    try:
+        from PIL import Image
+        img = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
+    except Exception:  # noqa: BLE001
+        return None
+    for side, q in ((1024, 55), (860, 50), (720, 45), (600, 40)):
+        im = img.copy()
+        im.thumbnail((side, side))
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=q)
+        out = base64.b64encode(buf.getvalue()).decode()
+        if len(out) <= limit:
+            return out
+    return None
+
+
+def compact_tree(tree: Any, limit: int = TREE_MAX_CHARS) -> str:
+    """The device tree for the model: indexed lines, collapsed indentation, cut at limit chars."""
+    lines = []
+    total = 0
+    for ln in str(tree or "").splitlines():
+        ln = re.sub(r"^(\[\d+\])\s+", r"\1 ", ln.rstrip())
+        if not ln.strip():
+            continue
+        total += len(ln) + 1
+        if total > limit:
+            lines.append("…（更多控件省略，需要时 screen_look）")
+            break
+        lines.append(ln)
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- routing
+def route(device: str, name: str, args: dict, store=None) -> tuple[Optional[str], str, dict]:
+    """A screen_* call -> (error, device tool, its raw args). iPhone: ui_*; Mac: mac_*."""
+    a = dict(args or {})
+    if device == "mac":
+        if name == "screen_open":
+            out = {k: str(a[k]).strip() for k in ("url", "bundle_id", "app") if str(a.get(k) or "").strip()}
+            return (None, "mac_open", out) if out else ("要给 url、app 或 bundle_id", "mac_open", out)
+        if name == "screen_tap":
+            if a.get("index") is not None:
+                return None, "mac_press", {"index": a.get("index")}
+            if a.get("x") is not None and a.get("y") is not None:
+                return None, "mac_click", {"x": a.get("x"), "y": a.get("y")}
+            return "要给 index，或 x 和 y", "mac_press", {}
+        if name == "screen_type":
+            out = {"text": a.get("text"), "enter": bool(a.get("enter"))}
+            if a.get("index") is not None:
+                out["index"] = a["index"]
+            return None, "mac_type", out
+        if name == "screen_scroll":
+            out = {"direction": str(a.get("direction") or "down").lower()}
+            if a.get("amount") is not None:
+                out["amount"] = a["amount"]
+            return None, "mac_scroll", out
+        if name == "screen_key":
+            return None, "mac_key", {"keys": str(a.get("key") or a.get("keys") or "")}
+        if name == "screen_look":
+            return None, "mac_tree", {"max_nodes": 150}
+        return f"不支持的操作 {name}", "", {}
+    # iPhone
+    if name == "screen_open":
+        url = str(a.get("url") or "").strip()
+        bid = str(a.get("bundle_id") or "").strip()
+        app = str(a.get("app") or "").strip()
+        if not bid and app:
+            bid = IPHONE_APPS.get(app.lower(), IPHONE_APPS.get(app, ""))
+            if not bid and re.match(r"^[A-Za-z0-9][A-Za-z0-9.\-]*\.[A-Za-z0-9.\-]+$", app):
+                bid = app
+        if not bid and url:
+            scheme = url.split(":", 1)[0].lower()
+            bid = IPHONE_SCHEMES.get(scheme, "")
+        if not bid:
+            return (f"不知道「{app or url}」在 iPhone 上的 bundle id：换成 App 的常用名，或 screen_key(home) 后用 Spotlight 搜",
+                    "ui_open_app", {})
+        out = {"bundle_id": bid}
+        if url:
+            out["url"] = url
+        if app:
+            out["app"] = app
+        return None, "ui_open_app", out
+    if name == "screen_tap":
+        if a.get("index") is not None:
+            return None, "ui_tap", {"index": a.get("index")}
+        if a.get("x") is not None and a.get("y") is not None:
+            return None, "ui_tap", {"x": a.get("x"), "y": a.get("y")}
+        return "要给 index，或 x 和 y", "ui_tap", {}
+    if name == "screen_type":
+        out = {"text": a.get("text"), "enter": bool(a.get("enter"))}
+        if a.get("index") is not None:
+            out["index"] = a["index"]
+        return None, "ui_type", out
+    if name == "screen_scroll":
+        d = str(a.get("direction") or "down").lower()
+        # the iPhone swipes the finger: to see what is below, the finger goes up
+        finger = {"down": "up", "up": "down", "left": "right", "right": "left"}.get(d)
+        if not finger:
+            return "direction 只能是 up/down/left/right", "ui_swipe", {}
+        return None, "ui_swipe", {"direction": finger}
+    if name == "screen_key":
+        k = str(a.get("key") or "").strip().lower()
+        k = {"return": "enter", "返回": "back", "主屏": "home", "桌面": "home"}.get(k, k)
+        if k not in IPHONE_KEYS:
+            return f"iPhone 只能按 {' / '.join(IPHONE_KEYS)}", "ui_key", {}
+        return None, "ui_key", {"key": k}
+    if name == "screen_look":
+        return None, "ui_tree", {"max_nodes": 150}
+    return f"不支持的操作 {name}", "", {}
+
+
+def needs_confirm(store, device: str, tool: str, args: dict, tree: str = "") -> str:
+    """'' = may run now; else why the user has to say yes first (sending / submitting / high risk)."""
+    from . import device_bridge as _db
+    a = args if isinstance(args, dict) else {}
+    level, why = _db.device_risk(tool, a, tree)
+    if tool == "ui_type" and a.get("enter"):
+        level, why = _db.RISK_HIGH, "输入并发送"
+    if tool in ("ui_tap", "mac_press", "mac_click"):
+        lab = _db._tree_label(tree, a.get("index"), a.get("x"), a.get("y"))
+        if lab and _db.SEND_RE.search(lab):
+            level, why = _db.RISK_HIGH, f"点「{lab[:30]}」"
+    if level < _db.RISK_HIGH:
+        return ""
+    if device == "iphone" and _db.iphone_auto_mode(store) == "all":
+        return ""
+    return why
+
+
+def describe(tool: str, res: dict) -> str:
+    """What the realtime model hears back from one device action (short; the tree is attached separately)."""
+    if not isinstance(res, dict):
+        return str(res)[:300]
+    if not res.get("ok"):
+        err = str(res.get("error") or "没做成")
+        return err[:400]
+    r = res.get("result") if isinstance(res.get("result"), dict) else {}
+    from . import device_bridge as _db
+    r = _db.mac_action_result(tool, r) if tool.startswith("mac_") else _db.ui_action_result(tool, r)
+    if isinstance(r, dict) and r.get("ok") is False:
+        return str(r.get("error") or "没做成")[:400]
+    bits = ["已完成"]
+    fg = r.get("foreground_name") or r.get("foreground")
+    if fg:
+        bits.append(f"前台 {fg}")
+    if r.get("changed") is False:
+        bits.append("界面没有变化（不要重复同样操作，换个方法）")
+    if r.get("sent") is True:
+        bits.append("已发出")
+    for k in ("warning", "note"):
+        if r.get(k) and str(r.get(k)) not in "；".join(bits):
+            bits.append(str(r[k])[:120])
+    return "，".join(bits)
+
+
+# --------------------------------------------------------------------------- the per-call controller
+class ScreenControl:
+    """One call's screen control: which device is being driven, its frame loop, the actions in flight."""
+
+    def __init__(self, store, hub, send_frame: Callable[[str], Awaitable[bool]],
+                 send_context: Callable[[str], Awaitable[bool]],
+                 video_ok: Callable[[], bool] = lambda: True, diag=None, cfg: Optional[dict] = None):
+        self.store, self.hub = store, hub
+        self.send_frame, self.send_context, self.video_ok = send_frame, send_context, video_ok
+        self.diag = diag
+        self.cfg = cfg or settings(store)
+        self.device = ""          # "iphone" | "mac" while active
+        self.device_id = ""
+        self.active = False
+        self.throttle: Optional[FrameThrottle] = None
+        self.loop_task: Optional[asyncio.Task] = None
+        self.actions: set = set()
+        self.halt_until = 0.0
+        self.last_tree_hash = ""
+        self.last_tree_at = 0.0
+        self.tree_inflight = False
+        self.hidden_told = False
+        self.budget_told = False
+        self.video_s_total = 0.0  # video seconds spent across start/stop in this call
+        self.stats = {"frames": 0, "skipped": 0, "dropped_big": 0, "trees": 0, "actions": 0, "cancels": 0, "refused": 0}
+
+    # -- devices
+    def available(self) -> dict:
+        from . import phone_target as _pt
+        out = {}
+        with contextlib.suppress(Exception):
+            p = _pt.pick_phone(self.store, self.hub)
+            if p:
+                out["iphone"] = _pt.device_of(p)
+        with contextlib.suppress(Exception):
+            m = _pt.pick_mac(self.store, self.hub)
+            if m:
+                out["mac"] = _pt.device_of(m)
+        return out
+
+    def _ev(self, text: str, warn: bool = False):
+        if self.diag is not None:
+            with contextlib.suppress(Exception):
+                self.diag.ev("screen: " + text, warn=warn)
+        else:
+            (log.warning if warn else log.info)("screen: %s", text)
+
+    # -- lifecycle
+    async def start(self, device: str = "") -> str:
+        avail = self.available()
+        if not avail:
+            return "没有可控制的设备：iPhone 需要巨魔版 aiw 打开「控制 iPhone 界面」，Mac 需要打开 aiw 菜单栏 App"
+        device = (device or "").strip().lower()
+        if device in ("phone", "手机", "ios"):
+            device = "iphone"
+        if device in ("macbook", "电脑", "macos"):
+            device = "mac"
+        if not device:
+            device = self.device or ("iphone" if "iphone" in avail else "mac")
+        if device not in avail:
+            return f"{'iPhone' if device == 'iphone' else 'Mac'} 现在不可用（没连接或没打开控制）"
+        if self.active and self.device == device:
+            return f"已经在控制{'iPhone' if device == 'iphone' else ' Mac'}了"
+        await self.stop(quiet=True)
+        self.device, self.device_id, self.active = device, avail[device], True
+        fps = self.cfg["mac_fps"] if device == "mac" else self.cfg["fps"]
+        self.throttle = FrameThrottle(fps, max(0.0, self.cfg["max_video_s"] - self.video_s_total))
+        self.last_tree_hash, self.last_tree_at = "", 0.0
+        self.loop_task = asyncio.create_task(self._loop())
+        self._ev(f"start {device} {self.device_id} fps={fps} budget={self.throttle.max_video_s:.0f}s")
+        await self._tree_context(force=True)
+        name = "iPhone" if device == "iphone" else "Mac"
+        mode = "画面和控件列表" if self.video_ok() and not self.throttle.exhausted() else "控件列表（不发画面）"
+        return f"开始控制 {name}：接下来你会持续收到它的{mode}。用 screen_open / screen_tap / screen_type / screen_scroll / screen_key 操作"
+
+    async def stop(self, quiet: bool = False) -> str:
+        was = self.active
+        self.active = False
+        t, self.loop_task = self.loop_task, None
+        if t is not None and not t.done():
+            t.cancel()
+            with contextlib.suppress(BaseException):
+                await t
+        if self.throttle is not None:
+            self.video_s_total += self.throttle.used_s
+            self.stats["skipped"] += self.throttle.skipped
+        if was and not quiet:
+            self._ev(f"stop {self.device}: {self.stats}")
+        return "已停止控制屏幕" if was else "现在没有在控制屏幕"
+
+    async def close(self):
+        await self.cancel("call_end", quiet=True)
+        await self.stop(quiet=True)
+
+    @property
+    def streaming(self) -> bool:
+        return self.active and self.throttle is not None and not self.throttle.exhausted() and self.video_ok()
+
+    # -- barge-in
+    async def cancel(self, reason: str = "", quiet: bool = False) -> int:
+        """Stop the running action(s) now and refuse new ones for HALT_S seconds."""
+        self.halt_until = time.time() + HALT_S
+        n = 0
+        for j in list(self.actions):
+            if not j.done():
+                j.cancel()
+                n += 1
+        if self.hub is not None and self.device_id and (n or not quiet):
+            with contextlib.suppress(Exception):
+                await self.hub.cancel_device(self.device_id, reason or "barge-in")
+        if n:
+            self.stats["cancels"] += n
+            self._ev(f"cancelled {n} action(s): {reason}")
+        return n
+
+    # -- tools
+    async def run_tool(self, name: str, args: Any) -> str:
+        a = args if isinstance(args, dict) else {}
+        if name == "screen_control":
+            act = str(a.get("action") or "").strip().lower()
+            if act == "start":
+                return await self.start(str(a.get("device") or ""))
+            if act == "stop":
+                await self.cancel("stop", quiet=True)
+                return await self.stop()
+            if act == "status":
+                if not self.active:
+                    return "没有在控制屏幕；可用设备：" + ("、".join(self.available()) or "无")
+                th = self.throttle
+                return (f"正在控制 {self.device}，已发 {th.sent if th else 0} 帧画面"
+                        + ("（画面额度已用完，只发控件列表）" if th and th.exhausted() else ""))
+            return f"不支持的动作：{act}"
+        if name not in SCREEN_TOOLS:
+            return f"没有这个工具：{name}"
+        want = str(a.get("device") or "").strip().lower()
+        if not self.active or (want and want != self.device):
+            started = await self.start(want)
+            if not self.active:
+                return started
+        if time.time() < self.halt_until:
+            return "用户刚说了停：已停下，先听用户的新要求再操作"
+        err, tool, raw = route(self.device, name, a, self.store)
+        if err:
+            return err
+        tree = self.hub.last_tree(self.device_id) if self.hub is not None else ""
+        if not bool(a.get("confirmed")):
+            why = needs_confirm(self.store, self.device, tool, raw, tree)
+            if why:
+                return (f"还没做：这一步要先问用户（{why}）。请用一句话复述要做的事问用户是否确认，用户明确同意后再用同样的参数加 "
+                        "confirmed=true 调用；不同意就不做。")
+        job = asyncio.create_task(self.hub.call(tool, raw, ttl=ACTION_TTL, device_id=self.device_id))
+        self.actions.add(job)
+        try:
+            res = await job
+        except asyncio.CancelledError:
+            if time.time() < self.halt_until:
+                return "已按用户要求停下"
+            raise
+        finally:
+            self.actions.discard(job)
+        self.stats["actions"] += 1
+        if isinstance(res, dict) and res.get("refused"):
+            self.stats["refused"] += 1
+        if self.throttle is not None:
+            self.throttle.nudge()
+        out = describe(tool, res)
+        r = res.get("result") if isinstance(res, dict) and isinstance(res.get("result"), dict) else {}
+        t = r.get("tree") or r.get("text") if isinstance(r, dict) else ""
+        if isinstance(t, str) and t.strip() and res.get("ok"):
+            self.last_tree_hash = hashlib.sha1(t.encode()).hexdigest()
+            self.last_tree_at = time.time()
+            out += "\n【屏幕控件】\n" + compact_tree(t)
+        return out
+
+    # -- the frame / tree loop
+    async def _loop(self):
+        th = self.throttle
+        try:
+            while self.active and th is not None:
+                now = time.time()
+                if self.video_ok() and th.ready(now):
+                    th.begin(now)
+                    sent = False
+                    try:
+                        sent = await self._frame()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:  # noqa: BLE001
+                        self._ev(f"frame error {type(e).__name__}: {e}", warn=True)
+                    finally:
+                        th.end(sent)
+                    if sent:
+                        self.stats["frames"] += 1
+                if th.exhausted() and not self.budget_told:
+                    self.budget_told = True
+                    self._ev("video budget spent: tree only")
+                    await self.send_context("［屏幕画面额度已用完，之后只发控件列表］")
+                every = TREE_EVERY_S if (self.video_ok() and not th.exhausted()) else TREE_ONLY_EVERY_S
+                if time.time() - self.last_tree_at >= every and not self.tree_inflight:
+                    await self._tree_context()
+                await asyncio.sleep(min(0.25, th.interval / 2))
+        except asyncio.CancelledError:
+            pass
+
+    async def _frame(self) -> bool:
+        tool = "mac_screenshot" if self.device == "mac" else "ui_screenshot"
+        args = {"max_side": 1280, "quality": 0.5} if self.device == "mac" else {"max_side": 960, "quality": 0.5}
+        res = await self.hub.capture(tool, args, self.device_id, ttl=6.0)
+        if not res.get("ok"):
+            if res.get("refused") and not self.hidden_told:
+                self.hidden_told = True
+                await self.send_context("［安全限制：当前画面是银行/支付类 App 或支付界面，画面已隐藏，不能在这里操作］")
+            return False
+        self.hidden_told = False
+        b64 = (res.get("result") or {}).get("jpeg_b64") if isinstance(res.get("result"), dict) else None
+        if not b64:
+            return False
+        b64 = shrink_jpeg(b64)
+        if b64 is None:
+            self.stats["dropped_big"] += 1
+            return False
+        return bool(await self.send_frame(b64))
+
+    async def _tree_context(self, force: bool = False):
+        if not self.active or self.hub is None:
+            return
+        self.tree_inflight = True
+        try:
+            tool = "mac_tree" if self.device == "mac" else "ui_tree"
+            res = await self.hub.capture(tool, {"max_nodes": 150}, self.device_id, ttl=6.0)
+            self.last_tree_at = time.time()
+            if not res.get("ok"):
+                return
+            r = res.get("result") if isinstance(res.get("result"), dict) else {}
+            t = r.get("tree") or r.get("text") or ""
+            if not isinstance(t, str) or not t.strip():
+                return
+            h = hashlib.sha1(t.encode()).hexdigest()
+            if h == self.last_tree_hash and not force:
+                return
+            self.last_tree_hash = h
+            fg = r.get("foreground_name") or r.get("foreground") or ""
+            self.stats["trees"] += 1
+            await self.send_context(f"［屏幕控件（{'Mac' if self.device == 'mac' else 'iPhone'}"
+                                    + (f"，前台 {fg}" if fg else "") + "）］\n" + compact_tree(t))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            self._ev(f"tree error {type(e).__name__}: {e}", warn=True)
+        finally:
+            self.tree_inflight = False
+
+
+__all__ = ["ScreenControl", "FrameThrottle", "SCREEN_TOOL_SPECS", "SCREEN_TOOLS", "NOTE", "settings", "is_stop", "route",
+           "needs_confirm", "describe", "compact_tree", "shrink_jpeg", "IPHONE_APPS"]

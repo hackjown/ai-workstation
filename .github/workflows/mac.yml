@@ -1,0 +1,37 @@
+name: mac
+on:
+  push:
+    paths: ["apps/mac/**", ".github/workflows/mac.yml"]
+  workflow_dispatch:
+# one build per ref at a time
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          python3 -m pip install --quiet --break-system-packages pillow || python3 -m pip install --quiet pillow || true
+          xcrun --sdk macosx --show-sdk-version; swift --version
+      - name: Build aiw menu-bar app (universal, ad-hoc signed)
+        run: |
+          set -o pipefail
+          bash apps/mac/build-app.sh 2>&1 | tee /tmp/build.log
+      - name: Check the bundle
+        run: |
+          APP=apps/mac/build/aiw.app
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" $APP/Contents/Info.plist
+          lipo -info $APP/Contents/MacOS/AIWMac
+          codesign --verify --verbose $APP
+      - name: Show build errors
+        if: failure()
+        run: grep -E "error:" -A3 /tmp/build.log | head -150 || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AIW-mac
+          path: apps/mac/AIW-mac.zip

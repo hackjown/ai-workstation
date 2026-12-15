@@ -21,10 +21,14 @@ from computer_runtime import Computer
 from computer_runtime.providers.base import ActionResult, ComputerProvider
 
 PREFIX = _ph.PREFIX
+MAC_PREFIX = _ph.MAC_PREFIX   # v4.0.48 「我的 Mac」 (mac:<device_id>): a device target too, see mac_check / mac_task_tools
 AUTO_PREFIX = "auto:"
 LABEL = "我的 iPhone"
+MAC_LABEL = "我的 Mac"
 PHONE_THREAD_TITLE = "📱 我的 iPhone"
-is_phone = _ph.is_phone_id
+MAC_THREAD_TITLE = "💻 我的 Mac"
+is_phone = _ph.is_phone_id      # iPhone or Mac: a task with no computer
+is_mac = _ph.is_mac_id
 device_of = _ph.device_of
 
 
@@ -32,6 +36,16 @@ def ensure_phone_thread(store, machine_id: Optional[str] = None) -> str:
     """v4.0.12: all iPhone control tasks live inside one single persistent thread so they don't scatter
     across dozens of separate threads and users can delete any single task + purge its memory cleanly."""
     dev = device_of(machine_id or "") or ""
+    if is_mac(machine_id):   # v4.0.48: the Mac's tasks get their own thread
+        k = f"mac_thread:{dev}"
+        tid = store.kv_get(k)
+        if isinstance(tid, str) and tid and store.thread(tid):
+            if store.thread(tid).get("archived"):
+                store.update_thread(tid, archived=False)
+            return tid
+        tid = store.create_thread(MAC_THREAD_TITLE)["id"]
+        store.kv_set(k, tid)
+        return tid
     keys = ([f"phone_thread:{dev}"] if dev else []) + ["phone_thread"]
     for k in keys:
         tid = store.kv_get(k)
@@ -246,12 +260,64 @@ def resolve_target(store, text: str, machine_id: Optional[str], hub=None,
     # 3) Auto routing: pick iPhone only when text clearly targets phone/mobile apps; otherwise VM
     if is_auto(machine_id):
         comp = auto_fallback(machine_id) or _default_computer(store, fallback_machine)
+        if wants_mac(s):   # v4.0.48: 「在我的 Mac 上…」 goes to the Mac when one offered mac.control
+            mid = pick_mac(store, hub)
+            if mid:
+                return mid, True
         if not needs_computer(s, attachments) and wants_phone(s):
             pid = pick_phone(store, hub)
             if pid:
                 return pid, True
         return comp, False
     return machine_id, False
+
+
+_MAC_RE = re.compile(r"(?:在|用|我的|到)\s*(?:mac|macbook|麦克)(?:\s*(?:air|pro))?\s*(?:上|里|电脑)?|"
+                     r"(?<![a-z0-9])mac\s*上|macbook\s*上|苹果电脑上", re.I)
+
+
+def wants_mac(text: str) -> bool:
+    """v4.0.48: the text names the user's own Mac (「在我的 Mac 上打开…」 「用 MacBook …」)."""
+    return bool(text and _MAC_RE.search(text))
+
+
+def pick_mac(store, hub=None) -> Optional[str]:
+    """The best 「我的 Mac」 target (prefer online), or None."""
+    ts = mac_targets(store, hub)
+    if not ts:
+        return None
+    on = next((t["id"] for t in ts if t.get("online")), None)
+    return on or ts[0]["id"]
+
+
+def _mac_devices(store, hub=None) -> list[dict]:
+    h = _hub(store, hub)
+    devs = h.devices() if h is not None else [{**d, "online": False} for d in (store.kv_get("devices", []) or [])]
+    return [d for d in devs if isinstance(d, dict) and d.get("id") and "mac.control" in (d.get("caps") or [])]
+
+
+def mac_targets(store, hub=None) -> list[dict]:
+    from .device_bridge import mac_settings
+    if not mac_settings(store)["enabled"]:
+        return []
+    devs = _mac_devices(store, hub)
+    out = []
+    for d in devs:
+        name = MAC_LABEL if len(devs) == 1 else f"{MAC_LABEL}（{d.get('name') or d['id']}）"
+        out.append({"id": MAC_PREFIX + d["id"], "kind": "mac", "name": name, "device_id": d["id"],
+                    "device_name": d.get("name") or "", "online": bool(d.get("online")),
+                    "label": name + ("" if d.get("online") else "（离线）"), "last_seen": d.get("last_seen")})
+    return out
+
+
+def mac_check(store, machine_id: str, hub=None) -> Optional[str]:
+    from .device_bridge import mac_settings
+    if not mac_settings(store)["enabled"]:
+        return "「Mac 控制」已在 设置 › 进阶 里关闭，打开后才能把任务交给 Mac"
+    did = device_of(machine_id)
+    if not any(x["id"] == did for x in _mac_devices(store, hub)):
+        return "没有这台 Mac：在 Mac 上打开 aiw 菜单栏 App，填服务器地址和 Token 连接一次"
+    return None
 
 
 class PhoneTargetError(RuntimeError):
@@ -289,11 +355,13 @@ def _ui_devices(store, hub=None) -> list[dict]:
     return [d for d in devs if isinstance(d, dict) and d.get("id") and "ui.control" in (d.get("caps") or [])]
 
 
-def targets(store, hub=None) -> list[dict]:
-    """The 「我的 iPhone」 entries for the new-task pickers: empty unless iPhone 界面控制 is on and a phone offered ui.control."""
+def targets(store, hub=None, mac: bool = False) -> list[dict]:
+    """The 「我的 iPhone」 entries for the new-task pickers: empty unless iPhone 界面控制 is on and a phone offered ui.control.
+    mac (v4.0.48): the 「我的 Mac」 entries are appended."""
     from .device_bridge import ui_settings
+    extra = mac_targets(store, hub) if mac else []
     if not ui_settings(store)["enabled"]:
-        return []
+        return extra
     devs = _ui_devices(store, hub)
     out = []
     for d in devs:
@@ -301,7 +369,7 @@ def targets(store, hub=None) -> list[dict]:
         out.append({"id": PREFIX + d["id"], "kind": "iphone", "name": name, "device_id": d["id"],
                     "device_name": d.get("name") or "", "online": bool(d.get("online")),
                     "label": name + ("" if d.get("online") else "（离线）"), "last_seen": d.get("last_seen")})
-    return out
+    return out + extra
 
 
 def check(store, machine_id: str, hub=None) -> Optional[str]:
@@ -309,6 +377,8 @@ def check(store, machine_id: str, hub=None) -> Optional[str]:
     from .device_bridge import ui_settings
     if not is_phone(machine_id):
         return "不是 iPhone 目标"
+    if is_mac(machine_id):   # v4.0.48
+        return mac_check(store, machine_id, hub)
     if not ui_settings(store)["enabled"]:
         return "「iPhone 界面控制」已在 设置 › 进阶 里关闭，打开后才能把任务交给 iPhone"
     did = device_of(machine_id)
@@ -321,7 +391,7 @@ def check(store, machine_id: str, hub=None) -> Optional[str]:
 
 
 def label(store, machine_id: Optional[str]) -> str:
-    return LABEL if is_phone(machine_id) else ""
+    return MAC_LABEL if is_mac(machine_id) else LABEL if is_phone(machine_id) else ""
 
 
 def task_tools(store, machine_id: str, extra: dict, hub=None) -> tuple[dict, Optional[str]]:
@@ -334,6 +404,12 @@ def task_tools(store, machine_id: str, extra: dict, hub=None) -> tuple[dict, Opt
         err = "设备桥没有启动（API 没有挂 /ws/device）"
     if err:
         return tools, err
+    if is_mac(machine_id):   # v4.0.48: device_mac_* bound to THIS Mac
+        mac = {k: v for k, v in h.tools(device_id=device_of(machine_id)).items() if k.startswith("device_mac_")}
+        if not mac:
+            return tools, "没有可用的 Mac 控制工具（device_mac_*）"
+        tools.update(mac)
+        return tools, None
     ui = {k: v for k, v in h.tools(device_id=device_of(machine_id)).items() if k.startswith("device_ui_")}
     if not ui:
         return tools, "没有可用的 iPhone 界面控制工具（device_ui_*）"
@@ -355,6 +431,7 @@ def online(store, machine_id: str, hub=None) -> bool:
     return bool(h is not None and device_of(machine_id) in h.online)
 
 
-__all__ = ["PREFIX", "AUTO_PREFIX", "LABEL", "is_phone", "device_of", "is_auto", "auto_fallback", "wants_phone",
+__all__ = ["MAC_PREFIX", "MAC_LABEL", "is_mac", "wants_mac", "pick_mac", "mac_targets", "mac_check",
+           "PREFIX", "AUTO_PREFIX", "LABEL", "is_phone", "device_of", "is_auto", "auto_fallback", "wants_phone",
            "explicit_vm", "explicit_phone", "needs_computer", "pick_phone", "resolve_target", "PhoneTargetError",
            "NoComputerProvider", "computer", "targets", "check", "label", "task_tools", "startup_extras", "online"]

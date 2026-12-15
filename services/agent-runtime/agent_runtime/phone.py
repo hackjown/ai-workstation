@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 PREFIX = "iphone:"
+MAC_PREFIX = "mac:"   # v4.0.48 「我的 Mac」: the same no-computer device target, driven through device_mac_*
 
 # built-in loop tools an iPhone task keeps: none of them touches a computer
 KEEP_BUILTINS = ("update_plan", "ask_user", "remember", "note_finding", "done", "fail")
@@ -86,7 +87,8 @@ device_ui_swipe / device_ui_key / device_ui_screenshot 操作：
 # v4.0.9 limits of an iPhone task: it ends (fail) at MAX_STEPS steps, or after NO_CHANGE_STOP actions in a row that
 # changed nothing on the screen (the injection is not working; 4.0.8 swiped for 51 steps / 6 min)
 ACTION_TOOLS = ("device_ui_open_app", "device_ui_tap", "device_ui_type", "device_ui_swipe", "device_ui_key",
-                "device_ui_draw", "device_ui_drag", "device_ui_pinch", "device_ui_slider")
+                "device_ui_draw", "device_ui_drag", "device_ui_pinch", "device_ui_slider",
+                "device_mac_open", "device_mac_press", "device_mac_click", "device_mac_type")
 NO_CHANGE_NOTE = "界面没有变化，注入可能未生效，不要重复同样操作"
 
 
@@ -273,20 +275,34 @@ REFUSE = ("REFUSED: {tool} is a computer tool, and this task has no computer - i
           "device_ui_screenshot (screenshot of the phone = device_ui_screenshot).")
 
 
+def is_mac_id(machine_id: Optional[str]) -> bool:
+    """v4.0.48: ``mac:<device_id>`` — the user's Mac through the aiw Mac app (mac.control)."""
+    return bool(machine_id) and str(machine_id).startswith(MAC_PREFIX) and len(str(machine_id)) > len(MAC_PREFIX)
+
+
 def is_phone_id(machine_id: Optional[str]) -> bool:
-    return bool(machine_id) and str(machine_id).startswith(PREFIX) and len(str(machine_id)) > len(PREFIX)
+    """A device target without a computer: the iPhone (``iphone:<id>``) or, since v4.0.48, the Mac (``mac:<id>``)."""
+    return (bool(machine_id) and str(machine_id).startswith(PREFIX) and len(str(machine_id)) > len(PREFIX)) \
+        or is_mac_id(machine_id)
 
 
 def is_phone_task(task: Any) -> bool:
     return is_phone_id(getattr(task, "machine_id", None))
 
 
+def is_mac_task(task: Any) -> bool:
+    return is_mac_id(getattr(task, "machine_id", None))
+
+
 def device_of(machine_id: Optional[str]) -> str:
+    if is_mac_id(machine_id):
+        return str(machine_id)[len(MAC_PREFIX):]
     return str(machine_id)[len(PREFIX):] if is_phone_id(machine_id) else ""
 
 
 def keep_extra(name: str) -> bool:
-    return name.startswith("device_ui_") or name.startswith("device_phone_") or name in KEEP_EXTRA
+    return name.startswith("device_ui_") or name.startswith("device_phone_") or name.startswith("device_mac_") \
+        or name in KEEP_EXTRA
 
 
 def narrow(extra: Optional[dict]) -> dict:
@@ -335,3 +351,54 @@ def _safety_feed(self, tool: str, ok: bool, res: Any, args: Optional[dict] = Non
 
 
 Guard.feed = _safety_feed   # type: ignore[method-assign]
+
+
+# --------------------------------------------------------------------------- v4.0.48 「我的 Mac」
+MAC_PROMPT = """
+=== 本任务的目标：用户的 Mac（macOS）— 这一节优先于上面所有关于“电脑/桌面/VM/浏览器/shell”和 iPhone 的说明 ===
+THIS TASK RUNS ON THE USER'S OWN MAC through the aiw menu-bar app, NOT on the Linux computer / VM. There is no shell,
+no VM screen, no BrowserOS and no file tools in this task; nothing you see is the VM. Use only device_mac_open /
+device_mac_tree / device_mac_press / device_mac_click / device_mac_type / device_mac_key / device_mac_scroll /
+device_mac_screenshot:
+- 打开东西，按这个顺序（链接优先）：
+  1) 能用链接直达的（网页、App 的 scheme 链接）先 device_mac_open(url=…)：网页用 https 链接（会在默认浏览器打开），
+     不确定 deep link 参数时只给 scheme 本身，不要编造参数。银行/支付类链接会被拒绝。
+  2) 没有链接就 device_mac_open(bundle_id=…) 或 device_mac_open(app="App 名称")。常见 bundle id：Safari com.apple.Safari、
+     Chrome com.google.Chrome、访达 com.apple.finder、备忘录 com.apple.Notes、信息 com.apple.MobileSMS、
+     邮件 com.apple.mail、日历 com.apple.iCal、提醒事项 com.apple.reminders、系统设置 com.apple.systempreferences、
+     微信 com.tencent.xinWeChat、QQ com.tencent.qq、飞书 com.bytedance.macos.feishu、钉钉 com.alibaba.DingTalkMac、
+     VS Code com.microsoft.VSCode、终端 com.apple.Terminal。
+  3) 打开后先看返回的 tree（当前最前面窗口）里有没有要的入口，有就 device_mac_press(index) 直接按。
+  4) 前面都不行才用 Spotlight：device_mac_key(keys="cmd+space") → device_mac_type(text="App 名称", enter=true)。
+- 看屏幕靠控件树：device_mac_tree 给出 [序号] 角色 "标题" value=… (x,y,w,h) tap；每个动作的返回里已带动作后的新 tree、
+  前台 App foreground 和 changed，不用再单独调用 mac_tree。树为空/看不懂（如游戏、画布、某些 Electron App）再 device_mac_screenshot。
+- 点击：优先 device_mac_press(index)（AXPress，不行会在元素中心点击）；device_mac_click(x, y) 用屏幕点坐标（截图像素 ÷ scale）。
+- 输入：device_mac_type(text, index=输入框序号, enter=是否回车)；浏览器地址栏用 device_mac_key("cmd+l") 再 device_mac_type(url, enter=true)。
+  常用快捷键：cmd+t 新标签页、cmd+w 关标签、cmd+f 查找、cmd+c/cmd+v 复制粘贴、cmd+tab 切 App、escape 关弹窗。
+- 发消息/发邮件/提交表单（回车发送、点「发送」）属于高风险操作，会先请用户确认；输入好内容后再发。
+- 每步看返回的 changed：changed=false 表示界面没变化，不要重复同样操作，换一种方法。连续 2 次没变化就停下用 fail 报告。
+- 用户在 Mac 菜单栏点了「停止」时工具会返回“已停止”：立刻 done/fail 并说明，不要重试。
+- 已经拿到用户要的信息就立刻 done，不要多做；不需要 note_finding / update_plan。
+- 安全限制（不可关闭）：绝不打开或操作银行、支付、证券/股票/基金、加密货币、钱包类 App 或网站支付页，也不在任何支付/转账/输入支付密码界面操作；
+  工具返回 REFUSED 安全限制 时立刻用 fail 结束任务并告诉用户原因，不要重试或绕过。
+- Mac 不在线（工具返回“设备不在线/超过等待时间”）时：用 ask_user 告诉用户“请在 Mac 上打开 aiw 菜单栏 App 并保持连接”，或 fail，不要改用虚拟机。
+"""
+
+MAC_FIRST_NOTE = ("No screenshot: this task has no Linux computer. Its target is the user's Mac - look at it with "
+                  "device_mac_tree or device_mac_screenshot, act on it with the other device_mac_* tools.")
+
+MAC_REFUSE = ("REFUSED: {tool} is a VM / computer tool, and this task's target is the user's Mac through the aiw app. "
+              "Use device_mac_open / device_mac_tree / device_mac_press / device_mac_click / device_mac_type / "
+              "device_mac_key / device_mac_scroll / device_mac_screenshot.")
+
+
+def prompt_for(task: Any) -> str:
+    return MAC_PROMPT if is_mac_task(task) else PROMPT
+
+
+def first_note(task: Any) -> str:
+    return MAC_FIRST_NOTE if is_mac_task(task) else FIRST_NOTE
+
+
+def refuse_text(task: Any, tool: str) -> str:
+    return (MAC_REFUSE if is_mac_task(task) else REFUSE).format(tool=tool)

@@ -1153,6 +1153,10 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
                   "iphone_auto_approve",
                   # v4.0.19 微信陪聊模式（语音通话里 wechat_chat 工具）: on | off; empty = on
                   "wechat_chat",
+                  # v4.0.48 「我的 Mac」 (on | off; empty = on) and 通话中控制屏幕 (aiw 版 Skydive): omni_screen_control
+                  # on | off (empty = off), iPhone / Mac frames per second while the call controls a screen, and the
+                  # most minutes of screen video one call sends (then the model only gets the element tree)
+                  "mac_control", "omni_screen_control", "omni_screen_fps", "omni_screen_mac_fps", "omni_screen_minutes",
                   # v3.9.33 model provider list: "<slot>_provider" = a provider id per model slot (empty = 默认)
                   *_pv.PROVIDER_FIELDS)
 
@@ -1229,13 +1233,25 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
                       ("omni_gemini_proactive_video", ("auto", "on", "off")),   # v4.0.4
                       ("ui_control", ("on", "off")), ("ui_control_confirm", ("each", "task")),   # v4.0.7
                       ("iphone_auto_approve", ("off", "safe", "all")),   # v4.0.17
-                      ("wechat_chat", ("on", "off"))):   # v4.0.19
+                      ("wechat_chat", ("on", "off")),   # v4.0.19
+                      ("mac_control", ("on", "off")), ("omni_screen_control", ("on", "off"))):   # v4.0.48
             if m.get(k) is not None:
                 m[k] = str(m[k]).strip().lower() or None
                 if m[k] is not None and m[k] not in ok:
                     raise HTTPException(400, f"{k} must be {', '.join(ok)} (empty = default)")
         if m.get("omni_gemini_voice") and (len(m["omni_gemini_voice"]) > 80 or not re.match(r"^[\w .\-]+$", m["omni_gemini_voice"])):
             raise HTTPException(400, "omni_gemini_voice: a preset voice name (v4.0.4: gemini-4-live has 2000+)")
+        for k, lo, hi in (("omni_screen_fps", 0.2, 2.0), ("omni_screen_mac_fps", 0.2, 2.0),   # v4.0.48
+                          ("omni_screen_minutes", 1, 60)):
+            if m.get(k) is not None and str(m[k]).strip() != "":
+                try:
+                    if not lo <= float(m[k]) <= hi:
+                        raise ValueError
+                    m[k] = str(float(m[k])) if k != "omni_screen_minutes" else str(int(float(m[k])))
+                except ValueError:
+                    raise HTTPException(400, f"{k} must be {lo}-{hi} (empty = default)")
+            elif k in m and m[k] is not None:
+                m[k] = None
         if m.get("omni_gemini_silence_ms") is not None:
             try:
                 if not 100 <= int(float(m["omni_gemini_silence_ms"])) <= 5000:

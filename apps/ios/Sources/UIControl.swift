@@ -2065,7 +2065,20 @@ final class KeepAlive {
             let remain = app.backgroundTimeRemaining
             let rs = remain > 100_000 ? "不限" : String(format: "%.0f 秒", remain)
             let valid = AIWNativeBackgroundAssertionValid()
-            AiwDiag.log("保活", "拉起后 \(n * 10) 秒：\(st)，原生断言\(valid ? "有效" : "已失效")，后台剩余 \(rs)，内存 \(ExitDiagnosis.footprintMB()) MB（\(ExitDiagnosis.memoryBreakdown())）")
+            // v4.0.48: which scene state UIKit holds, and whether a Core Animation flush frees the growth (a backlog of
+            // uncommitted UI updates while no scene is foreground) or not (objects really kept alive)
+            let scenes = app.connectedScenes.map { sc -> String in
+                switch sc.activationState {
+                case .foregroundActive: return "前台活跃"
+                case .foregroundInactive: return "前台未激活"
+                case .background: return "后台"
+                default: return "未连接"
+                }
+            }.joined(separator: "/")
+            let m0 = ExitDiagnosis.footprintMB()
+            CATransaction.flush()
+            let m1 = ExitDiagnosis.footprintMB()
+            AiwDiag.log("保活", "拉起后 \(n * 10) 秒：\(st)，场景 \(scenes.isEmpty ? "无" : scenes)，原生断言\(valid ? "有效" : "已失效")，后台剩余 \(rs)，内存 \(m0) MB（\(ExitDiagnosis.memoryBreakdown())），刷新动画后 \(m1) MB")
             ExitDiagnosis.snapshot("拉起后 \(n * 10) 秒")
             if n >= 12 || st == "前台" { timer.cancel(); self.probeTimer = nil }
         }

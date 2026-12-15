@@ -22,10 +22,15 @@ struct AiwApp: App {
             .onAppear {
                 UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
                 UNUserNotificationCenter.current().delegate = NotifyDelegate.shared
-                if api.configured { hub.start(); DeviceBridge.shared.start() }
-                CallRecorder.shared.boot()   // v4.0.24 通话录音转文字 (off unless turned on in 设置 › 📱 手机自动化 / 例程)
+                // v4.0.48: a background relaunch starts these one by one from AppDelegate (15 s apart, memory logged);
+                // starting them here too made that staggered self-check meaningless
+                let bgRelaunch = UIApplication.shared.applicationState == .background && KeepAlive.shared.wanted
+                if !bgRelaunch {
+                    if api.configured { hub.start(); DeviceBridge.shared.start() }
+                    CallRecorder.shared.boot()   // v4.0.24 通话录音转文字 (off unless turned on in 设置 › 📱 手机自动化 / 例程)
+                }
                 _ = SiriWake.shared            // v4.0.28: also purges the removed offline voice wake's settings
-                _ = ExternalAudioGuard.shared
+                if !bgRelaunch { _ = ExternalAudioGuard.shared }
                 HighRefresh.shared.update(enabled: force120, foreground: phase != .background)
             }
             .onChange(of: force120) { v in HighRefresh.shared.update(enabled: v, foreground: phase != .background) }

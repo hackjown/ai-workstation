@@ -72,16 +72,20 @@
     document.getElementById("m").setAttribute("aria-label", "球球 · " + (M.NAMES[id] || id));
     post({ mood: id });
   }
+  var wanted = true;
   window.aiwMate = {
     set: function (id, burst) { set(String(id), !!burst); },
     event: function (e) { if (typeof e === "string") e = JSON.parse(e); var r = M.fromEvent(e); if (r) set(r.id, r.burst, r.settle); },
     // a finished task's stored status must not cut the 完成/出错 moment short: it settles to idle by itself
     status: function (s) { if (!M.isLive(s) && settleT) return; set(M.fromStatus(s)); },
-    active: function (a) { live = !!a && !still; eng.setActive(live); if (!live) eng.renderStatic(); },
+    // v4.0.48: the app's own word wins. A background-launched iOS app never posts didEnterBackground, so WebKit keeps
+    // document.hidden false and a visibilitychange would restart the loop the app paused (memory grew ~3 MB/s).
+    active: function (a) { wanted = !!a; this.apply(); },
+    apply: function () { live = wanted && !still && !document.hidden; eng.setActive(live); if (!live) eng.renderStatic(); },
     still: function (s) { still = !!s; this.active(!still); },
     get: function () { return cur; }
   };
-  document.addEventListener("visibilitychange", function () { window.aiwMate.active(!document.hidden); });
+  document.addEventListener("visibilitychange", function () { window.aiwMate.apply(); });
   post({ ready: true, mood: cur });
 })();
 </script>

@@ -46,8 +46,8 @@ MAX_FRAME_B64 = 256 * 1024  # DashScope: one image ≤256 KB after base64 (Gemin
 HALT_S = 2.5                # after 「停」: new actions are refused this long
 ACTION_TTL = 20.0
 
-STOP_RE = re.compile(r"(?:^|[，,。.!！\s])(?:停|停下|停止|停一下|先停|快停|别点|别动|别按|别打开|不对|不是这个|错了|等等|等一下|取消|"
-                     r"stop|wait|cancel)(?:$|[，,。.!！\s吧啊了])|^\s*(?:停|别)\s*$", re.I)
+STOP_RE = re.compile(r"^[\s，,。.!！]*(?:哎|唉|啊|嗯|喂|诶)?[\s，,]*(?:停下|停止|停一下|先停|快停|停|别点|别动|别按|别打开|不对|"
+                     r"不是这个|错了|等等|等一下|取消|(?:stop|wait|cancel)(?![a-z]))", re.I)
 
 IPHONE_APPS = {
     "微信": "com.tencent.xin", "wechat": "com.tencent.xin", "飞猪": "com.taobao.travel", "飞猪旅行": "com.taobao.travel",

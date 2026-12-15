@@ -130,7 +130,7 @@ final class UIControl {
         let pre = verify ? snapshot(store: false) : nil
         var r: [String: Any]
         switch tool {
-        case "ui_open_app": r = try openApp(a["bundle_id"] as? String ?? "")
+        case "ui_open_app": r = try openApp(a["bundle_id"] as? String ?? "", url: a["url"] as? String)
         case "ui_type": r = try type(a)
         case "ui_swipe": r = try swipe(a)
         case "ui_draw": r = try drawStrokes(a)
@@ -390,10 +390,22 @@ final class UIControl {
     /// v4.0.9: no installed check any more (inside the sandbox LSApplicationWorkspace answers "not installed" for every
     /// app, system or not). Launchers in turn, each followed by a ≤1.5 s wait for the foreground bundle to become the
     /// target; the answer is the real foreground bundle.
-    private func openApp(_ bid: String) throws -> [String: Any] {
+    /// v4.0.46: `url` (a deep link such as fliggy://… or an https universal link) is tried FIRST, so the app can land
+    /// right on the page it names (a search, a chat); if it does not bring `bid` to the front the bundle-id launchers
+    /// follow as before.
+    private func openApp(_ bid: String, url: String? = nil) throws -> [String: Any] {
         guard !bid.isEmpty else { throw Fail(msg: "缺少 bundle_id") }
-        if frontBundle() == bid { return ["opened": true, "bundle_id": bid, "foreground": bid, "method": "already_front"] }
         var tried: [String] = []
+        if let s = url?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+            if let err = openLink(s) {
+                tried.append("链接 \(s.prefix(80))：\(err)")
+            } else if waitFront(bid, 2.5) {
+                return ["opened": true, "bundle_id": bid, "foreground": bid, "method": "url", "url": s]
+            } else {
+                tried.append("链接 \(s.prefix(80))：已打开但前台是 \(frontBundle() ?? "未知")")
+            }
+        }
+        if frontBundle() == bid { return ["opened": true, "bundle_id": bid, "foreground": bid, "method": "already_front", "tried": tried] }
         let launchers: [(String, () -> String?)] = [
             ("LSApplicationWorkspace", { self.lsOpen(bid) }),
             ("SBSLaunchApplicationWithIdentifier", { self.sbsOpen(bid) }),
@@ -470,7 +482,30 @@ final class UIControl {
         "com.apple.mobilesafari": ["x-web-search://"], "com.apple.MobileSMS": ["sms:"], "com.apple.mobilenotes": ["mobilenotes://"],
         "com.apple.Maps": ["maps://"], "com.apple.AppStore": ["itms-apps://"], "com.alipay.iphoneclient": ["alipay://"],
         "com.taobao.taobao4iphone": ["taobao://"], "com.xingin.discover": ["xhsdiscover://"],
+        "com.taobao.travel": ["fliggy://"], "ctrip.com": ["ctrip://"], "com.meituan.imeituan": ["imeituan://"],
+        "com.dianping.dpscope": ["dianping://"],
     ]
+    /// v4.0.46: open any link (scheme or https) the way urlOpen opens a bare scheme. nil = the system took it.
+    private func openLink(_ s: String) -> String? {
+        guard let u = URL(string: s) ?? s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed).flatMap({ URL(string: $0) }),
+              u.scheme != nil else { return "链接格式不对" }
+        let (opened, _) = safeObjC { () -> Bool in
+            if let ws = self.workspace() as? NSObject {
+                let sel = NSSelectorFromString("openSensitiveURL:withOptions:")
+                if ws.responds(to: sel) {
+                    typealias Open = @convention(c) (AnyObject, Selector, NSURL, NSDictionary?) -> Bool
+                    return unsafeBitCast(ws.method(for: sel), to: Open.self)(ws, sel, u as NSURL, nil)
+                }
+            }
+            return false
+        }
+        if opened == true { return nil }
+        var ok = false
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async { UIApplication.shared.open(u, options: [:]) { ok = $0; sem.signal() } }
+        _ = sem.wait(timeout: .now() + 2)
+        return ok ? nil : "系统没有接受这个链接（App 没装或不认这个 scheme）"
+    }
     private func urlOpen(_ bid: String) -> String? {
         guard let urls = Self.schemes[bid] else { return "没有已知的 URL scheme" }
         for s in urls {
@@ -2086,7 +2121,11 @@ final class KeepAlive {
         }
         if let note = try? String(contentsOfFile: "/tmp/aiw-keepalive-note", encoding: .utf8),
            !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            try? FileManager.default.removeItem(atPath: "/tmp/aiw-keepalive-note")
+            // v4.0.46: the note belongs to root (aiwhelper), so the app cannot delete it from /tmp and the same lines
+            // were imported again at every check (12-15 log). It is 0666: empty it instead.
+            if (try? FileManager.default.removeItem(atPath: "/tmp/aiw-keepalive-note")) == nil {
+                try? "".write(toFile: "/tmp/aiw-keepalive-note", atomically: false, encoding: .utf8)
+            }
             for l in note.split(separator: "\n").suffix(5) { AiwDiag.log("保活", "守护：\(l)") }
         }
     }

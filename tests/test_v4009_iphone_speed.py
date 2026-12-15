@@ -224,6 +224,9 @@ def test_iphone_prompt_rules():
               "立刻用 done", "截图很慢", "不用再单独调用 ui_tree"):
         assert s in p, s
     assert ph.max_steps() == 60 and ph.no_change_stop() == 3
+    # v4.0.46: a deep link first, then the bundle id, then the screen, Spotlight last; no paging the home screen
+    assert "链接优先" in p and "url=链接" in p and "com.taobao.travel" in p and "不要在主屏左右滑动" in p
+    assert p.index("链接优先") < p.index("第一步就用 device_ui_open_app") < p.index("Spotlight")
 
 
 # ------------------------------------------------------------------ 界面控制自检 API
@@ -307,3 +310,12 @@ def test_ios_ax_main_thread_objc_try_and_tap_fixes():
     assert validate_ui("ui_cache_clean", {"ids": ["../../etc/passwd"]})[0] is not None
     assert validate_ui("ui_cache_clean", {})[0] is not None
     assert pt.wants_phone("扫描并清理系统缓存") is True
+
+
+def test_open_app_url_v4046():
+    from aiw_api.device_bridge import validate_ui, TOOLS
+    assert validate_ui("ui_open_app", {"bundle_id": "com.taobao.travel", "url": "fliggy://"}) == \
+        (None, {"bundle_id": "com.taobao.travel", "url": "fliggy://"})
+    assert validate_ui("ui_open_app", {"bundle_id": "com.taobao.travel", "url": "javascript:alert(1)"})[0]
+    assert validate_ui("ui_open_app", {"bundle_id": "com.tencent.xin", "url": ""}) == (None, {"bundle_id": "com.tencent.xin"})
+    assert "url" in TOOLS["ui_open_app"][3]

@@ -335,16 +335,33 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         // v4.0.29: when silently revived in the background by aiwhelper keepalive-watch after a WeChat/phone call exit,
         // SwiftUI's WindowGroup.onAppear / scenePhase transition may not run yet — bootstrap DeviceBridge + KeepAlive here!
         if API.shared.configured {
-            _ = ExternalAudioGuard.shared
-            CallRecorder.shared.boot()
-            Hub.shared.ensureConnected()
-            DeviceBridge.shared.start()
             if application.applicationState == .background && KeepAlive.shared.wanted {
-                AiwDiag.log("保活", "后台自动拉起成功，正在恢复保活、直推与设备桥")
-                Hub.shared.setBackground(true)
-                DeviceBridge.shared.enterBackground()
+                // v4.0.46: after a background relaunch memory grew ~3 MB/s (36 -> 259 MB in 90 s) until iOS ended aiw.
+                // Start the parts one at a time, 15 s apart, and log memory before and after each, so the self-check
+                // shows which part grows. Keep-alive first, so the process holds its assertion while the rest wait.
+                AiwDiag.log("保活", "后台自动拉起成功，分步恢复：保活 → 直推 → 设备桥 → 录音（内存 \(ExitDiagnosis.footprintMB()) MB）")
                 KeepAlive.shared.start()
                 KeepAlive.shared.startLaunchProbe()   // v4.0.45
+                let steps: [(String, () -> Void)] = [
+                    // the user may open aiw meanwhile: then the foreground path owns the state, only start the part
+                    ("直推", { Hub.shared.ensureConnected()
+                              if UIApplication.shared.applicationState == .background { Hub.shared.setBackground(true) } }),
+                    ("设备桥", { DeviceBridge.shared.start()
+                               if UIApplication.shared.applicationState == .background { DeviceBridge.shared.enterBackground() } }),
+                    ("录音", { _ = ExternalAudioGuard.shared; CallRecorder.shared.boot() }),
+                ]
+                for (i, step) in steps.enumerated() {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + Double(15 * (i + 1))) {
+                        let before = ExitDiagnosis.footprintMB()
+                        step.1()
+                        AiwDiag.log("保活", "分步恢复：已启动\(step.0)（内存 \(before) → \(ExitDiagnosis.footprintMB()) MB）")
+                    }
+                }
+            } else {
+                _ = ExternalAudioGuard.shared
+                CallRecorder.shared.boot()
+                Hub.shared.ensureConnected()
+                DeviceBridge.shared.start()
             }
         }
         return true

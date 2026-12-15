@@ -89,7 +89,10 @@ TOOLS: dict[str, tuple] = {
     "ui_open_app": ("ui.control", True, "在 iPhone 上打开一个 App 并切到前台（按 bundle id，如微信 com.tencent.xin、"
                     "Safari com.apple.mobilesafari、设置 com.apple.Preferences）。打开 App 的首选方法：系统 App 和第三方 App 都直接用它，"
                     "返回真实前台 foreground 和新控件树。会先请用户确认",
-                    {"bundle_id": {"type": "string", "description": "App 的 bundle id"}}, ["bundle_id"]),
+                    {"bundle_id": {"type": "string", "description": "App 的 bundle id"},
+                     "url": {"type": "string", "description": "v4.0.46 可选：先用这个链接打开（App 的 scheme deep link，"
+                             "如 fliggy://、weixin://、imeituan://，或 https 链接），能直达搜索/详情页就省掉点界面；"
+                             "打不开或前台不是 bundle_id 时自动改用 bundle id 打开"}}, ["bundle_id"]),
     "ui_tree": ("ui.control", False, "读取 iPhone 当前前台 App 的无障碍控件树（精简文本：序号、角色、label、value、frame、是否可点）。"
                 "先用它找元素，再用 ui_tap 的 index 点；树为空或看不懂时用 ui_screenshot 截图兜底",
                 {"max_depth": {"type": "integer", "description": "最大层数 1-40，默认 25"},
@@ -220,7 +223,13 @@ def validate_ui(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dict
         b = str(a.get("bundle_id") or "").strip()
         if not b or len(b) > 155 or not re.match(r"^[A-Za-z0-9][A-Za-z0-9.\-]*$", b):
             return "bundle_id 不对（形如 com.tencent.xin）", a
-        return None, {"bundle_id": b}
+        out = {"bundle_id": b}
+        u = str(a.get("url") or "").strip()
+        if u:   # v4.0.46: a deep link / https link tried before the bundle id
+            if len(u) > 2000 or not re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*:", u) or re.match(r"^(javascript|data|file):", u, re.I):
+                return "url 要是 App 的 scheme 链接（如 fliggy://…）或 https 链接", a
+            out["url"] = u
+        return None, out
     if tool == "ui_tree":
         d, n = _num(a.get("max_depth")), _num(a.get("max_nodes"))
         out = {"max_depth": int(min(40, max(1, d))) if d is not None else 25,

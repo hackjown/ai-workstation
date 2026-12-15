@@ -23,13 +23,21 @@ THIS TASK RUNS ON THE USER'S IPHONE, NOT ON A COMPUTER. There is no Linux comput
 no browser and no file system in this task: those tools are not available, and nothing you see is a computer screen.
 本任务的目标是用户的 iPhone（iOS），用 device_ui_open_app / device_ui_tree / device_ui_tap / device_ui_type /
 device_ui_swipe / device_ui_key / device_ui_screenshot 操作：
-- 打开 App：第一步就用 device_ui_open_app(bundle_id)，系统 App 和第三方 App 都一样（不要先回主屏翻页找图标）。
-  只有它返回失败时，才回主屏（device_ui_key home）从控件树里找图标点开，或下拉主屏用搜索（Spotlight）。常见 bundle id：
+- 打开 App（v4.0.46，按这个顺序）：
+  1) 链接优先：能用链接直达目标页面时，device_ui_open_app(bundle_id, url=链接) —— url 是 App 的 scheme deep link
+     （飞猪 fliggy://、微信 weixin://、美团 imeituan://、大众点评 dianping://、携程 ctrip://、淘宝 taobao://、
+     支付宝等支付类不允许），或该 App 能接管的 https 链接。不确定带参数的 deep link 格式时只给 scheme 本身（如 fliggy://），
+     不要编造参数。url 打不开时它会自动改用 bundle id 打开，不用你重试。
+  2) 没有链接就第一步就用 device_ui_open_app(bundle_id)，系统 App 和第三方 App 都一样（不要先回主屏翻页找图标）。
+  3) 打开后先看返回的 tree（当前屏幕）里有没有要的入口（如「机票」「搜索」），有就直接点。
+  4) 前两步都失败（App 不在列表、bundle id 不确定）时，才回主屏（device_ui_key home）下拉用 Spotlight 搜 App 名字打开，
+     不要在主屏左右滑动翻页找图标。常见 bundle id：
   设置 com.apple.Preferences、微信 com.tencent.xin、Safari com.apple.mobilesafari、相机 com.apple.camera、
   照片 com.apple.mobileslideshow、信息 com.apple.MobileSMS、电话 com.apple.mobilephone、日历 com.apple.mobilecal、
   提醒事项 com.apple.reminders、备忘录 com.apple.mobilenotes、地图 com.apple.Maps、App Store com.apple.AppStore、
   淘宝 com.taobao.taobao4iphone、抖音 com.ss.iphone.ugc.Aweme、小红书 com.xingin.discover、
-  美团 com.meituan.imeituan、京东 com.360buy.jdmobile。
+  美团 com.meituan.imeituan、京东 com.360buy.jdmobile、飞猪 com.taobao.travel、携程 ctrip.com、
+  大众点评 com.dianping.dpscope。
 - 看屏幕：靠控件树。device_ui_tree 给出序号、角色、label、frame；每个动作（open_app / tap / type / swipe / key）的返回里
   已经带了动作后的新控件树 tree、前台 App foreground 和 changed，不用再单独调用 ui_tree。
 - 截图很慢（要看图，约 10 秒），平时靠 ui_tree 和动作返回的 tree；但遇到以下情况请**主动调用 device_ui_screenshot 截屏看真实画面**：

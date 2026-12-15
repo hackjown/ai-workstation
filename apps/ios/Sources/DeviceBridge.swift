@@ -731,6 +731,7 @@ struct DeviceCapsView: View {
                     LabeledContent("截屏权限", value: st.hasCaptureEntitlement ? "有" : "无")
                 }
                 IPhoneAutoApproveSection()
+                RealtimeScreenControlSection()
                 UIControlSelfTestSection()
                 UIControlCacheSection()
                 PhoneControlSection()
@@ -779,6 +780,71 @@ struct IPhoneAutoApproveSection: View {
             await MainActor.run { mode = ["safe", "all"].contains(got) ? got : "off"; saving = false; err = "" }
         } catch {
             await MainActor.run { mode = before; saving = false; err = "没能保存：" + error.localizedDescription }
+        }
+    }
+}
+
+/// v4.0.48 「通话中控制屏幕」 (aiw 版 Skydive) and 「我的 Mac」 switches, the same server kv the web settings write:
+/// models.omni_screen_control on|off (default off), omni_screen_fps / omni_screen_mac_fps (frames a second, ≤ 2),
+/// omni_screen_minutes (screen video per call), mac_control on|off (default on).
+struct RealtimeScreenControlSection: View {
+    @State private var on = false
+    @State private var macOn = true
+    @State private var fps = "1"
+    @State private var macFps = "1.5"
+    @State private var minutes = "10"
+    @State private var loaded = false
+    @State private var saving = false
+    @State private var err = ""
+    static let fpsOptions = ["0.5", "1", "2"]
+    static let macFpsOptions = ["1", "1.5", "2"]
+    static let minuteOptions = ["5", "10", "20", "30"]
+    var body: some View {
+        Section(header: Text("通话中控制屏幕"),
+                footer: Text(err.isEmpty ? "开启后，语音/视频通话里让 aiw 操作 iPhone 或 Mac 时，通话模型会实时看到那台设备的屏幕并直接点按、输入，可以边说边做；说「停」「不对」立即中断。发送、提交、付款前仍会先问你。画面越快越流畅，也越费模型用量；超过每通电话的画面时长后只发控件列表。默认关闭。" : err)) {
+            Toggle("通话中控制屏幕", isOn: Binding(get: { on }, set: { v in Task { await save(["omni_screen_control": v ? "on" : "off"]) } }))
+            if on {
+                Picker("iPhone 画面（帧/秒）", selection: Binding(get: { fps }, set: { v in Task { await save(["omni_screen_fps": v]) } })) {
+                    ForEach(Self.fpsOptions, id: \.self) { Text($0).tag($0) }
+                }
+                Picker("Mac 画面（帧/秒）", selection: Binding(get: { macFps }, set: { v in Task { await save(["omni_screen_mac_fps": v]) } })) {
+                    ForEach(Self.macFpsOptions, id: \.self) { Text($0).tag($0) }
+                }
+                Picker("每通电话画面时长", selection: Binding(get: { minutes }, set: { v in Task { await save(["omni_screen_minutes": v]) } })) {
+                    ForEach(Self.minuteOptions, id: \.self) { Text("\($0) 分钟").tag($0) }
+                }
+            }
+            Toggle("允许控制我的 Mac", isOn: Binding(get: { macOn }, set: { v in Task { await save(["mac_control": v ? "on" : "off"]) } }))
+        }
+        .disabled(!loaded || saving)
+        .task { await load() }
+    }
+    private static func num(_ v: String, _ opts: [String], _ dflt: String) -> String {
+        guard let d = Double(v) else { return dflt }
+        return opts.min(by: { abs((Double($0) ?? 0) - d) < abs((Double($1) ?? 0) - d) }) ?? dflt
+    }
+    private func apply(_ m: [String: Any]) {
+        on = m.s("omni_screen_control") == "on"
+        macOn = m.s("mac_control") != "off"
+        fps = Self.num(m.s("omni_screen_fps"), Self.fpsOptions, "1")
+        macFps = Self.num(m.s("omni_screen_mac_fps"), Self.macFpsOptions, "1.5")
+        minutes = Self.num(m.s("omni_screen_minutes"), Self.minuteOptions, "10")
+    }
+    func load() async {
+        do {
+            let m = try await API.shared.obj("GET", "/api/settings/models")
+            await MainActor.run { apply(m); loaded = true; err = "" }
+        } catch {
+            await MainActor.run { err = "读不到服务器设置：" + error.localizedDescription }
+        }
+    }
+    func save(_ patch: [String: String]) async {
+        await MainActor.run { saving = true }
+        do {
+            let m = try await API.shared.obj("PATCH", "/api/settings/models", patch)
+            await MainActor.run { apply(m); saving = false; err = "" }
+        } catch {
+            await MainActor.run { saving = false; err = "没能保存：" + error.localizedDescription }
         }
     }
 }

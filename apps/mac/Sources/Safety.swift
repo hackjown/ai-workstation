@@ -36,8 +36,10 @@ final class Safety {
     /// GET /api/phone/safety → {builtin:{bundles,prefixes,names,schemes,keywords}, extra:{bundles,names}}
     func refresh() async {
         guard Config.shared.configured, let j = try? await Config.shared.get("/api/phone/safety") else { return }
-        let bi = j["builtin"] as? JSON ?? [:]
-        let ex = j["extra"] as? JSON ?? [:]
+        apply(j["builtin"] as? JSON ?? [:], j["extra"] as? JSON ?? [:])
+    }
+
+    private func apply(_ bi: JSON, _ ex: JSON) {
         lock.lock(); defer { lock.unlock() }
         bundles.formUnion(((bi["bundles"] as? [String]) ?? []).map { $0.lowercased() })
         bundles.formUnion(((ex["bundles"] as? [String]) ?? []).map { $0.lowercased() })

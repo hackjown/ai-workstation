@@ -27,6 +27,34 @@ enum ExitDiagnosis {
         return kr == KERN_SUCCESS ? Int(info.phys_footprint / 1_048_576) : -1
     }
 
+    /// v4.0.47: where the footprint sits, to tell a heap leak from graphics / caches after a background relaunch
+    /// (4.0.46 log: +3–4 MB/s from 6 MB before any module started, once dropping 256 -> 29 MB by itself).
+    /// 堆 = malloc in use; 内部 = anonymous memory (heap + graphics + stacks); 压缩; 可清理 = purgeable volatile; 线程数.
+    static func memoryBreakdown() -> String {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        var stats = malloc_statistics_t()
+        malloc_zone_statistics(nil, &stats)
+        var threads: thread_act_array_t?
+        var tc: mach_msg_type_number_t = 0
+        var nThreads = -1
+        if task_threads(mach_task_self_, &threads, &tc) == KERN_SUCCESS, let t = threads {
+            nThreads = Int(tc)
+            for i in 0..<Int(tc) { mach_port_deallocate(mach_task_self_, t[i]) }
+            vm_deallocate(mach_task_self_, vm_address_t(UInt(bitPattern: t)), vm_size_t(Int(tc) * MemoryLayout<thread_t>.stride))
+        }
+        let mb = { (v: UInt64) in Int(v / 1_048_576) }
+        guard kr == KERN_SUCCESS else { return "堆 \(stats.size_in_use / 1_048_576) MB，线程 \(nThreads)" }
+        let other = Int64(info.internal) - Int64(stats.size_in_use)
+        return "堆 \(stats.size_in_use / 1_048_576) MB，非堆匿名(图形/栈等) \(max(0, other) / 1_048_576) MB，压缩 \(mb(info.compressed)) MB，"
+            + "可清理 \(mb(UInt64(info.purgeable_volatile_pmap))) MB，线程 \(nThreads)"
+    }
+
     /// called from the keep-alive heartbeat and on state changes; cheap (one UserDefaults write)
     static func snapshot(_ note: String = "") {
         let state: String

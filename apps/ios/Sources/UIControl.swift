@@ -2065,9 +2065,9 @@ final class KeepAlive {
             let remain = app.backgroundTimeRemaining
             let rs = remain > 100_000 ? "不限" : String(format: "%.0f 秒", remain)
             let valid = AIWNativeBackgroundAssertionValid()
-            AiwDiag.log("保活", "拉起后 \(n * 10) 秒：\(st)，原生断言\(valid ? "有效" : "已失效")，后台剩余 \(rs)，内存 \(ExitDiagnosis.footprintMB()) MB")
+            AiwDiag.log("保活", "拉起后 \(n * 10) 秒：\(st)，原生断言\(valid ? "有效" : "已失效")，后台剩余 \(rs)，内存 \(ExitDiagnosis.footprintMB()) MB（\(ExitDiagnosis.memoryBreakdown())）")
             ExitDiagnosis.snapshot("拉起后 \(n * 10) 秒")
-            if n >= 9 || st == "前台" { timer.cancel(); self.probeTimer = nil }
+            if n >= 12 || st == "前台" { timer.cancel(); self.probeTimer = nil }
         }
         probeTimer = timer
         timer.resume()

@@ -1623,9 +1623,10 @@ async function omniCallsDiag() {
     return `<details ${i === 0 ? "open" : ""} style="margin-top:8px"><summary>${esc(when(c.started))} · ${esc(c.backend || "未接通")} ${esc(c.model || "")} · ${Math.round(c.seconds)} 秒 · ${c.active ? "进行中" : esc(c.reason || "")}${c.last_error ? ` · <b>${esc(c.last_error.slice(0, 90))}</b>` : ""}</summary>
       <div class="small muted">麦克风 ${n.audio_in || 0} 段 → 发给模型 ${n.audio_up || 0}（重连时排队 ${n.audio_pending || 0}）· 画面 ${n.frames_in || 0}（丢 ${n.frames_dropped || 0}）· 模型消息 ${n.up_msgs || 0} · 回放声音 ${n.audio_out || 0} 段 · 被打断 ${n.interrupts || 0} 次${c.client_audio && c.client_audio.vp === false ? " · <b>回声消除关闭</b>" + (c.client_audio.vp_off_reason ? "（" + esc(c.client_audio.vp_off_reason) + "）" : "") : ""} · 重连 ${n.reconnects || 0} · 断开 ${n.upstream_closes || 0} · 看门狗 ${n.watchdog || 0}</div>
       ${omniTokLine(c.tokens)}
-      <pre style="white-space:pre-wrap;font-size:12px;max-height:40vh;overflow:auto">${(c.events || []).map((e) => `${String(e[0]).padStart(6)}s ${e[2] === "warn" ? "⚠ " : ""}${esc(e[1])}`).join("\n")}</pre></details>`; };
+      <pre style="white-space:pre-wrap;font-size:12px;max-height:40vh;overflow:auto">${(c.events || []).filter((e) => !S.omniDiagCtl || /^(screen:|tool |user:|model:)/.test(e[1])).map((e) => `${String(e[0]).padStart(6)}s ${e[2] === "warn" ? "⚠ " : ""}${esc(e[1])}`).join("\n")}</pre></details>`; };
   modal(`<div class="card"><div class="heading">通话诊断</div>
-    <div class="muted">最近 ${calls.length} 次通话（服务重启后清空）。服务器日志：<code>${esc(r.log_hint || "")}</code></div>
+    <div class="muted">最近 ${calls.length} 次通话（结束的通话保存在服务器 <code>${esc(r.file || "logs/omni-calls.jsonl")}</code>，重启后仍在）。服务器日志：<code>${esc(r.log_hint || "")}</code></div>
+    <label class="small" style="display:block;margin-top:6px"><input type="checkbox" ${S.omniDiagCtl ? "checked" : ""} onchange="S.omniDiagCtl=this.checked;omniCallsDiag()"> 只看控屏和工具调用（screen: 是 iPhone / Mac 上每一步操作，tool 是模型调用的工具，user / model 是双方说的话）</label>
     <div style="max-height:70vh;overflow:auto">${calls.length ? calls.map(one).join("") : '<div class="muted" style="margin-top:8px">还没有通话记录</div>'}</div>
     <div class="row gap" style="justify-content:flex-end;margin-top:10px"><button class="btn sm" onclick="omniCallsDiag()">刷新</button><button class="btn sm" onclick="closeOverlays()">关闭</button></div></div>`);
 }

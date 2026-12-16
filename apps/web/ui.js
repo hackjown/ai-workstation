@@ -305,7 +305,7 @@ loadSettings = async function () {
       ${row("通话中控制屏幕", "v4.0.48：通话里说「帮我在手机上打开飞猪」「在 Mac 上开个新标签」时，球球直接看手机/Mac 的屏幕画面并点击、输入、滑动（链接优先），边说边做；说「停」「不对」立刻停下。银行/支付类 App 不操作，发送/提交前先口头确认", `<select name="omni_screen_control">${[["", "关闭（默认）"], ["on", "开启"], ["off", "关闭"]].map(([k, t]) => `<option value="${k}" ${(models.omni_screen_control || "") === k ? "selected" : ""}>${t}</option>`).join("")}</select>`)}
       ${row("控制屏幕画面帧率", "每秒发几张屏幕画面给通话模型：iPhone 默认 1，Mac 默认 1.5（0.2-2）；上一张还没截完就跳过", `<input name="omni_screen_fps" value="${esc(models.omni_screen_fps || "")}" placeholder="1" inputmode="decimal" style="max-width:80px" /> iPhone　<input name="omni_screen_mac_fps" value="${esc(models.omni_screen_mac_fps || "")}" placeholder="1.5" inputmode="decimal" style="max-width:80px" /> Mac`)}
       ${row("控制屏幕画面上限", "分钟：每通电话最多发多少分钟屏幕画面（1-60，默认 10），超过后只发控件文字", `<input name="omni_screen_minutes" value="${esc(models.omni_screen_minutes || "")}" placeholder="10" inputmode="numeric" style="max-width:120px" />`)}
-      ${row("通话诊断", "最近 20 次通话的连接时间线和计数：接通了却没回应时看这里；服务器日志 docker logs aiw-api 2&gt;&amp;1 | grep aiw.omni", `<button type="button" class="btn sm" onclick="omniCallsDiag()">通话诊断</button>`)}
+      ${row("通话诊断", "最近的通话时间线：接通了却没回应、语音控制 iPhone / Mac 每一步做了什么，都看这里；服务器日志 docker logs aiw-api 2&gt;&amp;1 | grep aiw.omni", `<button type="button" class="btn sm" onclick="omniCallsDiag()">通话诊断</button>`)}
     </div>
     <div class="rows">
       ${row("深度思考", "关掉可快很多", `<div class="segsw"><label><input type="radio" name="thinking" value="off" ${(models.thinking || "off") === "off" ? "checked" : ""}>关闭</label><label><input type="radio" name="thinking" value="on" ${models.thinking === "on" ? "checked" : ""}>模型默认</label></div>`)}

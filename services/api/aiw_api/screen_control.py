@@ -236,6 +236,14 @@ def shrink_jpeg(b64: str, limit: int = MAX_FRAME_B64) -> Optional[str]:
     return None
 
 
+def _short(v: Any, n: int = 140) -> str:
+    """A value for the log on one line; a PIN-like text is masked."""
+    if isinstance(v, dict) and re.match(r"^\s*\d{4,8}\s*$", str(v.get("text") or "")):
+        v = {**v, "text": "***"}
+    t = re.sub(r"\s+", " ", str(v if v is not None else "")).strip()
+    return t if len(t) <= n else t[:n] + "…"
+
+
 def compact_tree(tree: Any, limit: int = TREE_MAX_CHARS) -> str:
     """The device tree for the model: indexed lines, collapsed indentation, cut at limit chars."""
     lines = []
@@ -563,8 +571,15 @@ class ScreenControl:
         if not bool(a.get("confirmed")):
             why = needs_confirm(self.store, self.device, tool, raw, tree)
             if why:
+                self._ev(f"ask-first {self.device} {tool} {_short(raw)}: {why}")
                 return (f"还没做：这一步要先问用户（{why}）。请用一句话复述要做的事问用户是否确认，用户明确同意后再用同样的参数加 "
                         "confirmed=true 调用；不同意就不做。")
+        t0 = time.time()
+        target = ""
+        if tool in ("ui_tap", "mac_press", "mac_click", "mac_type", "ui_type") and tree:
+            with contextlib.suppress(Exception):
+                from . import device_bridge as _db
+                target = _db._tree_label(tree, raw.get("index"), raw.get("x"), raw.get("y"))
         job = asyncio.create_task(self.hub.call(tool, raw, ttl=ACTION_TTL, device_id=self.device_id))
         self.actions.add(job)
         try:
@@ -578,6 +593,11 @@ class ScreenControl:
         self.stats["actions"] += 1
         if isinstance(res, dict) and res.get("refused"):
             self.stats["refused"] += 1
+        ok = isinstance(res, dict) and res.get("ok")   # v4.0.54: each device action on the 通话诊断 timeline
+        st = "ok" if ok else ("REFUSED" if isinstance(res, dict) and res.get("refused") else
+                              "error: " + _short((res or {}).get("error") if isinstance(res, dict) else res, 100))
+        self._ev(f"act {self.device} {tool} {_short(raw)}" + (f" on 「{_short(target, 50)}」" if target else "")
+                 + f" → {st} ({(time.time() - t0) * 1000:.0f}ms)", warn=not ok)
         if self.throttle is not None:
             self.throttle.nudge()
         out = describe(tool, res)

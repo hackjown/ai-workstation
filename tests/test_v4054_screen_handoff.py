@@ -29,3 +29,43 @@ def test_search_box_enter_needs_no_confirm():
 
 def test_note_mentions_own_mac_and_google_url():
     assert "不是 aiw 的云电脑" in SC.NOTE and "google.com/search" in SC.NOTE
+
+
+# ---- 通话诊断: every tool call / device action is logged and finished calls survive a restart
+import asyncio  # noqa: E402
+
+from aiw_api import omni_call as OC  # noqa: E402
+
+
+def test_bridge_logs_tool_calls_and_blocked_handoff():
+    d = OC.CallDiag("t", keep=False)
+    b = OC.ToolBridge(None)
+    b.diag = d
+    s = _sc()
+    s.active, s.device = True, "mac"
+    s.note_user("在浏览器里搜索今天的 AI 新闻")
+    b.screen = s
+    out = asyncio.run(b.run("create_aiw_task", {"goal": "搜集今天的 AI 新闻"}))
+    assert out.startswith("没有交给后台")
+    ev = [e for e in d.events if e[1].startswith("tool create_aiw_task")]
+    assert ev and ev[-1][2] == "warn" and "已拦截" in ev[-1][1] and "AI 新闻" in ev[-1][1]
+
+
+def test_tool_args_mask_pin():
+    assert "***" in OC.tool_args_text("screen_type", {"text": "123456"})
+    assert "你好" in OC.tool_args_text("screen_type", '{"text": "你好"}')
+
+
+def test_calls_saved_and_loaded(tmp_path):
+    p = str(tmp_path / "logs" / "omni-calls.jsonl")
+    OC.load_calls(p)
+    d = OC.CallDiag("x", keep=False)
+    d.ev("screen: act mac mac_open {} → ok (5ms)")
+    d.ended_at = d.t0 + 3
+    OC.save_call(d)
+    OC.load_calls(p)
+    assert OC.SAVED_CALLS and OC.SAVED_CALLS[-1]["events"][-1][1].startswith("screen: act")
+    for _ in range(OC.CALLS_KEEP + 5):
+        OC.save_call(d)
+    assert len(open(p, encoding="utf-8").readlines()) == OC.CALLS_KEEP
+    OC.load_calls("")

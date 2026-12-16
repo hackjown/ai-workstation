@@ -75,6 +75,7 @@ still apply) and task_status. The call's transcript lands in the 小秘 chat as 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import base64
 import binascii
 import io
@@ -146,6 +147,51 @@ def setup_logging() -> None:
 
 
 CALLS: deque = deque(maxlen=20)   # the last 20 calls' timelines (GET /api/omni/calls)
+SAVED_CALLS: deque = deque(maxlen=50)   # v4.0.54: finished calls read back from omni-calls.jsonl (older runs of the server)
+CALLS_FILE = ""                          # set by mount(): <data dir>/logs/omni-calls.jsonl
+CALLS_KEEP = 50
+
+
+def load_calls(path: str) -> None:
+    """v4.0.54: read the last CALLS_KEEP finished calls (from before a restart) into SAVED_CALLS."""
+    global CALLS_FILE
+    CALLS_FILE = path
+    SAVED_CALLS.clear()
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.readlines()[-CALLS_KEEP:]
+    except OSError:
+        return
+    for ln in lines:
+        try:
+            d = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and d.get("id"):
+            d["active"] = False
+            d["saved"] = True
+            SAVED_CALLS.append(d)
+
+
+def save_call(diag) -> None:
+    """Append a finished call to omni-calls.jsonl and keep the file to the last CALLS_KEEP calls (never raises)."""
+    if not CALLS_FILE or diag is None:
+        return
+    try:
+        os.makedirs(os.path.dirname(CALLS_FILE) or ".", exist_ok=True)
+        row = json.dumps(diag.public(), ensure_ascii=False)
+        try:
+            with open(CALLS_FILE, encoding="utf-8") as f:
+                old = f.readlines()[-(CALLS_KEEP - 1):]
+        except OSError:
+            old = []
+        tmp = CALLS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.writelines(old)
+            f.write(row + "\n")
+        os.replace(tmp, CALLS_FILE)
+    except Exception as e:  # noqa: BLE001
+        log.warning("omni: saving the call log failed: %s", e)
 _CALL_SEQ = itertools.count(1)
 
 
@@ -931,6 +977,30 @@ def spoken_of(text: str) -> str:
     return " ".join(parts) if parts else str(text or "")
 
 
+def _one_line(v: Any, n: int) -> str:
+    t = re.sub(r"\s+", " ", str(v if v is not None else "")).strip()
+    return t if len(t) <= n else t[:n] + "…"
+
+
+_SECRETISH = re.compile(r"^\s*\d{4,8}\s*$")
+
+
+def tool_args_text(name: str, args: Any) -> str:
+    """A tool call's arguments for the log: compact JSON, a PIN-like text masked."""
+    a = args
+    if isinstance(a, str):
+        try:
+            a = json.loads(a or "{}")
+        except ValueError:
+            return _one_line(a, 160)
+    if isinstance(a, dict):
+        a = {k: ("***" if k == "text" and _SECRETISH.match(str(v or "")) else v) for k, v in a.items()}
+    try:
+        return _one_line(json.dumps(a, ensure_ascii=False), 160)
+    except (TypeError, ValueError):
+        return _one_line(a, 160)
+
+
 class ToolBridge:
     """Functions a call may use: tasks (auto/iPhone/VM), verbal confirmation, optional Home Assistant and iPhone quick actions."""
     MAX_TASKS = 5
@@ -949,6 +1019,22 @@ class ToolBridge:
         self.voice_tasks: dict = {}   # v4.0.23: task id -> goal of a 语音转文字 task (its end reads the transcript out)
         self.voice_told: set = set()  # v4.0.23: those whose end was already read out (once per task)
         self.screen = None            # v4.0.48 通话中控制屏幕: screen_control.ScreenControl when the setting is on
+        self.diag = None              # v4.0.54: the call's CallDiag (tool calls are logged there)
+
+    async def run(self, name: str, args: Any) -> str:
+        """v4.0.54: every tool call the model makes lands on the 通话诊断 timeline: name, arguments, result, time."""
+        t0 = time.time()
+        out = ""
+        try:
+            out = await self._run(name, args)
+            return out
+        finally:
+            d = self.diag
+            if d is not None:
+                with contextlib.suppress(Exception):
+                    blocked = name == "create_aiw_task" and str(out).startswith("没有交给后台")
+                    d.ev(f"tool {name} {tool_args_text(name, args)} → {_one_line(out, 160)} ({(time.time() - t0) * 1000:.0f}ms)"
+                         + (" [控屏中，已拦截交给后台]" if blocked else ""), warn=blocked)
 
     async def prepare(self) -> str:
         """Prepare Home Assistant and iPhone UI control capabilities for this call (never fatal)."""
@@ -1075,7 +1161,7 @@ class ToolBridge:
             w = self.wechat = _wc.WeChatChat(hub, _pt.device_of(pid) or "", _say, _status, store)
         return await w.start(str(args.get("contact") or ""))
 
-    async def run(self, name: str, args: Any) -> str:
+    async def _run(self, name: str, args: Any) -> str:
         if isinstance(args, str):
             try:
                 args = json.loads(args or "{}")
@@ -2735,6 +2821,7 @@ class OmniCall:
                 self.cfg["voice"] = voice.strip() or self.cfg["voice"]
         self.send, self.chat, self.video = send, chat, video
         self.bridge = ToolBridge(chat)
+        self.bridge.diag = self.diag   # v4.0.54: every tool call goes on the 通话诊断 timeline
         self.bridge.on_hangup = self.schedule_hangup
         self.bridge.announce = lambda text: self.announce(text, hold=True)   # v4.0.19 微信陪聊
         self.bridge.on_status = self._emit
@@ -3259,6 +3346,7 @@ class OmniCall:
                 self.diag.ev(f"tokens in={tk['in']} ({fmt(tk['in_by'])}) out={tk['out']} ({fmt(tk['out_by'])})")
             self.diag.ended_at = time.time()
             self.diag.ev(f"ended ({reason or '-'}) after {self.diag.ended_at - self.started:.0f}s; " + self.diag.stats_line())
+            save_call(self.diag)   # v4.0.54: 通话诊断 survives a restart
         if not self.lines or self.chat is None:
             return None
         try:
@@ -3539,6 +3627,9 @@ async def _noop_emit(_ev: dict):
 
 # ---------------------------------------------------------------------------------------------------------- mount
 def mount(app, store, secrets, chat, auth, ws_ok) -> None:
+    with contextlib.suppress(Exception):   # v4.0.54: 通话诊断 kept across restarts
+        load_calls(os.path.join(os.path.dirname(os.path.abspath(getattr(store, "path", "") or "aiw.db")), "logs",
+                                "omni-calls.jsonl"))
     @app.get("/api/omni/status", dependencies=[Depends(auth)])
     async def omni_status():
         return public(config(store, secrets), store)
@@ -3561,7 +3652,10 @@ def mount(app, store, secrets, chat, auth, ws_ok) -> None:
     @app.get("/api/omni/calls", dependencies=[Depends(auth)])
     async def omni_calls():
         """v3.9.35 通话诊断: the last 20 calls (newest first) with their event timelines and counters."""
-        return {"calls": [c.public() for c in reversed(CALLS)], "active": len(_ACTIVE),
+        live = [c.public() for c in reversed(CALLS)]
+        ids = {(c["id"], round(c["started"])) for c in live}
+        old = [c for c in reversed(SAVED_CALLS) if (c.get("id"), round(c.get("started") or 0)) not in ids]
+        return {"calls": (live + old)[:CALLS_KEEP], "active": len(_ACTIVE), "file": CALLS_FILE,
                 "log_hint": "docker logs aiw-api 2>&1 | grep 'aiw.omni'"}
 
     @app.websocket("/ws/omni-call")

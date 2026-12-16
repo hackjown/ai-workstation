@@ -69,3 +69,38 @@ def test_calls_saved_and_loaded(tmp_path):
         OC.save_call(d)
     assert len(open(p, encoding="utf-8").readlines()) == OC.CALLS_KEEP
     OC.load_calls("")
+
+
+def test_v4055_google_combobox_search_needs_no_confirm():
+    tree = '[16] comboBox "搜索" (400,300,600,40) tap'
+    assert SC.needs_confirm(None, "mac", "mac_type", {"text": "今天关于AI的新闻", "enter": True, "index": 16}, tree) == ""
+
+
+def test_v4055_frame_follows_screen_points():
+    calls = []
+    sent = []
+
+    class Hub:
+        async def capture(self, tool, args, dev, ttl=6.0):
+            calls.append(args["max_side"])
+            side = args["max_side"]
+            w = 1449 if side >= 1449 else side
+            return {"ok": True, "result": {"jpeg_b64": "QUJD", "width": w, "height": int(w * 875 / 1449),
+                                           "screen": [1449, 875]}}
+
+    async def frame(b):
+        sent.append(b)
+        return True
+
+    ctx = []
+
+    async def context(t):
+        ctx.append(t)
+        return True
+    s = SC.ScreenControl(None, Hub(), frame, context, cfg={"fps": 1.0, "mac_fps": 1.0, "max_video_s": 600})
+    s.device, s.device_id, s.active = "mac", "m", True
+    assert asyncio.run(s._frame()) is True
+    assert not ctx                                # the first frame (1440 wide) is not at the point size yet
+    assert asyncio.run(s._frame()) is True
+    assert calls == [1440, 1449] and ctx and "1449×875" in ctx[0]
+    assert SC.MAC_TREE_MAX_CHARS == 6000

@@ -123,16 +123,22 @@ final class MacControl: ObservableObject {
         AXUIElementSetMessagingTimeout(ax, 1.5)
         var root: AXUIElement = ax
         var title = ""
+        var inWindow = false
         if let w = attr(ax, kAXFocusedWindowAttribute as String), CFGetTypeID(w) == AXUIElementGetTypeID() {
             root = (w as! AXUIElement)
+            inWindow = true
             title = str(root, kAXTitleAttribute as String)
         } else if let ws = attr(ax, kAXWindowsAttribute as String) as? [AXUIElement], let w = ws.first {
             root = w
+            inWindow = true
             title = str(root, kAXTitleAttribute as String)
         }
         var out: [Node] = []
         let deadline = Date().addingTimeInterval(2.5)
-        func walk(_ el: AXUIElement, _ depth: Int) {
+        // v4.0.55: only what is on screen (a long web page's off-screen links used to fill the node budget, so the
+        // visible ones never got an index), and no static text that only repeats its link's / button's label
+        let view = inWindow ? frameOf(root) : CGRect.null
+        func walk(_ el: AXUIElement, _ depth: Int, _ parentLabel: String = "") {
             if out.count >= maxNodes || depth > maxDepth || Date() > deadline { return }
             let r = str(el, kAXRoleAttribute as String)
             if Self.skipRoles.contains(r) && depth > 0 { return }
@@ -147,14 +153,21 @@ final class MacControl: ObservableObject {
             let acts = actions(el)
             let pressable = acts.contains(kAXPressAction as String) || acts.contains("AXConfirm") || acts.contains("AXOpen")
             let f = frameOf(el)
+            if depth > 0, !view.isNull, f.width > 1, f.height > 1, !f.intersects(view) {
+                // off screen: a web page's content below / above the window; a container there holds nothing visible
+                if depth > 2 || r != "AXScrollArea" { return }
+            }
             let informative = !label.isEmpty || !value.isEmpty || pressable
                 || ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXCheckBox", "AXRadioButton",
                     "AXPopUpButton", "AXMenuButton", "AXLink", "AXImage", "AXWebArea"].contains(r)
             let visible = f.width > 1 && f.height > 1
-            if (informative && visible) || depth == 0 {
+            let echo = r == "AXStaticText" && !parentLabel.isEmpty && (value == parentLabel || label == parentLabel)
+            var mine = parentLabel
+            if ((informative && visible) || depth == 0) && !echo {
                 out.append(Node(el: el, role: role(r), label: label, value: value, frame: f, depth: depth, pressable: pressable))
+                if pressable || r == "AXLink" || r == "AXButton" { mine = label.isEmpty ? value : label }
             }
-            for c in children(el) { walk(c, depth + 1); if out.count >= maxNodes { return } }
+            for c in children(el) { walk(c, depth + 1, mine); if out.count >= maxNodes { return } }
         }
         walk(root, 0)
         return (out, title)
@@ -335,15 +348,18 @@ final class MacControl: ObservableObject {
         guard !text.isEmpty else { throw MacError("text 不能为空") }
         let before = snapshot()
         if let i = a.i("index"), let n = node(i) {
+            // v4.0.55: a real click first - a field inside a web page (Safari / Chrome) ignores AXFocused, so the typing
+            // used to go nowhere; then select all and type over it (like the iPhone's ui_type)
             AXUIElementSetAttributeValue(n.el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            if n.frame.width > 1 && n.frame.height > 1 {
+                try clickAt(CGPoint(x: n.frame.midX, y: n.frame.midY), button: "left", count: 1)
+                usleep(150_000)
+            }
             if ["textField", "textArea", "searchField", "comboBox"].contains(n.role) {
-                // replace what is in the field (like the iPhone's ui_type): select all, then type over it
                 try post(keyCombo: "cmd+a")
                 usleep(60_000)
-            } else {
-                try clickAt(CGPoint(x: n.frame.midX, y: n.frame.midY), button: "left", count: 1)
             }
-            usleep(120_000)
+            usleep(80_000)
         }
         try check(gen)
         typeText(text, gen: gen)

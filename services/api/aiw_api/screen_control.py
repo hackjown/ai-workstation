@@ -42,6 +42,7 @@ MAX_FPS = 2.0
 TREE_EVERY_S = 6.0          # tree context while frames go out
 TREE_ONLY_EVERY_S = 2.5     # tree context when the backend takes no images / the video budget is spent
 TREE_MAX_CHARS = 2500
+MAC_TREE_MAX_CHARS = 6000
 MAX_FRAME_B64 = 256 * 1024  # DashScope: one image ≤256 KB after base64 (Gemini takes more; the same cap keeps it cheap)
 HALT_S = 2.5                # after 「停」: new actions are refused this long
 ACTION_TTL = 20.0
@@ -139,7 +140,9 @@ NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac �
         "屏幕控制进行中时，用户说「搜索」「查一下」「打开」「看看」都是让你在那台设备上亲手做，绝不要用 create_aiw_task 交给后台；"
         "只有用户明确说「交给 aiw」「交给助手」「后台做」时才用 create_aiw_task。"
         "在 Mac 浏览器里搜索：直接 screen_open(url=\"https://www.google.com/search?q=<关键词>\")，比在地址栏打字可靠；"
-        "在搜索框/地址栏输入关键词回车（带 index）是搜索，不用先问用户。做完调用 screen_control(action=\"stop\")。")
+        "在搜索框/地址栏输入关键词回车（带 index）是搜索，不用先问用户。"
+        "点链接/按钮优先用控件列表里的 index；用户说「第二条」时先 screen_look 找到那一条的 link 序号再点，找不到再用画面坐标。"
+        "没调用工具、或工具结果不是「已完成」、或写着「界面没有变化」时，不要说「已经打开了」，照实说没成功并换个方法。做完调用 screen_control(action=\"stop\")。")
 
 
 # --------------------------------------------------------------------------- settings
@@ -225,9 +228,12 @@ def shrink_jpeg(b64: str, limit: int = MAX_FRAME_B64) -> Optional[str]:
         img = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
     except Exception:  # noqa: BLE001
         return None
-    for side, q in ((1024, 55), (860, 50), (720, 45), (600, 40)):
+    full = max(img.size)
+    # v4.0.55: lower the quality at full size first, so the frame keeps matching the screen's point coordinates
+    for side, q in ((full, 45), (full, 35), (full, 28), (1024, 55), (860, 50), (720, 45), (600, 40)):
         im = img.copy()
-        im.thumbnail((side, side))
+        if side < full:
+            im.thumbnail((side, side))
         buf = io.BytesIO()
         im.save(buf, "JPEG", quality=q)
         out = base64.b64encode(buf.getvalue()).decode()
@@ -350,7 +356,12 @@ def _search_box(tree: str, index: Any) -> bool:
     if _db.search_target(tree, index):
         return True
     lab = _db._tree_label(tree, index)
-    return bool(lab) and bool(_ADDR_RE.search(lab)) and not _db.SEND_RE.search(lab)
+    if not lab or _db.SEND_RE.search(lab):
+        return False
+    role = lab.split(None, 1)[0]
+    if role in ("searchField", "comboBox", "textField") and re.search(r"搜索|search|查找|google", lab, re.I):
+        return True   # v4.0.55: Google's box is a comboBox 「搜索」 on the Mac
+    return bool(_ADDR_RE.search(lab))
 
 
 def needs_confirm(store, device: str, tool: str, args: dict, tree: str = "") -> str:
@@ -425,6 +436,8 @@ class ScreenControl:
         self.hidden_told = False
         self.budget_told = False
         self.video_s_total = 0.0  # video seconds spent across start/stop in this call
+        self.frame_side = 0        # v4.0.55: frame max side = the screen's point size, once known
+        self.size_told = False
         self.user_said: list = []  # v4.0.54: (time, text) of the user's recent words, for the create_aiw_task guard
         self.stats = {"frames": 0, "skipped": 0, "dropped_big": 0, "trees": 0, "actions": 0, "cancels": 0, "refused": 0}
 
@@ -495,6 +508,11 @@ class ScreenControl:
     async def close(self):
         await self.cancel("call_end", quiet=True)
         await self.stop(quiet=True)
+
+    @property
+    def tree_limit(self) -> int:
+        """v4.0.55: a Mac web page has many links; 2500 chars cut the visible ones off."""
+        return MAC_TREE_MAX_CHARS if self.device == "mac" else TREE_MAX_CHARS
 
     @property
     def streaming(self) -> bool:
@@ -606,7 +624,7 @@ class ScreenControl:
         if isinstance(t, str) and t.strip() and res.get("ok"):
             self.last_tree_hash = hashlib.sha1(t.encode()).hexdigest()
             self.last_tree_at = time.time()
-            out += "\n【屏幕控件】\n" + compact_tree(t)
+            out += "\n【屏幕控件】\n" + compact_tree(t, self.tree_limit)
         return out
 
     # -- the frame / tree loop
@@ -641,7 +659,8 @@ class ScreenControl:
 
     async def _frame(self) -> bool:
         tool = "mac_screenshot" if self.device == "mac" else "ui_screenshot"
-        args = {"max_side": 1280, "quality": 0.5} if self.device == "mac" else {"max_side": 960, "quality": 0.5}
+        side = self.frame_side or (1440 if self.device == "mac" else 844)
+        args = {"max_side": side, "quality": 0.5}
         res = await self.hub.capture(tool, args, self.device_id, ttl=6.0)
         if not res.get("ok"):
             if res.get("refused") and not self.hidden_told:
@@ -649,9 +668,20 @@ class ScreenControl:
                 await self.send_context("［安全限制：当前画面是银行/支付类 App 或支付界面，画面已隐藏，不能在这里操作］")
             return False
         self.hidden_told = False
-        b64 = (res.get("result") or {}).get("jpeg_b64") if isinstance(res.get("result"), dict) else None
+        rr = res.get("result") if isinstance(res.get("result"), dict) else {}
+        b64 = rr.get("jpeg_b64")
         if not b64:
             return False
+        # v4.0.55: frames at the screen's point size, so a spot the model picks on the picture is the x,y screen_tap
+        # takes (a 1280-wide frame of a 1449-point Mac screen used to make every coordinate tap land off target)
+        scr = rr.get("screen")
+        if isinstance(scr, (list, tuple)) and len(scr) == 2 and all(isinstance(v, (int, float)) and v > 0 for v in scr):
+            want = int(max(400, min(1800, max(scr))))
+            self.frame_side = want   # the next frame comes at the point size
+            if not self.size_told and (rr.get("width"), rr.get("height")) == (int(scr[0]), int(scr[1])):
+                self.size_told = True
+                await self.send_context(f"［画面大小 {int(scr[0])}×{int(scr[1])}，和屏幕点坐标一致：画面上的位置就是 screen_tap 的 x、y。"
+                                        "能用控件序号 index 时优先用 index］")
         b64 = shrink_jpeg(b64)
         if b64 is None:
             self.stats["dropped_big"] += 1
@@ -679,7 +709,7 @@ class ScreenControl:
             fg = r.get("foreground_name") or r.get("foreground") or ""
             self.stats["trees"] += 1
             await self.send_context(f"［屏幕控件（{'Mac' if self.device == 'mac' else 'iPhone'}"
-                                    + (f"，前台 {fg}" if fg else "") + "）］\n" + compact_tree(t))
+                                    + (f"，前台 {fg}" if fg else "") + "）］\n" + compact_tree(t, self.tree_limit))
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001

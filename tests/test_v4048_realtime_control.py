@@ -364,7 +364,7 @@ async def test_screen_control_streams_frames_and_tree(tmp_path):
     assert ctx and "屏幕控件" in ctx[0] and "[2] button \"发送\"" in ctx[0]
     await asyncio.sleep(1.3)
     assert 1 <= len(frames) <= 4
-    assert sims["mac"].sent.count(("mac_screenshot", {"max_side": 1280, "quality": 0.5})) == len(frames)
+    assert sims["mac"].sent.count(("mac_screenshot", {"max_side": 1440, "quality": 0.5})) == len(frames)   # v4.0.55: point size
     assert store.kv_get("ui_control_last", None) is None     # frames never write kv ui_control_last
     await sc.stop()
     n = len(frames)

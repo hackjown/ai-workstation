@@ -1425,10 +1425,17 @@ final class CallRecorder: ObservableObject {
         guard let h = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? h.close() }
         var ctx = Insecure.MD5()
+        // v4.0.50: readData(ofLength:) hands back an autoreleased 1 MB buffer; without a pool per chunk every chunk of
+        // the file stayed alive until the whole hash finished. Hashing a big recording on the utility queue (throttled
+        // I/O, ~3 MB/s) grew the heap by the file's size (up to ~280 MB) until iOS ended aiw in the background.
         while true {
-            let d = h.readData(ofLength: 1 << 20)
-            if d.isEmpty { break }
-            ctx.update(data: d)
+            let more: Bool = autoreleasepool {
+                let d = h.readData(ofLength: 1 << 20)
+                if d.isEmpty { return false }
+                ctx.update(data: d)
+                return true
+            }
+            if !more { break }
         }
         return ctx.finalize().map { String(format: "%02x", $0) }.joined()
     }

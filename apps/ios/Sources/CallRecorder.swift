@@ -125,7 +125,11 @@ final class CallRecorder: ObservableObject {
     private static let phaseLock = NSLock()
     private static var _phase = "空闲"
     static var phase: String { phaseLock.lock(); defer { phaseLock.unlock() }; return _phase }
-    static func setPhase(_ p: String) { phaseLock.lock(); _phase = p; phaseLock.unlock() }
+    static func setPhase(_ p: String) { phaseLock.lock(); _phase = p; _walked = 0; phaseLock.unlock() }
+    /// v4.0.52: entries walk() has looked at in the current phase, shown next to the phase
+    private static var _walked = 0
+    static func countWalked() { phaseLock.lock(); _walked += 1; phaseLock.unlock() }
+    static var phaseDetail: String { phaseLock.lock(); defer { phaseLock.unlock() }; return _walked > 0 ? "\(_phase)（已遍历 \(_walked) 项）" : _phase }
 
     func boot() { if enabled { start() } }
 
@@ -1083,10 +1087,12 @@ final class CallRecorder: ObservableObject {
     /// probes every candidate; picks the folder to watch (the typed path wins)
     func probe() {
         var list = (customDir.isEmpty ? [] : [customDir]) + CallRecorder.candidates
+        CallRecorder.setPhase("找录音机容器")
         list += trContainerDirs()
         var seen = Set<String>(), out: [DirProbe] = []
         for p in list where !p.isEmpty && !seen.contains(CallRecorder.normPath(p)) {
             seen.insert(CallRecorder.normPath(p))
+            CallRecorder.setPhase("找录音目录 \(p)")
             var isDir: ObjCBool = false
             let exists = FileManager.default.fileExists(atPath: p, isDirectory: &isDir) && isDir.boolValue
             let readable = exists && (try? FileManager.default.contentsOfDirectory(atPath: p)) != nil
@@ -1142,6 +1148,7 @@ final class CallRecorder: ObservableObject {
             guard depth < CallRecorder.maxDepth, let names = try? FileManager.default.contentsOfDirectory(atPath: d) else { return }
             for n in names where !n.hasPrefix(".") { autoreleasepool {
                 let p = (d as NSString).appendingPathComponent(n)
+                CallRecorder.countWalked()
                 guard let a = try? FileManager.default.attributesOfItem(atPath: p) else { return }
                 if (a[.type] as? FileAttributeType) == .typeDirectory {
                     if CallRecorder.match(CallRecorder.skipDirs, n) { return }

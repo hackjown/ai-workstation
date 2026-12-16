@@ -221,11 +221,22 @@ TOOLS: dict[str, tuple] = {
                   "enter": {"type": "boolean", "description": "输入后按回车（发送/提交），默认否"}}, ["text"]),
     "mac_key": ("mac.control", True, "在 Mac 上按快捷键或单键：如 cmd+t（新标签页）、cmd+l（地址栏）、cmd+space（Spotlight）、"
                 "return、escape、tab、up/down/left/right、cmd+shift+4。会先请用户确认",
-                {"keys": {"type": "string", "description": "快捷键，用 + 连接，如 cmd+t"}}, ["keys"]),
+                {"keys": {"type": "string", "description": "快捷键，用 + 连接，如 cmd+t"},
+                 "hold_ms": {"type": "integer", "description": "按住多久再松开（游戏里按住方向键/空格），0-5000，默认不按住"}}, ["keys"]),
     "mac_scroll": ("mac.control", True, "在 Mac 上滚动：direction up/down/left/right，amount 1-20 格（默认 5），"
                    "可给 x、y 先把鼠标移到那里再滚。会先请用户确认",
                    {"direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
                     "amount": {"type": "integer"}, "x": {"type": "number"}, "y": {"type": "number"}}, ["direction"]),
+    "mac_drag": ("mac.control", True, "在 Mac 上按住鼠标拖动（画笔画线、框选、拖动图层/窗口/文件、拖滑块）：points 给 2-40 个关键点"
+                 "（屏幕点），smooth=true 时连成平滑曲线（画线），false 时按折线走（框选、拖直线）。duration_ms 拖动时长，"
+                 "hold_ms 先按住多久，modifiers 拖动时按住的键（shift/cmd/option/ctrl，如 PS 里 shift 画直线）。会先请用户确认",
+                 {"points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}},
+                             "description": "关键点 [[x,y],…]，屏幕点坐标"},
+                  "smooth": {"type": "boolean", "description": "平滑曲线，默认：多于 2 个点时 true"},
+                  "duration_ms": {"type": "integer", "description": "100-8000，默认按长度"},
+                  "hold_ms": {"type": "integer", "description": "按下后先停多久，0-1500，默认 80"},
+                  "button": {"type": "string", "enum": ["left", "right"]},
+                  "modifiers": {"type": "string", "description": "如 shift、cmd+shift，可选"}}, ["points"]),
     "mac_screenshot": ("mac.control", False, "截 Mac 主屏（ScreenCaptureKit，缩放后的 JPEG），图片附在下一步给你看。坐标按图片像素 ÷ scale "
                        "换算成屏幕点。平时靠 mac_tree 和动作返回的 tree",
                        {"max_side": {"type": "integer", "description": "长边像素上限 400-2400，默认 1440"},
@@ -363,7 +374,7 @@ def validate_ui(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dict
 
 # v4.0.48 「我的 Mac」 tools
 MAC_TOOLS = tuple(t for t, v in TOOLS.items() if v[0] == "mac.control")
-MAC_ACTIONS = ("mac_open", "mac_press", "mac_click", "mac_type", "mac_key", "mac_scroll")
+MAC_ACTIONS = ("mac_open", "mac_press", "mac_click", "mac_type", "mac_key", "mac_scroll", "mac_drag")
 MAC_MODS = {"cmd": "cmd", "command": "cmd", "⌘": "cmd", "ctrl": "ctrl", "control": "ctrl", "⌃": "ctrl",
             "opt": "opt", "option": "opt", "alt": "opt", "⌥": "opt", "shift": "shift", "⇧": "shift", "fn": "fn"}
 MAC_NAMED_KEYS = ("return", "enter", "tab", "space", "escape", "esc", "delete", "backspace", "forwarddelete",
@@ -464,7 +475,13 @@ def validate_mac(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dic
             return err, a
         if combo in {normalize_mac_keys(x)[1] for x in MAC_DENIED_COMBOS} - {""}:
             return f"不允许按 {combo}（强制退出/注销/关机类快捷键）", a
-        return None, {"keys": combo}
+        out = {"keys": combo}
+        h = _num(a.get("hold_ms"))
+        if h is not None and h > 0:   # v4.0.56: press and hold
+            out["hold_ms"] = int(min(5000, max(30, h)))
+        return None, out
+    if tool == "mac_drag":
+        return mac_drag_args(a)
     if tool == "mac_scroll":
         d = str(a.get("direction") or "").strip().lower()
         if d not in ("up", "down", "left", "right"):
@@ -480,6 +497,69 @@ def validate_mac(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dic
         return None, {"max_side": int(min(2400, max(400, m))) if m is not None else 1440,
                       "quality": round(min(0.95, max(0.3, q)), 2) if q is not None else 0.6}
     return f"未知的 Mac 工具 {tool}", a
+
+
+def catmull_rom(pts: list, per_seg: int = 12) -> list:
+    """v4.0.56: a smooth curve through key points (centripetal-free uniform Catmull-Rom), like Skydive's ink:
+    the model gives a few points, the curve between them is drawn locally."""
+    if len(pts) < 3:
+        return [list(p) for p in pts]
+    P = [pts[0]] + list(pts) + [pts[-1]]
+    out = []
+    for i in range(1, len(P) - 2):
+        p0, p1, p2, p3 = P[i - 1], P[i], P[i + 1], P[i + 2]
+        for k in range(per_seg):
+            t = k / per_seg
+            t2, t3 = t * t, t * t * t
+            out.append([0.5 * ((2 * p1[j]) + (-p0[j] + p2[j]) * t + (2 * p0[j] - 5 * p1[j] + 4 * p2[j] - p3[j]) * t2
+                               + (-p0[j] + 3 * p1[j] - 3 * p2[j] + p3[j]) * t3) for j in (0, 1)])
+    out.append(list(pts[-1]))
+    return out
+
+
+MAC_DRAG_MODS = ("shift", "cmd", "option", "ctrl")
+
+
+def mac_drag_args(a: dict) -> tuple[Optional[str], dict]:
+    """mac_drag: key points -> a dense path (smoothed or straight segments, ~4 pt apart) with per-step times."""
+    raw = a.get("points") or a.get("path") or []
+    if not raw and a.get("from") is not None and a.get("to") is not None:
+        raw = [a.get("from"), a.get("to")]
+    pts = []
+    for p in raw if isinstance(raw, list) else []:
+        if isinstance(p, dict):
+            p = [p.get("x"), p.get("y")]
+        if isinstance(p, (list, tuple)) and len(p) >= 2:
+            x, y = _num(p[0]), _num(p[1])
+            if x is not None and y is not None and -10000 <= x <= 20000 and -10000 <= y <= 20000:
+                pts.append([float(x), float(y)])
+    if len(pts) < 2:
+        return "mac_drag 要给 points（至少两个 [x,y] 屏幕点）", a
+    if len(pts) > 40:
+        return "points 最多 40 个关键点（曲线会在本地平滑）", a
+    smooth = a.get("smooth")
+    smooth = len(pts) > 2 if smooth is None else bool(smooth)
+    from agent_runtime import canvas as _cv
+    line = catmull_rom(pts) if smooth else pts
+    length = sum(((line[i + 1][0] - line[i][0]) ** 2 + (line[i + 1][1] - line[i][1]) ** 2) ** 0.5 for i in range(len(line) - 1))
+    d = _num(a.get("duration_ms"))
+    dur = int(min(8000, max(100, d))) if d is not None else int(min(4000, max(250, length * 1.2)))
+    path, dts = _cv.even_drag(line, dur)
+    if len(path) < 2:
+        path, dts = [line[0], line[-1]], [dur]
+    btn = str(a.get("button") or "left").strip().lower()
+    if btn not in ("left", "right"):
+        return "button 只能是 left / right", a
+    mods = [m for m in re.split(r"[+,\s]+", str(a.get("modifiers") or "").lower()) if m]
+    mods = [{"command": "cmd", "opt": "option", "alt": "option", "control": "ctrl"}.get(m, m) for m in mods]
+    if any(m not in MAC_DRAG_MODS for m in mods):
+        return "modifiers 只能是 shift / cmd / option / ctrl", a
+    h = _num(a.get("hold_ms"))
+    out = {"path": path, "dts": dts, "hold_ms": int(min(1500, max(0, h))) if h is not None else 80,
+           "button": btn, "points": len(path), "est_ms": sum(dts)}
+    if mods:
+        out["modifiers"] = "+".join(dict.fromkeys(mods))
+    return None, out
 
 
 def mac_action_result(tool: str, r: dict) -> dict:

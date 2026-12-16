@@ -121,7 +121,21 @@ SCREEN_TOOL_SPECS = [
         "name": "screen_key",
         "description": "按键：iPhone 用 home（回桌面）/back（返回）/app_switcher/enter/delete；Mac 用快捷键如 cmd+t、cmd+l、"
                        "cmd+space、return、escape、tab。",
-        "parameters": {"type": "object", "properties": {"key": {"type": "string"}, "device": _DEV}, "required": ["key"]}}},
+        "parameters": {"type": "object", "properties": {
+            "key": {"type": "string"},
+            "hold_ms": {"type": "integer", "description": "Mac：按住多久再松开（游戏里按住方向键/空格），不填 = 按一下"},
+            "device": _DEV}, "required": ["key"]}}},
+    {"type": "function", "function": {
+        "name": "screen_drag",
+        "description": "按住拖动：画笔画线/手写、框选、拖动图层/窗口/滑块、iPhone 拖动排序。points 只给几个关键点（屏幕点），"
+                       "曲线在本地连成平滑线（smooth，默认多于 2 点时平滑；框选和直线给 smooth=false）。"
+                       "Mac 上 modifiers 可按住 shift/cmd/option（如 PS 里 shift 拉直线）。",
+        "parameters": {"type": "object", "properties": {
+            "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}},
+                       "description": "[[x,y],…] 2-40 个关键点"},
+            "smooth": {"type": "boolean"}, "duration_ms": {"type": "integer"},
+            "hold_ms": {"type": "integer", "description": "按下后先停多久（拖动排序 400-800）"},
+            "modifiers": {"type": "string"}, "device": _DEV}, "required": ["points"]}}},
     {"type": "function", "function": {
         "name": "screen_look",
         "description": "重新读取当前屏幕的控件列表（带序号），画面看不清或刚切换页面时用。",
@@ -141,6 +155,7 @@ NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac �
         "只有用户明确说「交给 aiw」「交给助手」「后台做」时才用 create_aiw_task。"
         "在 Mac 浏览器里搜索：直接 screen_open(url=\"https://www.google.com/search?q=<关键词>\")，比在地址栏打字可靠；"
         "在搜索框/地址栏输入关键词回车（带 index）是搜索，不用先问用户。"
+        "画线/框选/拖动用 screen_drag，只给几个关键点；游戏里要按住键用 screen_key 带 hold_ms。"
         "点链接/按钮优先用控件列表里的 index；用户说「第二条」时先 screen_look 找到那一条的 link 序号再点，找不到再用画面坐标。"
         "没调用工具、或工具结果不是「已完成」、或写着「界面没有变化」时，不要说「已经打开了」，照实说没成功并换个方法。做完调用 screen_control(action=\"stop\")。")
 
@@ -219,6 +234,27 @@ class FrameThrottle:
         self.last = 0.0
 
 
+FRAME_SAME_DIFF = 1.2      # v4.0.56: mean grey-level change (0-255) below which a frame counts as unchanged
+FRAME_KEEPALIVE_S = 8.0    # an unchanged screen still sends one frame this often
+
+
+def frame_signature(b64: str) -> Optional[bytes]:
+    """A tiny grey thumbnail of a JPEG frame (48x30), to tell whether the screen changed."""
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(base64.b64decode(b64))).convert("L").resize((48, 30))
+        return im.tobytes()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def frame_diff(a: Optional[bytes], b: Optional[bytes]) -> float:
+    """Mean absolute grey-level difference of two signatures; 255 when either is missing."""
+    if not a or not b or len(a) != len(b):
+        return 255.0
+    return sum(abs(x - y) for x, y in zip(a, b)) / len(a)
+
+
 def shrink_jpeg(b64: str, limit: int = MAX_FRAME_B64) -> Optional[str]:
     """A frame over the backend's size cap is re-encoded smaller (Pillow); None when it cannot be made to fit."""
     if len(b64) <= limit:
@@ -291,7 +327,13 @@ def route(device: str, name: str, args: dict, store=None) -> tuple[Optional[str]
                 out["amount"] = a["amount"]
             return None, "mac_scroll", out
         if name == "screen_key":
-            return None, "mac_key", {"keys": str(a.get("key") or a.get("keys") or "")}
+            out = {"keys": str(a.get("key") or a.get("keys") or "")}
+            if a.get("hold_ms") is not None:
+                out["hold_ms"] = a["hold_ms"]
+            return None, "mac_key", out
+        if name == "screen_drag":
+            out = {k: a[k] for k in ("points", "smooth", "duration_ms", "hold_ms", "modifiers") if a.get(k) is not None}
+            return (None, "mac_drag", out) if out.get("points") else ("要给 points（至少两个 [x,y]）", "mac_drag", out)
         if name == "screen_look":
             return None, "mac_tree", {"max_nodes": 150}
         return f"不支持的操作 {name}", "", {}
@@ -340,6 +382,19 @@ def route(device: str, name: str, args: dict, store=None) -> tuple[Optional[str]
         if k not in IPHONE_KEYS:
             return f"iPhone 只能按 {' / '.join(IPHONE_KEYS)}", "ui_key", {}
         return None, "ui_key", {"key": k}
+    if name == "screen_drag":   # v4.0.56: the phone's ui_drag (screen points)
+        pts = a.get("points") or []
+        if not isinstance(pts, list) or len(pts) < 2:
+            return "要给 points（至少两个 [x,y]）", "ui_drag", {}
+        if bool(a.get("smooth", len(pts) > 2)) and len(pts) > 2:
+            from . import device_bridge as _db
+            pts = [[round(x, 1), round(y, 1)] for x, y in _db.catmull_rom(
+                [[float(p[0]), float(p[1])] for p in pts if isinstance(p, (list, tuple)) and len(p) >= 2])]
+        out = {"space": "screen", "path": pts}
+        for k in ("duration_ms", "hold_ms"):
+            if a.get(k) is not None:
+                out[k] = a[k]
+        return None, "ui_drag", out
     if name == "screen_look":
         return None, "ui_tree", {"max_nodes": 150}
     return f"不支持的操作 {name}", "", {}
@@ -436,6 +491,9 @@ class ScreenControl:
         self.hidden_told = False
         self.budget_told = False
         self.video_s_total = 0.0  # video seconds spent across start/stop in this call
+        self.last_sig: Optional[bytes] = None   # v4.0.56: change-driven frames
+        self.last_frame_at = 0.0
+        self.force_frame = True
         self.frame_side = 0        # v4.0.55: frame max side = the screen's point size, once known
         self.size_told = False
         self.user_said: list = []  # v4.0.54: (time, text) of the user's recent words, for the create_aiw_task guard
@@ -618,6 +676,7 @@ class ScreenControl:
                  + f" → {st} ({(time.time() - t0) * 1000:.0f}ms)", warn=not ok)
         if self.throttle is not None:
             self.throttle.nudge()
+        self.force_frame = True
         out = describe(tool, res)
         r = res.get("result") if isinstance(res, dict) and isinstance(res.get("result"), dict) else {}
         t = r.get("tree") or r.get("text") if isinstance(r, dict) else ""
@@ -682,11 +741,22 @@ class ScreenControl:
                 self.size_told = True
                 await self.send_context(f"［画面大小 {int(scr[0])}×{int(scr[1])}，和屏幕点坐标一致：画面上的位置就是 screen_tap 的 x、y。"
                                         "能用控件序号 index 时优先用 index］")
+        # v4.0.56 (Skydive-style): only a screen that changed is sent; a still screen sends one frame every
+        # FRAME_KEEPALIVE_S, and a frame right after an action always goes (the model wants to see the result)
+        sig = frame_signature(b64)
+        now = time.time()
+        if (not self.force_frame and sig is not None and frame_diff(sig, self.last_sig) < FRAME_SAME_DIFF
+                and now - self.last_frame_at < FRAME_KEEPALIVE_S):
+            self.stats["same"] = self.stats.get("same", 0) + 1
+            return False
         b64 = shrink_jpeg(b64)
         if b64 is None:
             self.stats["dropped_big"] += 1
             return False
-        return bool(await self.send_frame(b64))
+        ok = bool(await self.send_frame(b64))
+        if ok:
+            self.last_sig, self.last_frame_at, self.force_frame = sig, now, False
+        return ok
 
     async def _tree_context(self, force: bool = False):
         if not self.active or self.hub is None:

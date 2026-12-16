@@ -27,7 +27,7 @@ final class MacControl: ObservableObject {
     private let nodesLock = NSLock()
     private var generation = 0            // bumped by cancel(): a running action checks it between steps
 
-    static let actionTools: Set<String> = ["mac_open", "mac_press", "mac_click", "mac_type", "mac_key", "mac_scroll"]
+    static let actionTools: Set<String> = ["mac_open", "mac_press", "mac_click", "mac_type", "mac_key", "mac_scroll", "mac_drag"]
 
     // MARK: permissions
     static var accessibilityOK: Bool { AXIsProcessTrusted() }
@@ -70,8 +70,9 @@ final class MacControl: ObservableObject {
         case "mac_press": return try await press(a.i("index") ?? -1, gen)
         case "mac_click": return try await click(a, gen)
         case "mac_type": return try await typeAction(a, gen)
-        case "mac_key": return try await keyAction(a.s("keys"), gen)
+        case "mac_key": return try await keyAction(a.s("keys"), gen, holdMs: a.i("hold_ms") ?? 0)
         case "mac_scroll": return try await scroll(a, gen)
+        case "mac_drag": return try await drag(a, gen)
         default: throw MacError("这台 Mac 不支持 \(tool)")
         }
     }
@@ -394,11 +395,84 @@ final class MacControl: ObservableObject {
         }
     }
 
-    private func keyAction(_ keys: String, _ gen: Int) async throws -> JSON {
+    private func keyAction(_ keys: String, _ gen: Int, holdMs: Int = 0) async throws -> JSON {
         let before = snapshot()
         try check(gen)
-        try post(keyCombo: keys)
-        return await after(before, ["keys": keys], wait: 0.5)
+        if holdMs > 0 {
+            // v4.0.56: press and hold (games: arrow keys / space); the key always comes back up, even on 停
+            let (d, u) = try keyEvents(keys)
+            d.post(tap: .cghidEventTap)
+            defer { u.post(tap: .cghidEventTap) }
+            var left = min(5000, holdMs)
+            while left > 0 {
+                try check(gen)
+                let step = min(50, left)
+                try? await Task.sleep(nanoseconds: UInt64(step) * 1_000_000)
+                left -= step
+            }
+        } else {
+            try post(keyCombo: keys)
+        }
+        return await after(before, ["keys": keys, "hold_ms": holdMs], wait: 0.5)
+    }
+
+    // MARK: drag (v4.0.56: the server smooths the key points into a dense path; here it is played back)
+    static let modKeys: [String: (CGKeyCode, CGEventFlags)] = [
+        "shift": (0x38, .maskShift), "cmd": (0x37, .maskCommand), "option": (0x3A, .maskAlternate), "ctrl": (0x3B, .maskControl),
+    ]
+    private func drag(_ a: JSON, _ gen: Int) async throws -> JSON {
+        let raw = (a["path"] as? [Any]) ?? []
+        var pts: [CGPoint] = []
+        for p in raw {
+            if let q = p as? [Any], q.count >= 2, let x = (q[0] as? NSNumber)?.doubleValue, let y = (q[1] as? NSNumber)?.doubleValue {
+                pts.append(CGPoint(x: x, y: y))
+            }
+        }
+        guard pts.count >= 2 else { throw MacError("mac_drag 要给 path（至少两个点）") }
+        let dts = ((a["dts"] as? [Any]) ?? []).compactMap { ($0 as? NSNumber)?.intValue }
+        let right = a.s("button") == "right"
+        let btn: CGMouseButton = right ? .right : .left
+        let downT: CGEventType = right ? .rightMouseDown : .leftMouseDown
+        let dragT: CGEventType = right ? .rightMouseDragged : .leftMouseDragged
+        let upT: CGEventType = right ? .rightMouseUp : .leftMouseUp
+        var flags: CGEventFlags = []
+        var mods: [CGKeyCode] = []
+        for m in a.s("modifiers").lowercased().split(separator: "+") {
+            if let mk = Self.modKeys[String(m)] { flags.insert(mk.1); mods.append(mk.0) }
+        }
+        let before = snapshot()
+        try check(gen)
+        func mouse(_ t: CGEventType, _ p: CGPoint) {
+            if let e = CGEvent(mouseEventSource: nil, mouseType: t, mouseCursorPosition: p, mouseButton: btn) {
+                e.flags = flags
+                e.post(tap: .cghidEventTap)
+            }
+        }
+        func key(_ code: CGKeyCode, _ down: Bool) {
+            if let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) { e.flags = down ? flags : []; e.post(tap: .cghidEventTap) }
+        }
+        if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pts[0], mouseButton: btn) {
+            mv.post(tap: .cghidEventTap)
+        }
+        usleep(30_000)
+        for c in mods { key(c, true) }
+        mouse(downT, pts[0])
+        var last = pts[0]
+        defer {   // the button and the modifiers always come back up, even on 停
+            mouse(upT, last)
+            for c in mods.reversed() { key(c, false) }
+        }
+        let hold = max(0, min(1500, a.i("hold_ms") ?? 80))
+        if hold > 0 { try? await Task.sleep(nanoseconds: UInt64(hold) * 1_000_000) }
+        for i in 1..<pts.count {
+            try check(gen)
+            mouse(dragT, pts[i])
+            last = pts[i]
+            let dt = i - 1 < dts.count ? dts[i - 1] : 8
+            usleep(useconds_t(max(2, min(200, dt)) * 1000))
+        }
+        usleep(40_000)
+        return await after(before, ["points": pts.count], wait: 0.4)
     }
 
     static let keyCodes: [String: CGKeyCode] = [
@@ -416,6 +490,13 @@ final class MacControl: ObservableObject {
     static let denied: Set<String> = ["ctrl+cmd+q", "opt+cmd+escape", "shift+cmd+q", "opt+shift+cmd+q"]
 
     func post(keyCombo: String) throws {
+        let (d, u) = try keyEvents(keyCombo)
+        d.post(tap: .cghidEventTap)
+        usleep(30_000)
+        u.post(tap: .cghidEventTap)
+    }
+
+    func keyEvents(_ keyCombo: String) throws -> (CGEvent, CGEvent) {
         var flags: CGEventFlags = []
         var main = ""
         var mods: [String] = []
@@ -446,9 +527,7 @@ final class MacControl: ObservableObject {
               let u = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else { throw MacError("不能生成按键事件") }
         d.flags = flags
         u.flags = flags
-        d.post(tap: .cghidEventTap)
-        usleep(30_000)
-        u.post(tap: .cghidEventTap)
+        return (d, u)
     }
 
     // MARK: scroll

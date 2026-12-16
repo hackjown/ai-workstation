@@ -126,7 +126,7 @@ async def _hub(tmp_path, mac=True, phone=False, models=None):
 # ------------------------------------------------------------------------------------------------ tool validation
 def test_mac_tools_registered_and_validated():
     assert set(DB.MAC_TOOLS) == {"mac_open", "mac_tree", "mac_press", "mac_click", "mac_type", "mac_key", "mac_scroll",
-                                 "mac_screenshot"}
+                                 "mac_screenshot", "mac_drag"}
     assert all(DB.TOOLS[t][0] == "mac.control" for t in DB.MAC_TOOLS)
     assert DB.validate_mac("mac_open", {})[0]
     assert DB.validate_mac("mac_open", {"url": "javascript:alert(1)"})[0]
@@ -364,7 +364,8 @@ async def test_screen_control_streams_frames_and_tree(tmp_path):
     assert ctx and "屏幕控件" in ctx[0] and "[2] button \"发送\"" in ctx[0]
     await asyncio.sleep(1.3)
     assert 1 <= len(frames) <= 4
-    assert sims["mac"].sent.count(("mac_screenshot", {"max_side": 1440, "quality": 0.5})) == len(frames)   # v4.0.55: point size
+    # v4.0.55: point size; v4.0.56: an unchanged screen is captured but not sent
+    assert sims["mac"].sent.count(("mac_screenshot", {"max_side": 1440, "quality": 0.5})) >= len(frames)
     assert store.kv_get("ui_control_last", None) is None     # frames never write kv ui_control_last
     await sc.stop()
     n = len(frames)

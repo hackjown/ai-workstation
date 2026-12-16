@@ -121,6 +121,12 @@ final class CallRecorder: ObservableObject {
     }
 
     // ---------------------------------------------------------------- lifecycle
+    /// v4.0.51: what the recorder is doing right now, shown in the keep-alive heap report to attribute memory growth
+    private static let phaseLock = NSLock()
+    private static var _phase = "空闲"
+    static var phase: String { phaseLock.lock(); defer { phaseLock.unlock() }; return _phase }
+    static func setPhase(_ p: String) { phaseLock.lock(); _phase = p; phaseLock.unlock() }
+
     func boot() { if enabled { start() } }
 
     func setEnabled(_ v: Bool) {
@@ -192,13 +198,19 @@ final class CallRecorder: ObservableObject {
         ui { self.busy = true }
         if watchdogOn && (force || Date().timeIntervalSince(lastWatchdog) >= CallRecorder.watchdogEvery - 5) {
             lastWatchdog = Date()
+            CallRecorder.setPhase("守护录音机")
             await watchdog(force: force)
         }
-        probe()
+        CallRecorder.setPhase("找录音目录")
+        autoreleasepool { probe() }
+        CallRecorder.setPhase("处理中")
+        defer { CallRecorder.setPhase("空闲") }
         let dir = activeDirSync
         var done = 0, kept = 0
         if API.shared.configured, !dir.isEmpty {
-            let inCall = callActive()
+            CallRecorder.setPhase("查通话状态")
+            let inCall = autoreleasepool { callActive() }
+            CallRecorder.setPhase("处理中")
             let now = Date().timeIntervalSince1970
             let roundStart = now
             var processedInPass = 0
@@ -878,6 +890,11 @@ final class CallRecorder: ObservableObject {
     }
 
     private func metaFor(_ path: String, mtime: Double, readPath: String) -> Meta {
+        CallRecorder.setPhase("读元数据")
+        defer { CallRecorder.setPhase("处理中") }
+        return autoreleasepool { metaForInner(path, mtime: mtime, readPath: readPath) }
+    }
+    private func metaForInner(_ path: String, mtime: Double, readPath: String) -> Meta {
         var dur = 0.0
         let asset = AVURLAsset(url: URL(fileURLWithPath: readPath))
         let d = CMTimeGetSeconds(asset.duration)
@@ -942,7 +959,8 @@ final class CallRecorder: ObservableObject {
                     let norm = CallRecorder.normPath(dbp)
                     if seenDb.contains(norm) { continue }
                     seenDb.insert(norm)
-                    scanTRSqlite(dbp, audioPath: path, folderId: folderId, startTs: start, into: &m, nameScore: &nameScore, numScore: &numScore)
+                    CallRecorder.setPhase("扫数据库 \((dbp as NSString).lastPathComponent)")
+                    autoreleasepool { scanTRSqlite(dbp, audioPath: path, folderId: folderId, startTs: start, into: &m, nameScore: &nameScore, numScore: &numScore) }
                     if !(m["name"] ?? "").isEmpty { break }
                 }
             }
@@ -1103,6 +1121,11 @@ final class CallRecorder: ObservableObject {
         return []
     }
     private func listAudio(_ dir: String) -> [AudioFile] {
+        CallRecorder.setPhase("列目录")
+        defer { CallRecorder.setPhase("处理中") }
+        return autoreleasepool { listAudioInner(dir) }
+    }
+    private func listAudioInner(_ dir: String) -> [AudioFile] {
         guard !dir.isEmpty else { return [] }
         if FileManager.default.isReadableFile(atPath: dir), (try? FileManager.default.contentsOfDirectory(atPath: dir)) != nil {
             return CallRecorder.group(walk(dir))
@@ -1117,18 +1140,18 @@ final class CallRecorder: ObservableObject {
         var out: [AudioFile] = []
         func go(_ d: String, _ depth: Int) {
             guard depth < CallRecorder.maxDepth, let names = try? FileManager.default.contentsOfDirectory(atPath: d) else { return }
-            for n in names where !n.hasPrefix(".") {
+            for n in names where !n.hasPrefix(".") { autoreleasepool {
                 let p = (d as NSString).appendingPathComponent(n)
-                guard let a = try? FileManager.default.attributesOfItem(atPath: p) else { continue }
+                guard let a = try? FileManager.default.attributesOfItem(atPath: p) else { return }
                 if (a[.type] as? FileAttributeType) == .typeDirectory {
-                    if CallRecorder.match(CallRecorder.skipDirs, n) { continue }
+                    if CallRecorder.match(CallRecorder.skipDirs, n) { return }
                     go(p, depth + 1)
                 } else if (a[.type] as? FileAttributeType) == .typeRegular, CallRecorder.isAudio(p) {
                     let size = (a[.size] as? NSNumber)?.int64Value ?? 0
                     let mt = (a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
                     out.append(AudioFile(path: p, size: size, mtime: mt))
                 }
-            }
+            } }
         }
         go(dir, 0)
         // Process newest recordings first so brand-new calls are transcribed/summarized immediately ahead of old backlog
@@ -1422,6 +1445,8 @@ final class CallRecorder: ObservableObject {
 
     // ---------------------------------------------------------------- hashing
     static func md5(_ path: String) -> String? {
+        setPhase("算MD5")
+        defer { setPhase("处理中") }
         guard let h = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? h.close() }
         var ctx = Insecure.MD5()

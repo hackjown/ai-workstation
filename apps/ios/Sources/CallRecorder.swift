@@ -205,8 +205,13 @@ final class CallRecorder: ObservableObject {
             CallRecorder.setPhase("守护录音机")
             await watchdog(force: force)
         }
-        CallRecorder.setPhase("找录音目录")
-        autoreleasepool { probe() }
+        // v4.0.53: the folder hardly ever moves; look again only every 30 min, on 「立即处理一次」, or when it is gone
+        let cur = activeDirSync
+        if force || cur.isEmpty || !FileManager.default.fileExists(atPath: cur) || Date().timeIntervalSince(lastProbe) >= 1800 {
+            CallRecorder.setPhase("找录音目录")
+            autoreleasepool { probe() }
+            lastProbe = Date()
+        }
         CallRecorder.setPhase("处理中")
         defer { CallRecorder.setPhase("空闲") }
         let dir = activeDirSync
@@ -233,7 +238,7 @@ final class CallRecorder: ObservableObject {
                 processedInPass += 1
                 // Every 8 backlog files, check if a brand-new recording appeared; if so, restart round newest-first immediately
                 if processedInPass % 8 == 0 {
-                    let newest = listAudio(dir).first
+                    let newest = listAudio(dir, fresh: true).first
                     if let n = newest, n.groupMtime > roundStart { break }
                 }
             }
@@ -1098,6 +1103,11 @@ final class CallRecorder: ObservableObject {
             let readable = exists && (try? FileManager.default.contentsOfDirectory(atPath: p)) != nil
             let writable = exists && access(p, W_OK) == 0
             var n = 0, via = ""
+            // v4.0.53: a parent of a folder already found with recordings (DCIM/TrollRecorder vs …/Recordings) is not walked again
+            let np = CallRecorder.normPath(p) + "/"
+            if readable, out.contains(where: { $0.files > 0 && (CallRecorder.normPath($0.path) + "/").hasPrefix(np) }) {
+                out.append(DirProbe(path: p, exists: exists, readable: true, writable: writable, files: 0, via: "aiw")); continue
+            }
             if readable { n = CallRecorder.group(walk(p)).count; via = "aiw" }
             else if exists, let r = helper(["callrec-ls", p], timeout: 20), r.b("ok") {
                 n = CallRecorder.group(r.a("files").map { AudioFile(path: $0.s("path"), size: 0, mtime: 0) }).count; via = "root helper"
@@ -1113,6 +1123,7 @@ final class CallRecorder: ObservableObject {
         activeDirSync = chosen
     }
     private var activeDirSync = ""
+    private var lastProbe = Date.distantPast
     /// TrollRecorder's own data container (Documents / Library), in case a build keeps recordings there
     private func trContainerDirs() -> [String] {
         let root = "/var/mobile/Containers/Data/Application"
@@ -1126,11 +1137,16 @@ final class CallRecorder: ObservableObject {
         }
         return []
     }
-    private func listAudio(_ dir: String) -> [AudioFile] {
+    private func listAudio(_ dir: String, fresh: Bool = false) -> [AudioFile] {
         CallRecorder.setPhase("列目录")
         defer { CallRecorder.setPhase("处理中") }
-        return autoreleasepool { listAudioInner(dir) }
+        // v4.0.53: one listing serves the whole round (it used to be taken 3+ times per round)
+        if !fresh, dir == listCache.dir, Date().timeIntervalSince(listCache.at) < 20 { return listCache.files }
+        let r = autoreleasepool { listAudioInner(dir) }
+        listCache = (dir, Date(), r)
+        return r
     }
+    private var listCache: (dir: String, at: Date, files: [AudioFile]) = ("", .distantPast, [])
     private func listAudioInner(_ dir: String) -> [AudioFile] {
         guard !dir.isEmpty else { return [] }
         if FileManager.default.isReadableFile(atPath: dir), (try? FileManager.default.contentsOfDirectory(atPath: dir)) != nil {
@@ -1142,26 +1158,38 @@ final class CallRecorder: ObservableObject {
             return AudioFile(path: p, size: Int64(f.d("size")), mtime: f.d("mtime"))
         })
     }
+    /// v4.0.53: plain readdir/lstat instead of FileManager. TrollRecorder keeps Recordings/<date>/<id>/… (≈9 000+
+    /// entries on the user's phone); attributesOfItem built a Foundation dictionary for every entry and each round walked
+    /// the tree 4+ times, which grew the heap by ~3 MB/s until iOS ended aiw in the background. Now only audio files
+    /// allocate anything.
     private func walk(_ dir: String) -> [AudioFile] {
         var out: [AudioFile] = []
         func go(_ d: String, _ depth: Int) {
-            guard depth < CallRecorder.maxDepth, let names = try? FileManager.default.contentsOfDirectory(atPath: d) else { return }
-            for n in names where !n.hasPrefix(".") { autoreleasepool {
-                let p = (d as NSString).appendingPathComponent(n)
-                CallRecorder.countWalked()
-                guard let a = try? FileManager.default.attributesOfItem(atPath: p) else { return }
-                if (a[.type] as? FileAttributeType) == .typeDirectory {
-                    if CallRecorder.match(CallRecorder.skipDirs, n) { return }
-                    go(p, depth + 1)
-                } else if (a[.type] as? FileAttributeType) == .typeRegular, CallRecorder.isAudio(p) {
-                    let size = (a[.size] as? NSNumber)?.int64Value ?? 0
-                    let mt = (a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-                    out.append(AudioFile(path: p, size: size, mtime: mt))
+            guard depth < CallRecorder.maxDepth, let dp = opendir(d) else { return }
+            defer { closedir(dp) }
+            while let ent = readdir(dp) {
+                let name: String = withUnsafePointer(to: &ent.pointee.d_name) {
+                    $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
                 }
-            } }
+                if name.hasPrefix(".") { continue }
+                CallRecorder.countWalked()
+                let p = d.hasSuffix("/") ? d + name : d + "/" + name
+                var type = ent.pointee.d_type
+                var st = stat()
+                var haveStat = false
+                if type == DT_UNKNOWN { guard lstat(p, &st) == 0 else { continue }; haveStat = true
+                    type = (st.st_mode & S_IFMT) == S_IFDIR ? UInt8(DT_DIR) : ((st.st_mode & S_IFMT) == S_IFREG ? UInt8(DT_REG) : 0) }
+                if type == DT_DIR {
+                    if CallRecorder.match(CallRecorder.skipDirs, name) { continue }
+                    go(p, depth + 1)
+                } else if type == DT_REG, CallRecorder.isAudio(name) {
+                    if !haveStat { guard lstat(p, &st) == 0 else { continue } }
+                    let mt = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9
+                    out.append(AudioFile(path: p, size: Int64(st.st_size), mtime: mt))
+                }
+            }
         }
         go(dir, 0)
-        // Process newest recordings first so brand-new calls are transcribed/summarized immediately ahead of old backlog
         return out.sorted {
             if $0.groupMtime != $1.groupMtime { return $0.groupMtime > $1.groupMtime }
             return $0.path > $1.path

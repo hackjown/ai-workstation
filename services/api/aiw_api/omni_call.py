@@ -1084,6 +1084,9 @@ class ToolBridge:
         args = args if isinstance(args, dict) else {}
         try:
             if name == "create_aiw_task":
+                ref = self.screen.handoff_refusal() if self.screen is not None else ""   # v4.0.54
+                if ref:
+                    return ref
                 return await self._create(str(args.get("goal") or "").strip(), str(args.get("target") or "auto").strip().lower())
             if name == "task_status":
                 return await self._status(str(args.get("task_id") or "").strip())
@@ -2837,7 +2840,10 @@ class OmniCall:
     def _screen_barge(self, text: str):
         """The user's words say stop: cancel the running device action now (does not wait for the model)."""
         sc = self.screen
-        if sc is None or not sc.active:
+        if sc is None:
+            return
+        sc.note_user(text)   # v4.0.54: the create_aiw_task guard reads the user's recent words
+        if not sc.active:
             return
         from . import screen_control as _sc
         if not _sc.is_stop(text):

@@ -49,6 +49,8 @@ ACTION_TTL = 20.0
 STOP_RE = re.compile(r"^[\s，,。.!！]*(?:哎|唉|啊|嗯|喂|诶)?[\s，,]*(?:停下|停止|停一下|先停|快停|停|别点|别动|别按|别打开|不对|"
                      r"不是这个|错了|等等|等一下|取消|(?:stop|wait|cancel)(?![a-z]))", re.I)
 
+HANDOFF_RE = re.compile(r"交给\s*(?:aiw|AIW|助手|后台|你的助手|小秘)|后台(?:做|处理|跑|去)|让\s*(?:aiw|助手|后台)|云电脑|云\s*vm", re.I)
+
 IPHONE_APPS = {
     "微信": "com.tencent.xin", "wechat": "com.tencent.xin", "飞猪": "com.taobao.travel", "飞猪旅行": "com.taobao.travel",
     "淘宝": "com.taobao.taobao4iphone", "京东": "com.360buy.jdmobile", "美团": "com.meituan.imeituan",
@@ -133,7 +135,11 @@ NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac �
         "每步做完用半句话说做了什么（「打开了飞猪」「点了机票」），不用等用户说完才动手，但不确定用户要什么时先问。"
         "用户说「停」「不对」「等等」时立刻停下听用户说。发送消息、提交订单、付款类操作必须先口头确认，用户同意后带 confirmed=true；"
         "银行/支付类 App 和支付界面一律不操作（工具会返回 REFUSED 安全限制，照实告诉用户，不要重试）。"
-        "很长的多步任务或用户说「交给 aiw」「后台做」时仍用 create_aiw_task。做完调用 screen_control(action=\"stop\")。")
+        "用户说「我的 Mac」「Mac 上」「这台电脑」指的是用户自己的 Mac，用 screen_control(device=\"mac\") 直接操作，不是 aiw 的云电脑。"
+        "屏幕控制进行中时，用户说「搜索」「查一下」「打开」「看看」都是让你在那台设备上亲手做，绝不要用 create_aiw_task 交给后台；"
+        "只有用户明确说「交给 aiw」「交给助手」「后台做」时才用 create_aiw_task。"
+        "在 Mac 浏览器里搜索：直接 screen_open(url=\"https://www.google.com/search?q=<关键词>\")，比在地址栏打字可靠；"
+        "在搜索框/地址栏输入关键词回车（带 index）是搜索，不用先问用户。做完调用 screen_control(action=\"stop\")。")
 
 
 # --------------------------------------------------------------------------- settings
@@ -325,6 +331,20 @@ def route(device: str, name: str, args: dict, store=None) -> tuple[Optional[str]
     return f"不支持的操作 {name}", "", {}
 
 
+_ADDR_RE = re.compile(r"地址|address|网址|url|omnibox", re.I)
+
+
+def _search_box(tree: str, index: Any) -> bool:
+    """The typing goes into a search box or a browser's address bar, judged by the tree line at index."""
+    from . import device_bridge as _db
+    if index is None:   # focus unknown: it may be a chat box, ask first as before
+        return False
+    if _db.search_target(tree, index):
+        return True
+    lab = _db._tree_label(tree, index)
+    return bool(lab) and bool(_ADDR_RE.search(lab)) and not _db.SEND_RE.search(lab)
+
+
 def needs_confirm(store, device: str, tool: str, args: dict, tree: str = "") -> str:
     """'' = may run now; else why the user has to say yes first (sending / submitting / high risk)."""
     from . import device_bridge as _db
@@ -332,6 +352,10 @@ def needs_confirm(store, device: str, tool: str, args: dict, tree: str = "") -> 
     level, why = _db.device_risk(tool, a, tree)
     if tool == "ui_type" and a.get("enter"):
         level, why = _db.RISK_HIGH, "输入并发送"
+    # v4.0.54: typing a query into a search / address bar and pressing return is a search, not sending a message
+    if tool in ("ui_type", "mac_type") and a.get("enter") and not _db._PIN_RE.match(str(a.get("text") or "")) \
+            and not _db.HIGH_RISK_RE.search(str(a.get("text") or "")) and _search_box(tree, a.get("index")):
+        return ""
     if tool in ("ui_tap", "mac_press", "mac_click"):
         lab = _db._tree_label(tree, a.get("index"), a.get("x"), a.get("y"))
         if lab and _db.SEND_RE.search(lab):
@@ -393,6 +417,7 @@ class ScreenControl:
         self.hidden_told = False
         self.budget_told = False
         self.video_s_total = 0.0  # video seconds spent across start/stop in this call
+        self.user_said: list = []  # v4.0.54: (time, text) of the user's recent words, for the create_aiw_task guard
         self.stats = {"frames": 0, "skipped": 0, "dropped_big": 0, "trees": 0, "actions": 0, "cancels": 0, "refused": 0}
 
     # -- devices
@@ -466,6 +491,27 @@ class ScreenControl:
     @property
     def streaming(self) -> bool:
         return self.active and self.throttle is not None and not self.throttle.exhausted() and self.video_ok()
+
+    # -- v4.0.54: no hand-off to a background task while the user is having the screen operated
+    def note_user(self, text: str) -> None:
+        t = str(text or "").strip()
+        if t:
+            now = time.time()
+            self.user_said = [(w, x) for w, x in self.user_said if now - w < 60][-8:] + [(now, t)]
+
+    def handoff_refusal(self) -> str:
+        """'' = create_aiw_task may go ahead; else what to tell the model instead (screen control is running and the
+        user did not ask for a background hand-off)."""
+        if not self.active:
+            return ""
+        now = time.time()
+        recent = " ".join(x for w, x in self.user_said if now - w < 45)
+        if HANDOFF_RE.search(recent):
+            return ""
+        dev = "Mac" if self.device == "mac" else "iPhone"
+        return (f"没有交给后台：现在正在控制用户的 {dev}，用户要你在 {dev} 屏幕上亲手做。请用 screen_open / screen_tap / "
+                "screen_type / screen_key 一步步直接操作" + ("（浏览器搜索直接 screen_open(url=\"https://www.google.com/search?q=关键词\")）"
+                if self.device == "mac" else "") + "。只有用户明确说「交给 aiw / 后台做」才能用 create_aiw_task。")
 
     # -- barge-in
     async def cancel(self, reason: str = "", quiet: bool = False) -> int:

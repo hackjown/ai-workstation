@@ -39,3 +39,8 @@ void AIWSetNativeAssertionInvalidationHandler(void (^ _Nullable handler)(NSStrin
 BOOL AIWTouchFileMtime(NSString *path);
 
 NS_ASSUME_NONNULL_END
+
+/// v4.0.49: where the malloc heap is: each zone's bytes in use, a size histogram of the default zone's live blocks and
+/// the first printable bytes of a few of the biggest ones, as one line for the self-check. Locks the zone while it walks
+/// (no allocation inside); takes tens of ms on a few hundred MB.
+NSString *AIWHeapReport(void);

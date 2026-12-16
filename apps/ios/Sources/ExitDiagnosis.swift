@@ -168,8 +168,24 @@ enum ExitDiagnosis {
 
     static func crashSummary(_ text: String) -> String {
         guard let body = secondJSON(text) else {
-            let first = text.split(separator: "\n").prefix(3).joined(separator: " ")
-            return String(first.prefix(160))
+            // v4.0.49: the body did not parse (not a crash report, or cut short): say what kind of report it is and pull
+            // the exception / termination fields out of the text, instead of the header's first 160 characters
+            var parts: [String] = []
+            if let nl = text.firstIndex(of: "\n"), let d = String(text[..<nl]).data(using: .utf8),
+               let h = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+                let bt = (h["bug_type"] as? String) ?? "\(h["bug_type"] ?? "")"
+                let kinds = ["309": "崩溃", "298": "内存不足(jetsam)", "385": "看门狗", "202": "CPU 超限", "142": "唤醒次数超限",
+                             "145": "磁盘写入超限", "288": "卡死(stackshot)", "409": "进程终止"]
+                parts.append("报告类型 \(bt)\(kinds[bt].map { "（\($0)）" } ?? "")")
+                if let n = h["name"] as? String { parts.append(n) }
+            }
+            for key in ["\"type\"", "\"subtype\"", "\"indicator\"", "\"namespace\"", "\"reason\""] {
+                if let r = text.range(of: key + " *: *\"[^\"]{1,120}\"", options: .regularExpression) {
+                    parts.append(String(text[r]).replacingOccurrences(of: "\"", with: ""))
+                }
+            }
+            let s = parts.joined(separator: " · ")
+            return s.isEmpty ? String(text.prefix(160)) : String(s.prefix(300))
         }
         var parts: [String] = []
         if let e = body["exception"] as? [String: Any] {

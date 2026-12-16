@@ -2079,6 +2079,8 @@ final class KeepAlive {
             CATransaction.flush()
             let m1 = ExitDiagnosis.footprintMB()
             AiwDiag.log("保活", "拉起后 \(n * 10) 秒：\(st)，场景 \(scenes.isEmpty ? "无" : scenes)，原生断言\(valid ? "有效" : "已失效")，后台剩余 \(rs)，内存 \(m0) MB（\(ExitDiagnosis.memoryBreakdown())），刷新动画后 \(m1) MB")
+            // v4.0.49: every 30 s, which malloc zone / block size holds the growth, and what the biggest blocks start with
+            if n % 3 == 0 { AiwDiag.log("保活", "拉起后 \(n * 10) 秒 堆明细：\(AIWHeapReport())") }
             ExitDiagnosis.snapshot("拉起后 \(n * 10) 秒")
             if n >= 12 || st == "前台" { timer.cancel(); self.probeTimer = nil }
         }

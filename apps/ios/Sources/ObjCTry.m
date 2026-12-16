@@ -374,3 +374,95 @@ BOOL AIWTouchFileMtime(NSString *path) {
     chmod(p, 0666);
     return YES;
 }
+
+#pragma mark - v4.0.49 heap attribution
+
+#include <malloc/malloc.h>
+#include <mach/mach.h>
+
+#define AIW_BUCKETS 9
+static const vm_size_t kAIWBucketMax[AIW_BUCKETS] = {64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, (vm_size_t)-1};
+static uint64_t gAIWBucketBytes[AIW_BUCKETS];
+static uint64_t gAIWBucketCount[AIW_BUCKETS];
+#define AIW_SAMPLES 6
+static vm_address_t gAIWSampleAddr[AIW_SAMPLES];
+static vm_size_t gAIWSampleSize[AIW_SAMPLES];
+static unsigned char gAIWSampleHead[AIW_SAMPLES][48];
+
+static void AIWHeapRecorder(task_t task, void *ctx, unsigned type, vm_range_t *ranges, unsigned count) {
+    for (unsigned i = 0; i < count; i++) {
+        vm_size_t sz = ranges[i].size;
+        int b = 0;
+        while (b < AIW_BUCKETS - 1 && sz > kAIWBucketMax[b]) b++;
+        gAIWBucketBytes[b] += sz;
+        gAIWBucketCount[b] += 1;
+        if (sz < 4096) continue;
+        // keep the AIW_SAMPLES biggest blocks (replace the smallest kept one)
+        int minI = 0;
+        for (int k = 1; k < AIW_SAMPLES; k++) if (gAIWSampleSize[k] < gAIWSampleSize[minI]) minI = k;
+        if (sz > gAIWSampleSize[minI]) {
+            gAIWSampleSize[minI] = sz;
+            gAIWSampleAddr[minI] = ranges[i].address;
+            memcpy(gAIWSampleHead[minI], (const void *)ranges[i].address, 48);
+        }
+    }
+}
+
+static kern_return_t AIWSelfReader(task_t task, vm_address_t address, vm_size_t size, void **ptr) {
+    *ptr = (void *)address;
+    return KERN_SUCCESS;
+}
+
+static NSString *AIWMB(uint64_t v) { return [NSString stringWithFormat:@"%.1f", v / 1048576.0]; }
+
+NSString *AIWHeapReport(void) {
+    NSMutableArray<NSString *> *zonesOut = [NSMutableArray array];
+    vm_address_t *zones = NULL;
+    unsigned zc = 0;
+    if (malloc_get_all_zones(mach_task_self(), AIWSelfReader, &zones, &zc) != KERN_SUCCESS) zc = 0;
+    malloc_zone_t *def = malloc_default_zone();
+    for (unsigned i = 0; i < zc; i++) {
+        malloc_zone_t *z = (malloc_zone_t *)zones[i];
+        if (!z) continue;
+        malloc_statistics_t st = {0};
+        malloc_zone_statistics(z, &st);
+        if (st.size_in_use < 1048576) continue;
+        const char *nm = malloc_get_zone_name(z);
+        [zonesOut addObject:[NSString stringWithFormat:@"%s %@ MB/%u 块", nm ? nm : "?", AIWMB(st.size_in_use), st.blocks_in_use]];
+    }
+    memset(gAIWBucketBytes, 0, sizeof gAIWBucketBytes);
+    memset(gAIWBucketCount, 0, sizeof gAIWBucketCount);
+    memset(gAIWSampleAddr, 0, sizeof gAIWSampleAddr);
+    memset(gAIWSampleSize, 0, sizeof gAIWSampleSize);
+    memset(gAIWSampleHead, 0, sizeof gAIWSampleHead);
+    // walk every zone that holds memory (the default zone is often a thin wrapper over nano / scalable zones)
+    for (unsigned i = 0; i < zc; i++) {
+        malloc_zone_t *z = (malloc_zone_t *)zones[i];
+        if (!z || !z->introspect || !z->introspect->enumerator || !z->introspect->force_lock) continue;
+        malloc_statistics_t st = {0};
+        malloc_zone_statistics(z, &st);
+        if (st.size_in_use < 1048576) continue;
+        z->introspect->force_lock(z);
+        z->introspect->enumerator(mach_task_self(), NULL, MALLOC_PTR_IN_USE_RANGE_TYPE, (vm_address_t)z, AIWSelfReader, AIWHeapRecorder);
+        z->introspect->force_unlock(z);
+    }
+    (void)def;
+    static NSString *const names[AIW_BUCKETS] = {@"≤64B", @"≤256B", @"≤1K", @"≤4K", @"≤16K", @"≤64K", @"≤256K", @"≤1M", @">1M"};
+    NSMutableArray<NSString *> *hist = [NSMutableArray array];
+    for (int b = 0; b < AIW_BUCKETS; b++) {
+        if (gAIWBucketBytes[b] < 1048576) continue;
+        [hist addObject:[NSString stringWithFormat:@"%@ %@ MB×%llu", names[b], AIWMB(gAIWBucketBytes[b]), gAIWBucketCount[b]]];
+    }
+    NSMutableArray<NSString *> *samples = [NSMutableArray array];
+    for (int k = 0; k < AIW_SAMPLES; k++) {
+        if (!gAIWSampleSize[k]) continue;
+        char txt[49];
+        for (int j = 0; j < 48; j++) { unsigned char c = gAIWSampleHead[k][j]; txt[j] = (c >= 32 && c < 127) ? (char)c : '.'; }
+        txt[48] = 0;
+        [samples addObject:[NSString stringWithFormat:@"%luK[%s]", (unsigned long)(gAIWSampleSize[k] / 1024), txt]];
+    }
+    return [NSString stringWithFormat:@"分区 %@；大小分布 %@；最大块 %@",
+            zonesOut.count ? [zonesOut componentsJoinedByString:@", "] : @"无",
+            hist.count ? [hist componentsJoinedByString:@", "] : @"无",
+            samples.count ? [samples componentsJoinedByString:@" "] : @"无"];
+}

@@ -208,12 +208,17 @@ TOOLS: dict[str, tuple] = {
                   "max_depth": {"type": "integer", "description": "最大层数 1-60，默认 30"}}, []),
     "mac_press": ("mac.control", True, "按下 Mac 控件树里的一个元素：index 是 mac_tree / 上一步返回的 tree 里的序号；先做 AXPress，"
                   "不支持时在元素中心点击。返回 changed、前台 App 和新控件树。会先请用户确认",
-                  {"index": {"type": "integer", "description": "mac_tree 最近一次返回的元素序号"}}, ["index"]),
+                  {"index": {"type": "integer", "description": "mac_tree 最近一次返回的元素序号"},
+                   "pointer": {"type": "string", "enum": ["auto", "real"],
+                               "description": "auto（默认）= 后台点击不动用户鼠标，没反应再用真实鼠标；real = 直接用真实鼠标"}}, ["index"]),
     "mac_click": ("mac.control", True, "在 Mac 屏幕坐标点击：x、y 是屏幕点坐标（主屏左上角为原点，截图像素 ÷ scale），"
                   "button 左/右键，count 点击次数（2 = 双击）。会先请用户确认",
                   {"x": {"type": "number"}, "y": {"type": "number"},
                    "button": {"type": "string", "enum": ["left", "right"]},
-                   "count": {"type": "integer", "description": "1-3，默认 1"}}, ["x", "y"]),
+                   "count": {"type": "integer", "description": "1-3，默认 1"},
+                   "pointer": {"type": "string", "enum": ["auto", "real"],
+                               "description": "auto（默认）= 发给该窗口的后台点击，不动用户鼠标，没反应再用真实鼠标；real = 真实鼠标"}},
+                  ["x", "y"]),
     "mac_type": ("mac.control", True, "在 Mac 上输入文字：给 index 先聚焦该输入框（否则输入到当前焦点），enter=true 输入后按回车。"
                  "会先请用户确认",
                  {"text": {"type": "string", "description": "要输入的文字，最长 4000 字"},
@@ -442,7 +447,10 @@ def validate_mac(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dic
         i = _num(a.get("index"))
         if i is None or i < 0 or i != int(i):
             return "index 要是 mac_tree 返回的非负整数序号", a
-        return None, {"index": int(i)}
+        out = {"index": int(i)}
+        if str(a.get("pointer") or "").strip().lower() == "real":   # v4.0.57
+            out["pointer"] = "real"
+        return None, out
     if tool == "mac_click":
         x, y = _num(a.get("x")), _num(a.get("y"))
         if x is None or y is None:
@@ -453,7 +461,10 @@ def validate_mac(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dic
         if btn not in ("left", "right"):
             return "button 只能是 left / right", a
         c = _num(a.get("count"))
-        return None, {"x": x, "y": y, "button": btn, "count": int(min(3, max(1, c))) if c is not None else 1}
+        out = {"x": x, "y": y, "button": btn, "count": int(min(3, max(1, c))) if c is not None else 1}
+        if str(a.get("pointer") or "").strip().lower() == "real":   # v4.0.57
+            out["pointer"] = "real"
+        return None, out
     if tool == "mac_type":
         t = a.get("text")
         if not isinstance(t, str) or not t:

@@ -73,6 +73,10 @@ struct MenuPanel: View {
             .tint(control.stopped ? .green : .red)
             .controlSize(.large)
 
+            Toggle("后台点击（不动鼠标）", isOn: Binding(get: { control.bgClicks }, set: { control.setBgClicks($0) }))
+                .font(.callout)
+            Text("aiw 点按钮时不移动你的鼠标；画画、拖动、滚动仍用真实鼠标。").font(.caption2).foregroundColor(.secondary)
+
             if bridge.running > 0 {
                 Text("正在执行：\(bridge.lastCall)").font(.caption)
             } else if !bridge.lastCall.isEmpty {

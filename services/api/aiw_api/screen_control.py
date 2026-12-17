@@ -46,6 +46,10 @@ MAC_TREE_MAX_CHARS = 6000
 MAX_FRAME_B64 = 256 * 1024  # DashScope: one image ≤256 KB after base64 (Gemini takes more; the same cap keeps it cheap)
 HALT_S = 2.5                # after 「停」: new actions are refused this long
 ACTION_TTL = 20.0
+PLAN_MAX_STEPS = 12         # v4.0.57 screen_plan (OpenSkydive-style: one call per intent, waits run locally)
+PLAN_WAIT_DEFAULT_MS = 5000
+PLAN_WAIT_MAX_MS = 15000
+PLAN_POLL_S = 0.4
 
 STOP_RE = re.compile(r"^[\s，,。.!！]*(?:哎|唉|啊|嗯|喂|诶)?[\s，,]*(?:停下|停止|停一下|先停|快停|停|别点|别动|别按|别打开|不对|"
                      r"不是这个|错了|等等|等一下|取消|(?:stop|wait|cancel)(?![a-z]))", re.I)
@@ -137,6 +141,19 @@ SCREEN_TOOL_SPECS = [
             "hold_ms": {"type": "integer", "description": "按下后先停多久（拖动排序 400-800）"},
             "modifiers": {"type": "string"}, "device": _DEV}, "required": ["points"]}}},
     {"type": "function", "function": {
+        "name": "screen_plan",
+        "description": "一次做完一串操作（借鉴 OpenSkydive：一个意图一次调用，等待在本地完成），比一步一调快得多。steps 按顺序执行，每步是其一："
+                       "{tap: 序号 或 \"按钮/链接上的字\"} | {tap: [x, y]} | {type: \"文字\", into: 序号或\"输入框上的字\", enter: bool} | "
+                       "{key: \"cmd+t\"} | {scroll: \"down\"} | {open: \"https 链接 / scheme 链接 / App 名称\"} | "
+                       "{wait: {text: \"等它出现的字\"} 或 {gone: \"等它消失的字\"} 或 {changed: true} 或 {ms: 800}, timeout_ms: 最多等多久}。"
+                       "tap/into 写字时按当时最新的控件列表找元素，页面变了序号变了也不怕；序号只对还没变的当前页面有效。"
+                       "until 是全部做完后要等到的条件（写法同 wait）。某步失败、等不到、或遇到发送/提交/付款类步骤就停在那里，"
+                       "返回做到第几步；发送类那步先问用户，同意后单独用 screen_tap / screen_type 带 confirmed=true 做。最多 12 步。",
+        "parameters": {"type": "object", "properties": {
+            "steps": {"type": "array", "items": {"type": "object"}, "description": "按顺序的步骤，1-12 个"},
+            "until": {"type": "object", "description": "可选：做完后等到的条件，如 {\"text\": \"搜索结果\"}"},
+            "device": _DEV}, "required": ["steps"]}}},
+    {"type": "function", "function": {
         "name": "screen_look",
         "description": "重新读取当前屏幕的控件列表（带序号），画面看不清或刚切换页面时用。",
         "parameters": {"type": "object", "properties": {"device": _DEV}, "required": []}}},
@@ -155,6 +172,7 @@ NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac �
         "只有用户明确说「交给 aiw」「交给助手」「后台做」时才用 create_aiw_task。"
         "在 Mac 浏览器里搜索：直接 screen_open(url=\"https://www.google.com/search?q=<关键词>\")，比在地址栏打字可靠；"
         "在搜索框/地址栏输入关键词回车（带 index）是搜索，不用先问用户。"
+        "连续几步能一口气做完时（打开→点→输入→等结果）用 screen_plan 一次发出，tap 写按钮上的字，中间用 wait 等页面出来，比一步一调快；"
         "画线/框选/拖动用 screen_drag，只给几个关键点；游戏里要按住键用 screen_key 带 hold_ms。"
         "点链接/按钮优先用控件列表里的 index；用户说「第二条」时先 screen_look 找到那一条的 link 序号再点，找不到再用画面坐标。"
         "没调用工具、或工具结果不是「已完成」、或写着「界面没有变化」时，不要说「已经打开了」，照实说没成功并换个方法。做完调用 screen_control(action=\"stop\")。")
@@ -400,6 +418,138 @@ def route(device: str, name: str, args: dict, store=None) -> tuple[Optional[str]
     return f"不支持的操作 {name}", "", {}
 
 
+# --------------------------------------------------------------------------- v4.0.57 screen_plan
+ENTRY_ROLES = ("textField", "textArea", "searchField", "comboBox", "secureTextField", "textView")
+
+
+def find_element(tree: str, text: str, entry: bool = False) -> Optional[int]:
+    """The index of the tree element whose line shows `text` (a step written as words, not an index, so it still
+    finds its target after the page re-numbered). Best: the quoted label equals the text; then a pressable / entry
+    line; then the smallest element. entry=True prefers text-entry roles (typing into a field)."""
+    from . import device_bridge as _db
+    want = str(text or "").strip().lower()
+    if not want or not tree:
+        return None
+    best, best_key = None, None
+    for ln in str(tree).splitlines():
+        mt = _db._TREE_LINE_RE.match(ln.strip())
+        if not mt:
+            continue
+        body = mt.group(2) or ""
+        low = body.lower()
+        if want not in low:
+            continue
+        role = (body.split() or [""])[0]
+        labels = [q.lower() for q in re.findall(r'"([^"]*)"', body)]
+        exact = any(q.strip() == want for q in labels)
+        tap = ln.rstrip().endswith(" tap")
+        is_entry = role in ENTRY_ROLES
+        area = int(mt.group(5)) * int(mt.group(6)) if mt.group(5) is not None else 10 ** 9
+        if area <= 0:
+            continue
+        key = (0 if (is_entry if entry else exact) else 1, 0 if exact else 1, 0 if (tap or is_entry) else 1, area)
+        if best_key is None or key < best_key:
+            best, best_key = int(mt.group(1)), key
+    return best
+
+
+def _cond(c: Any) -> tuple[Optional[str], dict]:
+    """A wait / until condition -> (error, {text | gone | changed | ms})."""
+    if isinstance(c, str):
+        c = {"text": c}
+    if not isinstance(c, dict) or not c:
+        return "wait 要写成 {text: …} / {gone: …} / {changed: true} / {ms: 800}", {}
+    out = {}
+    for k, alias in (("text", ("text", "ax_contains", "contains", "appear")), ("gone", ("gone", "ax_absent", "absent"))):
+        for a in alias:
+            if isinstance(c.get(a), str) and c[a].strip():
+                out[k] = c[a].strip()[:80]
+                break
+    if c.get("changed") or c.get("screen_changed"):
+        out["changed"] = True
+    ms = c.get("ms")
+    if isinstance(ms, (int, float)) and not isinstance(ms, bool) and ms > 0:
+        out["ms"] = int(min(PLAN_WAIT_MAX_MS, ms))
+    if not out:
+        return "wait 要写成 {text: …} / {gone: …} / {changed: true} / {ms: 800}", {}
+    return None, out
+
+
+def cond_met(c: dict, tree: str, before: str) -> bool:
+    low = str(tree or "").lower()
+    if c.get("text") and c["text"].lower() not in low:
+        return False
+    if c.get("gone") and c["gone"].lower() in low:
+        return False
+    if c.get("changed") and tree == before:
+        return False
+    return True
+
+
+def plan_step(st: Any, tree: str) -> tuple[Optional[str], str, dict, str]:
+    """One screen_plan step -> (error, screen_* tool, its args, a short label for the log). Words are resolved
+    against the newest tree; a bare index is taken as is."""
+    if not isinstance(st, dict) or not st:
+        return "每一步要是一个对象，如 {tap: \"登录\"}", "", {}, ""
+    if "tap" in st or "click" in st or "press" in st:
+        t = st.get("tap", st.get("click", st.get("press")))
+        if isinstance(t, bool):
+            return "tap 要给序号、按钮上的字或 [x, y]", "", {}, ""
+        if isinstance(t, (list, tuple)) and len(t) >= 2:
+            return None, "screen_tap", {"x": t[0], "y": t[1]}, f"点 ({t[0]},{t[1]})"
+        if isinstance(t, (int, float)):
+            return None, "screen_tap", {"index": int(t)}, f"点 [{int(t)}]"
+        if isinstance(t, dict) and t.get("x") is not None:
+            return None, "screen_tap", {"x": t.get("x"), "y": t.get("y")}, f"点 ({t.get('x')},{t.get('y')})"
+        if isinstance(t, str) and t.strip():
+            if t.strip().isdigit():
+                return None, "screen_tap", {"index": int(t.strip())}, f"点 [{t.strip()}]"
+            i = find_element(tree, t)
+            if i is None:
+                return f"屏幕上找不到「{t.strip()[:30]}」", "", {}, ""
+            return None, "screen_tap", {"index": i}, f"点「{t.strip()[:20]}」[{i}]"
+        return "tap 要给序号、按钮上的字或 [x, y]", "", {}, ""
+    if "type" in st:
+        text = st.get("type")
+        if not isinstance(text, str) or not text:
+            return "type 要给文字", "", {}, ""
+        args: dict = {"text": text, "enter": bool(st.get("enter"))}
+        into = st.get("into", st.get("index"))
+        if isinstance(into, (int, float)) and not isinstance(into, bool):
+            args["index"] = int(into)
+        elif isinstance(into, str) and into.strip():
+            i = int(into) if into.strip().isdigit() else find_element(tree, into, entry=True)
+            if i is None:
+                return f"屏幕上找不到输入框「{into.strip()[:30]}」", "", {}, ""
+            args["index"] = i
+        return None, "screen_type", args, f"输入「{text[:20]}」" + ("并回车" if args["enter"] else "")
+    if "key" in st:
+        out = {"key": str(st.get("key") or "")}
+        if st.get("hold_ms") is not None:
+            out["hold_ms"] = st["hold_ms"]
+        return None, "screen_key", out, f"按 {out['key']}"
+    if "scroll" in st:
+        sc = st.get("scroll")
+        d = sc.get("direction") if isinstance(sc, dict) else sc
+        out = {"direction": str(d or "down")}
+        if st.get("amount") is not None:
+            out["amount"] = st["amount"]
+        return None, "screen_scroll", out, f"滚动 {out['direction']}"
+    if "open" in st:
+        o = st.get("open")
+        if isinstance(o, dict):
+            out = {k: o[k] for k in ("url", "app", "bundle_id") if o.get(k)}
+        else:
+            o = str(o or "").strip()
+            out = {"url": o} if re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*:", o) else {"app": o}
+        return None, "screen_open", out, f"打开 {_short(next(iter(out.values()), ''), 40)}"
+    if "drag" in st:
+        d = st.get("drag")
+        out = dict(d) if isinstance(d, dict) else {"points": d}
+        return None, "screen_drag", out, "拖动"
+    return "不认识的步骤（只能是 tap / type / key / scroll / open / drag / wait）", "", {}, ""
+
+
 _ADDR_RE = re.compile(r"地址|address|网址|url|omnibox", re.I)
 
 
@@ -640,6 +790,8 @@ class ScreenControl:
                 return started
         if time.time() < self.halt_until:
             return "用户刚说了停：已停下，先听用户的新要求再操作"
+        if name == "screen_plan":   # v4.0.57
+            return await self._plan(a)
         err, tool, raw = route(self.device, name, a, self.store)
         if err:
             return err
@@ -650,6 +802,13 @@ class ScreenControl:
                 self._ev(f"ask-first {self.device} {tool} {_short(raw)}: {why}")
                 return (f"还没做：这一步要先问用户（{why}）。请用一句话复述要做的事问用户是否确认，用户明确同意后再用同样的参数加 "
                         "confirmed=true 调用；不同意就不做。")
+        res, out, t = await self._exec(tool, raw, tree)
+        if isinstance(t, str) and t.strip() and isinstance(res, dict) and res.get("ok"):
+            out += "\n【屏幕控件】\n" + compact_tree(t, self.tree_limit)
+        return out
+
+    async def _exec(self, tool: str, raw: dict, tree: str) -> tuple:
+        """Run one device action (cancellable by 「停」), log it on the 通话诊断 timeline. (res, what the model hears, new tree)."""
         t0 = time.time()
         target = ""
         if tool in ("ui_tap", "mac_press", "mac_click", "mac_type", "ui_type") and tree:
@@ -662,7 +821,7 @@ class ScreenControl:
             res = await job
         except asyncio.CancelledError:
             if time.time() < self.halt_until:
-                return "已按用户要求停下"
+                return {"ok": False, "error": "已按用户要求停下", "cancelled": True}, "已按用户要求停下", ""
             raise
         finally:
             self.actions.discard(job)
@@ -683,8 +842,124 @@ class ScreenControl:
         if isinstance(t, str) and t.strip() and res.get("ok"):
             self.last_tree_hash = hashlib.sha1(t.encode()).hexdigest()
             self.last_tree_at = time.time()
-            out += "\n【屏幕控件】\n" + compact_tree(t, self.tree_limit)
-        return out
+        return res, out, (t if isinstance(t, str) else "")
+
+    # -- v4.0.57 screen_plan: a whole intent in one call; waits poll the device's tree here, no model turn per step
+    async def _look(self) -> str:
+        tool = "mac_tree" if self.device == "mac" else "ui_tree"
+        res = await self.hub.capture(tool, {"max_nodes": 150}, self.device_id, ttl=6.0)
+        r = res.get("result") if isinstance(res, dict) and res.get("ok") and isinstance(res.get("result"), dict) else {}
+        t = r.get("tree") or r.get("text") or ""
+        return t if isinstance(t, str) else ""
+
+    async def _wait(self, c: dict, timeout_ms: Any, before: str) -> tuple[bool, str, float]:
+        """Poll until the condition holds: (met, newest tree, seconds waited). {ms} alone is a plain pause."""
+        t0 = time.time()
+        if c.get("ms") and len(c) == 1:
+            end = t0 + c["ms"] / 1000.0
+            while time.time() < end:
+                if time.time() < self.halt_until:
+                    return False, "", time.time() - t0
+                await asyncio.sleep(min(0.2, max(0.0, end - time.time())))
+            return True, "", time.time() - t0
+        tm = timeout_ms if isinstance(timeout_ms, (int, float)) and not isinstance(timeout_ms, bool) else c.get("ms")
+        limit = min(PLAN_WAIT_MAX_MS, max(300, int(tm or PLAN_WAIT_DEFAULT_MS))) / 1000.0
+        tree = ""
+        while True:
+            if time.time() < self.halt_until:
+                return False, tree, time.time() - t0
+            tree = await self._look() or tree
+            if tree and cond_met(c, tree, before):
+                return True, tree, time.time() - t0
+            if time.time() - t0 >= limit:
+                return False, tree, time.time() - t0
+            await asyncio.sleep(PLAN_POLL_S)
+
+    @staticmethod
+    def _cond_text(c: dict) -> str:
+        bits = []
+        if c.get("text"):
+            bits.append(f"出现「{c['text']}」")
+        if c.get("gone"):
+            bits.append(f"「{c['gone']}」消失")
+        if c.get("changed"):
+            bits.append("页面变化")
+        if c.get("ms") and not bits:
+            bits.append(f"{c['ms']}ms")
+        return "、".join(bits) or "条件"
+
+    async def _plan(self, a: dict) -> str:
+        steps = a.get("steps")
+        if not isinstance(steps, list) or not steps:
+            return "steps 要给 1-12 个步骤"
+        if len(steps) > PLAN_MAX_STEPS:
+            return f"一次最多 {PLAN_MAX_STEPS} 步：拆成两次 screen_plan"
+        until = None
+        if a.get("until") is not None:
+            err, until = _cond(a.get("until"))
+            if err:
+                return "until：" + err
+        t_start = time.time()
+        tree = (self.hub.last_tree(self.device_id) if self.hub is not None else "") or await self._look()
+        start_tree, done, notes = tree, [], []
+        pre = tree   # the tree before the last action: {changed} waits compare against it
+
+        def report(head: str) -> str:
+            lines = [head] + [f"{i}. {x}" for i, x in enumerate(done, 1)] + notes
+            lines.append(f"（共 {(time.time() - t_start):.1f}s）")
+            out = "\n".join(lines)
+            if tree.strip():
+                out += "\n【屏幕控件】\n" + compact_tree(tree, self.tree_limit)
+            return out
+
+        for n, st in enumerate(steps, 1):
+            if time.time() < self.halt_until:
+                return report(f"已按用户要求停下：做到第 {n - 1} 步")
+            if isinstance(st, dict) and "wait" in st:
+                err, c = _cond(st.get("wait"))
+                if err:
+                    return report(f"第 {n} 步没做：{err}")
+                ok, t, waited = await self._wait(c, st.get("timeout_ms"), pre)
+                tree = t or tree
+                if not ok:
+                    if time.time() < self.halt_until:
+                        return report(f"已按用户要求停下：做到第 {n - 1} 步")
+                    return report(f"第 {n} 步没等到{self._cond_text(c)}（等了 {waited:.1f}s），停在这里，看画面换个办法")
+                done.append(f"等到{self._cond_text(c)} ✓ {waited:.1f}s")
+                continue
+            uses_index = isinstance(st, dict) and any(
+                (isinstance(st.get(k), (int, float)) and not isinstance(st.get(k), bool))
+                or (isinstance(st.get(k), str) and st.get(k).strip().isdigit()) for k in ("tap", "click", "press", "into", "index"))
+            if uses_index and tree != start_tree:
+                return report(f"第 {n} 步没做：页面已经变了，序号不再可靠。改写按钮/输入框上的字，或先 screen_look")
+            err, name, args, label = plan_step(st, tree)
+            if err:
+                return report(f"第 {n} 步没做：{err}")
+            err, tool, raw = route(self.device, name, args, self.store)
+            if err:
+                return report(f"第 {n} 步没做：{err}")
+            why = needs_confirm(self.store, self.device, tool, raw, tree)
+            if why:
+                self._ev(f"plan ask-first {self.device} {tool} {_short(raw)}: {why}")
+                return report(f"前 {n - 1} 步已做完；第 {n} 步（{label}）要先问用户（{why}）。用一句话问用户，同意后单独用 "
+                              f"{name} 带同样参数和 confirmed=true 做这一步，再继续后面的")
+            pre = tree
+            res, desc, t = await self._exec(tool, raw, tree)
+            if t:
+                tree = t
+            if not (isinstance(res, dict) and res.get("ok")) or not desc.startswith("已完成"):
+                return report(f"第 {n} 步（{label}）没成功：{desc}")
+            if "界面没有变化" in desc and name in ("screen_tap", "screen_open"):
+                return report(f"第 {n} 步（{label}）做了但界面没有变化，停在这里，换个办法")
+            done.append(f"{label} ✓")
+        if until:
+            ok, t, waited = await self._wait(until, a.get("timeout_ms"), pre)
+            tree = t or tree
+            if not ok:
+                return report(f"步骤都做了，但没等到{self._cond_text(until)}（等了 {waited:.1f}s）")
+            notes.append(f"等到{self._cond_text(until)} ✓ {waited:.1f}s")
+        self._ev(f"plan {self.device} {len(steps)} steps ok ({(time.time() - t_start) * 1000:.0f}ms)")
+        return report(f"已完成全部 {len(steps)} 步")
 
     # -- the frame / tree loop
     async def _loop(self):
@@ -789,4 +1064,4 @@ class ScreenControl:
 
 
 __all__ = ["ScreenControl", "FrameThrottle", "SCREEN_TOOL_SPECS", "SCREEN_TOOLS", "NOTE", "settings", "is_stop", "route",
-           "needs_confirm", "describe", "compact_tree", "shrink_jpeg", "IPHONE_APPS"]
+           "needs_confirm", "describe", "compact_tree", "shrink_jpeg", "IPHONE_APPS", "find_element", "plan_step", "cond_met"]

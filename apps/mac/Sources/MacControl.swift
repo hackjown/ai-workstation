@@ -23,6 +23,9 @@ final class MacControl: ObservableObject {
 
     @Published var stopped = UserDefaults.standard.bool(forKey: "stopped")
     @Published var lastAction = ""
+    /// v4.0.57 后台点击（不动鼠标）: coordinate clicks go to the window under the point as events posted to its app
+    /// (BgPointer); the menu-bar switch turns it off. A click that changed nothing is retried with the real pointer.
+    @Published var bgClicks = UserDefaults.standard.object(forKey: "bg_clicks") as? Bool ?? true
     private var lastNodes: [Node] = []
     private let nodesLock = NSLock()
     private var generation = 0            // bumped by cancel(): a running action checks it between steps
@@ -46,6 +49,12 @@ final class MacControl: ObservableObject {
         }
         if on { cancel() }
     }
+    func setBgClicks(_ on: Bool) {
+        DispatchQueue.main.async {
+            self.bgClicks = on
+            UserDefaults.standard.set(on, forKey: "bg_clicks")
+        }
+    }
     func cancel() { generation &+= 1 }
     private func check(_ gen: Int) throws {
         if generation != gen || Task.isCancelled { throw MacError("已按用户要求停止") }
@@ -67,7 +76,7 @@ final class MacControl: ObservableObject {
         case "mac_tree": return try tree(maxDepth: a.i("max_depth") ?? 30, maxNodes: a.i("max_nodes") ?? 250)
         case "mac_screenshot": return try await screenshot(maxSide: a.i("max_side") ?? 1440, quality: a.d("quality") ?? 0.6)
         case "mac_open": return try await openAction(a, gen)
-        case "mac_press": return try await press(a.i("index") ?? -1, gen)
+        case "mac_press": return try await press(a.i("index") ?? -1, gen, pointer: a.s("pointer"))
         case "mac_click": return try await click(a, gen)
         case "mac_type": return try await typeAction(a, gen)
         case "mac_key": return try await keyAction(a.s("keys"), gen, holdMs: a.i("hold_ms") ?? 0)
@@ -295,22 +304,28 @@ final class MacControl: ObservableObject {
         nodesLock.lock(); defer { nodesLock.unlock() }
         return i >= 0 && i < lastNodes.count ? lastNodes[i] : nil
     }
-    private func press(_ index: Int, _ gen: Int) async throws -> JSON {
+    private func press(_ index: Int, _ gen: Int, pointer: String = "") async throws -> JSON {
         if node(index) == nil { _ = try tree() }
         guard let n = node(index) else { throw MacError("没有序号 \(index) 的元素：先 mac_tree 再按") }
         let before = snapshot()
         try check(gen)
+        let center = CGPoint(x: n.frame.midX, y: n.frame.midY)
         var method = "ax_press"
         let err = AXUIElementPerformAction(n.el, kAXPressAction as CFString)
         if err != .success {
-            method = "click"
-            try clickAt(CGPoint(x: n.frame.midX, y: n.frame.midY), button: "left", count: 1)
+            method = try clickAt(center, button: "left", count: 1, pointer: pointer)
         }
         var r = await after(before, ["method": method, "pressed": "\(n.role) \(n.label)".trimmingCharacters(in: .whitespaces)])
-        if (r["changed"] as? Bool) == false && method == "ax_press" {   // an AXPress that did nothing: a real click
+        if (r["changed"] as? Bool) == false && method == "ax_press" {   // an AXPress that did nothing: a click
             try check(gen)
-            try clickAt(CGPoint(x: n.frame.midX, y: n.frame.midY), button: "left", count: 1)
-            r = await after(before, ["method": "ax_press+click"])
+            let how = try clickAt(center, button: "left", count: 1, pointer: pointer)
+            method = "ax_press+" + how
+            r = await after(before, ["method": method])
+        }
+        if (r["changed"] as? Bool) == false && method.hasSuffix("bg") {   // v4.0.57: the app ignored the background click
+            try check(gen)
+            _ = try clickAt(center, button: "left", count: 1, pointer: "real")
+            r = await after(before, ["method": method + "+real"])
         }
         return r
     }
@@ -318,10 +333,26 @@ final class MacControl: ObservableObject {
         guard let x = a.d("x"), let y = a.d("y") else { throw MacError("mac_click 要给 x、y") }
         let before = snapshot()
         try check(gen)
-        try clickAt(CGPoint(x: x, y: y), button: a.s("button").isEmpty ? "left" : a.s("button"), count: max(1, min(3, a.i("count") ?? 1)))
-        return await after(before)
+        let p = CGPoint(x: x, y: y)
+        let button = a.s("button").isEmpty ? "left" : a.s("button")
+        let count = max(1, min(3, a.i("count") ?? 1))
+        let method = try clickAt(p, button: button, count: count, pointer: a.s("pointer"))
+        var r = await after(before, ["method": method])
+        // v4.0.57: a background single click that changed nothing (Electron, a canvas, an inactive text view) once more
+        // with the real pointer; never for a double click (it would become a triple)
+        if method == "bg" && count == 1 && (r["changed"] as? Bool) == false {
+            try check(gen)
+            _ = try clickAt(p, button: button, count: 1, pointer: "real")
+            r = await after(before, ["method": "bg+real"])
+        }
+        return r
     }
-    private func clickAt(_ p: CGPoint, button: String, count: Int) throws {
+    /// "bg" = posted to the window's app, the pointer stayed; "real" = the real pointer moved and clicked
+    @discardableResult
+    private func clickAt(_ p: CGPoint, button: String, count: Int, pointer: String = "real") throws -> String {
+        if bgClicks && pointer != "real" && Self.accessibilityOK {
+            if BgPointer.click(at: p, button: button, count: count).ok { return "bg" }
+        }
         let right = button == "right"
         let down: CGEventType = right ? .rightMouseDown : .leftMouseDown
         let up: CGEventType = right ? .rightMouseUp : .leftMouseUp
@@ -341,6 +372,7 @@ final class MacControl: ObservableObject {
             u.post(tap: .cghidEventTap)
             usleep(60_000)
         }
+        return "real"
     }
 
     // MARK: type / keys

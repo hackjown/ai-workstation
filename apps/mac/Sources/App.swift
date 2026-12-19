@@ -76,6 +76,11 @@ struct MenuPanel: View {
             Toggle("后台点击（不动鼠标）", isOn: Binding(get: { control.bgClicks }, set: { control.setBgClicks($0) }))
                 .font(.callout)
             Text("aiw 点按钮时不移动你的鼠标；画画、拖动、滚动仍用真实鼠标。").font(.caption2).foregroundColor(.secondary)
+            Toggle("SkyLight 后台输入（实验）", isOn: Binding(get: { control.skylight }, set: { control.setSkylight($0) }))
+                .font(.callout)
+                .disabled(!SkyLight.available)
+            Text("Chrome、Electron 类 App（VS Code、Cursor、Slack…）也能后台点击，并可在不切换前台的情况下往它们里输字。用了系统私有接口，默认关。")
+                .font(.caption2).foregroundColor(.secondary)
 
             if bridge.running > 0 {
                 Text("正在执行：\(bridge.lastCall)").font(.caption)

@@ -223,11 +223,16 @@ TOOLS: dict[str, tuple] = {
                  "会先请用户确认",
                  {"text": {"type": "string", "description": "要输入的文字，最长 4000 字"},
                   "index": {"type": "integer", "description": "输入框在 mac_tree 里的序号，可选"},
-                  "enter": {"type": "boolean", "description": "输入后按回车（发送/提交），默认否"}}, ["text"]),
+                  "enter": {"type": "boolean", "description": "输入后按回车（发送/提交），默认否"},
+                  "app": {"type": "string", "description": "可选（v4.0.58）：往一个不在最前面的 App 后台输入（如 Cursor、Slack、Chrome），"
+                          "不切换前台、不动鼠标，输进它当前聚焦的输入框；要用户在 Mac 菜单栏打开「SkyLight 后台输入（实验）」。"
+                          "前台 App 不要给 app"}}, ["text"]),
     "mac_key": ("mac.control", True, "在 Mac 上按快捷键或单键：如 cmd+t（新标签页）、cmd+l（地址栏）、cmd+space（Spotlight）、"
                 "return、escape、tab、up/down/left/right、cmd+shift+4。会先请用户确认",
                 {"keys": {"type": "string", "description": "快捷键，用 + 连接，如 cmd+t"},
-                 "hold_ms": {"type": "integer", "description": "按住多久再松开（游戏里按住方向键/空格），0-5000，默认不按住"}}, ["keys"]),
+                 "hold_ms": {"type": "integer", "description": "按住多久再松开（游戏里按住方向键/空格），0-5000，默认不按住"},
+                 "app": {"type": "string", "description": "可选（v4.0.58）：把按键后台发给一个不在最前面的 App（同 mac_type 的 app），"
+                         "不能和 hold_ms 一起用"}}, ["keys"]),
     "mac_scroll": ("mac.control", True, "在 Mac 上滚动：direction up/down/left/right，amount 1-20 格（默认 5），"
                    "可给 x、y 先把鼠标移到那里再滚。会先请用户确认",
                    {"direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
@@ -416,6 +421,16 @@ def normalize_mac_keys(keys: Any) -> tuple[Optional[str], str]:
     return None, combo
 
 
+
+def _mac_bg_app(a: dict) -> tuple[str | None, str]:
+    """v4.0.58: mac_type / mac_key `app` = type into that app in the background (SkyLight route on the Mac)."""
+    n = str(a.get("app") or "").strip()
+    if not n:
+        return None, ""
+    if len(n) > 80 or re.search(r"[/\\\x00]", n):
+        return "app 名称不对", ""
+    return None, n
+
 def validate_mac(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dict]:
     """v4.0.48: check / normalise mac.* arguments before they reach the Mac. (error, clean args)."""
     a = dict(a or {})
@@ -479,6 +494,13 @@ def validate_mac(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dic
             out["index"] = int(i)
         if search_target(tree, out.get("index")):
             out["text"] = clean_search_query(t)
+        err, app = _mac_bg_app(a)   # v4.0.58
+        if err:
+            return err, a
+        if app:
+            if "index" in out:
+                return "后台输入（app）输进那个 App 当前聚焦的输入框，不能同时给 index", a
+            out["app"] = app
         return None, out
     if tool == "mac_key":
         err, combo = normalize_mac_keys(a.get("keys") or a.get("key"))
@@ -490,6 +512,13 @@ def validate_mac(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dic
         h = _num(a.get("hold_ms"))
         if h is not None and h > 0:   # v4.0.56: press and hold
             out["hold_ms"] = int(min(5000, max(30, h)))
+        err, app = _mac_bg_app(a)   # v4.0.58
+        if err:
+            return err, a
+        if app:
+            if "hold_ms" in out:
+                return "后台按键（app）不能按住，去掉 hold_ms", a
+            out["app"] = app
         return None, out
     if tool == "mac_drag":
         return mac_drag_args(a)
@@ -971,7 +1000,11 @@ def device_risk(tool: str, args: Any, tree: str = "") -> tuple:
             return RISK_HIGH, "输入疑似密码"
         if a.get("enter"):
             return RISK_HIGH, "输入并回车提交（可能是发送消息）"
+        if a.get("app") and re.search(r"[\r\n]", text):   # v4.0.58: a newline in a background app may send
+            return RISK_HIGH, "后台输入含换行（可能发送消息）"
         return RISK_MEDIUM, "输入文字"
+    if t == "mac_key" and a.get("app") and str(a.get("keys") or "").endswith(("return", "enter")):   # v4.0.58
+        return RISK_HIGH, "后台按回车（可能发送消息）"
     if t == "mac_key" and str(a.get("keys") or "").endswith(("return", "enter")) and "cmd" in str(a.get("keys") or ""):
         return RISK_HIGH, "cmd+回车（常用于发送）"
     return RISK_MEDIUM, "界面操作"

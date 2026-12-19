@@ -26,6 +26,9 @@ final class MacControl: ObservableObject {
     /// v4.0.57 后台点击（不动鼠标）: coordinate clicks go to the window under the point as events posted to its app
     /// (BgPointer); the menu-bar switch turns it off. A click that changed nothing is retried with the real pointer.
     @Published var bgClicks = UserDefaults.standard.object(forKey: "bg_clicks") as? Bool ?? true
+    /// v4.0.58 SkyLight 后台路线（实验，默认关）: Chromium / Electron windows get the SkyLight click, and mac_type /
+    /// mac_key with `app` type into that app in the background (SkyLight.swift)
+    @Published var skylight = UserDefaults.standard.bool(forKey: "skylight_route")
     private var lastNodes: [Node] = []
     private let nodesLock = NSLock()
     private var generation = 0            // bumped by cancel(): a running action checks it between steps
@@ -55,6 +58,12 @@ final class MacControl: ObservableObject {
             UserDefaults.standard.set(on, forKey: "bg_clicks")
         }
     }
+    func setSkylight(_ on: Bool) {
+        DispatchQueue.main.async {
+            self.skylight = on
+            UserDefaults.standard.set(on, forKey: "skylight_route")
+        }
+    }
     func cancel() { generation &+= 1 }
     private func check(_ gen: Int) throws {
         if generation != gen || Task.isCancelled { throw MacError("已按用户要求停止") }
@@ -78,8 +87,12 @@ final class MacControl: ObservableObject {
         case "mac_open": return try await openAction(a, gen)
         case "mac_press": return try await press(a.i("index") ?? -1, gen, pointer: a.s("pointer"))
         case "mac_click": return try await click(a, gen)
-        case "mac_type": return try await typeAction(a, gen)
-        case "mac_key": return try await keyAction(a.s("keys"), gen, holdMs: a.i("hold_ms") ?? 0)
+        case "mac_type":
+            if !a.s("app").isEmpty { return try await bgType(a, gen) }
+            return try await typeAction(a, gen)
+        case "mac_key":
+            if !a.s("app").isEmpty { return try await bgKey(a, gen) }
+            return try await keyAction(a.s("keys"), gen, holdMs: a.i("hold_ms") ?? 0)
         case "mac_scroll": return try await scroll(a, gen)
         case "mac_drag": return try await drag(a, gen)
         default: throw MacError("这台 Mac 不支持 \(tool)")
@@ -322,7 +335,7 @@ final class MacControl: ObservableObject {
             method = "ax_press+" + how
             r = await after(before, ["method": method])
         }
-        if (r["changed"] as? Bool) == false && method.hasSuffix("bg") {   // v4.0.57: the app ignored the background click
+        if (r["changed"] as? Bool) == false && (method.hasSuffix("bg") || method.hasSuffix("sl")) {   // v4.0.57: the app ignored the background click
             try check(gen)
             _ = try clickAt(center, button: "left", count: 1, pointer: "real")
             r = await after(before, ["method": method + "+real"])
@@ -340,18 +353,20 @@ final class MacControl: ObservableObject {
         var r = await after(before, ["method": method])
         // v4.0.57: a background single click that changed nothing (Electron, a canvas, an inactive text view) once more
         // with the real pointer; never for a double click (it would become a triple)
-        if method == "bg" && count == 1 && (r["changed"] as? Bool) == false {
+        if (method == "bg" || method == "sl") && count == 1 && (r["changed"] as? Bool) == false {
             try check(gen)
             _ = try clickAt(p, button: button, count: 1, pointer: "real")
             r = await after(before, ["method": "bg+real"])
         }
         return r
     }
-    /// "bg" = posted to the window's app, the pointer stayed; "real" = the real pointer moved and clicked
+    /// "bg" = posted to the window's app, the pointer stayed; "sl" = the same on the SkyLight route (Chromium);
+    /// "real" = the real pointer moved and clicked
     @discardableResult
     private func clickAt(_ p: CGPoint, button: String, count: Int, pointer: String = "real") throws -> String {
         if bgClicks && pointer != "real" && Self.accessibilityOK {
-            if BgPointer.click(at: p, button: button, count: count).ok { return "bg" }
+            let r = BgPointer.click(at: p, button: button, count: count, skylight: skylight && SkyLight.available)
+            if r.ok { return r.route }
         }
         let right = button == "right"
         let down: CGEventType = right ? .rightMouseDown : .leftMouseDown
@@ -404,6 +419,41 @@ final class MacControl: ObservableObject {
             extra["enter"] = true
         }
         return await after(before, extra)
+    }
+
+    // MARK: v4.0.58 background typing / keys into an app that is not in front (SkyLight route)
+    private func bgTarget(_ a: JSON) throws -> BgKeys.Target {
+        guard skylight else {
+            throw MacError("后台输入没打开：在 Mac 菜单栏打开「SkyLight 后台输入（实验）」，或去掉 app 改在前台输入")
+        }
+        guard SkyLight.available else { throw MacError("这台 Mac 不支持 SkyLight 后台输入（\(SkyLight.status)），去掉 app 改在前台输入") }
+        guard let t = BgKeys.find(app: a.s("app")) else { throw MacError("没找到正在运行的「\(a.s("app"))」窗口") }
+        if t.app.processIdentifier == frontApp()?.processIdentifier {
+            throw MacError("「\(t.app.localizedName ?? a.s("app"))」已经在最前面：去掉 app 直接输入")
+        }
+        return t
+    }
+    private func bgType(_ a: JSON, _ gen: Int) async throws -> JSON {
+        let text = a.s("text")
+        guard !text.isEmpty else { throw MacError("text 不能为空") }
+        let t = try bgTarget(a)
+        try check(gen)
+        let (ok, landed) = try BgKeys.type(t, text: text, enter: a.b("enter"), isCancelled: { self.generation != gen })
+        let name = t.app.localizedName ?? a.s("app")
+        if !ok && landed.isEmpty {
+            throw MacError("后台没输进「\(name)」（它当前没有聚焦的输入框，或不接受后台输入）：先切到前台再用 mac_type")
+        }
+        var r: JSON = ["route": "skylight", "app": name, "front_unchanged": true, "verified": ok, "typed": text.count]
+        if !ok { r["landed"] = String(landed.prefix(80)); r["note"] = "只输进了一部分，不要重发同样的字" }
+        if a.b("enter") { r["enter"] = true }
+        return r
+    }
+    private func bgKey(_ a: JSON, _ gen: Int) async throws -> JSON {
+        let t = try bgTarget(a)
+        try check(gen)
+        BgKeys.key(t, combo: try keyEvents(a.s("keys")))
+        return ["route": "skylight", "app": t.app.localizedName ?? a.s("app"), "keys": a.s("keys"),
+                "front_unchanged": true, "verified": false]
     }
 
     /// unicode text through keyboard events (works for CJK and every layout), in small chunks

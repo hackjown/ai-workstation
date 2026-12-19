@@ -70,9 +70,15 @@ enum BgPointer {
 
     /// Click at a global screen point (top-left origin) without moving the pointer. false = could not (no window /
     /// no event): the caller clicks for real instead.
-    static func click(at p: CGPoint, button: String, count: Int) -> (ok: Bool, owner: String) {
-        guard let t = target(at: p) else { return (false, "") }
+    /// route: "bg" (public NSEvent route) or "sl" (v4.0.58 SkyLight route for a Chromium / Electron window, when
+    /// `skylight` is on and the button is left)
+    static func click(at p: CGPoint, button: String, count: Int, skylight: Bool = false) -> (ok: Bool, owner: String, route: String) {
+        guard let t = target(at: p) else { return (false, "", "") }
         let local = CGPoint(x: p.x - t.bounds.minX, y: p.y - t.bounds.minY)
+        if skylight && button != "right" && count <= 2 && SkyLight.isChromium(pid: t.pid),
+           ChromiumClick.click(pid: t.pid, windowID: t.windowID, global: p, local: local, count: count) {
+            return (true, t.owner, "sl")
+        }
         let right = button == "right"
         let downT: NSEvent.EventType = right ? .rightMouseDown : .leftMouseDown
         let upT: NSEvent.EventType = right ? .rightMouseUp : .leftMouseUp
@@ -83,14 +89,14 @@ enum BgPointer {
         let clicks = max(1, min(3, count))
         for i in 1...clicks {
             let n = nextEventNumber()
-            guard let d = makeEvent(downT, t, local: local, eventNumber: n, clickCount: i, pressure: 1) else { return (false, t.owner) }
+            guard let d = makeEvent(downT, t, local: local, eventNumber: n, clickCount: i, pressure: 1) else { return (false, t.owner, "") }
             d.postToPid(t.pid)
             usleep(30_000)
             // built after the hold: the event carries its creation time
-            guard let u = makeEvent(upT, t, local: local, eventNumber: n, clickCount: i, pressure: 0) else { return (false, t.owner) }
+            guard let u = makeEvent(upT, t, local: local, eventNumber: n, clickCount: i, pressure: 0) else { return (false, t.owner, "") }
             u.postToPid(t.pid)
             if i < clicks { usleep(40_000) }
         }
-        return (true, t.owner)
+        return (true, t.owner, "bg")
     }
 }

@@ -8,8 +8,8 @@
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>aiw</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>4.0.58</string>
-  <key>CFBundleVersion</key><string>128</string>
+  <key>CFBundleShortVersionString</key><string>4.0.59</string>
+  <key>CFBundleVersion</key><string>129</string>
   <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <!-- menu-bar only: no Dock icon, no main window -->
@@ -19,6 +19,8 @@
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>NSMicrophoneUsageDescription</key><string>可选：以后在 Mac 上直接和 aiw 语音通话时使用麦克风。</string>
   <key>NSAppleEventsUsageDescription</key><string>aiw 需要控制其他 App 来替你打开、点击和输入。</string>
+  <!-- v4.0.59 Chrome 直连: CDP over ws://127.0.0.1 (loopback only) -->
+  <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
   <!-- pairing link: aiw-mac://pair?server=https://…&token=… -->
   <key>CFBundleURLTypes</key><array><dict>
     <key>CFBundleURLName</key><string>com.hackjown.aiworkstation.mac</string>

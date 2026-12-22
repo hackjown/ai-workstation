@@ -118,12 +118,20 @@ final class MacControl: ObservableObject {
         case "mac_screenshot": return try await screenshot(maxSide: a.i("max_side") ?? 1440, quality: a.d("quality") ?? 0.6)
         case "mac_open": return try await openAction(a, gen)
         case "mac_press": return try await press(a.i("index") ?? -1, gen, pointer: a.s("pointer"), seq: a.s("seq"))
-        case "mac_click": return try await click(a, gen)
+        case "mac_click":
+            if a.d("x") == nil && !a.s("text").isEmpty { return try await clickText(a, gen) }   // v4.0.59
+            return try await click(a, gen)
         case "mac_type":
-            if !a.s("app").isEmpty { return try await bgType(a, gen) }
+            if !a.s("app").isEmpty {
+                if let r = try await cdpTypeIntoApp(a, gen) { return r }   // v4.0.59: the tab a CDP click focused
+                return try await bgType(a, gen)
+            }
             return try await typeAction(a, gen)
         case "mac_key":
-            if !a.s("app").isEmpty { return try await bgKey(a, gen) }
+            if !a.s("app").isEmpty {
+                if let r = try await cdpKeyIntoApp(a, gen) { return r }   // v4.0.59
+                return try await bgKey(a, gen)
+            }
             return try await keyAction(a.s("keys"), gen, holdMs: a.i("hold_ms") ?? 0)
         case "mac_scroll": return try await scroll(a, gen)
         case "mac_drag": return try await drag(a, gen)
@@ -325,10 +333,20 @@ final class MacControl: ObservableObject {
         var tried: [String] = []
         let url = a.s("url"), bid = a.s("bundle_id"), name = a.s("app")
         let startFront = frontApp()?.bundleIdentifier ?? ""
+        var note = ""
+        if a.b("background") && !url.isEmpty {   // v4.0.59: a background tab over CDP, no focus taken
+            if let r = try await cdpOpenBackground(a, url: url, gen) { return r }
+            note = "Chrome 直连（CDP）不可用，已按普通方式打开（切到了前台）"
+            tried.append("cdp_background")
+        }
         if !url.isEmpty, let u = URL(string: url) {
             tried.append("url")
             let ok = await MainActor.run { NSWorkspace.shared.open(u) }
-            if ok { return await after(before, ["opened": true, "method": "url", "tried": tried], wait: 1.2) }
+            if ok {
+                var ex: JSON = ["opened": true, "method": "url", "tried": tried]
+                if !note.isEmpty { ex["note"] = note }
+                return await after(before, ex, wait: 1.2)
+            }
         }
         try check(gen)
         if !bid.isEmpty, let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
@@ -399,6 +417,12 @@ final class MacControl: ObservableObject {
         let before = snapshot()
         try check(gen)
         let center = CGPoint(x: n.frame.midX, y: n.frame.midY)
+        // v4.0.59: a node inside a Chromium page goes over CDP when the browser has remote debugging on
+        if let h = try await cdpClickAt(center, button: "left", count: 1, pointer: pointer, gen: gen) {
+            var ex = h.extra
+            ex["pressed"] = "\(n.role) \(n.label)".trimmingCharacters(in: .whitespaces)
+            return await cdpAfter(before, h, ex)
+        }
         var method = "ax_press"
         let err = AXUIElementPerformAction(n.el, kAXPressAction as CFString)
         if err != .success {
@@ -425,6 +449,9 @@ final class MacControl: ObservableObject {
         let p = CGPoint(x: x, y: y)
         let button = a.s("button").isEmpty ? "left" : a.s("button")
         let count = max(1, min(3, a.i("count") ?? 1))
+        if let h = try await cdpClickAt(p, button: button, count: count, pointer: a.s("pointer"), gen: gen) {   // v4.0.59
+            return await cdpAfter(before, h, h.extra)
+        }
         let method = try clickAt(p, button: button, count: count, pointer: a.s("pointer"))
         var r = await after(before, ["method": method])
         // v4.0.57: a background single click that changed nothing (Electron, a canvas, an inactive text view) once more
@@ -441,6 +468,7 @@ final class MacControl: ObservableObject {
     @discardableResult
     private func clickAt(_ p: CGPoint, button: String, count: Int, pointer: String = "real") throws -> String {
         try refuseTarget(at: p)
+        CdpFocus.clear()   // v4.0.59: a native click: later typing takes the native route again
         if bgClicks && pointer != "real" && Self.accessibilityOK {
             let r = BgPointer.click(at: p, button: button, count: count, skylight: { self.useSkyLight(pid: $0) })
             if r.ok { return r.route }
@@ -473,6 +501,25 @@ final class MacControl: ObservableObject {
         guard !text.isEmpty else { throw MacError("text 不能为空") }
         if a.i("index") != nil { try checkSeq(a.s("seq")) }
         let before = snapshot()
+        // v4.0.59: a field inside a Chromium page: CDP click on it, then Input.insertText (no pointer, no focus change)
+        if let i = a.i("index"), let n = node(i), n.frame.width > 1, n.frame.height > 1,
+           let h = try await cdpClickAt(CGPoint(x: n.frame.midX, y: n.frame.midY), button: "left", count: 1, pointer: a.s("pointer"), gen: gen) {
+            try await cdpType(h.page, text, selectAll: true, enter: a.b("enter"), gen: gen)
+            var ex = h.extra
+            ex["typed"] = text.count
+            if a.b("enter") { ex["enter"] = true }
+            return await cdpAfter(before, h, ex)
+        }
+        // v4.0.59: no index, the front app is a browser whose tab a CDP click just focused: type there over CDP
+        if a.i("index") == nil, let app = frontApp(), let info = CdpCatalog.of(app: app), let f = CdpFocus.get(app.processIdentifier),
+           f.browser == info.id, let page = try? await Cdp.shared.page(info, targetId: f.targetId) {
+            if let why = Safety.shared.webRefusal(url: page.url, title: page.title, text: page.text) { throw MacError(why) }
+            let sig = (try? await page.signature()) ?? ""
+            try await cdpType(page, text, selectAll: false, enter: a.b("enter"), gen: gen)
+            var ex: JSON = ["method": "cdp", "typed": text.count, "web_url": page.safeURL, "web_title": page.title]
+            if a.b("enter") { ex["enter"] = true }
+            return await cdpAfter(before, CdpHit(extra: ex, page: page, sig: sig), ex)
+        }
         if let i = a.i("index"), let n = node(i) {
             // v4.0.55: a real click first - a field inside a web page (Safari / Chrome) ignores AXFocused, so the typing
             // used to go nowhere; then select all and type over it (like the iPhone's ui_type)
@@ -570,6 +617,7 @@ final class MacControl: ObservableObject {
     }
 
     private func keyAction(_ keys: String, _ gen: Int, holdMs: Int = 0) async throws -> JSON {
+        CdpFocus.clear()   // v4.0.59
         let before = snapshot()
         try check(gen)
         if holdMs > 0 {
@@ -616,6 +664,7 @@ final class MacControl: ObservableObject {
         }
         let before = snapshot()
         try check(gen)
+        CdpFocus.clear()   // v4.0.59
         func mouse(_ t: CGEventType, _ p: CGPoint) {
             if let e = CGEvent(mouseEventSource: nil, mouseType: t, mouseCursorPosition: p, mouseButton: btn) {
                 e.flags = flags
@@ -718,6 +767,8 @@ final class MacControl: ObservableObject {
         if let x = a.d("x"), let y = a.d("y") { point = CGPoint(x: x, y: y) }
         if let p = point { try refuseTarget(at: p) }
         let info: JSON = ["direction": dir, "amount": Int(n)]
+        // v4.0.59: a Chromium page with remote debugging on: a CDP wheel event at that point (no pointer, background ok)
+        if let p = point, a.s("pointer") != "real", let r = try await cdpScroll(p, dir, Int(n) * 40, before, info, gen) { return r }
         if let p = point, bgClicks, a.s("pointer") != "real", Self.accessibilityOK, let t = BgPointer.target(at: p),
            useSkyLight(pid: t.pid) {
             let local = CGPoint(x: p.x - t.bounds.minX, y: p.y - t.bounds.minY)
@@ -801,5 +852,276 @@ final class MacControl: ObservableObject {
     @available(macOS, deprecated: 14.0)
     private func legacyCapture() -> CGImage? {
         CGWindowListCreateImage(CGRect.infinite, .optionOnScreenOnly, kCGNullWindowID, [.bestResolution])
+    }
+}
+
+// MARK: - v4.0.59 Chrome 直连（CDP 快速路线）
+// After OpenSkydive v0.1.39-v0.1.41 (src/executor/web-route.js, src/web-core/web-cdp.js), MIT License, Copyright (c)
+// OpenSkydive contributors: when the target is a Chromium browser with remote debugging on (Cdp.swift says how it is
+// reached), clicks, typing and scrolling inside its page go over the Chrome DevTools Protocol to the page itself: no
+// pointer, no focus change, background windows and background tabs included. Anything else (Safari, Firefox, no port,
+// no matching tab, the browser chrome outside the page, a CDP error before the press) falls back to the v4.0.58 routes
+// (AXPress / SkyLight / background events / real pointer). Every page passes Safety.webRefusal before input.
+
+/// a CDP action's page, its result fields and the page signature before it
+struct CdpHit {
+    let extra: JSON
+    let page: CdpPage
+    let sig: String
+}
+
+extension MacControl {
+    private func isStop(_ e: Error) -> Bool { (e as? MacError)?.message.hasPrefix("已按用户要求停止") == true }
+
+    /// a running app by bundle id, name, or a browser id from Cdp's catalog ("chrome", "edge")
+    fileprivate func runningApp(_ name: String) -> NSRunningApplication? {
+        let n = name.trimmingCharacters(in: .whitespaces).lowercased().replacingOccurrences(of: ".app", with: "")
+        guard !n.isEmpty else { return nil }
+        let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+        if let a = apps.first(where: { ($0.bundleIdentifier ?? "").lowercased() == n }) { return a }
+        if let a = apps.first(where: { ($0.localizedName ?? "").lowercased() == n }) { return a }
+        if let b = CdpCatalog.all.first(where: { $0.id == n || $0.name.lowercased() == n }) { return CdpCatalog.running(b) }
+        return nil
+    }
+
+    /// A click at a screen point over CDP when the window under it is a Chromium browser with remote debugging on and the
+    /// point is inside its page. nil = not this route; a page the safety rules refuse throws (no other route runs then).
+    fileprivate func cdpClickAt(_ p: CGPoint, button: String, count: Int, pointer: String, gen: Int) async throws -> CdpHit? {
+        guard Cdp.shared.enabled, pointer != "real", Self.accessibilityOK,
+              let t = BgPointer.target(at: p), let app = NSRunningApplication(processIdentifier: t.pid),
+              let info = CdpCatalog.of(app: app), let area = CdpAX.webArea(pid: t.pid, at: p) else { return nil }
+        let page: CdpPage
+        do {
+            guard let pg = try await Cdp.shared.page(info, area: area, window: t.bounds) else { return nil }
+            page = pg
+        } catch {
+            AppLog.write("cdp click: no page (\(error.localizedDescription)); other route")
+            return nil
+        }
+        if let why = Safety.shared.webRefusal(url: page.url, title: page.title, text: page.text) { throw MacError(why) }
+        let css = page.css(p)
+        let front = t.pid != frontApp()?.processIdentifier
+        var sent = false
+        do {
+            let hit = (try await page.hit(css)) ?? [:]
+            let sig = (try? await page.signature()) ?? ""
+            try check(gen)
+            sent = true
+            try await page.click(css, button: button, count: count)
+            CdpFocus.set(t.pid, CdpFocus.Entry(browser: info.id, targetId: page.targetId, at: Date()))
+            let ex: JSON = ["method": "cdp", "web_url": page.safeURL, "web_title": page.title, "front_unchanged": front,
+                            "web": ["tag": hit.s("tag"), "label": hit.s("label")]]
+            return CdpHit(extra: ex, page: page, sig: sig)
+        } catch {
+            if isStop(error) { throw error }
+            AppLog.write("cdp click failed (\(error.localizedDescription)), sent=\(sent)")
+            if sent {   // the press may have reached the page: never click again on another route
+                return CdpHit(extra: ["method": "cdp", "web_url": page.safeURL, "front_unchanged": front,
+                                      "note": "CDP 点击中途出错（\(error.localizedDescription)），可能已经点到，先看画面再决定"],
+                              page: page, sig: "")
+            }
+            return nil
+        }
+    }
+
+    /// after a CDP action: the usual settle (front app's tree), plus the page's own signature, since a background tab
+    /// changes nothing in the front window; a background page also returns what it offers now (web_items)
+    fileprivate func cdpAfter(_ before: String, _ h: CdpHit, _ extra: JSON, wait: Double = 0.45) async -> JSON {
+        var r = await after(before, extra, wait: wait)
+        if (r["changed"] as? Bool) != true && !h.sig.isEmpty {
+            do {
+                if try await h.page.signature() != h.sig { r["changed"] = true; r["web_changed"] = true }
+            } catch {
+                r["changed"] = true; r["web_changed"] = true   // the page is navigating
+            }
+        }
+        if (try? await h.page.refreshInfo()) != nil {
+            r["web_url"] = h.page.safeURL
+            r["web_title"] = h.page.title
+        }
+        if (extra["front_unchanged"] as? Bool) == true {
+            let items = await h.page.items()
+            if !items.isEmpty { r["web_items"] = items }
+        }
+        return r
+    }
+
+    /// text into the element a CDP click focused: never into password / card fields
+    fileprivate func cdpType(_ page: CdpPage, _ text: String, selectAll: Bool, enter: Bool, gen: Int) async throws {
+        try? await Task.sleep(nanoseconds: 120_000_000)   // let the click's focus settle
+        guard let f = try await page.focusInfo() else { throw MacError("页面上没有聚焦的输入框，没有输入") }
+        if let why = Safety.fieldRefusal(f) { throw MacError(why) }
+        if !((f["editable"] as? Bool) ?? false) && f.s("tag") != "iframe" {
+            throw MacError("点到的不是输入框（<\(f.s("tag"))>），没有输入：换一个序号，或先 mac_tree 看看")
+        }
+        try check(gen)
+        if selectAll { await page.selectAll() }
+        try await page.insertText(text)
+        if enter {
+            try check(gen)
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            try await page.key("return")
+        }
+    }
+
+    /// mac_type with app = a browser whose tab a CDP click just focused: Input.insertText there (no SkyLight needed)
+    fileprivate func cdpTypeIntoApp(_ a: JSON, _ gen: Int) async throws -> JSON? {
+        guard Cdp.shared.enabled, let app = runningApp(a.s("app")), let info = CdpCatalog.of(app: app),
+              let f = CdpFocus.get(app.processIdentifier), f.browser == info.id else { return nil }
+        if let why = Safety.shared.targetRefusal(app) { throw MacError(why) }
+        guard let page = try? await Cdp.shared.page(info, targetId: f.targetId) else { return nil }
+        if let why = Safety.shared.webRefusal(url: page.url, title: page.title, text: page.text) { throw MacError(why) }
+        let text = a.s("text")
+        guard !text.isEmpty else { throw MacError("text 不能为空") }
+        let sig = (try? await page.signature()) ?? ""
+        try await cdpType(page, text, selectAll: false, enter: a.b("enter"), gen: gen)
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        var r: JSON = ["method": "cdp", "route": "cdp", "app": app.localizedName ?? a.s("app"), "typed": text.count,
+                       "front_unchanged": app.processIdentifier != frontApp()?.processIdentifier]
+        if a.b("enter") { r["enter"] = true }
+        if let s2 = try? await page.signature() { r["changed"] = s2 != sig } else { r["changed"] = true }
+        if (try? await page.refreshInfo()) != nil { r["web_url"] = page.safeURL; r["web_title"] = page.title }
+        return r
+    }
+
+    /// mac_key with app = such a browser and a single key without modifiers (return, tab, escape, arrows …)
+    fileprivate func cdpKeyIntoApp(_ a: JSON, _ gen: Int) async throws -> JSON? {
+        let keys = a.s("keys").lowercased()
+        guard Cdp.shared.enabled, !keys.contains("+"), CdpPage.keyMap[keys] != nil, let app = runningApp(a.s("app")),
+              let info = CdpCatalog.of(app: app), let f = CdpFocus.get(app.processIdentifier), f.browser == info.id else { return nil }
+        if let why = Safety.shared.targetRefusal(app) { throw MacError(why) }
+        guard let page = try? await Cdp.shared.page(info, targetId: f.targetId) else { return nil }
+        if let why = Safety.shared.webRefusal(url: page.url, title: page.title, text: page.text) { throw MacError(why) }
+        try check(gen)
+        let sig = (try? await page.signature()) ?? ""
+        try await page.key(keys)
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        var r: JSON = ["method": "cdp", "route": "cdp", "app": app.localizedName ?? a.s("app"), "keys": keys,
+                       "front_unchanged": app.processIdentifier != frontApp()?.processIdentifier]
+        if let s2 = try? await page.signature() { r["changed"] = s2 != sig } else { r["changed"] = true }
+        if (try? await page.refreshInfo()) != nil { r["web_url"] = page.safeURL; r["web_title"] = page.title }
+        return r
+    }
+
+    /// mac_click with text (no x, y): the page element whose accessible name / text matches, over CDP (the browser named
+    /// by app, its leased background tab first; else the front app when it is such a browser); otherwise the front
+    /// window's accessibility tree, best label match pressed (exact > prefix > contains, pressable first, shorter first)
+    fileprivate func clickText(_ a: JSON, _ gen: Int) async throws -> JSON {
+        let want = a.s("text").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !want.isEmpty else { throw MacError("text 不能为空") }
+        let before = snapshot()
+        let named = a.s("app")
+        let app = named.isEmpty ? frontApp() : runningApp(named)
+        if !named.isEmpty && app == nil { throw MacError("没找到正在运行的「\(named)」") }
+        let inFront = app?.processIdentifier == frontApp()?.processIdentifier
+        if let app = app, !inFront, let why = Safety.shared.targetRefusal(app) { throw MacError(why) }
+        if a.s("pointer") != "real", Cdp.shared.enabled, let app = app, let info = CdpCatalog.of(app: app) {
+            var page: CdpPage?
+            if let lease = Cdp.shared.existing(info.id)?.lease { page = try? await Cdp.shared.page(info, targetId: lease) }
+            if page == nil, let mw = CdpAX.mainWebArea(pid: app.processIdentifier) {
+                page = try? await Cdp.shared.page(info, area: mw.0, window: mw.1)
+            }
+            if let page = page {
+                if let why = Safety.shared.webRefusal(url: page.url, title: page.title, text: page.text) { throw MacError(why) }
+                try check(gen)
+                if let hit = try await page.find(want), let x = hit.d("x"), let y = hit.d("y") {
+                    let sig = (try? await page.signature()) ?? ""
+                    try check(gen)
+                    try await page.click(CGPoint(x: x.rounded(), y: y.rounded()), button: a.s("button") == "right" ? "right" : "left",
+                                         count: max(1, min(3, a.i("count") ?? 1)))
+                    CdpFocus.set(app.processIdentifier, CdpFocus.Entry(browser: info.id, targetId: page.targetId, at: Date()))
+                    let ex: JSON = ["method": "cdp", "clicked": "<\(hit.s("tag"))> \(hit.s("label"))", "match": hit.i("score") ?? 0,
+                                    "web": ["tag": hit.s("tag"), "label": hit.s("label")], "web_url": page.safeURL,
+                                    "web_title": page.title, "front_unchanged": !inFront]
+                    return await cdpAfter(before, CdpHit(extra: ex, page: page, sig: sig), ex)
+                }
+                if !inFront {
+                    let items = await page.items()
+                    throw MacError("在「\(info.name)」的页面里没找到「\(want)」" + (items.isEmpty ? "" : "。页面上可点的有：" + items.prefix(20).joined(separator: "；")))
+                }
+            }
+        }
+        guard inFront else {
+            throw MacError("「\(named)」不在最前面，也没有 Chrome 直连（CDP）：先把它切到前台，或在 Mac 菜单栏按说明开启 Chrome 直连")
+        }
+        _ = try tree()
+        nodesLock.lock(); let nodes = lastNodes; nodesLock.unlock()
+        let w = want.lowercased()
+        var best = -1, score = 0, bestLen = Int.max
+        for (i, n) in nodes.enumerated() {
+            let l = (n.label.isEmpty ? n.value : n.label).lowercased().trimmingCharacters(in: .whitespaces)
+            guard !l.isEmpty else { continue }
+            let m = l == w ? 3 : l.hasPrefix(w) ? 2 : l.contains(w) ? 1 : 0
+            guard m > 0 else { continue }
+            let s = m * 2 + (n.pressable ? 1 : 0)
+            if s > score || (s == score && l.count < bestLen) { best = i; score = s; bestLen = l.count }
+        }
+        guard best >= 0 else { throw MacError("屏幕上没找到「\(want)」：先 mac_tree 看看，或用 index / x、y") }
+        var r = try await press(best, gen, pointer: a.s("pointer"))
+        r["matched"] = nodes[best].label.isEmpty ? nodes[best].value : nodes[best].label
+        return r
+    }
+
+    /// mac_scroll at a point in a Chromium page: a CDP wheel event there
+    fileprivate func cdpScroll(_ p: CGPoint, _ dir: String, _ pixels: Int, _ before: String, _ info: JSON, _ gen: Int) async throws -> JSON? {
+        guard Cdp.shared.enabled, Self.accessibilityOK, let t = BgPointer.target(at: p),
+              let app = NSRunningApplication(processIdentifier: t.pid), let binfo = CdpCatalog.of(app: app),
+              let area = CdpAX.webArea(pid: t.pid, at: p) else { return nil }
+        guard let page = try? await Cdp.shared.page(binfo, area: area, window: t.bounds) else { return nil }
+        if let why = Safety.shared.webRefusal(url: page.url, title: page.title, text: page.text) { throw MacError(why) }
+        try check(gen)
+        let css = page.css(p)
+        let sig = (try? await page.signature()) ?? ""
+        var dx = 0.0, dy = 0.0
+        switch dir {
+        case "down": dy = Double(pixels)
+        case "up": dy = -Double(pixels)
+        case "right": dx = Double(pixels)
+        default: dx = -Double(pixels)
+        }
+        do { try await page.wheel(css, dx: dx, dy: dy) } catch { return nil }
+        let ex = info.merging(["method": "cdp", "web_url": page.safeURL, "web_title": page.title,
+                               "front_unchanged": t.pid != frontApp()?.processIdentifier]) { $1 }
+        return await cdpAfter(before, CdpHit(extra: ex, page: page, sig: sig), ex, wait: 0.35)
+    }
+
+    /// mac_open with background=true: the link in a background tab of a Chromium browser over CDP (no focus taken),
+    /// leased so later mac_click {text, app} go to it. nil = CDP not available (the caller opens it the usual way).
+    fileprivate func cdpOpenBackground(_ a: JSON, url: String, _ gen: Int) async throws -> JSON? {
+        guard Cdp.shared.enabled, let u = URL(string: url), ["http", "https"].contains(u.scheme?.lowercased() ?? "") else { return nil }
+        if let why = Safety.shared.webRefusal(url: url) { throw MacError(why) }
+        var info: CdpBrowserInfo?
+        if !a.s("bundle_id").isEmpty { info = CdpCatalog.of(bundle: a.s("bundle_id")) }
+        if info == nil, !a.s("app").isEmpty { info = CdpCatalog.of(app: runningApp(a.s("app"))) }
+        if info == nil, let def = NSWorkspace.shared.urlForApplication(toOpen: u), let bid = Bundle(url: def)?.bundleIdentifier {
+            info = CdpCatalog.of(bundle: bid)
+        }
+        if info == nil { info = CdpCatalog.installed().first { CdpCatalog.running($0) != nil && CdpCatalog.activePort($0) != nil } }
+        guard let b = info, CdpCatalog.running(b) != nil else { return nil }
+        try check(gen)
+        let leaseBefore = Cdp.shared.existing(b.id)?.lease
+        let page: CdpPage
+        do {
+            guard let pg = try await Cdp.shared.openBackground(b, url: url) else { return nil }
+            page = pg
+        } catch {
+            if let l = Cdp.shared.existing(b.id)?.lease, l != leaseBefore {   // the tab exists: do not open it twice
+                return ["opened": true, "method": "cdp_background", "browser": b.name, "front_unchanged": true,
+                        "note": "已在 \(b.name) 后台标签页打开，但读取页面失败（\(error.localizedDescription)）"]
+            }
+            return nil
+        }
+        if let why = Safety.shared.webRefusal(url: page.url, title: page.title, text: page.text) {
+            await Cdp.shared.closeTarget(page)
+            throw MacError(why + "（aiw 打开的这个标签页已关掉）")
+        }
+        let fa = frontApp()
+        var r: JSON = ["opened": true, "method": "cdp_background", "browser": b.name, "front_unchanged": true,
+                       "web_url": page.safeURL, "web_title": page.title, "tried": ["cdp_background"],
+                       "foreground": fa?.bundleIdentifier ?? "", "foreground_name": fa?.localizedName ?? "",
+                       "note": "已在 \(b.name) 的后台标签页打开，没有切换前台；接着用 mac_click 的 text + app=\"\(b.name)\" 点页面上的字"]
+        let items = await page.items()
+        if !items.isEmpty { r["web_items"] = items }
+        return r
     }
 }

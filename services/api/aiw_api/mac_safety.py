@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import contextlib
 import time
+import re
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from . import phone_safety as _ps
 
@@ -44,7 +46,7 @@ def last_front(device_id: str = "") -> tuple[str, str]:
 
 
 def forget(device_id: str = "") -> None:
-    for d in (_FG, _NAME, _PAY, _AT):
+    for d in (_FG, _NAME, _PAY, _AT, _WEB):
         d.pop(device_id or "", None)
 
 
@@ -66,6 +68,9 @@ def precheck(hub, tool: str, args: Optional[dict], device_id: str = "") -> Optio
         bid, name = str(a.get("bundle_id") or ""), str(a.get("app") or "")
         if (bid or name) and _ps.app_denied(bid, name, store):
             return no(f"不能打开 {_ps.BUILTIN_BUNDLES.get(bid, name or bid)}", bid or name)
+        why = web_denied(a.get("url"), "", store) if a.get("url") else ""   # v4.0.59: bank / payment / password sites
+        if why:
+            return no(f"不能打开{why}", str(a.get("url"))[:60])
         return None                    # opening another app / page leaves the denied one
     if tool in ESCAPE_TOOLS:
         return None
@@ -78,6 +83,10 @@ def precheck(hub, tool: str, args: Optional[dict], device_id: str = "") -> Optio
     fg, name = last_front(device_id)
     if (fg or name) and _ps.app_denied(fg, name, store):
         return no(f"前台是 {_ps.BUILTIN_BUNDLES.get(fg, name or fg)}", fg or name)
+    wu, wt = last_web(device_id)       # v4.0.59: the page the last CDP action ended on
+    why = web_denied(wu, wt, store) if (wu or wt) else ""
+    if why:
+        return no(why, wu[:60])
     if _fresh(device_id) and _PAY.get(device_id or "", _PAY.get("", False)):
         return no("当前界面是支付/转账界面", fg or name, payment=True)
     tree = ""
@@ -112,6 +121,82 @@ def bg_target_denied(app: Any) -> bool:
     return bool(n) and (n in BG_ONLY_BUNDLES or n in BG_ONLY_NAMES or n.removesuffix(".app") in BG_ONLY_NAMES)
 
 
+# v4.0.59 Chrome 直连 (CDP, after OpenSkydive v0.1.39-v0.1.41, MIT): the Mac now drives Chromium pages directly, in
+# background windows and background tabs too. Web pages get the same hard rule as apps, checked on the Mac before every
+# CDP input (Safety.webRefusal, which also fetches these lists through GET /api/phone/safety builtin.web) and here on
+# what the server sees (mac_open url, the page a result reports in web_url / web_title):
+#   bank / payment / securities / crypto sites (host suffixes + a host keyword), payment screens (phone_safety.PAYMENT_RE
+#   on the title), password managers on the web, browser password / payment / settings pages and extension pages.
+WEB_DENY_HOSTS = (
+    "alipay.com", "alipay.cn", "95516.com", "unionpay.com", "unionpayintl.com", "icbc.com.cn", "ccb.com", "abchina.com",
+    "boc.cn", "bankofchina.com", "bankcomm.com", "cmbchina.com", "psbc.com", "spdb.com.cn", "cib.com.cn", "cmbc.com.cn",
+    "citicbank.com", "cebbank.com", "hxb.com.cn", "pingan.com", "mybank.cn", "webank.com", "tenpay.com", "pay.weixin.qq.com",
+    "pay.qq.com", "jdpay.com", "pay.jd.com", "yeepay.com", "lianlianpay.com", "10jqka.com.cn", "eastmoney.com", "futunn.com",
+    "futuhk.com", "futuhn.com", "itiger.com", "tigerbrokers.com", "htsc.com.cn", "gtja.com", "citics.com", "paypal.com",
+    "paypal.me", "stripe.com", "wise.com", "revolut.com", "chase.com", "bankofamerica.com", "wellsfargo.com", "citi.com",
+    "capitalone.com", "americanexpress.com", "hsbc.com", "hsbc.com.hk", "hsbc.com.cn", "barclays.co.uk", "schwab.com",
+    "fidelity.com", "vanguard.com", "robinhood.com", "etrade.com", "interactivebrokers.com", "ibkr.com", "coinbase.com",
+    "binance.com", "okx.com", "kraken.com", "bybit.com", "metamask.io", "venmo.com", "cash.app", "zellepay.com",
+    "klarna.com", "afterpay.com",
+)
+WEB_PASSWORD_HOSTS = (
+    "passwords.google.com", "passwords.google", "1password.com", "1password.eu", "1password.ca", "vault.bitwarden.com",
+    "vault.bitwarden.eu", "lastpass.com", "app.dashlane.com", "keepersecurity.com", "app.nordpass.com", "pass.proton.me",
+)
+WEB_HOST_KEYWORD_RE = re.compile(
+    r"(^|[.-])(e?bank|banking|ebanking|netbank|perbank|ibank|mybank|pay|payment|payments|wallet|securities|broker|brokerage"
+    r"|crypto|cashier)([.-]|$)", re.I)
+WEB_TITLE_RE = re.compile(
+    r"网上银行|网银|手机银行|个人银行|企业银行|银行.{0,6}登录|收银台|支付宝|云闪付|证券.{0,4}交易|Online Banking|Sign in to .{0,20}Bank"
+    r"|Checkout.{0,3}Payment", re.I)
+WEB_BROWSER_PAGES_RE = re.compile(r"^(chrome|edge|brave|vivaldi|opera|arc)://(password-manager|wallet|settings)", re.I)
+
+
+def _host_in(host: str, hosts) -> bool:
+    return any(host == h or host.endswith("." + h) for h in hosts)
+
+
+def web_denied(url: Any, title: Any = "", store=None) -> str:
+    """'' = aiw may drive this page; else why not (the same rules as Safety.webRefusal on the Mac)."""
+    u = str(url or "").strip()
+    low = u.lower()
+    t = str(title or "")
+    if low.startswith(("chrome-extension://", "extension://")):
+        return "浏览器扩展页面（常见于密码管理器）"
+    if WEB_BROWSER_PAGES_RE.match(low):
+        return "浏览器的密码、支付或设置页面"
+    host = ""
+    with contextlib.suppress(Exception):
+        host = (urlsplit(u).hostname or "").lower()
+    if host and _host_in(host, WEB_PASSWORD_HOSTS):
+        return f"密码管理器网页 {host}"
+    if u and _ps.scheme_denied(u, store):
+        return "链接指向银行/支付类 App"
+    if host and (_host_in(host, WEB_DENY_HOSTS) or WEB_HOST_KEYWORD_RE.search(host)):
+        return f"网页 {host} 属于银行/支付/证券类网站"
+    if t and (WEB_TITLE_RE.search(t) or _ps.name_denied(t, store, keywords=False)):
+        return f"网页「{t[:30]}」属于银行/支付/证券类"
+    if t and _ps.payment_ui(t):
+        return "当前网页是支付/转账界面"
+    return ""
+
+
+def web_lists() -> dict:
+    """GET /api/phone/safety builtin.web: the Mac adds these to its own built-in copy."""
+    return {"hosts": list(WEB_DENY_HOSTS), "password_hosts": list(WEB_PASSWORD_HOSTS),
+            "host_keywords": WEB_HOST_KEYWORD_RE.pattern, "title_keywords": WEB_TITLE_RE.pattern}
+
+
+_WEB: dict[str, tuple] = {}            # device -> (web_url, web_title, time) the last CDP result reported
+
+
+def last_web(device_id: str = "") -> tuple[str, str]:
+    v = _WEB.get(device_id or "") or _WEB.get("")
+    if not v or time.time() - v[2] > STATE_TTL:
+        return "", ""
+    return v[0], v[1]
+
+
 def with_extras(store, tool: str, args: Optional[dict]) -> Optional[dict]:
     """mac_* calls carry the user's additions so the Mac app enforces them too (it also fetches the whole list)."""
     if not str(tool or "").startswith(PREFIX) or not isinstance(args, dict):
@@ -140,8 +225,17 @@ def scrub(store, tool: str, msg: dict, device_id: str = "") -> dict:
     elif r.get("jpeg_b64"):
         fg, name = last_front(device_id)
     why, payment = "", False
+    wu, wt = str(r.get("web_url") or ""), str(r.get("web_title") or "")
+    if wu or wt:   # v4.0.59: a CDP result names the page it worked on
+        for k in keys:
+            _WEB[k] = (wu, wt, time.time())
+    elif tool in ("mac_tree", "mac_screenshot", "mac_open") or fg:
+        for k in keys:
+            _WEB.pop(k, None)          # a non-CDP result: the front window is what counts again
     if (fg or name) and _ps.app_denied(fg, name, store):
         why = f"前台是 {_ps.BUILTIN_BUNDLES.get(fg, name or fg)}"
+    elif (wu or wt) and web_denied(wu, wt, store):
+        why = web_denied(wu, wt, store)
     else:
         body = "\n".join(str(r.get(k)) for k in ("tree", "text", "window_title") if isinstance(r.get(k), str))
         if _ps.payment_ui(body):
@@ -163,4 +257,5 @@ def risk(tool: str, args: Any, tree: str = "") -> tuple:
     return device_risk(tool, args, tree)
 
 
-__all__ = ["precheck", "scrub", "with_extras", "risk", "last_front", "forget", "bg_target_denied"]
+__all__ = ["precheck", "scrub", "with_extras", "risk", "last_front", "forget", "bg_target_denied", "web_denied", "web_lists",
+           "last_web"]

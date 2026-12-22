@@ -392,10 +392,19 @@ def plan_refusal(store, plan: list, name: str = "") -> Optional[str]:
     return None
 
 
+def _web_lists() -> dict:
+    """v4.0.59: the site list the Mac's Chrome 直连 (CDP) route refuses (mac_safety.WEB_*)."""
+    try:
+        from . import mac_safety
+        return mac_safety.web_lists()
+    except Exception:   # pragma: no cover
+        return {}
+
+
 def status(store) -> dict:
     return {"text": REFUSED_TEXT, "builtin": {"bundles": sorted(BUILTIN_BUNDLES), "prefixes": list(BUILTIN_PREFIXES),
                                               "names": list(BUILTIN_NAMES), "schemes": list(DENIED_SCHEMES),
-                                              "keywords": NAME_KEYWORD_RE.pattern},
+                                              "keywords": NAME_KEYWORD_RE.pattern, "web": _web_lists()},
             "extra": extras(store), "exempt": list(EXEMPT_BUNDLES),
             "log": list((store.kv_get("phone_safety_log", []) or [])[-30:]) if store is not None else []}
 

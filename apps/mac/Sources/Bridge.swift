@@ -58,7 +58,10 @@ final class Bridge: NSObject, ObservableObject {
                 "permissions": ["accessibility": MacControl.accessibilityOK, "screen": MacControl.screenOK],
                 "stopped": MacControl.shared.stopped, "arch": Self.arch,
                 // v4.0.58: the SkyLight mode (auto / all / off) and whether tree replies carry `seq`
-                "skylight": SkyLight.available ? MacControl.shared.skylightMode : "unavailable", "seq": true]
+                "skylight": SkyLight.available ? MacControl.shared.skylightMode : "unavailable", "seq": true,
+                // v4.0.59: Chrome 直连 (CDP): the switch and each installed Chromium browser's state; mac_click text,
+                // mac_open background
+                "cdp": Cdp.shared.features(), "click_text": true, "open_background": true]
     }
     static var arch: String {
         #if arch(arm64)

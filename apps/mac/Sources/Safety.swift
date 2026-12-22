@@ -47,6 +47,10 @@ final class Safety {
         names = Array(Set(names + ((bi["names"] as? [String]) ?? []) + ((ex["names"] as? [String]) ?? [])))
         schemes = Array(Set(schemes + ((bi["schemes"] as? [String]) ?? []).map { $0.lowercased() }))
         if let k = bi["keywords"] as? String, let re = try? NSRegularExpression(pattern: k, options: [.caseInsensitive]) { keyword = re }
+        if let web = bi["web"] as? JSON {   // v4.0.59: the server's site list (mac_safety.WEB_*), added to the built-ins
+            webHosts = Array(Set(webHosts + ((web["hosts"] as? [String]) ?? []).map { $0.lowercased() }))
+            passwordHosts = Array(Set(passwordHosts + ((web["password_hosts"] as? [String]) ?? []).map { $0.lowercased() }))
+        }
         loadedAt = Date()
     }
 
@@ -150,12 +154,89 @@ final class Safety {
         return nil
     }
 
+    // MARK: v4.0.59 web pages (the CDP route sees the page's URL, title and text before any input)
+    /// bank / payment / securities / crypto sites, by host suffix (services/api/aiw_api/mac_safety.py WEB_DENY_HOSTS)
+    private var webHosts: [String] = [
+        "alipay.com", "alipay.cn", "95516.com", "unionpay.com", "unionpayintl.com", "icbc.com.cn", "ccb.com", "abchina.com",
+        "boc.cn", "bankofchina.com", "bankcomm.com", "cmbchina.com", "psbc.com", "spdb.com.cn", "cib.com.cn", "cmbc.com.cn",
+        "citicbank.com", "cebbank.com", "hxb.com.cn", "pingan.com", "mybank.cn", "webank.com", "tenpay.com", "pay.weixin.qq.com",
+        "pay.qq.com", "jdpay.com", "pay.jd.com", "yeepay.com", "lianlianpay.com", "10jqka.com.cn", "eastmoney.com", "futunn.com",
+        "futuhk.com", "futuhn.com", "itiger.com", "tigerbrokers.com", "htsc.com.cn", "gtja.com", "citics.com", "paypal.com",
+        "paypal.me", "stripe.com", "wise.com", "revolut.com", "chase.com", "bankofamerica.com", "wellsfargo.com", "citi.com",
+        "capitalone.com", "americanexpress.com", "hsbc.com", "hsbc.com.hk", "hsbc.com.cn", "barclays.co.uk", "schwab.com",
+        "fidelity.com", "vanguard.com", "robinhood.com", "etrade.com", "interactivebrokers.com", "ibkr.com", "coinbase.com",
+        "binance.com", "okx.com", "kraken.com", "bybit.com", "metamask.io", "venmo.com", "cash.app", "zellepay.com",
+        "klarna.com", "afterpay.com",
+    ]
+    /// password managers on the web
+    private var passwordHosts: [String] = [
+        "passwords.google.com", "passwords.google", "1password.com", "1password.eu", "1password.ca", "vault.bitwarden.com",
+        "vault.bitwarden.eu", "lastpass.com", "app.dashlane.com", "keepersecurity.com", "app.nordpass.com", "pass.proton.me",
+    ]
+    private let webHostKeyword = try? NSRegularExpression(
+        pattern: "(^|[.-])(e?bank|banking|ebanking|netbank|perbank|ibank|mybank|pay|payment|payments|wallet|securities|broker|brokerage|crypto|cashier)([.-]|$)",
+        options: [.caseInsensitive])
+    private let webTitleKeyword = try? NSRegularExpression(
+        pattern: "网上银行|网银|手机银行|个人银行|企业银行|银行.{0,6}登录|收银台|支付宝|云闪付|证券.{0,4}交易|Online Banking|Sign in to .{0,20}Bank|Checkout.{0,3}Payment",
+        options: [.caseInsensitive])
+    private let browserSettings = try? NSRegularExpression(
+        pattern: "^(chrome|edge|brave|vivaldi|opera|arc)://(password-manager|wallet|settings)",
+        options: [.caseInsensitive])
+
+    private func hostMatches(_ host: String, _ list: [String]) -> Bool {
+        list.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
+    /// nil = aiw may click / type in this page; else the refusal text. Checked before every CDP input.
+    func webRefusal(url: String, title: String = "", text: String = "") -> String? {
+        let u = url.trimmingCharacters(in: .whitespaces)
+        let low = u.lowercased()
+        let host = (URLComponents(string: u)?.host ?? "").lowercased()
+        lock.lock(); let deny = webHosts, pw = passwordHosts; lock.unlock()
+        if low.hasPrefix("chrome-extension://") || low.hasPrefix("extension://") {
+            return "REFUSED 安全限制：aiw 不会在浏览器扩展页面（常见于密码管理器）里点击或输入，请你自己操作"
+        }
+        if matches(browserSettings, low) {
+            return "REFUSED 安全限制：aiw 不会操作浏览器的密码、支付或设置页面，请你自己操作"
+        }
+        if !host.isEmpty && hostMatches(host, pw) {
+            return "REFUSED 安全限制：aiw 不会操作密码管理器网页（\(host)），请你自己操作"
+        }
+        if schemeDenied(u) { return Self.refusedText + "（页面链接指向银行/支付类 App）" }
+        if !host.isEmpty && (hostMatches(host, deny) || matches(webHostKeyword, host)) {
+            return Self.refusedText + "（网页 \(host) 属于银行/支付/证券类网站，后台和直连都不会操作）"
+        }
+        if matches(webTitleKeyword, title) || nameDenied(title, keywords: false) {
+            return Self.refusedText + "（网页「\(String(title.prefix(30)))」属于银行/支付/证券类）"
+        }
+        if paymentUI(title + "\n" + text) { return Self.paymentText }
+        return nil
+    }
+
+    /// nil = text may go into the focused field; else the refusal (password, card number, CVV, payment iframes)
+    static func fieldRefusal(_ f: JSON) -> String? {
+        let type = f.s("type"), auto = f.s("auto"), name = f.s("name"), src = f.s("src").lowercased()
+        if type == "password" || auto.contains("password") {
+            return "REFUSED 安全限制：aiw 不会往密码框里输入，请你自己填写"
+        }
+        if auto.hasPrefix("cc-") || auto.contains(" cc-")
+            || name.range(of: "card.?num|cardnumber|cvv|cvc|security.?code|银行卡|卡号", options: [.regularExpression, .caseInsensitive]) != nil {
+            return "REFUSED 安全限制：aiw 不会往银行卡号/安全码输入框里输入，请你自己填写"
+        }
+        if f.s("tag") == "iframe" && src.range(of: "stripe|adyen|braintree|paypal|checkout|payment|alipay|tenpay|unionpay",
+                                             options: .regularExpression) != nil {
+            return Self.paymentText
+        }
+        return nil
+    }
+
     /// a result about to be sent: nil = fine; else the refusal (the result is dropped)
     func refusal(tool: String, result r: JSON) -> String? {
         let fb = r.s("foreground"), fn = r.s("foreground_name")
         if appDenied(bundle: fb, name: fn) { return Self.refusedText + "（前台是 \(fn.isEmpty ? fb : fn)，结果没有发出）" }
-        let body = [r.s("tree"), r.s("window_title")].joined(separator: "\n")
+        let body = [r.s("tree"), r.s("window_title"), r.s("web_title")].joined(separator: "\n")
         if paymentUI(body) { return Self.paymentText }
+        if !r.s("web_url").isEmpty, let why = webRefusal(url: r.s("web_url"), title: r.s("web_title")) { return why }
         return nil
     }
 }

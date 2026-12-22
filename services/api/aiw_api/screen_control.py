@@ -101,10 +101,12 @@ SCREEN_TOOL_SPECS = [
             "required": []}}},
     {"type": "function", "function": {
         "name": "screen_tap",
-        "description": "点屏幕上的元素：优先 index（控件列表里的 [序号]），否则 x、y（屏幕点坐标，左上角原点）。"
+        "description": "点屏幕上的元素：优先 index（控件列表里的 [序号]），否则 x、y（屏幕点坐标，左上角原点）；"
+                       "Mac 上也可以给 text（按钮/链接上的字）。"
                        "要点「发送/提交/付款」类按钮时，先口头问用户，用户同意后带 confirmed=true。",
         "parameters": {"type": "object", "properties": {
             "index": {"type": "integer"}, "x": {"type": "number"}, "y": {"type": "number"},
+            "text": {"type": "string", "description": "Mac：按钮/链接上的字（不给 index、x、y 时用）"},
             "confirmed": {"type": "boolean", "description": "用户已口头同意这一步（发送/提交类）"}, "device": _DEV},
             "required": []}}},
     {"type": "function", "function": {
@@ -333,7 +335,9 @@ def route(device: str, name: str, args: dict, store=None) -> tuple[Optional[str]
                 return None, "mac_press", {"index": a.get("index")}
             if a.get("x") is not None and a.get("y") is not None:
                 return None, "mac_click", {"x": a.get("x"), "y": a.get("y")}
-            return "要给 index，或 x 和 y", "mac_press", {}
+            if str(a.get("text") or "").strip():   # v4.0.59: by the words on it (Chrome 直连 / the control tree)
+                return None, "mac_click", {"text": str(a["text"]).strip()}
+            return "要给 index，或 x 和 y，或按钮上的字 text", "mac_press", {}
         if name == "screen_type":
             out = {"text": a.get("text"), "enter": bool(a.get("enter"))}
             if a.get("index") is not None:

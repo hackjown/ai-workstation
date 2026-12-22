@@ -201,7 +201,10 @@ TOOLS: dict[str, tuple] = {
                  "返回前台 App 和新的控件树。会先请用户确认",
                  {"url": {"type": "string", "description": "可选：要打开的链接（https://… 或 scheme://…），能直达页面时优先用"},
                   "bundle_id": {"type": "string", "description": "可选：App 的 bundle id"},
-                  "app": {"type": "string", "description": "可选：App 名称（找不到时会用 Spotlight 搜）"}}, []),
+                  "app": {"type": "string", "description": "可选：App 名称（找不到时会用 Spotlight 搜）"},
+                  "background": {"type": "boolean", "description": "可选（v4.0.59）：url 在 Chrome 类浏览器的后台标签页打开，不切前台、"
+                                 "不抢焦点（需要 Mac 上开了 Chrome 直连 CDP；不可用时按普通方式打开）。返回页面标题和可点的字（web_items），"
+                                 "之后用 mac_click 的 text + app 点这个页面"}}, []),
     "mac_tree": ("mac.control", False, "读取 Mac 当前最前面窗口的无障碍控件树（精简文本：[序号] 角色 标题/值 (x,y,w,h) 是否可按）。"
                  "先用它找元素，再用 mac_press 的 index；树为空或看不懂时用 mac_screenshot",
                  {"max_nodes": {"type": "integer", "description": "最多返回多少个节点 10-600，默认 250"},
@@ -212,13 +215,18 @@ TOOLS: dict[str, tuple] = {
                    "pointer": {"type": "string", "enum": ["auto", "real"],
                                "description": "auto（默认）= 后台点击不动用户鼠标，没反应再用真实鼠标；real = 直接用真实鼠标"}}, ["index"]),
     "mac_click": ("mac.control", True, "在 Mac 屏幕坐标点击：x、y 是屏幕点坐标（主屏左上角为原点，截图像素 ÷ scale），"
-                  "button 左/右键，count 点击次数（2 = 双击）。会先请用户确认",
+                  "button 左/右键，count 点击次数（2 = 双击）。或不给 x、y 改给 text（v4.0.59）：按按钮/链接上的字点，"
+                  "Chrome 类浏览器开了 CDP 直连时直接点网页元素（不动鼠标，可配合 app 点后台标签页），否则按控件树里的字点。"
+                  "结果 method=cdp 表示走了 Chrome 直连。会先请用户确认",
                   {"x": {"type": "number"}, "y": {"type": "number"},
+                   "text": {"type": "string", "description": "可选（v4.0.59）：要点的按钮/链接/输入框上的字（不给 x、y 时用）"},
+                   "app": {"type": "string", "description": "可选（v4.0.59，配合 text）：在这个浏览器里点（如 Google Chrome），"
+                           "它不在前台也行；它的后台标签页（mac_open background 打开的）优先"},
                    "button": {"type": "string", "enum": ["left", "right"]},
                    "count": {"type": "integer", "description": "1-3，默认 1"},
                    "pointer": {"type": "string", "enum": ["auto", "real"],
                                "description": "auto（默认）= 发给该窗口的后台点击，不动用户鼠标，没反应再用真实鼠标；real = 真实鼠标"}},
-                  ["x", "y"]),
+                  []),
     "mac_type": ("mac.control", True, "在 Mac 上输入文字：给 index 先聚焦该输入框（否则输入到当前焦点），enter=true 输入后按回车。"
                  "会先请用户确认",
                  {"text": {"type": "string", "description": "要输入的文字，最长 4000 字"},
@@ -261,6 +269,9 @@ PHONE_TOOLS = tuple(t for t, v in TOOLS.items() if v[0] == "phone.control")
 # v4.0.9 界面控制自检: not an agent tool (it puts a test window over aiw); POST /api/ui_control/selftest runs it
 SELFTEST_TOOL = "ui_selftest"
 NO_CHANGE_NOTE = "界面没有变化，注入可能未生效，不要重复同样操作"
+# v4.0.59 Chrome 直连 (CDP, after OpenSkydive v0.1.39, MIT): the Mac clicked the page element itself
+OLD_MAC_NOTE = "Mac 上的 aiw 版本太旧，不支持{what}：请把 Mac 版 aiw 更新到 4.0.59 及以上，或改用 index / x、y"
+CDP_NO_CHANGE_NOTE = "已通过 Chrome 直连（CDP）点到网页元素，页面暂时没有可见变化（可能只是获得了焦点）；不要重复点同一个，先看新画面"
 UI_ACTIONS = ("ui_open_app", "ui_tap", "ui_type", "ui_swipe", "ui_key", "ui_draw", "ui_drag", "ui_pinch", "ui_slider")
 # v4.0.23: gesture tools the server converts before they reach the phone (ui_slider is played as ui_drag)
 CANVAS_TOOLS = ("ui_draw", "ui_drag", "ui_pinch", "ui_slider")
@@ -485,6 +496,10 @@ def validate_mac(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dic
             out["app"] = n
         if not out:
             return "mac_open 要给 url、bundle_id 或 app 之一", a
+        if a.get("background"):   # v4.0.59: a background tab over CDP
+            if not re.match(r"^https?://", out.get("url", ""), re.I):
+                return "background 只能用于 http/https 链接（在浏览器后台标签页打开）", a
+            out["background"] = True
         return None, out
     if tool == "mac_tree":
         d, n = _num(a.get("max_depth")), _num(a.get("max_nodes"))
@@ -501,8 +516,30 @@ def validate_mac(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dic
         return (err, a) if err else (None, out)
     if tool == "mac_click":
         x, y = _num(a.get("x")), _num(a.get("y"))
+        text = a.get("text")
+        if (x is None or y is None) and isinstance(text, str) and text.strip():   # v4.0.59: click by the words on it
+            t = re.sub(r"\s+", " ", text).strip()
+            if len(t) > 120:
+                return "text 最长 120 字（按钮/链接上的字）", a
+            out = {"text": t}
+            btn = str(a.get("button") or "left").strip().lower()
+            if btn not in ("left", "right"):
+                return "button 只能是 left / right", a
+            if btn == "right":
+                out["button"] = "right"
+            c = _num(a.get("count"))
+            if c is not None and int(c) > 1:
+                out["count"] = int(min(3, max(1, c)))
+            err, app = _mac_bg_app(a)
+            if err:
+                return err, a
+            if app:
+                out["app"] = app
+            if str(a.get("pointer") or "").strip().lower() == "real":
+                out["pointer"] = "real"
+            return None, out
         if x is None or y is None:
-            return "mac_click 要给 x 和 y（屏幕点）", a
+            return "mac_click 要给 x 和 y（屏幕点），或 text（按钮上的字）", a
         if not (-10000 <= x <= 20000 and -10000 <= y <= 20000):
             return "x / y 超出屏幕范围", a
         btn = str(a.get("button") or "left").strip().lower()
@@ -649,6 +686,10 @@ def mac_action_result(tool: str, r: dict) -> dict:
                 **({"tree": out["tree"]} if out.get("tree") else {})}
     if tool == "mac_type" and out.get("enter") and out.get("changed") is False and out.get("sent") is True:
         out["changed"] = True
+    if str(out.get("method") or "").startswith("cdp") and out.get("changed") is False and tool not in ("mac_key", "mac_scroll"):
+        # v4.0.59: a CDP press reaches the element itself; no visible change is not "the click did not land"
+        out["note"] = CDP_NO_CHANGE_NOTE
+        return out
     if tool in MAC_ACTIONS and out.get("changed") is False and tool not in ("mac_key", "mac_scroll"):
         out["warning"] = NO_CHANGE_NOTE
         out.setdefault("note", NO_CHANGE_NOTE)
@@ -1027,6 +1068,8 @@ def device_risk(tool: str, args: Any, tree: str = "") -> tuple:
         return RISK_MEDIUM, "点击"
     if t in ("mac_press", "mac_click"):   # v4.0.48
         lab = _tree_label(tree, a.get("index"), a.get("x"), a.get("y"))
+        if not lab and t == "mac_click" and a.get("text"):   # v4.0.59: click by its words
+            lab = str(a.get("text"))
         if lab and (HIGH_RISK_RE.search(lab) or SEND_RE.search(lab)):
             return RISK_HIGH, f"点击高风险按钮 {lab[:40]}"
         return RISK_MEDIUM, "点击"
@@ -1207,6 +1250,10 @@ class DeviceHub:
             err, args = validate_mac(tool, args or {}, self.last_tree(device_id) if tool == "mac_type" else "")
             if err:
                 return {"ok": False, "error": err, "bad_args": True}
+            if tool == "mac_click" and "text" in args and self._mac_feature(device_id, "click_text") is False:   # v4.0.59
+                return {"ok": False, "error": OLD_MAC_NOTE.format(what="按字点击（mac_click text）"), "bad_args": True}
+            if tool == "mac_open" and args.get("background") and self._mac_feature(device_id, "open_background") is False:
+                args = {k: v for k, v in args.items() if k != "background"}   # an older app opens it the usual way
             self._fill_seq(tool, args, device_id)
             res = await self._call(tool, args, ttl, device_id, fast)
             res = await self._stale(tool, res, device_id)
@@ -1275,6 +1322,17 @@ class DeviceHub:
                 # clears it, so a stale seq is never sent with the next index action
                 seq = str(r.get("seq") or "").strip().lower()
                 self.ui_seqs[key] = self.ui_seqs[""] = seq if SEQ_RE.match(seq) else ""
+
+    def _mac_feature(self, device_id: str, key: str):
+        """v4.0.59: a feature flag of the Mac the call goes to (its hello / status features): True / False, or None when
+        no Mac is known yet (the call is queued and the app answers for itself)."""
+        macs = [d for d in self.devices() if "mac.control" in (d.get("caps") or [])]
+        if device_id:
+            macs = [d for d in macs if d.get("id") == device_id] or macs
+        online = [d for d in macs if d.get("online")] or macs
+        if not online:
+            return None
+        return bool((online[0].get("features") or {}).get(key))
 
     def last_tree(self, device_id: str = "") -> str:
         return self.ui_trees.get(device_id or "", "") or self.ui_trees.get("", "")
@@ -1446,7 +1504,8 @@ class DeviceHub:
             {"id": d["id"], "name": d.get("name") or "", "online": d["online"], "last_seen": d.get("last_seen"),
              "macos": (d.get("features") or {}).get("macos") or "", "version": (d.get("features") or {}).get("version") or "",
              "permissions": (d.get("features") or {}).get("permissions") or {},
-             "stopped": bool((d.get("features") or {}).get("stopped"))} for d in self.macs()],
+             "stopped": bool((d.get("features") or {}).get("stopped")),
+             "cdp": (d.get("features") or {}).get("cdp") or {}} for d in self.macs()],
             "tools": list(MAC_TOOLS)}
 
     # ------------------------------------------------------------- v4.0.9 界面控制自检

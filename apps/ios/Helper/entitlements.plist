@@ -10,4 +10,6 @@
   <key>com.apple.backboardd.launchapplications</key><true/>
   <!-- v4.0.40: memorystatus_control (jetsam band of aiw and the watcher) -->
   <key>com.apple.private.memorystatus</key><true/>
+  <!-- v4.0.58: scheduled wakes for the keep-alive watcher (IOPMSchedulePowerEvent; root also suffices) -->
+  <key>com.apple.iokit.wakerequest</key><true/>
 </dict></plist>

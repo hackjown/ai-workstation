@@ -1365,6 +1365,158 @@ static void watchNote(NSString *msg) {
     if (fp) { fprintf(fp, "%s\n", msg.UTF8String); fclose(fp); chmod("/tmp/aiw-keepalive-note", 0666); }
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------------
+// v4.0.58 守护心跳日志 + 定时唤醒. On 2026-12-17 aiw was gone 03:26-06:40 and the watcher logged nothing after 03:25:
+// either iOS deep sleep froze it or it was killed, and nothing on the phone could tell which. Three small changes:
+//  1. A heartbeat line every 5 min in /tmp/aiw-guard-log (epoch, local time, whether aiw is alive, the app heartbeat's
+//     age, battery, the next scheduled wake, the last action), kept under 48 KB (the older half is dropped). A tick that
+//     comes much later than planned logs the gap, so 自检 shows "守护停了 N 分钟" instead of silence.
+//  2. The 30 s wait follows the wall clock (dispatch_semaphore_wait + dispatch_walltime) instead of sleep(): sleep()
+//     counts only awake time, so after a deep sleep it kept waiting; a wall-clock deadline that passed while asleep
+//     fires at the first moment the CPU runs again.
+//  3. A scheduled wake (IOPMSchedulePowerEvent, type "wake"; powerd takes it from root - the watcher runs as root - or
+//     with com.apple.iokit.wakerequest, added to Helper/entitlements.plist) so the phone does not sleep through the
+//     night with the watcher frozen: every 12 min, only between 00:00 and 07:00 local time or while aiw is dead / its
+//     heartbeat stopped. Battery-aware: none under 20 % on battery, every 30 min under 40 % on battery. A short
+//     PreventUserIdleSystemSleep assertion covers a tick that relaunches aiw (released at the next tick, ~30 s), so a
+//     relaunch is not cut off by the phone falling asleep again. IOKit is reached with dlsym (the iOS SDK ships no
+//     IOPMLib.h). Nothing here can be verified off a real device: every return code goes into the log.
+// ---------------------------------------------------------------------------------------------------------------------
+static const char *kGuardLogFile = "/tmp/aiw-guard-log";
+#define AIW_GUARD_LOG_MAX (48 * 1024)
+#define AIW_GUARD_HB_EVERY 300
+#define AIW_GUARD_WAKE_EVERY 720
+#define AIW_GUARD_WAKE_LOWBAT 1800
+
+static void guardLog(NSString *line) {
+    time_t now = time(NULL);
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    char ts[32];
+    strftime(ts, sizeof ts, "%m-%d %H:%M:%S", &tmv);
+    struct stat st;
+    if (stat(kGuardLogFile, &st) == 0 && st.st_size > AIW_GUARD_LOG_MAX) {
+        NSData *d = [NSData dataWithContentsOfFile:@(kGuardLogFile)];
+        NSUInteger keep = AIW_GUARD_LOG_MAX / 2;
+        if (d.length > keep) {
+            NSData *tail = [d subdataWithRange:NSMakeRange(d.length - keep, keep)];
+            const char *b = (const char *)tail.bytes;
+            NSUInteger off = 0;
+            while (off < tail.length && b[off] != '\n') off++;   // start at a whole line
+            if (off < tail.length) off++;
+            [[tail subdataWithRange:NSMakeRange(off, tail.length - off)] writeToFile:@(kGuardLogFile) atomically:NO];
+        }
+    }
+    FILE *fp = fopen(kGuardLogFile, "a");
+    if (fp) { fprintf(fp, "%ld %s %s\n", (long)now, ts, line.UTF8String); fclose(fp); chmod(kGuardLogFile, 0666); }
+}
+
+static void *guardIOKit(void) {
+    static void *h = NULL;
+    if (!h) h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+    return h;
+}
+
+/// battery percent (-1 = unknown) and whether it is on external power
+static int guardBattery(BOOL *external) {
+    *external = NO;
+    void *h = guardIOKit();
+    if (!h) return -1;
+    typedef CFTypeRef (*InfoFn)(void);
+    typedef CFArrayRef (*ListFn)(CFTypeRef);
+    typedef CFDictionaryRef (*DescFn)(CFTypeRef, CFTypeRef);
+    InfoFn info = (InfoFn)dlsym(h, "IOPSCopyPowerSourcesInfo");
+    ListFn list = (ListFn)dlsym(h, "IOPSCopyPowerSourcesList");
+    DescFn desc = (DescFn)dlsym(h, "IOPSGetPowerSourceDescription");
+    if (!info || !list || !desc) return -1;
+    CFTypeRef blob = info();
+    if (!blob) return -1;
+    int pct = -1;
+    CFArrayRef srcs = list(blob);
+    if (srcs) {
+        for (CFIndex i = 0; i < CFArrayGetCount(srcs) && pct < 0; i++) {
+            NSDictionary *d = (__bridge NSDictionary *)desc(blob, CFArrayGetValueAtIndex(srcs, i));
+            NSNumber *cur = d[@"Current Capacity"], *max = d[@"Max Capacity"];
+            if (cur && max.intValue > 0) pct = (int)lround(cur.doubleValue * 100.0 / max.doubleValue);
+            if ([d[@"Power Source State"] isEqual:@"AC Power"] || [d[@"Is Charging"] boolValue]) *external = YES;
+        }
+        CFRelease(srcs);
+    }
+    CFRelease(blob);
+    return pct;
+}
+
+static time_t gWakeAt = 0;      // the wake this watcher scheduled (0 = none)
+static int gWakeRc = 1;         // last IOPMSchedulePowerEvent result (logged when it changes)
+static CFStringRef const kGuardWakeId = CFSTR("com.hackjown.aiworkstation.guard");
+
+static int guardWakeCall(const char *sym, time_t at) {
+    void *h = guardIOKit();
+    typedef int (*SchedFn)(CFDateRef, CFStringRef, CFStringRef);
+    SchedFn fn = h ? (SchedFn)dlsym(h, sym) : NULL;
+    if (!fn) return -1;
+    CFDateRef date = CFDateCreate(NULL, (CFAbsoluteTime)at - kCFAbsoluteTimeIntervalSince1970);
+    int rc = fn(date, kGuardWakeId, CFSTR("wake"));
+    CFRelease(date);
+    return rc;
+}
+
+static void guardCancelWake(void) {
+    if (gWakeAt > 0) guardWakeCall("IOPMCancelScheduledPowerEvent", gWakeAt);
+    gWakeAt = 0;
+}
+
+/// keep one wake scheduled `period` seconds ahead while `want`; cancel it otherwise
+static void guardPlanWake(BOOL want, int period, time_t now) {
+    if (!want) { guardCancelWake(); return; }
+    if (gWakeAt > now + 5) return;            // the next one is already set
+    gWakeAt = 0;
+    time_t at = now + period;
+    int rc = guardWakeCall("IOPMSchedulePowerEvent", at);
+    if (rc == 0) gWakeAt = at;
+    if (rc != gWakeRc) {
+        gWakeRc = rc;
+        guardLog(rc == 0 ? [NSString stringWithFormat:@"定时唤醒已可用（每 %d 分钟）", period / 60]
+                         : [NSString stringWithFormat:@"预约唤醒失败 rc=0x%x（深睡时守护可能被冻住）", rc]);
+    }
+}
+
+static uint32_t gAwakeId = 0;
+/// a brief PreventUserIdleSystemSleep assertion (released by guardAwakeEnd at the next tick)
+static void guardAwakeBegin(NSString *why) {
+    if (gAwakeId) return;
+    void *h = guardIOKit();
+    typedef int (*CreateFn)(CFStringRef, uint32_t, CFStringRef, uint32_t *);
+    CreateFn fn = h ? (CreateFn)dlsym(h, "IOPMAssertionCreateWithName") : NULL;
+    if (!fn) return;
+    uint32_t aid = 0;
+    if (fn(CFSTR("PreventUserIdleSystemSleep"), 255, (__bridge CFStringRef)why, &aid) == 0) gAwakeId = aid;
+}
+static void guardAwakeEnd(void) {
+    if (!gAwakeId) return;
+    void *h = guardIOKit();
+    typedef int (*ReleaseFn)(uint32_t);
+    ReleaseFn fn = h ? (ReleaseFn)dlsym(h, "IOPMAssertionRelease") : NULL;
+    if (fn) fn(gAwakeId);
+    gAwakeId = 0;
+}
+
+/// wait `secs` of wall-clock time (a deadline that passed during deep sleep fires as soon as the CPU runs again)
+static void guardSleep(int secs) {
+    static dispatch_semaphore_t sem;
+    if (!sem) sem = dispatch_semaphore_create(0);
+    dispatch_semaphore_wait(sem, dispatch_walltime(NULL, (int64_t)secs * NSEC_PER_SEC));
+}
+
+static BOOL guardNight(time_t now) {
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    return tmv.tm_hour < 7;
+}
+
+static NSString *gGuardLast = @"启动";
+
 static const char *kWatchPidFile = "/tmp/aiw-keepalive-watch.pid";
 static const char *kWatchWantFile = "/tmp/aiw-keepalive-want";
 static const char *kWatchHbFile = "/tmp/aiw-keepalive-hb";
@@ -1414,21 +1566,32 @@ static int cmdKeepaliveWatch(pid_t targetPid, NSString *bundleId) {
     int nLaunch = 0;
     time_t holdUntil = 0;
     boostJetsam(getpid(), "守护");
+    guardLog([NSString stringWithFormat:@"守护启动 pid=%d（v4.0.58：心跳每 %d 分钟，夜间/aiw 不在时定时唤醒）", getpid(), AIW_GUARD_HB_EVERY / 60]);
+    time_t lastTick = time(NULL), lastBeat = 0;
     for (;;) {
-        // v4.0.31 power: wake every 30s instead of 5s (6x fewer wakeups/day)
-        sleep(30);
+        // v4.0.31 power: wake every 30s instead of 5s (6x fewer wakeups/day). v4.0.58: on the wall clock (guardSleep)
+        guardSleep(30);
+        guardAwakeEnd();
         // Stop automatically if user disabled keep-alive
         if (access(kWatchWantFile, F_OK) != 0) break;
 
         @autoreleasepool {
+            time_t tickAt = time(NULL);
+            if (tickAt - lastTick > 150) {   // planned 30 s: the watcher did not run in between
+                guardLog([NSString stringWithFormat:@"守护停了 %ld 分钟没运行（系统深度睡眠或守护被挂起），%@", (long)((tickAt - lastTick) / 60),
+                          gWakeAt ? @"已预约过唤醒" : @"当时没有预约唤醒"]);
+            }
+            lastTick = tickAt;
             pid_t cur = (targetPid > 1 && kill(targetPid, 0) == 0) ? targetPid : findAiwPid();
             BOOL dead = (cur <= 0);
             BOOL frozen = NO;
+            long hbAge = -1;
             if (!dead) {
                 targetPid = cur;
                 struct stat st;
                 if (stat(kWatchHbFile, &st) == 0) {
                     time_t age = time(NULL) - st.st_mtime;
+                    hbAge = (long)age;
                     // Heartbeat stale > 180s (3 missed 60s ticks) while not in foreground -> iOS suspended Aiw
                     if (age >= 180) {
                         NSString *front = helperFrontBundle();
@@ -1436,7 +1599,24 @@ static int cmdKeepaliveWatch(pid_t targetPid, NSString *bundleId) {
                     }
                 }
             }
+            // v4.0.58: battery-aware scheduled wake, and the heartbeat line
+            BOOL external = NO;
+            int bat = guardBattery(&external);
+            BOOL lowBat = bat >= 0 && bat < 20 && !external;
+            int period = (bat >= 0 && bat < 40 && !external) ? AIW_GUARD_WAKE_LOWBAT : AIW_GUARD_WAKE_EVERY;
+            guardPlanWake(!lowBat && (guardNight(tickAt) || dead || frozen), period, tickAt);
+            if (tickAt - lastBeat >= AIW_GUARD_HB_EVERY) {
+                lastBeat = tickAt;
+                char wbuf[16] = "无";
+                if (gWakeAt) { struct tm wt; localtime_r(&gWakeAt, &wt); strftime(wbuf, sizeof wbuf, "%H:%M", &wt); }
+                guardLog([NSString stringWithFormat:@"心跳 aiw=%@ App心跳=%@ 电量=%@%@ 下次唤醒=%s 最近=%@",
+                          dead ? @"不在" : [NSString stringWithFormat:@"%d", cur],
+                          hbAge < 0 ? @"无" : [NSString stringWithFormat:@"%ld秒前", hbAge],
+                          bat < 0 ? @"?" : [NSString stringWithFormat:@"%d%%", bat], external ? @"(充电)" : @"",
+                          wbuf, gGuardLast]);
+            }
             if (!dead && !frozen) {
+                gGuardLast = @"正常";
                 // v4.0.45: aiw usually still looks alive at the first 30 s tick after a relaunch and then dies, which
                 // used to reset the backoff every time. Only a long, healthy run earns the short interval back.
                 if (lastLaunch == 0 || time(NULL) - lastLaunch >= 600) backoff = 60;
@@ -1447,11 +1627,11 @@ static int cmdKeepaliveWatch(pid_t targetPid, NSString *bundleId) {
             }
             // Do not relaunch while system phone call screen is active
             NSString *front = helperFrontBundle();
-            if ([front isEqualToString:@"com.apple.InCallService"]) continue;
+            if ([front isEqualToString:@"com.apple.InCallService"]) { gGuardLast = @"通话中不拉起"; continue; }
 
             time_t now = time(NULL);
-            if (now - lastLaunch < backoff) continue;
-            if (now < holdUntil) continue;
+            if (now - lastLaunch < backoff) { gGuardLast = [NSString stringWithFormat:@"等退避 %d 秒", backoff]; continue; }
+            if (now < holdUntil) { gGuardLast = @"反复退出，暂停中"; continue; }
             // v4.0.40: 4 relaunches within 10 minutes = aiw dies right after each start (a crash loop or memory):
             // stop for 10 minutes instead of burning battery, and say so in the app's log
             int recent = 0;
@@ -1462,19 +1642,30 @@ static int cmdKeepaliveWatch(pid_t targetPid, NSString *bundleId) {
                 memset(launches, 0, sizeof(launches));
                 watchNote([NSString stringWithFormat:@"10 分钟内已拉起 %d 次仍反复退出，暂停 10 分钟（%@）", recent,
                            dead ? @"进程已不在" : @"心跳停了"]);
+                guardLog([NSString stringWithFormat:@"10 分钟内拉起 %d 次仍反复退出，暂停 10 分钟", recent]);
+                gGuardLast = @"反复退出，暂停中";
                 continue;
             }
             lastLaunch = now;
             launches[nLaunch++ % 6] = now;
+            guardAwakeBegin(@"aiw guardian relaunch");   // released at the next tick (~30 s)
             if (relaunchAiwBackground(bundleId)) {
                 // Touch heartbeat so we give freshly launched Aiw time to boot and take over
                 FILE *fp = fopen(kWatchHbFile, "w");
                 if (fp) { fprintf(fp, "%ld\n", (long)now); fclose(fp); chmod(kWatchHbFile, 0666); }
                 backoff = backoff < 120 ? 120 : (backoff < 300 ? 300 : (backoff < 600 ? 600 : 1800));
                 watchNote([NSString stringWithFormat:@"已在后台拉起 aiw（%@），下次最早 %d 秒后", dead ? @"进程已不在" : @"心跳停了", backoff]);
+                guardLog([NSString stringWithFormat:@"已拉起 aiw（%@）", dead ? @"进程已不在" : @"心跳停了"]);
+                gGuardLast = @"已拉起 aiw";
+            } else {
+                guardLog(@"拉起 aiw 失败");
+                gGuardLast = @"拉起失败";
             }
         }
     }
+    guardAwakeEnd();
+    guardCancelWake();
+    guardLog(@"守护退出（保活已关闭）");
     unlink(kWatchPidFile);
     return 0;
 }

@@ -286,7 +286,7 @@ final class UIControl {
     private func snapshot(store: Bool) -> Snap {
         let r = (try? readNodes(maxDepth: 25, maxNodes: 200, budget: store ? Self.readBudget : Self.preReadBudget,
                                 retries: store ? Self.emptyRetries : 0)) ?? ([], "", 0)
-        if store && !r.0.isEmpty { lastNodes = r.0 }
+        if store && !r.0.isEmpty { lastNodes = r.0; lastLimits = (depth: 25, nodes: 200) }
         return Snap(nodes: r.0, fg: frontBundle() ?? "", pix: pixelSig())
     }
 
@@ -379,6 +379,7 @@ final class UIControl {
         if shown < lines.count { text += "\n…（还有 \(lines.count - shown) 个元素，要全部请调用 ui_tree）" }
         out["tree"] = text
         out["tree_count"] = lines.count
+        if !post.nodes.isEmpty { out["seq"] = Self.seqOf(post.nodes, fg: post.fg) }   // v4.0.58: the indices in `tree`
         out["settle_ms"] = settle.ms
         out["verify_ms"] = Int(Date().timeIntervalSince(t0) * 1000)
         if lastReadPartial { out["tree_partial"] = true }
@@ -608,6 +609,35 @@ final class UIControl {
     struct Node { let role: String; let label: String; let value: String; let frame: CGRect; let traits: UInt64; let depth: Int
                   var ref: AnyObject? = nil }
     private var lastNodes: [Node] = []
+    /// v4.0.58 画面序号: the limits of the read lastNodes came from (a seq check reads again with the same ones)
+    private var lastLimits = (depth: 25, nodes: 300)
+
+    /// v4.0.58 画面序号 (seq, the server's device_bridge SEQ_INDEX_TOOLS): a short hash of what an index points at - each
+    /// node's role and depth, the label of the tappable ones, and the foreground app. Values, plain labels and frames are
+    /// left out on purpose, so a clock or a progress label does not make every index stale; replaced rows or a new page
+    /// do change it. FNV-1a, 8 hex digits (the same recipe as the Mac's MacControl.seqOf).
+    static func seqOf(_ nodes: [Node], fg: String) -> String {
+        var h: UInt32 = 2166136261
+        func eat(_ s: String) {
+            for b in s.utf8 { h ^= UInt32(b); h = h &* 16777619 }
+            h ^= 0x1F; h = h &* 16777619
+        }
+        eat(fg)
+        for n in nodes { eat("\(n.depth)\(n.role)" + (tappable(n) ? n.label : "")) }
+        return String(format: "%08x", h)
+    }
+
+    /// v4.0.58: an index action carrying `seq` runs only on the screen the model saw. A fresh read with the same limits:
+    /// another seq refuses ("STALE", the server answers with the new tree); the same one keeps the fresh nodes. A read
+    /// that ran out of time proves nothing, so it never refuses.
+    private func checkSeq(_ a: [String: Any]) throws {
+        guard let want = a["seq"] as? String, !want.isEmpty else { return }
+        let (nodes, _, _) = try readNodes(maxDepth: lastLimits.depth, maxNodes: lastLimits.nodes)
+        guard !nodes.isEmpty, !lastReadPartial else { return }
+        let now = Self.seqOf(nodes, fg: frontBundle() ?? "")
+        if now != want { throw Fail(msg: "STALE 画面已经变了（序号 \(want) → \(now)），这一步没有执行：按最新控件树重新选序号") }
+        lastNodes = nodes
+    }
 
     private static func attr(_ n: Int) -> UnsafeRawPointer { UnsafeRawPointer(bitPattern: n)! }
 
@@ -807,11 +837,13 @@ final class UIControl {
         let (nodes, source, pid) = try readNodes(maxDepth: maxDepth, maxNodes: maxNodes)
         let readMs = Int(Date().timeIntervalSince(t0) * 1000)
         lastNodes = nodes
+        lastLimits = (depth: maxDepth, nodes: maxNodes)
         let (lines, json) = render(nodes)
         var out: [String: Any] = ["count": nodes.count, "source": source, "pid": Int(pid),
                                   "screen": [Int(screen.width), Int(screen.height)], "text": lines.joined(separator: "\n"),
                                   "note": "坐标是屏幕点（左上角原点）；ui_tap 用 index 点元素（优先无障碍点击）"]
         if let b = frontBundle() { out["bundle_id"] = b }
+        if !nodes.isEmpty { out["seq"] = Self.seqOf(nodes, fg: frontBundle() ?? "") }   // v4.0.58
         if nodes.count <= 120 { out["nodes"] = json }
         out["read_ms"] = readMs
         if lastReadPartial { out["partial"] = true; out["note"] = "控件树读取超时，只返回了已读到的部分（界面可能还在加载/动画）" }
@@ -1201,6 +1233,7 @@ final class UIControl {
         var what: [String: Any] = [:]
         var target: Node?
         if let i = Self.int(a["index"]) {
+            try checkSeq(a)   // v4.0.58
             guard i >= 0, i < lastNodes.count else { throw Fail(msg: "没有序号 \(i) 的元素：先调用 ui_tree（共 \(lastNodes.count) 个）") }
             let n = lastNodes[i]
             target = n
@@ -1298,6 +1331,7 @@ final class UIControl {
         guard !text.isEmpty else { throw Fail(msg: "text 为空") }
         var n: Node?
         if let i = Self.int(a["index"]) {
+            try checkSeq(a)   // v4.0.58
             guard i >= 0, i < lastNodes.count else { throw Fail(msg: "没有序号 \(i) 的元素：先调用 ui_tree") }
             n = lastNodes[i]
         }
@@ -2009,6 +2043,30 @@ final class KeepAlive {
         if inCall { return "通话保活中" }
         if !wanted { return "未启用（开启「控制 iPhone 界面」或「全面控制电话」后生效）" }
         return UIControl.shared.available ? "待命（退到后台自动启用巨魔原生省电断言，零音频）" : "待命（退到后台启用 60 秒静音保活）"
+    }
+
+    /// v4.0.58 守护心跳: the last lines of the watcher's own log (aiwhelper writes one every 5 min, plus starts, relaunches
+    /// and "守护停了 N 分钟"), oldest first, with a ⚠️ line wherever two lines are more than 12 minutes apart, so a night
+    /// the watcher was frozen or killed shows up as a gap. Lines are "<epoch> <MM-dd HH:mm:ss> <text>"; the epoch is
+    /// dropped for display.
+    static func guardHeartbeats(last: Int = 14) -> [String] {
+        guard let raw = try? String(contentsOfFile: "/tmp/aiw-guard-log", encoding: .utf8) else {
+            return ["（还没有守护心跳：开启后台保活、装 v4.0.58 后由 aiwhelper 写入）"]
+        }
+        let lines = raw.split(separator: "\n").suffix(last)
+        var out: [String] = []
+        var prev: TimeInterval = 0
+        for l in lines {
+            let parts = l.split(separator: " ", maxSplits: 1)
+            guard parts.count == 2, let t = TimeInterval(parts[0]) else { out.append(String(l)); continue }
+            if prev > 0 && t - prev > 12 * 60 { out.append("⚠️ 这里断了 \(Int((t - prev) / 60)) 分钟没有守护记录") }
+            prev = t
+            out.append(String(parts[1]))
+        }
+        if prev > 0 && Date().timeIntervalSince1970 - prev > 12 * 60 {
+            out.append("⚠️ 最后一条守护记录在 \(Int((Date().timeIntervalSince1970 - prev) / 60)) 分钟前（守护可能已停）")
+        }
+        return out
     }
 
     /// v4.0.29: detached TrollStore root helper watchdog so if iOS suspends or Jetsam-kills Aiw during a WeChat/phone

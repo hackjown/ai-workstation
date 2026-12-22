@@ -566,6 +566,9 @@ struct AutoUnlockSettingsView: View {
         out.append("—— 保活记录 ——")
         out += AiwDiag.lines("保活", last: 40)
         out.append("")
+        out.append("—— 守护心跳（aiwhelper，每 5 分钟一条；有 ⚠️ 的地方就是守护没在跑）——")   // v4.0.58
+        out += KeepAlive.guardHeartbeats()
+        out.append("")
         out.append("—— 其他记录 ——")
         out += AiwDiag.lines(last: 400).filter { !$0.contains("[解锁]") && !$0.contains("[保活]") && !$0.contains("[退出]") }.suffix(20)
         return out.joined(separator: "\n")

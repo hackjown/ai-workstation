@@ -119,6 +119,37 @@ final class Safety {
         return nil
     }
 
+    /// v4.0.58 per-target safety (after OpenSkydive PR #65, 2026-12-21: their native executor checked only the app in
+    /// front, while background input could still reach a browser or a password manager). Background clicks, scrolls,
+    /// typing and keys go to the app that owns the target window, which may not be in front, so that app is checked:
+    /// the same banking / payment deny list as the front app, plus password managers and terminals, which take no
+    /// background input at all (a hidden Return in a terminal runs a command; a password manager holds every login).
+    /// They can still be used in front, where the user sees each step. Browsers stay allowed: driving Chrome in the
+    /// background is what the SkyLight route is for, and sending / high-risk steps ask the user first on the server.
+    static let bgOnlyBundles: Set<String> = ["com.1password.1password", "com.agilebits.onepassword7", "com.agilebits.onepassword-osx",
+                                              "com.apple.keychainaccess", "com.apple.passwords", "com.bitwarden.desktop",
+                                              "org.keepassxc.keepassxc", "com.dashlane.dashlane", "com.lastpass.lastpassmacdesktop",
+                                              "com.apple.terminal", "com.googlecode.iterm2", "dev.warp.warp-stable",
+                                              "com.mitchellh.ghostty", "net.kovidgoyal.kitty", "io.alacritty"]
+    static let bgOnlyNames = ["1Password", "Bitwarden", "KeePassXC", "Dashlane", "LastPass", "钥匙串访问", "Keychain Access",
+                              "密码", "Passwords", "终端", "Terminal", "iTerm", "Warp", "Ghostty", "kitty", "Alacritty"]
+    static func bgOnlyDenied(bundle: String, name: String) -> Bool {
+        if bgOnlyBundles.contains(bundle.lowercased()) { return true }
+        let n = name.trimmingCharacters(in: .whitespaces).lowercased()
+        return !n.isEmpty && bgOnlyNames.contains { $0.lowercased() == n }
+    }
+
+    /// nil = background input may go to this app; else the refusal text
+    func targetRefusal(_ app: NSRunningApplication) -> String? {
+        let b = app.bundleIdentifier ?? "", n = app.localizedName ?? ""
+        let shown = n.isEmpty ? b : n
+        if appDenied(bundle: b, name: n) { return Self.refusedText + "（目标窗口属于 \(shown)）" }
+        if Self.bgOnlyDenied(bundle: b, name: n) {
+            return "REFUSED 安全限制：aiw 不会往密码管理器或终端（\(shown)）发送后台点击、滚动或按键，请把它切到前台由你确认后再操作"
+        }
+        return nil
+    }
+
     /// a result about to be sent: nil = fine; else the refusal (the result is dropped)
     func refusal(tool: String, result r: JSON) -> String? {
         let fb = r.s("foreground"), fn = r.s("foreground_name")

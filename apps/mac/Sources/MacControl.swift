@@ -26,9 +26,40 @@ final class MacControl: ObservableObject {
     /// v4.0.57 后台点击（不动鼠标）: coordinate clicks go to the window under the point as events posted to its app
     /// (BgPointer); the menu-bar switch turns it off. A click that changed nothing is retried with the real pointer.
     @Published var bgClicks = UserDefaults.standard.object(forKey: "bg_clicks") as? Bool ?? true
-    /// v4.0.58 SkyLight 后台路线（实验，默认关）: Chromium / Electron windows get the SkyLight click, and mac_type /
-    /// mac_key with `app` type into that app in the background (SkyLight.swift)
-    @Published var skylight = UserDefaults.standard.bool(forKey: "skylight_route")
+    /// v4.0.58 SkyLight 后台路线 (SkyLight.swift): "auto" (default) = Chromium / Electron windows only, "all" = every app
+    /// window, "off". Covered windows get the SkyLight click and scroll, and mac_type / mac_key with `app` type into them
+    /// in the background.
+    ///
+    /// Why auto is the default: OpenSkydive made SkyLight the default route for Electron targets on 2026-12-19 after
+    /// measuring Obsidian and Discord at 3/3 click, 3/3 CJK / emoji type (read back through AX) and 3/3 key, with zero
+    /// front-app switches, while the public route switched the front app 3/3 times (their bench/skylight/apps-results.json).
+    /// Chromium drops the public background events BgPointer posts, so without SkyLight every click into an Electron app
+    /// or Chrome ended up on the real pointer anyway. Native AppKit apps take the public route fine, and SkyLight is a
+    /// private API, so they stay off it unless the user picks "all". Nothing is posted when a SkyLight symbol is missing
+    /// (SkyLight.available), and a click / scroll that changed nothing still falls back to the real pointer.
+    /// The old v4.0.58 switch (skylight_route, default off): on -> "all", an explicit off -> "off".
+    @Published var skylightMode: String = MacControl.loadSkylightMode()
+    static let skylightModes = ["auto", "all", "off"]
+    private static func loadSkylightMode() -> String {
+        let d = UserDefaults.standard
+        if let m = d.string(forKey: "skylight_mode"), skylightModes.contains(m) { return m }
+        if let old = d.object(forKey: "skylight_route") as? Bool { return old ? "all" : "off" }
+        return "auto"
+    }
+    /// the SkyLight route is on for some windows
+    var skylight: Bool { skylightMode != "off" && SkyLight.available }
+    /// whether a window of this process gets the SkyLight route (OpenSkydive InputRoute.useSkyLight(for:))
+    func useSkyLight(pid: pid_t) -> Bool {
+        guard SkyLight.available else { return false }
+        switch skylightMode {
+        case "all": return true
+        case "auto": return SkyLight.isChromium(pid: pid)
+        default: return false
+        }
+    }
+    /// v4.0.58 画面序号: the seq of the tree the last tree() read, and the read's limits (a check reads with the same ones)
+    private var lastSeq = ""
+    private var lastLimits = (depth: 30, nodes: 250)
     private var lastNodes: [Node] = []
     private let nodesLock = NSLock()
     private var generation = 0            // bumped by cancel(): a running action checks it between steps
@@ -58,10 +89,11 @@ final class MacControl: ObservableObject {
             UserDefaults.standard.set(on, forKey: "bg_clicks")
         }
     }
-    func setSkylight(_ on: Bool) {
+    func setSkylightMode(_ m: String) {
+        guard Self.skylightModes.contains(m) else { return }
         DispatchQueue.main.async {
-            self.skylight = on
-            UserDefaults.standard.set(on, forKey: "skylight_route")
+            self.skylightMode = m
+            UserDefaults.standard.set(m, forKey: "skylight_mode")
         }
     }
     func cancel() { generation &+= 1 }
@@ -85,7 +117,7 @@ final class MacControl: ObservableObject {
         case "mac_tree": return try tree(maxDepth: a.i("max_depth") ?? 30, maxNodes: a.i("max_nodes") ?? 250)
         case "mac_screenshot": return try await screenshot(maxSide: a.i("max_side") ?? 1440, quality: a.d("quality") ?? 0.6)
         case "mac_open": return try await openAction(a, gen)
-        case "mac_press": return try await press(a.i("index") ?? -1, gen, pointer: a.s("pointer"))
+        case "mac_press": return try await press(a.i("index") ?? -1, gen, pointer: a.s("pointer"), seq: a.s("seq"))
         case "mac_click": return try await click(a, gen)
         case "mac_type":
             if !a.s("app").isEmpty { return try await bgType(a, gen) }
@@ -224,21 +256,64 @@ final class MacControl: ObservableObject {
 
     func tree(maxDepth: Int = 30, maxNodes: Int = 250) throws -> JSON {
         let (nodes, title) = readNodes(maxDepth: maxDepth, maxNodes: maxNodes)
-        nodesLock.lock(); lastNodes = nodes; nodesLock.unlock()
         let app = frontApp()
+        let seq = Self.seqOf(nodes, foreground: app?.bundleIdentifier ?? "", title: title)
+        nodesLock.lock(); lastNodes = nodes; lastSeq = seq; lastLimits = (depth: maxDepth, nodes: maxNodes); nodesLock.unlock()
         return ["tree": render(nodes), "nodes": nodes.count, "foreground": app?.bundleIdentifier ?? "",
-                "foreground_name": app?.localizedName ?? "", "window_title": title, "screen": screenPoints()]
+                "foreground_name": app?.localizedName ?? "", "window_title": title, "screen": screenPoints(), "seq": seq]
     }
 
-    /// after an action: wait a moment, read the tree again, say whether anything changed
+    /// v4.0.58 画面序号 (seq): a short hash of what an index points at - each node's role and depth, the label of the
+    /// pressable ones, the frontmost app and the window title (digits dropped: an unread count in a title is not a new
+    /// screen). Values, plain text and frames are left out on purpose, so a ticking clock or a progress label does not
+    /// make every index stale; a list whose rows were replaced or a new page does change it. FNV-1a, 8 hex digits.
+    static func seqOf(_ nodes: [Node], foreground: String, title: String) -> String {
+        var h: UInt32 = 2166136261
+        func eat(_ s: String) { for b in s.utf8 { h ^= UInt32(b); h = h &* 16777619 } ; h ^= 0x1F; h = h &* 16777619 }
+        eat(foreground)
+        eat(String(title.unicodeScalars.filter { !CharacterSet.decimalDigits.contains($0) }))
+        for n in nodes { eat("\(n.depth)\(n.role)" + (n.pressable ? n.label : "")) }
+        return String(format: "%08x", h)
+    }
+
+    /// v4.0.58: an index action that carries `seq` runs only on the screen the model saw. A fresh read with the same
+    /// limits as the last tree; a different seq refuses (the server answers with the new tree), the same one replaces the
+    /// remembered nodes with the fresh ones. "STALE" at the start of the error is the server's marker.
+    private func checkSeq(_ want: String) throws {
+        guard !want.isEmpty else { return }
+        nodesLock.lock(); let lim = lastLimits; nodesLock.unlock()
+        let r = try tree(maxDepth: lim.depth, maxNodes: lim.nodes)
+        let now = r.s("seq")
+        if now != want {
+            throw MacError("STALE 画面已经变了（序号 \(want) → \(now)），这一步没有执行：按最新控件树重新选序号")
+        }
+    }
+
+    /// after an action: read the tree every ~80 ms and return as soon as it changed and held still for one read (or at
+    /// `wait`, the old fixed pause, now the ceiling); at least 150 ms first so the app can start reacting. v4.0.58:
+    /// before, it always slept `wait` (0.35-1.5 s) and read once.
     private func after(_ before: String, _ extra: JSON = [:], wait: Double = 0.45) async -> JSON {
-        try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+        let t0 = Date()
+        let ceiling = max(0.15, wait)
+        try? await Task.sleep(nanoseconds: 150_000_000)
         var r = (try? tree()) ?? [:]
-        let now = r.s("tree") + "|" + r.s("foreground") + "|" + r.s("window_title")
-        r["changed"] = now != before
+        var prev = Self.key(r)
+        var changed = prev != before
+        while Date().timeIntervalSince(t0) < ceiling {
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            let r2 = (try? tree()) ?? r
+            let k2 = Self.key(r2)
+            r = r2
+            if k2 != before && k2 == prev { changed = true; break }   // changed, and still for one read
+            changed = k2 != before
+            prev = k2
+        }
+        r["changed"] = changed
+        r["settle_ms"] = Int(Date().timeIntervalSince(t0) * 1000)
         for (k, v) in extra { r[k] = v }
         return r
     }
+    private static func key(_ r: JSON) -> String { r.s("tree") + "|" + r.s("foreground") + "|" + r.s("window_title") }
     private func snapshot() -> String {
         let r = (try? tree()) ?? [:]
         return r.s("tree") + "|" + r.s("foreground") + "|" + r.s("window_title")
@@ -317,7 +392,8 @@ final class MacControl: ObservableObject {
         nodesLock.lock(); defer { nodesLock.unlock() }
         return i >= 0 && i < lastNodes.count ? lastNodes[i] : nil
     }
-    private func press(_ index: Int, _ gen: Int, pointer: String = "") async throws -> JSON {
+    private func press(_ index: Int, _ gen: Int, pointer: String = "", seq: String = "") async throws -> JSON {
+        try checkSeq(seq)
         if node(index) == nil { _ = try tree() }
         guard let n = node(index) else { throw MacError("没有序号 \(index) 的元素：先 mac_tree 再按") }
         let before = snapshot()
@@ -364,8 +440,9 @@ final class MacControl: ObservableObject {
     /// "real" = the real pointer moved and clicked
     @discardableResult
     private func clickAt(_ p: CGPoint, button: String, count: Int, pointer: String = "real") throws -> String {
+        try refuseTarget(at: p)
         if bgClicks && pointer != "real" && Self.accessibilityOK {
-            let r = BgPointer.click(at: p, button: button, count: count, skylight: skylight && SkyLight.available)
+            let r = BgPointer.click(at: p, button: button, count: count, skylight: { self.useSkyLight(pid: $0) })
             if r.ok { return r.route }
         }
         let right = button == "right"
@@ -394,6 +471,7 @@ final class MacControl: ObservableObject {
     private func typeAction(_ a: JSON, _ gen: Int) async throws -> JSON {
         let text = a.s("text")
         guard !text.isEmpty else { throw MacError("text 不能为空") }
+        if a.i("index") != nil { try checkSeq(a.s("seq")) }
         let before = snapshot()
         if let i = a.i("index"), let n = node(i) {
             // v4.0.55: a real click first - a field inside a web page (Safari / Chrome) ignores AXFocused, so the typing
@@ -423,15 +501,29 @@ final class MacControl: ObservableObject {
 
     // MARK: v4.0.58 background typing / keys into an app that is not in front (SkyLight route)
     private func bgTarget(_ a: JSON) throws -> BgKeys.Target {
-        guard skylight else {
-            throw MacError("后台输入没打开：在 Mac 菜单栏打开「SkyLight 后台输入（实验）」，或去掉 app 改在前台输入")
-        }
         guard SkyLight.available else { throw MacError("这台 Mac 不支持 SkyLight 后台输入（\(SkyLight.status)），去掉 app 改在前台输入") }
+        guard skylightMode != "off" else {
+            throw MacError("后台输入已关：在 Mac 菜单栏把「SkyLight 后台路线」改成「自动」或「所有 App」，或去掉 app 改在前台输入")
+        }
         guard let t = BgKeys.find(app: a.s("app")) else { throw MacError("没找到正在运行的「\(a.s("app"))」窗口") }
+        // v4.0.58 per-target safety (OpenSkydive #65): the app that would get the keys, not only the front one
+        if let why = Safety.shared.targetRefusal(t.app) { throw MacError(why) }
         if t.app.processIdentifier == frontApp()?.processIdentifier {
             throw MacError("「\(t.app.localizedName ?? a.s("app"))」已经在最前面：去掉 app 直接输入")
         }
+        guard useSkyLight(pid: t.app.processIdentifier) else {
+            throw MacError("「\(t.app.localizedName ?? a.s("app"))」不是 Chrome / Electron 类 App，「自动」模式下不后台输入："
+                           + "去掉 app 改在前台输入，或在菜单栏选「所有 App」")
+        }
         return t
+    }
+
+    /// v4.0.58 per-target safety: a click or scroll at a point goes to the app whose window is under it, which may not be
+    /// the front app (a background click never activates it). That app is checked against the same deny list.
+    private func refuseTarget(at p: CGPoint) throws {
+        guard let t = BgPointer.target(at: p), let app = NSRunningApplication(processIdentifier: t.pid),
+              app.processIdentifier != frontApp()?.processIdentifier else { return }
+        if let why = Safety.shared.targetRefusal(app) { throw MacError(why) }
     }
     private func bgType(_ a: JSON, _ gen: Int) async throws -> JSON {
         let text = a.s("text")
@@ -613,22 +705,49 @@ final class MacControl: ObservableObject {
     }
 
     // MARK: scroll
+    /// v4.0.58 后台滚动: with x, y on a window the SkyLight mode covers, the wheel events go to that window's app on the
+    /// SkyLight route (SkyLightScroll) and the real pointer stays put; "sl". A scroll that changed nothing there is done
+    /// again with the real pointer ("sl+real"); without x, y, with the mode off or no SkyLight, the real pointer as
+    /// before ("real").
     private func scroll(_ a: JSON, _ gen: Int) async throws -> JSON {
         let before = snapshot()
         let n = Int32(max(1, min(20, a.i("amount") ?? 5)))
-        if let x = a.d("x"), let y = a.d("y"),
-           let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: x, y: y), mouseButton: .left) {
+        let dir = a.s("direction")
+        guard ["up", "down", "left", "right"].contains(dir) else { throw MacError("direction 只能是 up/down/left/right") }
+        var point: CGPoint?
+        if let x = a.d("x"), let y = a.d("y") { point = CGPoint(x: x, y: y) }
+        if let p = point { try refuseTarget(at: p) }
+        let info: JSON = ["direction": dir, "amount": Int(n)]
+        if let p = point, bgClicks, a.s("pointer") != "real", Self.accessibilityOK, let t = BgPointer.target(at: p),
+           useSkyLight(pid: t.pid) {
+            let local = CGPoint(x: p.x - t.bounds.minX, y: p.y - t.bounds.minY)
+            // one wheel notch of the real scroll below = 3 lines, about 40 px
+            if SkyLightScroll.scroll(pid: t.pid, windowID: t.windowID, global: p, local: local, direction: dir,
+                                     pixels: Int(n) * 40, isCancelled: { self.generation != gen }) {
+                try check(gen)
+                let r = await after(before, info.merging(["method": "sl"]) { $1 }, wait: 0.35)
+                if (r["changed"] as? Bool) != false { return r }
+                try check(gen)
+                try realScroll(dir, n, at: p, gen)
+                return await after(before, info.merging(["method": "sl+real"]) { $1 }, wait: 0.35)
+            }
+        }
+        try realScroll(dir, n, at: point, gen)
+        return await after(before, info.merging(["method": "real"]) { $1 }, wait: 0.35)
+    }
+    private func realScroll(_ dir: String, _ n: Int32, at point: CGPoint?, _ gen: Int) throws {
+        if let p = point,
+           let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left) {
             move.post(tap: .cghidEventTap)
             usleep(40_000)
         }
         // direction = the content the user wants to see: down = what is below (the wheel goes negative)
         var dy: Int32 = 0, dx: Int32 = 0
-        switch a.s("direction") {
+        switch dir {
         case "down": dy = -1
         case "up": dy = 1
         case "right": dx = -1
-        case "left": dx = 1
-        default: throw MacError("direction 只能是 up/down/left/right")
+        default: dx = 1
         }
         for _ in 0..<n {
             try check(gen)
@@ -637,7 +756,6 @@ final class MacControl: ObservableObject {
             }
             usleep(35_000)
         }
-        return await after(before, ["direction": a.s("direction"), "amount": Int(n)], wait: 0.35)
     }
 
     // MARK: screenshot

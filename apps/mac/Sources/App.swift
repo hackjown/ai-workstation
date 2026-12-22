@@ -75,11 +75,18 @@ struct MenuPanel: View {
 
             Toggle("后台点击（不动鼠标）", isOn: Binding(get: { control.bgClicks }, set: { control.setBgClicks($0) }))
                 .font(.callout)
-            Text("aiw 点按钮时不移动你的鼠标；画画、拖动、滚动仍用真实鼠标。").font(.caption2).foregroundColor(.secondary)
-            Toggle("SkyLight 后台输入（实验）", isOn: Binding(get: { control.skylight }, set: { control.setSkylight($0) }))
-                .font(.callout)
-                .disabled(!SkyLight.available)
-            Text("Chrome、Electron 类 App（VS Code、Cursor、Slack…）也能后台点击，并可在不切换前台的情况下往它们里输字。用了系统私有接口，默认关。")
+            Text("aiw 点按钮、滚动时不移动你的鼠标；画画、拖动仍用真实鼠标。没反应时自动改用真实鼠标。").font(.caption2).foregroundColor(.secondary)
+            // v4.0.58: three states; 自动 is the default (MacControl.skylightMode says why)
+            Picker("SkyLight 后台路线", selection: Binding(get: { control.skylightMode }, set: { control.setSkylightMode($0) })) {
+                Text("自动（Chrome / Electron）").tag("auto")
+                Text("所有 App（实验）").tag("all")
+                Text("关").tag("off")
+            }
+            .font(.callout)
+            .disabled(!SkyLight.available)
+            Text(SkyLight.available
+                 ? "自动：Chrome 和 Electron 类 App（VS Code、Cursor、Slack、Obsidian、Discord…）用 SkyLight 后台点击、滚动，并可不切前台往里输字（默认）。所有 App：其他 App 也走这条路。用了系统私有接口，可随时关掉。密码管理器、终端和银行/支付类 App 不接受后台输入。"
+                 : "这台 Mac 不支持 SkyLight（\(SkyLight.status)），后台点击走普通路线。")
                 .font(.caption2).foregroundColor(.secondary)
 
             if bridge.running > 0 {

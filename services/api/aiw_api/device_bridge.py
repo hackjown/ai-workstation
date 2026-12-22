@@ -225,8 +225,8 @@ TOOLS: dict[str, tuple] = {
                   "index": {"type": "integer", "description": "输入框在 mac_tree 里的序号，可选"},
                   "enter": {"type": "boolean", "description": "输入后按回车（发送/提交），默认否"},
                   "app": {"type": "string", "description": "可选（v4.0.58）：往一个不在最前面的 App 后台输入（如 Cursor、Slack、Chrome），"
-                          "不切换前台、不动鼠标，输进它当前聚焦的输入框；要用户在 Mac 菜单栏打开「SkyLight 后台输入（实验）」。"
-                          "前台 App 不要给 app"}}, ["text"]),
+                          "不切换前台、不动鼠标，输进它当前聚焦的输入框；Chrome / Electron 类 App 默认可用（Mac 菜单栏「SkyLight 后台路线」"
+                          "选「所有 App」后其他 App 也行）。密码管理器、终端、银行/支付类 App 不接受后台输入。前台 App 不要给 app"}}, ["text"]),
     "mac_key": ("mac.control", True, "在 Mac 上按快捷键或单键：如 cmd+t（新标签页）、cmd+l（地址栏）、cmd+space（Spotlight）、"
                 "return、escape、tab、up/down/left/right、cmd+shift+4。会先请用户确认",
                 {"keys": {"type": "string", "description": "快捷键，用 + 连接，如 cmd+t"},
@@ -234,9 +234,12 @@ TOOLS: dict[str, tuple] = {
                  "app": {"type": "string", "description": "可选（v4.0.58）：把按键后台发给一个不在最前面的 App（同 mac_type 的 app），"
                          "不能和 hold_ms 一起用"}}, ["keys"]),
     "mac_scroll": ("mac.control", True, "在 Mac 上滚动：direction up/down/left/right，amount 1-20 格（默认 5），"
-                   "可给 x、y 先把鼠标移到那里再滚。会先请用户确认",
+                   "给 x、y 时滚动那里的窗口：Chrome / Electron 类窗口走 SkyLight 后台滚动，不动用户鼠标（v4.0.58，没反应自动改真实鼠标）；"
+                   "不给 x、y 就在鼠标当前位置滚。会先请用户确认",
                    {"direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
-                    "amount": {"type": "integer"}, "x": {"type": "number"}, "y": {"type": "number"}}, ["direction"]),
+                    "amount": {"type": "integer"}, "x": {"type": "number"}, "y": {"type": "number"},
+                    "pointer": {"type": "string", "enum": ["auto", "real"],
+                                "description": "auto（默认）= 能后台滚就不动鼠标；real = 直接用真实鼠标"}}, ["direction"]),
     "mac_drag": ("mac.control", True, "在 Mac 上按住鼠标拖动（画笔画线、框选、拖动图层/窗口/文件、拖滑块）：points 给 2-40 个关键点"
                  "（屏幕点），smooth=true 时连成平滑曲线（画线），false 时按折线走（框选、拖直线）。duration_ms 拖动时长，"
                  "hold_ms 先按住多久，modifiers 拖动时按住的键（shift/cmd/option/ctrl，如 PS 里 shift 画直线）。会先请用户确认",
@@ -318,7 +321,8 @@ def validate_ui(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dict
             if ms is None:
                 return "long_ms 要是数字", a
             out["long_ms"] = int(min(5000, max(300, ms)))
-        return None, out
+        err = _seq_arg(a, out)   # v4.0.58
+        return (err, a) if err else (None, out)
     if tool == "ui_type":
         t = a.get("text")
         if not isinstance(t, str) or not t:
@@ -333,7 +337,8 @@ def validate_ui(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dict
             out["index"] = int(i)
         if search_target(tree, out.get("index")):   # v4.0.22: 「搜索微信」 → 「微信」 in a search box
             out["text"] = clean_search_query(t)
-        return None, out
+        err = _seq_arg(a, out)   # v4.0.58
+        return (err, a) if err else (None, out)
     if tool == "ui_swipe":
         dur = _num(a.get("duration_ms"))
         out = {"duration_ms": int(min(3000, max(50, dur))) if dur is not None else 300}
@@ -431,6 +436,33 @@ def _mac_bg_app(a: dict) -> tuple[str | None, str]:
         return "app 名称不对", ""
     return None, n
 
+# v4.0.58 画面序号 (frame seq, after the Skydive / SkyPhone analysis): every tree / screenshot reply of a device that
+# supports it carries `seq`, a short hash of what an index points at (MacControl.seqOf / UIControl.seqOf). An index
+# action (mac_press, mac_type / ui_type with index, ui_tap with index) carries the seq of the tree the model last got for
+# that device - DeviceHub fills it in - and the device refuses it when its screen no longer has that seq ("STALE ..."),
+# so a press never lands on whatever moved into that index. DeviceHub answers a refusal with the new tree.
+SEQ_RE = re.compile(r"^[0-9a-f]{4,16}$")
+STALE_MARK = "STALE"
+SEQ_INDEX_TOOLS = ("mac_press", "mac_type", "ui_tap", "ui_type")
+STALE_NOTE = "画面已经变了，这一步没有执行（序号对应的元素可能已经换了）。下面是最新的控件树，按新的序号重新选，或改用按钮上的字"
+
+
+def _seq_arg(a: dict, out: dict) -> Optional[str]:
+    """Copy a valid `seq` into out when the call has an index. Error text, or None."""
+    v = a.get("seq")
+    if v is None or v == "" or "index" not in out:
+        return None
+    v = str(v).strip().lower()
+    if not SEQ_RE.match(v):
+        return "seq 要是控件树返回的画面序号（4-16 位十六进制）"
+    out["seq"] = v
+    return None
+
+
+def needs_seq(tool: str, args: dict) -> bool:
+    return tool in SEQ_INDEX_TOOLS and isinstance(args, dict) and args.get("index") is not None
+
+
 def validate_mac(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dict]:
     """v4.0.48: check / normalise mac.* arguments before they reach the Mac. (error, clean args)."""
     a = dict(a or {})
@@ -465,7 +497,8 @@ def validate_mac(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dic
         out = {"index": int(i)}
         if str(a.get("pointer") or "").strip().lower() == "real":   # v4.0.57
             out["pointer"] = "real"
-        return None, out
+        err = _seq_arg(a, out)   # v4.0.58
+        return (err, a) if err else (None, out)
     if tool == "mac_click":
         x, y = _num(a.get("x")), _num(a.get("y"))
         if x is None or y is None:
@@ -501,7 +534,8 @@ def validate_mac(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dic
             if "index" in out:
                 return "后台输入（app）输进那个 App 当前聚焦的输入框，不能同时给 index", a
             out["app"] = app
-        return None, out
+        err = _seq_arg(a, out)   # v4.0.58
+        return (err, a) if err else (None, out)
     if tool == "mac_key":
         err, combo = normalize_mac_keys(a.get("keys") or a.get("key"))
         if err:
@@ -531,6 +565,8 @@ def validate_mac(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dic
         x, y = _num(a.get("x")), _num(a.get("y"))
         if x is not None and y is not None:
             out["x"], out["y"] = x, y
+            if str(a.get("pointer") or "").strip().lower() == "real":   # v4.0.58: skip the SkyLight background scroll
+                out["pointer"] = "real"
         return None, out
     if tool == "mac_screenshot":
         m, q = _num(a.get("max_side")), _num(a.get("quality"))
@@ -1035,6 +1071,7 @@ class DeviceHub:
         self.ui_trees: dict[str, str] = {}      # v4.0.17: device_id -> the last control tree it sent (risk of ui_tap)
         self.ui_screens: dict[str, list] = {}   # v4.0.23: device_id -> [w, h] screen points (from a screenshot)
         self.ui_scales: dict[str, float] = {}   # v4.0.23: device_id -> the last screenshot's image px per point
+        self.ui_seqs: dict[str, str] = {}       # v4.0.58: device_id -> seq of the last tree kept ("" = device sent none)
         self._reload()
 
     # ------------------------------------------------------------- persistence (v3.9.28)
@@ -1156,7 +1193,9 @@ class DeviceHub:
             err, args = validate_ui(tool, args or {}, self.last_tree(device_id) if tool == "ui_type" else "")
             if err:
                 return {"ok": False, "error": err, "bad_args": True}
+            self._fill_seq(tool, args, device_id)
             res = await self._call(tool, args, ttl, device_id, fast)
+            res = await self._stale(tool, res, device_id)
             self._ui_last(tool, res)
             self._keep_tree(device_id, res)
             if shot and res.get("ok") and isinstance(res.get("result"), dict):
@@ -1168,7 +1207,9 @@ class DeviceHub:
             err, args = validate_mac(tool, args or {}, self.last_tree(device_id) if tool == "mac_type" else "")
             if err:
                 return {"ok": False, "error": err, "bad_args": True}
+            self._fill_seq(tool, args, device_id)
             res = await self._call(tool, args, ttl, device_id, fast)
+            res = await self._stale(tool, res, device_id)
             if tool != "mac_screenshot":
                 self._ui_last(tool, res)
             self._keep_tree(device_id, res)
@@ -1230,9 +1271,44 @@ class DeviceHub:
                 key = device_id or str(res.get("device") or "")
                 self.ui_trees[key] = tree[:20000]
                 self.ui_trees[""] = tree[:20000]
+                # v4.0.58: the seq of exactly this tree; a tree without one (an older app, a trimmed after-action tree)
+                # clears it, so a stale seq is never sent with the next index action
+                seq = str(r.get("seq") or "").strip().lower()
+                self.ui_seqs[key] = self.ui_seqs[""] = seq if SEQ_RE.match(seq) else ""
 
     def last_tree(self, device_id: str = "") -> str:
         return self.ui_trees.get(device_id or "", "") or self.ui_trees.get("", "")
+
+    def last_seq(self, device_id: str = "") -> str:
+        return self.ui_seqs.get(device_id or "", "") if device_id else self.ui_seqs.get("", "")
+
+    def _fill_seq(self, tool: str, args: dict, device_id: str = "") -> None:
+        """v4.0.58: an index action without its own seq gets the seq of the last tree this device sent (the one the model
+        was given). No seq known -> nothing is added and the device acts as before."""
+        if needs_seq(tool, args) and not args.get("seq"):
+            seq = self.last_seq(device_id)
+            if seq:
+                args["seq"] = seq
+
+    async def _stale(self, tool: str, res: dict, device_id: str = "") -> dict:
+        """v4.0.58: the device refused an index action because its screen changed ("STALE ..."): nothing ran. Read the
+        new tree and hand it back with the refusal, so the next step picks from what is on screen now."""
+        if not (isinstance(res, dict) and not res.get("ok") and str(res.get("error") or "").startswith(STALE_MARK)):
+            return res
+        detail = str(res.get("error") or "")[len(STALE_MARK):].strip()
+        out = {"ok": False, "stale": True, "error": STALE_NOTE + (f"（{detail}）" if detail else ""),
+               "device": res.get("device") or device_id}
+        tt = "mac_tree" if tool.startswith("mac_") else "ui_tree"
+        fresh = await self.capture(tt, {}, device_id, ttl=8.0)
+        r = fresh.get("result") if isinstance(fresh, dict) and fresh.get("ok") and isinstance(fresh.get("result"), dict) else {}
+        tree = r.get("tree") or r.get("text") or ""
+        if isinstance(tree, str) and tree:
+            out["tree"] = tree
+            out["result"] = {k: r[k] for k in ("tree", "text", "seq", "foreground", "foreground_name", "bundle_id",
+                                              "window_title") if k in r}
+        if r.get("seq"):
+            out["seq"] = r["seq"]
+        return out
 
     def _ui_last(self, tool: str, res: dict):
         try:

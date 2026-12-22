@@ -803,7 +803,8 @@ class ScreenControl:
                 return (f"还没做：这一步要先问用户（{why}）。请用一句话复述要做的事问用户是否确认，用户明确同意后再用同样的参数加 "
                         "confirmed=true 调用；不同意就不做。")
         res, out, t = await self._exec(tool, raw, tree)
-        if isinstance(t, str) and t.strip() and isinstance(res, dict) and res.get("ok"):
+        # v4.0.58: a step refused as stale (the screen changed under its index) comes back with the new tree too
+        if isinstance(t, str) and t.strip() and isinstance(res, dict) and (res.get("ok") or res.get("stale")):
             out += "\n【屏幕控件】\n" + compact_tree(t, self.tree_limit)
         return out
 

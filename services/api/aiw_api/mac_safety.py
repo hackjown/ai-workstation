@@ -69,6 +69,12 @@ def precheck(hub, tool: str, args: Optional[dict], device_id: str = "") -> Optio
         return None                    # opening another app / page leaves the denied one
     if tool in ESCAPE_TOOLS:
         return None
+    target = str(a.get("app") or "").strip() if tool in ("mac_type", "mac_key") else ""
+    if target:   # v4.0.58 per-target safety: background input goes to this app, which is not the front one
+        if _ps.app_denied(target, target, store):
+            return no(f"后台输入的目标 App {target} 是银行/支付类 App", target)
+        if bg_target_denied(target):
+            return no(f"aiw 不会往密码管理器或终端（{target}）后台输入，请把它切到前台由你确认后再操作", target)
     fg, name = last_front(device_id)
     if (fg or name) and _ps.app_denied(fg, name, store):
         return no(f"前台是 {_ps.BUILTIN_BUNDLES.get(fg, name or fg)}", fg or name)
@@ -83,6 +89,27 @@ def precheck(hub, tool: str, args: Optional[dict], device_id: str = "") -> Optio
                                or not (fg or name)) and _ps.name_denied(a.get("text"), store, keywords=False):
         return no(f"不能搜索/打开「{str(a.get('text'))[:30]}」", str(a.get("text"))[:40])
     return None
+
+
+# v4.0.58 (after OpenSkydive PR #65, 2026-12-21: their native executor checked only the app in front, so background
+# input could still reach a browser or a password manager): apps that take no BACKGROUND input from aiw at all, on top of
+# the banking / payment list - password managers (they hold every login) and terminals (a hidden Return runs a command).
+# They can still be used in front, where the user sees each step. Browsers stay allowed: background Chrome is what the
+# SkyLight route is for, and sending / high-risk steps ask first. The Mac app keeps the same list (Safety.bgOnlyBundles).
+BG_ONLY_BUNDLES = frozenset({
+    "com.1password.1password", "com.agilebits.onepassword7", "com.agilebits.onepassword-osx", "com.apple.keychainaccess",
+    "com.apple.passwords", "com.bitwarden.desktop", "org.keepassxc.keepassxc", "com.dashlane.dashlane",
+    "com.lastpass.lastpassmacdesktop", "com.apple.terminal", "com.googlecode.iterm2", "dev.warp.warp-stable",
+    "com.mitchellh.ghostty", "net.kovidgoyal.kitty", "io.alacritty"})
+BG_ONLY_NAMES = frozenset(n.lower() for n in (
+    "1Password", "Bitwarden", "KeePassXC", "Dashlane", "LastPass", "钥匙串访问", "Keychain Access", "密码", "Passwords",
+    "终端", "Terminal", "iTerm", "iTerm2", "Warp", "Ghostty", "kitty", "Alacritty"))
+
+
+def bg_target_denied(app: Any) -> bool:
+    """A background-input target (mac_type / mac_key `app`, a bundle id or a name) that is a password manager or terminal."""
+    n = str(app or "").strip().lower()
+    return bool(n) and (n in BG_ONLY_BUNDLES or n in BG_ONLY_NAMES or n.removesuffix(".app") in BG_ONLY_NAMES)
 
 
 def with_extras(store, tool: str, args: Optional[dict]) -> Optional[dict]:
@@ -136,4 +163,4 @@ def risk(tool: str, args: Any, tree: str = "") -> tuple:
     return device_risk(tool, args, tree)
 
 
-__all__ = ["precheck", "scrub", "with_extras", "risk", "last_front", "forget"]
+__all__ = ["precheck", "scrub", "with_extras", "risk", "last_front", "forget", "bg_target_denied"]

@@ -9,8 +9,8 @@ import Foundation
 /// location compensated by the main screen's height), take its cgEvent, set fields 91/92 (window under the pointer) and
 /// the target pid, then postToPid. Fields 91/92 alone leave windowNumber 0 and AppKit drops the event.
 /// Known limits (their measurements): Electron views, an inactive NSTextView and PencilKit / canvas views ignore it;
-/// MacControl then falls back to a real click. Scroll and drag stay on the real pointer (postToPid drops scrollWheel,
-/// and canvases need a real drag).
+/// MacControl then falls back to a real click. Drag stays on the real pointer (canvases need a real drag); scroll goes
+/// on the SkyLight route when it covers the window (v4.0.58, SkyLightScroll), since postToPid drops scrollWheel.
 enum BgPointer {
     struct Target {
         let pid: pid_t
@@ -71,11 +71,12 @@ enum BgPointer {
     /// Click at a global screen point (top-left origin) without moving the pointer. false = could not (no window /
     /// no event): the caller clicks for real instead.
     /// route: "bg" (public NSEvent route) or "sl" (v4.0.58 SkyLight route for a Chromium / Electron window, when
-    /// `skylight` is on and the button is left)
-    static func click(at p: CGPoint, button: String, count: Int, skylight: Bool = false) -> (ok: Bool, owner: String, route: String) {
+    /// `skylight` says the window's process gets it - MacControl.useSkyLight - and the button is left)
+    static func click(at p: CGPoint, button: String, count: Int,
+                      skylight: (pid_t) -> Bool = { _ in false }) -> (ok: Bool, owner: String, route: String) {
         guard let t = target(at: p) else { return (false, "", "") }
         let local = CGPoint(x: p.x - t.bounds.minX, y: p.y - t.bounds.minY)
-        if skylight && button != "right" && count <= 2 && SkyLight.isChromium(pid: t.pid),
+        if button != "right" && count <= 2 && SkyLight.isChromium(pid: t.pid) && skylight(t.pid),
            ChromiumClick.click(pid: t.pid, windowID: t.windowID, global: p, local: local, count: count) {
             return (true, t.owner, "sl")
         }

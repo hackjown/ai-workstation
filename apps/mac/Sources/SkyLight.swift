@@ -4,8 +4,8 @@ import CoreGraphics
 import Foundation
 import ObjectiveC
 
-/// v4.0.58 SkyLight 后台路线（实验，菜单栏开关，默认关）: background clicks and typing into Chromium views (Electron apps,
-/// Chrome / Edge / Brave) without moving the pointer or changing the front app. Chromium drops the public background
+/// v4.0.58 SkyLight 后台路线（菜单栏三档：自动 = Chrome / Electron，默认；所有 App；关）: background clicks, scrolls and
+/// typing into Chromium views (Electron apps, Chrome / Edge / Brave) without moving the pointer or changing the front app. Chromium drops the public background
 /// events BgPointer posts, so this route uses private SkyLight calls resolved with dlsym; when one is missing nothing
 /// is posted and the caller keeps the public route / the real pointer.
 ///
@@ -137,18 +137,51 @@ enum SkyLight {
                                              "Brave Browser Framework.framework", "Chromium Embedded Framework.framework",
                                              "Vivaldi Framework.framework", "Opera Framework.framework"]
     /// an Electron app or a Chromium browser (its bundle ships one of the Chromium frameworks)
+    /// v4.0.58: also a stub-launched Electron app (Discord's updater stub keeps Electron in the versioned bundle that owns
+    /// executableURL, not in the outer /Applications bundle), Contents/Resources/electron.icns, or a Chromium renderer
+    /// child process - after OpenSkydive v0.1.22 AppResolver.isElectron (MIT, see the header above).
     static func isChromium(pid: pid_t) -> Bool {
-        cacheLock.lock(); defer { cacheLock.unlock() }
-        if let v = chromiumCache[pid] { return v }
+        cacheLock.lock()
+        if let v = chromiumCache[pid] { cacheLock.unlock(); return v }
+        cacheLock.unlock()
         var v = false
-        if let url = NSRunningApplication(processIdentifier: pid)?.bundleURL {
-            let fw = url.appendingPathComponent("Contents/Frameworks")
-            let names = (try? FileManager.default.contentsOfDirectory(atPath: fw.path)) ?? []
-            v = names.contains { chromiumFrameworks.contains($0)
-                || ($0.hasSuffix(" Framework.framework") && ($0.contains("Chrom") || $0.contains("Electron"))) }
+        if let app = NSRunningApplication(processIdentifier: pid) {
+            var roots: [URL] = []
+            if let url = app.bundleURL { roots.append(url) }
+            if let exe = app.executableURL {
+                var cur = exe.deletingLastPathComponent()
+                while cur.path != "/" && cur.path.count > 1 {
+                    if cur.pathExtension == "app" { if !roots.contains(cur) { roots.append(cur) }; break }
+                    cur = cur.deletingLastPathComponent()
+                }
+            }
+            for url in roots where !v {
+                let names = (try? FileManager.default.contentsOfDirectory(atPath: url.appendingPathComponent("Contents/Frameworks").path)) ?? []
+                v = names.contains { chromiumFrameworks.contains($0)
+                    || ($0.hasSuffix(" Framework.framework") && ($0.contains("Chrom") || $0.contains("Electron"))) }
+                    || FileManager.default.fileExists(atPath: url.appendingPathComponent("Contents/Resources/electron.icns").path)
+            }
+            if !v { v = hasRendererChild(pid: pid) }
         }
+        cacheLock.lock()
+        if chromiumCache.count > 64 { chromiumCache.removeAll() }
         chromiumCache[pid] = v
+        cacheLock.unlock()
         return v
+    }
+
+    private static func hasRendererChild(pid: pid_t) -> Bool {
+        var kids = [pid_t](repeating: 0, count: 64)
+        let bytes = proc_listchildpids(pid, &kids, Int32(kids.count * MemoryLayout<pid_t>.stride))
+        let n = min(kids.count, Int(bytes) / MemoryLayout<pid_t>.stride)
+        guard n > 0 else { return false }
+        var buf = [CChar](repeating: 0, count: 4096)
+        for i in 0..<n {
+            guard proc_pidpath(kids[i], &buf, UInt32(buf.count)) > 0 else { continue }
+            let path = String(cString: buf)
+            if path.contains("Helper (Renderer).app") || path.contains("Electron Framework") { return true }
+        }
+        return false
     }
 }
 
@@ -323,5 +356,72 @@ enum BgKeys {
             }
             usleep(60_000)
         }
+    }
+}
+
+/// v4.0.58 后台滚动: the pixel ticks of one background scroll (after OpenSkydive v0.1.22 ScrollDelta, MIT, see the header
+/// of this file). A wheel event of 60 px at most per tick, so WKWebView / Chromium treat it like a wheel or trackpad, not
+/// one jump. direction = the content the user wants to see: down = negative dy, right = negative dx.
+enum ScrollPlan {
+    static let maxTick = 60
+    static func ticks(direction: String, pixels: Int) -> [(dx: Int32, dy: Int32)] {
+        let total = max(1, min(4000, pixels))
+        let steps = max(1, (total + maxTick - 1) / maxTick)
+        let d = direction.lowercased()
+        guard ["up", "down", "left", "right"].contains(d) else { return [] }
+        let sign: Int32 = (d == "up" || d == "left") ? 1 : -1
+        let horizontal = d == "left" || d == "right"
+        var out: [(dx: Int32, dy: Int32)] = []
+        var left = total
+        for i in 0..<steps {
+            let mag = Int32((left + (steps - i) - 1) / (steps - i))
+            left -= Int(mag)
+            out.append(horizontal ? (dx: sign * mag, dy: 0) : (dx: 0, dy: sign * mag))
+        }
+        return out
+    }
+}
+
+/// v4.0.58 后台滚动 on the SkyLight route: pixel scroll-wheel events posted to the window's app with SLEventPostToPid,
+/// a window-local location and that process's own activation record, so the user's real pointer, front app and key
+/// window stay as they were. Technique from OpenSkydive v0.1.22 (native/Sources/OSDNative/Pointer/SkyLightScroll.swift,
+/// MIT License, Copyright (c) 2026 OpenSkydive contributors), after Cua Driver (MIT, Copyright (c) 2026 Cua AI, Inc.):
+/// CGEventPostToPid drops scrollWheel for a background window on recent macOS; SLEventPostToPid with fields 40 (pid) and
+/// 51/91/92 (window) plus CGEventSetWindowLocation delivers it. Their technique is general (WKWebView, Tauri, Electron,
+/// Catalyst lists); MacControl.scroll uses it for the windows the SkyLight mode covers and checks the tree afterwards.
+enum SkyLightScroll {
+    /// false = SkyLight is missing or no event could be made (the caller scrolls with the real pointer)
+    static func scroll(pid: pid_t, windowID: CGWindowID, global: CGPoint, local: CGPoint, direction: String, pixels: Int,
+                       isCancelled: () -> Bool = { false }) -> Bool {
+        guard SkyLight.available else { return false }
+        let ticks = ScrollPlan.ticks(direction: direction, pixels: pixels)
+        guard !ticks.isEmpty else { return false }
+        let activated = SkyLight.postActivation(pid: pid, windowID: windowID, active: true)
+        usleep(30_000)
+        defer { if activated { SkyLight.postActivation(pid: pid, windowID: windowID, active: false) } }
+        let source = CGEventSource(stateID: .hidSystemState)
+        if let mv = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: global, mouseButton: .left) {
+            stamp(mv, pid: pid, windowID: windowID, local: local)
+            SkyLight.post(mv, to: pid, keyboard: false)
+            usleep(15_000)
+        }
+        for (i, t) in ticks.enumerated() {
+            if isCancelled() { return i > 0 }
+            guard let ev = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: t.dy, wheel2: t.dx, wheel3: 0) else {
+                return i > 0
+            }
+            ev.location = global
+            stamp(ev, pid: pid, windowID: windowID, local: local)
+            SkyLight.post(ev, to: pid, keyboard: false)
+            if i + 1 < ticks.count { usleep(12_000) }
+        }
+        return true
+    }
+
+    private static func stamp(_ ev: CGEvent, pid: pid_t, windowID: CGWindowID, local: CGPoint) {
+        for (f, v) in [(40, Int64(pid)), (51, Int64(windowID)), (91, Int64(windowID)), (92, Int64(windowID))] as [(UInt32, Int64)] {
+            ev.setIntegerValueField(unsafeBitCast(f, to: CGEventField.self), value: v)
+        }
+        SkyLight.setWindowLocation(ev, local)
     }
 }

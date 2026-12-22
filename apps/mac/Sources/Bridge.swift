@@ -56,7 +56,9 @@ final class Bridge: NSObject, ObservableObject {
         let v = ProcessInfo.processInfo.operatingSystemVersion
         return ["macos": "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)", "version": Config.version,
                 "permissions": ["accessibility": MacControl.accessibilityOK, "screen": MacControl.screenOK],
-                "stopped": MacControl.shared.stopped, "arch": Self.arch]
+                "stopped": MacControl.shared.stopped, "arch": Self.arch,
+                // v4.0.58: the SkyLight mode (auto / all / off) and whether tree replies carry `seq`
+                "skylight": SkyLight.available ? MacControl.shared.skylightMode : "unavailable", "seq": true]
     }
     static var arch: String {
         #if arch(arm64)

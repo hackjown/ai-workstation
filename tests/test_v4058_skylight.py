@@ -36,6 +36,6 @@ def test_schema_and_mac_sources():
         assert s in sl
     mc = (MAC / "MacControl.swift").read_text()
     assert '"skylight_route"' in mc and "bgType" in mc and "bgKey" in mc
-    assert 'skylight: skylight && SkyLight.available' in mc
-    assert "SkyLight 后台输入（实验）" in (MAC / "App.swift").read_text()
+    assert 'skylight: { self.useSkyLight(pid: $0) }' in mc       # second half of v4.0.58: per-window route
+    assert "SkyLight 后台路线" in (MAC / "App.swift").read_text()
     assert 'route: "sl"' in (MAC / "BgPointer.swift").read_text() or '"sl")' in (MAC / "BgPointer.swift").read_text()

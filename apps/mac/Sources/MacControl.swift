@@ -180,10 +180,20 @@ final class MacControl: ObservableObject {
 
     private func frontApp() -> NSRunningApplication? { NSWorkspace.shared.frontmostApplication }
 
+    private var axAsked = Set<pid_t>()
     private func readNodes(maxDepth: Int, maxNodes: Int) -> ([Node], String) {
         guard let app = frontApp() else { return ([], "") }
         let ax = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(ax, 1.5)
+        // v4.0.62: Electron / Chromium apps (Antigravity, VS Code, Slack…) build their accessibility tree only when a
+        // client asks for it; without this their tree is a bare window and the model sees no input box (12-23 call).
+        // Asked once per process; the first read after it may still be sparse while the app builds the tree.
+        if !axAsked.contains(app.processIdentifier) {
+            axAsked.insert(app.processIdentifier)
+            if AXUIElementSetAttributeValue(ax, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success {
+                Thread.sleep(forTimeInterval: 0.35)
+            }
+        }
         var root: AXUIElement = ax
         var title = ""
         var inWindow = false

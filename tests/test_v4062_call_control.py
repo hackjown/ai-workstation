@@ -65,3 +65,11 @@ def test_watcher_replaced_after_update():
     assert 'let verPath = "/tmp/aiw-keepalive-watch.ver"' in u
     assert "if oldVer == build {" in u and '["keepalive-stop"]' in u
     assert 'try? "\\(build)\\n".write(toFile: verPath' in u
+
+
+def test_mac_other_apps():
+    m = _src(ROOT / "apps/mac/Sources/MacControl.swift")
+    assert 'AXUIElementSetAttributeValue(ax, "AXManualAccessibility" as CFString, kCFBooleanTrue)' in m
+    assert "private var axAsked = Set<pid_t>()" in m
+    assert "先 screen_look 读当前前台 App" in sc.NOTE and "screen_type(text=XX) 不给 index" in sc.NOTE
+    assert "无边记" in sc.NOTE

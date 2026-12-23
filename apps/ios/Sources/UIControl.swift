@@ -133,6 +133,8 @@ final class UIControl {
         let cpre = canvasPre(tool, a)   // v4.0.23 画面模式 (CanvasGestures.swift): full-detail pixels before the action
         if tool == "ui_tap" { var r = try tapVerified(a, verify: verify); canvasPost(cpre, &r); return r }
         let pre = verify ? snapshot(store: false) : nil
+        activePref = pre.flatMap { prefFor($0.fg) }   // v4.0.67: the touch identity that worked in this app
+        defer { activePref = nil }
         var r: [String: Any]
         switch tool {
         case "ui_open_app": r = try openApp(a["bundle_id"] as? String ?? "", url: a["url"] as? String, name: a["app"] as? String)
@@ -1329,6 +1331,25 @@ final class UIControl {
         return Self.helperPath != nil ? "helper" : "app"
     }
     private(set) var lastRoute = ""
+    private(set) var lastSender: UInt64 = 0
+    /// v4.0.67: per app (front bundle id) the route and sender a tap first worked with
+    private var activePref: (String, UInt64)?
+    func prefFor(_ bundle: String) -> (String, UInt64)? {
+        guard !bundle.isEmpty, let s = UserDefaults.standard.string(forKey: "uictl_app_\(bundle)") else { return nil }
+        let parts = s.split(separator: "|")
+        guard parts.count == 2, let v = UInt64(parts[1], radix: 16), v != 0 else { return nil }
+        return (String(parts[0]), v)
+    }
+    /// the real touch screen first (a real touch the monitor saw, the touch-screen services' registry ids), then
+    /// TrollVNC's digitizer id; each on the helper and in-app routes; at most 3, never the pair just tried
+    func retryCandidates(excluding: (String, UInt64)) -> [(String, UInt64)] {
+        var senders: [UInt64] = []
+        for v in [observedSender] + services + [UInt64(0x000000010000027F), touchSender] where v != 0 && !senders.contains(v) { senders.append(v) }
+        let routes = Self.helperPath != nil ? ["helper", "app"] : ["app"]
+        var out: [(String, UInt64)] = []
+        for v in senders { for r in routes where !(r == excluding.0 && v == excluding.1) { out.append((r, v)) } }
+        return Array(out.prefix(3))
+    }
     enum Step { case down(CGPoint), move(CGPoint), up(CGPoint), wait(Double) }
     /// one gesture through the root helper; false when it could not run (no helper, spawn failed, symbols missing)
     private func helperGesture(_ steps: [Step], sender: UInt64? = nil, coords: String? = nil) -> Bool {
@@ -1353,6 +1374,8 @@ final class UIControl {
     }
     /// play steps on the given route (nil = touchRoute); the route that actually ran is in lastRoute
     private func play(_ steps: [Step], sender: UInt64? = nil, coords: String? = nil, route: String? = nil) {
+        let sender = sender ?? activePref?.1, route = route ?? activePref?.0
+        lastSender = sender ?? touchSender
         if (route ?? touchRoute) == "helper", helperGesture(steps, sender: sender, coords: coords) { lastRoute = "helper"; return }
         for st in steps {
             switch st {
@@ -1416,26 +1439,34 @@ final class UIControl {
         try needHID()
         if target != nil { guard target!.frame.width > 0, target!.frame.height > 0 else { throw Fail(msg: "元素没有位置信息，改用 x/y 或截图定位") } }
         guard p.x >= 0, p.y >= 0, p.x <= s.width, p.y <= s.height else { throw Fail(msg: "坐标 (\(Int(p.x)),\(Int(p.y))) 不在屏幕内（\(Int(s.width))x\(Int(s.height))）") }
-        touchTap(p, hold: hold)
+        let pref = pre.flatMap { prefFor($0.fg) }   // v4.0.67: what worked in this app before
+        touchTap(p, hold: hold, sender: pref?.1, route: pref?.0)
         methods.append("touch")
         var out = what.merging(["tapped": true, "x": Int(p.x), "y": Int(p.y), "long": hold > 0.2,
-                                "method": methods.joined(separator: "+"), "sender": Self.hex(touchSender), "route": lastRoute]) { a, _ in a }
+                                "method": methods.joined(separator: "+"), "sender": Self.hex(lastSender), "route": lastRoute]) { a, _ in a }
         if let pre = pre { out.merge(verifyAfter(pre, wait: 0.3)) { a, _ in a } } else { Thread.sleep(forTimeInterval: 0.3) }
-        // v4.0.61: nothing changed in another app -> once more on the other route; keep the one that works
+        // v4.0.67 (12-23 21:52 call, 4.0.65): in WeChat every tap and swipe changed nothing on both routes, while taps in
+        // 飞猪 and 无边记 worked. The sender in use was the one the 自检 calibrated on aiw's own window; an app that checks
+        // where a touch came from only takes the real touch screen's id. Nothing changed in another app -> try the real
+        // screen's ids (a real touch seen by the monitor, the touch-screen services) on both routes, at most 3 more
+        // tries, and remember per app the one that worked.
         let own = Bundle.main.bundleIdentifier ?? ""
-        if let pre = pre, out["changed"] as? Bool == false, pre.fg != own, Self.helperPath != nil {
-            let other = lastRoute == "helper" ? "app" : "helper"
-            touchTap(p, hold: hold, route: other)
-            if lastRoute == other {
+        if let pre = pre, out["changed"] as? Bool == false, pre.fg != own {
+            var tried = ["\(lastRoute)/\(Self.hex(lastSender))"]
+            for (r, sid) in retryCandidates(excluding: (lastRoute, lastSender)) {
+                touchTap(p, hold: hold, sender: sid, route: r)
                 let again = verifyAfter(pre, wait: 0.3)
+                tried.append("\(lastRoute)/\(Self.hex(sid))")
                 out.merge(again) { _, b in b }
-                out["route"] = other
-                out["method"] = (methods + ["touch(\(other))"]).joined(separator: "+")
+                out["route"] = lastRoute
+                out["sender"] = Self.hex(sid)
                 if again["changed"] as? Bool == true {
-                    UserDefaults.standard.set(other, forKey: "uictl_route")
-                    AiwDiag.log("界面", "点击改用 \(other == "helper" ? "root 辅助程序" : "App 内") 注入后生效，已记住")
+                    UserDefaults.standard.set("\(lastRoute)|\(String(sid, radix: 16))", forKey: "uictl_app_\(pre.fg)")
+                    AiwDiag.log("界面", "\(pre.fg) 里点击改用 \(lastRoute) / sender \(Self.hex(sid)) 后生效，已记住")
+                    break
                 }
             }
+            out["method"] = (methods + ["tried " + tried.joined(separator: ",")]).joined(separator: "+")
         }
         return out
     }

@@ -943,7 +943,7 @@ class ScreenControl:
             _r = res.get("result") if isinstance(res, dict) and isinstance(res.get("result"), dict) else {}
             self.fg = str(_r.get("foreground_name") or _r.get("foreground") or self.fg)
         rr0 = res.get("result") if isinstance(res, dict) and isinstance(res.get("result"), dict) else {}
-        how = " ".join(f"{k}={rr0[k]}" for k in ("method", "route", "changed") if k in rr0)   # v4.0.65: which injection
+        how = " ".join(f"{k}={rr0[k]}" for k in ("method", "route", "sender", "changed") if k in rr0)   # v4.0.65: which injection
         self._ev(f"act {self.device} {tool} {_short(raw)}" + (f" on 「{_short(target, 50)}」" if target else "")
                  + f" → {st}" + (f" [{how}]" if how else "") + f" ({(time.time() - t0) * 1000:.0f}ms)", warn=not ok)
         if self.throttle is not None:

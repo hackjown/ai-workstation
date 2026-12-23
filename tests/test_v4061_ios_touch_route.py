@@ -41,8 +41,8 @@ def test_app_routes():
     assert 'self.touchTap(p, hold: 0.07, route: "app")' in u
     assert 'touchTap(c, sender: s, coords: m, route: "app")' in u
     tap = u[u.index("private func tapVerified("):u.index("private func drag(")]
-    assert 'let other = lastRoute == "helper" ? "app" : "helper"' in tap
-    assert 'UserDefaults.standard.set(other, forKey: "uictl_route")' in tap
+    assert "retryCandidates(excluding: (lastRoute, lastSender))" in tap   # v4.0.67 replaced the one other-route retry
+    assert "uictl_app_" in tap
 
 
 def test_selftest_cross_app_step():

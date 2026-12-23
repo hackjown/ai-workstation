@@ -2049,10 +2049,42 @@ final class KeepAlive {
     /// and "守护停了 N 分钟"), oldest first, with a ⚠️ line wherever two lines are more than 12 minutes apart, so a night
     /// the watcher was frozen or killed shows up as a gap. Lines are "<epoch> <MM-dd HH:mm:ss> <text>"; the epoch is
     /// dropped for display.
-    static func guardHeartbeats(last: Int = 14) -> [String] {
+    /// v4.0.60: the last 14 lines covered about an hour, so a night's sleep, kills and relaunches never showed. This
+    /// sums up the last 24 h of the watcher's log first: how long the phone slept, every relaunch, every watcher start
+    /// (= the previous watcher was gone) and every gap with no line at all, each with its time.
+    static func guardSummary24h(_ raw: String, now: TimeInterval = Date().timeIntervalSince1970) -> [String] {
+        var sleepMin = 0, sleeps = 0, events: [String] = [], prev: TimeInterval = 0
+        for l in raw.split(separator: "\n") {
+            let parts = l.split(separator: " ", maxSplits: 1)
+            guard parts.count == 2, let t = TimeInterval(parts[0]), now - t <= 86_400 else { continue }
+            let body = String(parts[1])
+            let when = String(body.prefix(14))
+            let sleepLine = body.contains("手机睡了") || body.contains("守护停了")
+            if prev > 0 && t - prev > 12 * 60 && !sleepLine { events.append("\(when) 前 \(Int((t - prev) / 60)) 分钟没有守护记录（守护或手机被结束/冻住）") }
+            prev = t
+            if sleepLine {
+                sleeps += 1
+                if let r = body.range(of: #"了 \d+ 分钟"#, options: .regularExpression),
+                   let n = Int(body[r].filter(\.isNumber)) {
+                    sleepMin += n
+                    if n >= 60 { events.append("\(when) 手机睡了 \(n) 分钟") }   // only long sleeps get a line
+                }
+            } else if body.contains("已拉起 aiw") || body.contains("拉起 aiw 失败") || body.contains("守护启动") || body.contains("守护退出")
+                        || body.contains("反复退出") {
+                events.append(body.replacingOccurrences(of: #"（v4\.0\.\d+：[^）]*）"#, with: "", options: .regularExpression))
+            }
+        }
+        guard prev > 0 else { return [] }
+        var out = ["最近 24 小时：手机睡眠 \(sleeps) 次，共约 \(sleepMin / 60) 小时 \(sleepMin % 60) 分钟"]
+        out += events.suffix(20).map { "· " + $0 }
+        return out
+    }
+
+    static func guardHeartbeats(last: Int = 8) -> [String] {
         guard let raw = try? String(contentsOfFile: "/tmp/aiw-guard-log", encoding: .utf8) else {
             return ["（还没有守护心跳：开启后台保活、装 v4.0.58 后由 aiwhelper 写入）"]
         }
+        let summary = guardSummary24h(raw)
         let lines = raw.split(separator: "\n").suffix(last)
         var out: [String] = []
         var prev: TimeInterval = 0
@@ -2066,7 +2098,7 @@ final class KeepAlive {
         if prev > 0 && Date().timeIntervalSince1970 - prev > 12 * 60 {
             out.append("⚠️ 最后一条守护记录在 \(Int((Date().timeIntervalSince1970 - prev) / 60)) 分钟前（守护可能已停）")
         }
-        return out
+        return summary.isEmpty ? out : summary + ["最近几条："] + out
     }
 
     /// v4.0.29: detached TrollStore root helper watchdog so if iOS suspends or Jetsam-kills Aiw during a WeChat/phone
@@ -2084,27 +2116,48 @@ final class KeepAlive {
         _ = AIWTouchFileMtime(Self.watchHbPath)
     }
 
+    /// v4.0.60: the heartbeat runs on the wall clock (DispatchSource + wallDeadline). A Timer counts only awake time, so
+    /// after the phone slept its next tick came up to a minute late while aiwhelper (wall clock) already saw a heartbeat
+    /// minutes old and "relaunched" an aiw that was only asleep with the phone (12-22 20:17-21:20, 12-23 12:42). A tick
+    /// that comes long after the last one means the phone just woke: write the heartbeat and check the device socket at
+    /// once instead of waiting for its ping timeout. Nothing extra wakes the phone (battery first, 2026-12-23).
+    private var lastHbWall: TimeInterval = 0
+    private func heartbeatTick() {
+        guard wanted else { stopHeartbeatTimer(); return }
+        let now = Date().timeIntervalSince1970
+        let slept = lastHbWall > 0 ? now - lastHbWall : 0
+        lastHbWall = now
+        if slept > 150 {
+            touchHeartbeatIfNeeded(force: true)
+            AiwDiag.log("保活", "手机睡了约 \(Int(slept / 60)) 分钟后醒来，立即补心跳并检查设备桥")
+            DeviceBridge.shared.pingOrReconnect()
+        }
+        if self.nativeAssertionActive && !AIWNativeBackgroundAssertionValid() {
+            self.nativeAssertionActive = false
+            self.nativeMode = ""
+            if !self.inCall && UIApplication.shared.applicationState != .active {
+                AiwDiag.log("保活", "巡检发现原生断言已失效，正在重新申请")
+                self.start()
+                return
+            }
+        }
+        self.touchHeartbeatIfNeeded()
+        self.ensureHelperAlive()
+        ExitDiagnosis.snapshot()   // v4.0.40: the last alive moment, for the next launch's 退出原因
+    }
+
     private func startHeartbeatTimer() {
         hbTimer?.invalidate()
-        let t = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
-            guard let self = self, self.wanted else { self?.stopHeartbeatTimer(); return }
-            if self.nativeAssertionActive && !AIWNativeBackgroundAssertionValid() {
-                self.nativeAssertionActive = false
-                self.nativeMode = ""
-                if !self.inCall && UIApplication.shared.applicationState != .active {
-                    AiwDiag.log("保活", "巡检发现原生断言已失效，正在重新申请")
-                    self.start()
-                    return
-                }
-            }
-            self.touchHeartbeatIfNeeded()
-            self.ensureHelperAlive()
-            ExitDiagnosis.snapshot()   // v4.0.40: the last alive moment, for the next launch's 退出原因
-        }
-        t.tolerance = 15
-        RunLoop.main.add(t, forMode: .common)
-        hbTimer = t
+        hbTimer = nil
+        hbSource?.cancel()
+        lastHbWall = Date().timeIntervalSince1970
+        let src = DispatchSource.makeTimerSource(queue: .main)
+        src.schedule(wallDeadline: .now() + 60, repeating: 60, leeway: .seconds(15))
+        src.setEventHandler { [weak self] in self?.heartbeatTick() }
+        src.resume()
+        hbSource = src
     }
+    private var hbSource: DispatchSourceTimer?
 
     /// v4.0.45: after a background relaunch aiw died within a minute with no crash or memory report. Log every 10 s
     /// for 90 s (state, whether the native assertion still holds, background time left, memory) and snapshot each
@@ -2149,6 +2202,8 @@ final class KeepAlive {
     private func stopHeartbeatTimer() {
         hbTimer?.invalidate()
         hbTimer = nil
+        hbSource?.cancel()
+        hbSource = nil
     }
 
     func armHelperWatchdog() {

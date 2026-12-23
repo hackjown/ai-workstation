@@ -170,7 +170,8 @@ def test_menu_bar_icon_is_always_reachable():
 def test_version_bumped():
     for f in ("apps/ios/Info.plist", "apps/ios/Share/Info.plist", "apps/mac/Info.plist"):
         t = (ROOT / f).read_text(encoding="utf-8")
-        assert "<string>4.0.59</string>" in t and "<string>129</string>" in t, f
+        # v4.0.60 moved every platform on together; 4.0.59 / 129 or later
+        assert re.search(r"<string>4\.0\.(59|6\d)</string>", t) and re.search(r"<string>1(29|3\d)</string>", t), f
     v = (ROOT / "apps/android/version.properties").read_text()
-    assert "versionName=4.0.59" in v and "versionCode=129" in v
+    assert re.search(r"versionName=4\.0\.(59|6\d)", v) and re.search(r"versionCode=1(29|3\d)", v)
     assert "NSAllowsLocalNetworking" in (ROOT / "apps/mac/Info.plist").read_text()

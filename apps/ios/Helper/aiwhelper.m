@@ -1384,10 +1384,11 @@ static void watchNote(NSString *msg) {
 //     IOPMLib.h). Nothing here can be verified off a real device: every return code goes into the log.
 // ---------------------------------------------------------------------------------------------------------------------
 static const char *kGuardLogFile = "/tmp/aiw-guard-log";
-#define AIW_GUARD_LOG_MAX (48 * 1024)
+#define AIW_GUARD_LOG_MAX (96 * 1024)   // v4.0.60: 48 KB kept under a day; the 自检 sums up 24 h
 #define AIW_GUARD_HB_EVERY 300
 #define AIW_GUARD_WAKE_EVERY 720
 #define AIW_GUARD_WAKE_LOWBAT 1800
+#define AIW_GUARD_SCHEDULED_WAKE 0   // v4.0.60: off - battery first, nothing may wake the phone just to keep aiw up
 
 static void guardLog(NSString *line) {
     time_t now = time(NULL);
@@ -1566,8 +1567,12 @@ static int cmdKeepaliveWatch(pid_t targetPid, NSString *bundleId) {
     int nLaunch = 0;
     time_t holdUntil = 0;
     boostJetsam(getpid(), "守护");
-    guardLog([NSString stringWithFormat:@"守护启动 pid=%d（v4.0.58：心跳每 %d 分钟，夜间/aiw 不在时定时唤醒）", getpid(), AIW_GUARD_HB_EVERY / 60]);
+    guardLog([NSString stringWithFormat:@"守护启动 pid=%d（v4.0.60：心跳每 %d 分钟，不预约唤醒）", getpid(), AIW_GUARD_HB_EVERY / 60]);
     time_t lastTick = time(NULL), lastBeat = 0;
+    // v4.0.60: when this watcher itself just came back from a sleep, the phone was asleep and aiw (a plain Timer on the
+    // monotonic clock) has not had its first awake minute yet. Its heartbeat file then looks minutes old although
+    // nothing is wrong. awakeSince is the first tick after such a gap; aiw is only called frozen after 90 s awake.
+    time_t awakeSince = lastTick;
     for (;;) {
         // v4.0.31 power: wake every 30s instead of 5s (6x fewer wakeups/day). v4.0.58: on the wall clock (guardSleep)
         guardSleep(30);
@@ -1577,9 +1582,9 @@ static int cmdKeepaliveWatch(pid_t targetPid, NSString *bundleId) {
 
         @autoreleasepool {
             time_t tickAt = time(NULL);
-            if (tickAt - lastTick > 150) {   // planned 30 s: the watcher did not run in between
-                guardLog([NSString stringWithFormat:@"守护停了 %ld 分钟没运行（系统深度睡眠或守护被挂起），%@", (long)((tickAt - lastTick) / 60),
-                          gWakeAt ? @"已预约过唤醒" : @"当时没有预约唤醒"]);
+            if (tickAt - lastTick > 45) awakeSince = tickAt;   // planned 30 s: the phone slept in between
+            if (tickAt - lastTick > 150) {
+                guardLog([NSString stringWithFormat:@"手机睡了 %ld 分钟（守护和 aiw 一起暂停，属正常省电）", (long)((tickAt - lastTick) / 60)]);
             }
             lastTick = tickAt;
             pid_t cur = (targetPid > 1 && kill(targetPid, 0) == 0) ? targetPid : findAiwPid();
@@ -1593,7 +1598,7 @@ static int cmdKeepaliveWatch(pid_t targetPid, NSString *bundleId) {
                     time_t age = time(NULL) - st.st_mtime;
                     hbAge = (long)age;
                     // Heartbeat stale > 180s (3 missed 60s ticks) while not in foreground -> iOS suspended Aiw
-                    if (age >= 180) {
+                    if (age >= 180 && tickAt - awakeSince >= 90) {
                         NSString *front = helperFrontBundle();
                         if (![front isEqualToString:bundleId]) frozen = YES;
                     }
@@ -1604,16 +1609,20 @@ static int cmdKeepaliveWatch(pid_t targetPid, NSString *bundleId) {
             int bat = guardBattery(&external);
             BOOL lowBat = bat >= 0 && bat < 20 && !external;
             int period = (bat >= 0 && bat < 40 && !external) ? AIW_GUARD_WAKE_LOWBAT : AIW_GUARD_WAKE_EVERY;
-            guardPlanWake(!lowBat && (guardNight(tickAt) || dead || frozen), period, tickAt);
+            // v4.0.60 battery first (user, 2026-12-23): no scheduled wakes at all. The phone sleeps as it would without
+            // aiw; aiw and this watcher resume whenever it wakes for anything else. A wake left by an older build is cancelled.
+            (void)lowBat; (void)period;
+            guardPlanWake(AIW_GUARD_SCHEDULED_WAKE && !lowBat && (guardNight(tickAt) || dead || frozen), period, tickAt);
             if (tickAt - lastBeat >= AIW_GUARD_HB_EVERY) {
                 lastBeat = tickAt;
                 char wbuf[16] = "无";
                 if (gWakeAt) { struct tm wt; localtime_r(&gWakeAt, &wt); strftime(wbuf, sizeof wbuf, "%H:%M", &wt); }
-                guardLog([NSString stringWithFormat:@"心跳 aiw=%@ App心跳=%@ 电量=%@%@ 下次唤醒=%s 最近=%@",
+                // v4.0.60: %@ with an NSString - %s reads the C string as MacRoman, so "无" showed as "Êó†"
+                guardLog([NSString stringWithFormat:@"心跳 aiw=%@ App心跳=%@ 电量=%@%@ 下次唤醒=%@ 最近=%@",
                           dead ? @"不在" : [NSString stringWithFormat:@"%d", cur],
                           hbAge < 0 ? @"无" : [NSString stringWithFormat:@"%ld秒前", hbAge],
                           bat < 0 ? @"?" : [NSString stringWithFormat:@"%d%%", bat], external ? @"(充电)" : @"",
-                          wbuf, gGuardLast]);
+                          [NSString stringWithUTF8String:wbuf] ?: @"?", gGuardLast]);
             }
             if (!dead && !frozen) {
                 gGuardLast = @"正常";

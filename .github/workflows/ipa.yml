@@ -5,12 +5,16 @@ on:
     paths: ["apps/ios/**", "apps/web/mate.html", "apps/web/mate-map.js", "apps/web/vendor/emotionball/**", "apps/web/mdview.*", "apps/web/takeover.*", "apps/web/vendor/markdown/**", ".github/workflows/ipa.yml"]
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "runner label (macos-15-intel when arm64 macOS runners are short)"
+        default: macos-15
 permissions:
   contents: write
   issues: write
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     steps:
       - uses: actions/checkout@v4
       - name: Tools (ldid + Pillow)

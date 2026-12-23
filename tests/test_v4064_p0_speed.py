@@ -35,7 +35,7 @@ def test_quick_keyboard_steps():
     assert not sc.blind_step({"type": "x", "into": "搜索"}) and not sc.blind_step({"tap": "OK"})
     assert not sc.blind_step({"wait": {"ms": 300}}) and not sc.blind_step(None)
     d = _src(ROOT / "services/api/aiw_api/device_bridge.py")
-    assert 'quick = bool((args or {}).get("quick")) and tool in ("mac_type", "mac_key", "mac_scroll")' in d
+    assert 'quick = bool((args or {}).get("quick")) and tool in ("mac_type", "mac_key", "mac_scroll", "mac_drag")' in d
 
 
 def test_tree_beside_frames():

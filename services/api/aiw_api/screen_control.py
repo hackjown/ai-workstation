@@ -119,10 +119,14 @@ SCREEN_TOOL_SPECS = [
             "required": []}}},
     {"type": "function", "function": {
         "name": "screen_type",
-        "description": "在输入框里输入文字（index = 输入框序号，不给则输入到当前焦点）。搜索框只写关键词本身。enter=true 会回车/发送："
+        "description": "在输入框里输入文字（index = 输入框序号；没有控件列表的 App 如微信时可直接给 nx、ny 画面 0-1000 比例坐标先点中输入框再输入；都不给则输入到当前焦点）。搜索框只写关键词本身。enter=true 会回车/发送："
                        "发消息前先口头复述内容问用户，同意后带 confirmed=true。",
         "parameters": {"type": "object", "properties": {
-            "text": {"type": "string"}, "index": {"type": "integer"}, "enter": {"type": "boolean"},
+            "text": {"type": "string"}, "index": {"type": "integer"},
+            "nx": {"type": "number", "description": "无控件列表时输入框的横向比例位置 0-1000"},
+            "ny": {"type": "number", "description": "无控件列表时输入框的纵向比例位置 0-1000"},
+            "x": {"type": "number"}, "y": {"type": "number"},
+            "enter": {"type": "boolean"},
             "confirmed": {"type": "boolean"}, "device": _DEV}, "required": ["text"]}}},
     {"type": "function", "function": {
         "name": "screen_scroll",
@@ -152,6 +156,17 @@ SCREEN_TOOL_SPECS = [
             "smooth": {"type": "boolean"}, "duration_ms": {"type": "integer"},
             "hold_ms": {"type": "integer", "description": "按下后先停多久（拖动排序 400-800）"},
             "modifiers": {"type": "string"}, "device": _DEV}, "required": ["points"]}}},
+    {"type": "function", "function": {
+        "name": "screen_draw",
+        "description": "一次画多笔（画简笔画、图形、写字）：strokes 是多条折线 [[[x,y],…], …]（1-30 笔，每笔 2-30 个关键点，默认 0-1000 画面比例坐标，本地自动平滑）。"
+                       "画动物/人物/自行车/图表等优先用 screen_draw 一次画完多笔，比一笔一笔调 screen_drag 快得多。",
+        "parameters": {"type": "object", "properties": {
+            "strokes": {"type": "array", "items": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
+                        "description": "多笔折线列表，每笔是一串 [x,y] 关键点"},
+            "normalized": {"type": "boolean", "description": "坐标是 0-1000 比例坐标（默认 true）"},
+            "smooth": {"type": "boolean", "description": "曲线平滑（默认 true）"},
+            "speed": {"type": "number", "description": "iPhone 画笔速度 pt/s（默认 550）"},
+            "device": _DEV}, "required": ["strokes"]}}},
     {"type": "function", "function": {
         "name": "screen_plan",
         "description": "一次做完一串操作（借鉴 OpenSkydive：一个意图一次调用，等待在本地完成），比一步一调快得多。steps 按顺序执行，每步是其一："
@@ -191,15 +206,18 @@ NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac �
         "create_aiw_task 被拦下（没有交给后台）时，不要说「在后台帮您查」，接着自己在屏幕上做。"
         "打开 App 不确定 bundle id 时只给 app 名字（如 screen_open(app=\"飞猪旅行\")），不要编 bundle id。"
         "改出发地/目的地这类城市：先点城市，进入选城页后用 screen_type(index=选城页搜索框序号, text=城市名)，再点搜索结果里的那个城市，不要回车乱搜。"
-        "App 没有控件列表（微信等只给空列表）时，就看画面，用画面上的位置 screen_tap(nx, ny)（0-1000 比例坐标）。"
+        "App 没有控件列表（微信等只给空列表）时，就看画面，用画面上的位置 screen_tap(nx, ny)（0-1000 比例坐标），"
+        "要输入文字时可直接 screen_type(nx, ny, text=..., enter=...) 一次点中并输入。"
         "用户自己切了 App 或问「看到这个程序了吗」时，先 screen_look 读当前前台 App 再回答，别按旧的控件列表说话。"
         "用户说「在输入框/对话框里输入 XX」或「我已经点到输入框了」，就直接 screen_type(text=XX) 不给 index（输入到光标所在处），"
         "说完的那句话就是要输入的内容，不要反问、不要让用户自己点；控件列表里找不到输入框时，照画面位置 screen_tap(x, y) 点一下再输入。"
-        "Mac 上的「备忘录」不能手绘：要画画就 screen_open(app=\"无边记\") 新建白板，再用 screen_drag 画（一笔给几个关键点）。"
+        "Mac 上的「备忘录」不能手绘：要画画就 screen_open(app=\"无边记\") 新建白板，再用 screen_draw 或 screen_drag 画（一笔给几个关键点）。"
         "用户要你画画时就动手画，不要推辞、不要劝用户换软件：先选画笔（iPhone 无边记：新建看板后点底部工具栏的笔/「绘图」按钮，"
-        "选一支笔），再把画拆成简单线稿，一笔一次 screen_drag"
-        "（圆/轮子给 8-12 个点围一圈，身体、手脚、车架用直线），画在画布中间、够大（占画面三分之一以上），每画几笔看一眼画面再接着画，"
+        "点开绘图工具栏后默认已选中一支笔，不要重复点已选中的笔，否则会弹出「字重」设置框挡住画布；若看到「字重」浮层，先点一下画布上方空白处关掉再画），"
+        "再把画拆成简单线稿，优先用 screen_draw(strokes=[...]) 一次画完多笔（也可单笔用 screen_drag；"
+        "圆/轮子给 8-12 个点围一圈，身体、手脚、车架用直线），画在画布中间、够大（占画面三分之一以上），每画几笔看一眼画面再接着画，"
         "画完再说画好了；screen_drag 回「这一笔没有画上」时就是没画上，不许说画好了，先选笔再重画。"
+        "不要在同一轮同时并发调用 screen_tap 和 screen_drag / screen_draw，先等点击生效再画。"
         "画布、表格这类内容控件列表里看不到，判断有没有画上/写上以画面为准。"
         "语音识别会听错同音字：要画的东西名字说不通时按读音猜常见的（「提壶/题胡」多半是「鹈鹕」），拿不准就先问一句。"
         "做完调用 screen_control(action=\"stop\")。")
@@ -367,6 +385,8 @@ def route(device: str, name: str, args: dict, store=None) -> tuple[Optional[str]
             out = {"text": a.get("text"), "enter": bool(a.get("enter"))}
             if a.get("index") is not None:
                 out["index"] = a["index"]
+            elif a.get("x") is not None and a.get("y") is not None:
+                out["x"], out["y"] = a["x"], a["y"]
             return None, "mac_type", out
         if name == "screen_scroll":
             out = {"direction": str(a.get("direction") or "down").lower()}
@@ -381,6 +401,14 @@ def route(device: str, name: str, args: dict, store=None) -> tuple[Optional[str]
         if name == "screen_drag":
             out = {k: a[k] for k in ("points", "smooth", "duration_ms", "hold_ms", "modifiers") if a.get(k) is not None}
             return (None, "mac_drag", out) if out.get("points") else ("要给 points（至少两个 [x,y]）", "mac_drag", out)
+        if name == "screen_draw":
+            strokes = [s for s in (a.get("strokes") or []) if isinstance(s, list) and len(s) >= 2]
+            if not strokes:
+                return "screen_draw 要给 strokes（至少 1 笔，每笔至少 2 个 [x,y]）", "mac_draw", {}
+            out = {"strokes": strokes[:30]}
+            if a.get("smooth") is not None:
+                out["smooth"] = bool(a["smooth"])
+            return None, "mac_draw", out
         if name == "screen_look":
             return None, "mac_tree", {"max_nodes": 150}
         return f"不支持的操作 {name}", "", {}
@@ -417,6 +445,8 @@ def route(device: str, name: str, args: dict, store=None) -> tuple[Optional[str]
         out = {"text": a.get("text"), "enter": bool(a.get("enter"))}
         if a.get("index") is not None:
             out["index"] = a["index"]
+        elif a.get("x") is not None and a.get("y") is not None:
+            out["x"], out["y"] = a["x"], a["y"]
         return None, "ui_type", out
     if name == "screen_scroll":
         d = str(a.get("direction") or "down").lower()
@@ -444,6 +474,25 @@ def route(device: str, name: str, args: dict, store=None) -> tuple[Optional[str]
             if a.get(k) is not None:
                 out[k] = a[k]
         return None, "ui_drag", out
+    if name == "screen_draw":   # v4.0.68: batch multi-stroke drawing through iPhone ui_draw
+        raw_strokes = a.get("strokes") or []
+        if not isinstance(raw_strokes, list):
+            return "screen_draw 要给 strokes（折线列表）", "ui_draw", {}
+        from . import device_bridge as _db
+        smooth = a.get("smooth", True)
+        strokes = []
+        for st in raw_strokes[:30]:
+            pts = [[float(p[0]), float(p[1])] for p in (st if isinstance(st, list) else [])
+                   if isinstance(p, (list, tuple)) and len(p) >= 2]
+            if len(pts) < 2:
+                continue
+            if bool(smooth) and len(pts) > 2:
+                pts = [[round(x, 1), round(y, 1)] for x, y in _db.catmull_rom(pts)]
+            strokes.append(pts)
+        if not strokes:
+            return "screen_draw 要给 strokes（至少 1 笔，每笔至少 2 个 [x,y]）", "ui_draw", {}
+        out: dict = {"space": "screen", "strokes": strokes, "speed": a.get("speed") or 550}
+        return None, "ui_draw", out
     if name == "screen_look":
         return None, "ui_tree", {"max_nodes": 150}
     return f"不支持的操作 {name}", "", {}
@@ -702,6 +751,7 @@ class ScreenControl:
         self.fg = ""   # v4.0.66: the front app the last action / tree reported
         self.draw_fail = 0   # v4.0.67: strokes that changed nothing / that did
         self.draw_ok = 0
+        self._exec_lock = asyncio.Lock()   # v4.0.68: serialize concurrent tool calls on the same device
         self.actions: set = set()
         self.halt_until = 0.0
         self.last_tree_hash = ""
@@ -875,7 +925,9 @@ class ScreenControl:
         if err:
             return err
         tree = self.hub.last_tree(self.device_id) if self.hub is not None else ""
-        if tool == "ui_type" and raw.get("index") is None and tree:   # v4.0.62: type into the field on screen
+        if tool == "mac_draw":   # v4.0.68: multi-stroke batch drawing on Mac via sequential mac_drag
+            return await self._draw_mac(raw, tree)
+        if tool == "ui_type" and raw.get("index") is None and raw.get("x") is None and tree:   # v4.0.62: type into the field on screen
             fi = entry_field(tree)
             if fi is not None:
                 raw = {**raw, "index": fi}
@@ -885,6 +937,7 @@ class ScreenControl:
                 self._ev(f"ask-first {self.device} {tool} {_short(raw)}: {why}")
                 return (f"还没做：这一步要先问用户（{why}）。请用一句话复述要做的事问用户是否确认，用户明确同意后再用同样的参数加 "
                         "confirmed=true 调用；不同意就不做。")
+        prev_tree_hash = self.last_tree_hash
         res, out, t = await self._exec(tool, raw, tree)
         if tool in ("ui_drag", "mac_drag", "ui_draw") and isinstance(res, dict) and res.get("ok"):
             # v4.0.67 (12-23 21:52 call): every stroke on the iPhone 无边记 canvas changed nothing (no pen tool picked,
@@ -892,9 +945,13 @@ class ScreenControl:
             rr = res.get("result") if isinstance(res.get("result"), dict) else {}
             if rr.get("changed") is False:
                 self.draw_fail += 1
-                out += ("。这一笔没有画上（画布没变）。" + ("iPhone 的无边记要先点底部工具栏的画笔（「绘图」/笔的图标）选中一支笔，"
-                        "再用手指画；" if self.device == "iphone" else "无边记先点工具栏的「绘图工具」选一支笔；")
-                        + "没画上的笔画不算，不能说画好了")
+                if self.device == "iphone" and "字重" in (t or tree):
+                    out += ("。这一笔没有画上（画布没变）：当前弹出了笔刷「字重」设置框挡住画布，不要再点画笔图标！"
+                            "先点一下画布上方空白处关掉设置框，再用 screen_draw / screen_drag 画；没画上的笔画不算，不能说画好了")
+                else:
+                    out += ("。这一笔没有画上（画布没变）。" + ("iPhone 的无边记要先点底部工具栏的画笔（「绘图」/笔的图标）选中一支笔，"
+                            "再用手指画；" if self.device == "iphone" else "无边记先点工具栏的「绘图工具」选一支笔；")
+                            + "没画上的笔画不算，不能说画好了")
             else:
                 self.draw_ok += 1
         if tool == "ui_tap" and raw.get("index") is None and isinstance(res, dict) and res.get("ok"):
@@ -908,8 +965,37 @@ class ScreenControl:
                         "可能没点到按钮：对照刚发来的画面重新找目标的位置（或用控件列表的序号），别再点同一处")
         # v4.0.58: a step refused as stale (the screen changed under its index) comes back with the new tree too
         if isinstance(t, str) and t.strip() and isinstance(res, dict) and (res.get("ok") or res.get("stale")):
-            out += "\n【屏幕控件】\n" + compact_tree(t, self.tree_limit)
+            if tool in ("ui_drag", "mac_drag", "ui_draw") and res.get("ok") and self.last_tree_hash == prev_tree_hash and prev_tree_hash:
+                out += "\n（控件列表未变）"
+            else:
+                out += "\n【屏幕控件】\n" + compact_tree(t, self.tree_limit)
         return out
+
+    async def _draw_mac(self, raw: dict, tree: str) -> str:
+        """v4.0.68: execute multi-stroke screen_draw on Mac sequentially; intermediate strokes use quick=True."""
+        strokes = raw.get("strokes") or []
+        smooth = raw.get("smooth")
+        done = 0
+        last_res, last_out, last_t = {}, "", ""
+        for idx, pts in enumerate(strokes):
+            if time.time() < self.halt_until:
+                return f"已按用户要求停下（已画 {done}/{len(strokes)} 笔）"
+            args: dict = {"points": pts}
+            if smooth is not None:
+                args["smooth"] = smooth
+            if idx + 1 < len(strokes):
+                args["quick"] = True
+            last_res, last_out, last_t = await self._exec("mac_drag", args, tree)
+            if not (isinstance(last_res, dict) and last_res.get("ok")):
+                return f"画到第 {idx + 1}/{len(strokes)} 笔失败：{last_out}"
+            done += 1
+        rr = last_res.get("result") if isinstance(last_res, dict) and isinstance(last_res.get("result"), dict) else {}
+        if rr.get("changed") is False:
+            self.draw_fail += 1
+            return (f"已执行 {done} 笔，但这一笔没有画上（画布没变）。无边记先点工具栏的「绘图工具」选一支笔；"
+                    "没画上的笔画不算，不能说画好了")
+        self.draw_ok += done
+        return f"已完成，共画了 {done} 笔（画面已更新）"
 
     def _to_points(self, name: str, a: dict) -> dict:
         """v4.0.65 (12-23 21:19 call): Gemini gives positions on a picture as 0-1000 fractions (it tapped (463,142) and
@@ -920,63 +1006,71 @@ class ScreenControl:
             return a
         a = dict(a)
         conv = lambda v, size: round(float(v) / 1000.0 * size, 1)   # noqa: E731
-        if name == "screen_tap":
+        if name in ("screen_tap", "screen_type"):
             if a.get("nx") is not None and a.get("ny") is not None:
                 with contextlib.suppress(TypeError, ValueError):
                     a["x"], a["y"] = conv(a.pop("nx"), w), conv(a.pop("ny"), h)
-            else:
+            elif a.get("x") is not None and a.get("y") is not None:
                 with contextlib.suppress(TypeError, ValueError):
                     x, y = float(a.get("x")), float(a.get("y"))
                     if (x > w or y > h) and x <= 1000 and y <= 1000:
                         a["x"], a["y"] = conv(x, w), conv(y, h)
-                        self._ev(f"tap ({x:g},{y:g}) outside {w}x{h}: taken as 0-1000 -> ({a['x']},{a['y']})")
+                        self._ev(f"{name} ({x:g},{y:g}) outside {w}x{h}: taken as 0-1000 -> ({a['x']},{a['y']})")
         elif name == "screen_drag" and a.get("normalized", True) is not False and isinstance(a.get("points"), list):
             with contextlib.suppress(TypeError, ValueError, IndexError):
                 a["points"] = [[conv(p[0], w), conv(p[1], h)] for p in a["points"]]
             a.pop("normalized", None)
+        elif name == "screen_draw" and a.get("normalized", True) is not False and isinstance(a.get("strokes"), list):
+            with contextlib.suppress(TypeError, ValueError, IndexError):
+                a["strokes"] = [[[conv(p[0], w), conv(p[1], h)] for p in st]
+                                for st in a["strokes"] if isinstance(st, list)]
+            a.pop("normalized", None)
         return a
 
     async def _exec(self, tool: str, raw: dict, tree: str) -> tuple:
-        """Run one device action (cancellable by 「停」), log it on the 通话诊断 timeline. (res, what the model hears, new tree)."""
-        t0 = time.time()
-        target = ""
-        if tool in ("ui_tap", "mac_press", "mac_click", "mac_type", "ui_type") and tree:
-            with contextlib.suppress(Exception):
-                from . import device_bridge as _db
-                target = _db._tree_label(tree, raw.get("index"), raw.get("x"), raw.get("y"))
-        job = asyncio.create_task(self.hub.call(tool, raw, ttl=ACTION_TTL, device_id=self.device_id))
-        self.actions.add(job)
-        try:
-            res = await job
-        except asyncio.CancelledError:
+        """Run one device action (serialized per device & cancellable by 「停」), log it on the 通话诊断 timeline."""
+        async with self._exec_lock:
             if time.time() < self.halt_until:
                 return {"ok": False, "error": "已按用户要求停下", "cancelled": True}, "已按用户要求停下", ""
-            raise
-        finally:
-            self.actions.discard(job)
-        self.stats["actions"] += 1
-        if isinstance(res, dict) and res.get("refused"):
-            self.stats["refused"] += 1
-        ok = isinstance(res, dict) and res.get("ok")   # v4.0.54: each device action on the 通话诊断 timeline
-        st = "ok" if ok else ("REFUSED" if isinstance(res, dict) and res.get("refused") else
-                              "error: " + _short((res or {}).get("error") if isinstance(res, dict) else res, 100))
-        with contextlib.suppress(Exception):
-            _r = res.get("result") if isinstance(res, dict) and isinstance(res.get("result"), dict) else {}
-            self.fg = str(_r.get("foreground_name") or _r.get("foreground") or self.fg)
-        rr0 = res.get("result") if isinstance(res, dict) and isinstance(res.get("result"), dict) else {}
-        how = " ".join(f"{k}={rr0[k]}" for k in ("method", "route", "sender", "changed") if k in rr0)   # v4.0.65: which injection
-        self._ev(f"act {self.device} {tool} {_short(raw)}" + (f" on 「{_short(target, 50)}」" if target else "")
-                 + f" → {st}" + (f" [{how}]" if how else "") + f" ({(time.time() - t0) * 1000:.0f}ms)", warn=not ok)
-        if self.throttle is not None:
-            self.throttle.nudge()
-        self.force_frame = True
-        out = describe(tool, res)
-        r = res.get("result") if isinstance(res, dict) and isinstance(res.get("result"), dict) else {}
-        t = r.get("tree") or r.get("text") if isinstance(r, dict) else ""
-        if isinstance(t, str) and t.strip() and res.get("ok"):
-            self.last_tree_hash = hashlib.sha1(t.encode()).hexdigest()
-            self.last_tree_at = time.time()
-        return res, out, (t if isinstance(t, str) else "")
+            t0 = time.time()
+            target = ""
+            if tool in ("ui_tap", "mac_press", "mac_click", "mac_type", "ui_type") and tree:
+                with contextlib.suppress(Exception):
+                    from . import device_bridge as _db
+                    target = _db._tree_label(tree, raw.get("index"), raw.get("x"), raw.get("y"))
+            job = asyncio.create_task(self.hub.call(tool, raw, ttl=ACTION_TTL, device_id=self.device_id))
+            self.actions.add(job)
+            try:
+                res = await job
+            except asyncio.CancelledError:
+                if time.time() < self.halt_until:
+                    return {"ok": False, "error": "已按用户要求停下", "cancelled": True}, "已按用户要求停下", ""
+                raise
+            finally:
+                self.actions.discard(job)
+            self.stats["actions"] += 1
+            if isinstance(res, dict) and res.get("refused"):
+                self.stats["refused"] += 1
+            ok = isinstance(res, dict) and res.get("ok")   # v4.0.54: each device action on the 通话诊断 timeline
+            st = "ok" if ok else ("REFUSED" if isinstance(res, dict) and res.get("refused") else
+                                  "error: " + _short((res or {}).get("error") if isinstance(res, dict) else res, 100))
+            with contextlib.suppress(Exception):
+                _r = res.get("result") if isinstance(res, dict) and isinstance(res.get("result"), dict) else {}
+                self.fg = str(_r.get("foreground_name") or _r.get("foreground") or self.fg)
+            rr0 = res.get("result") if isinstance(res, dict) and isinstance(res.get("result"), dict) else {}
+            how = " ".join(f"{k}={rr0[k]}" for k in ("method", "route", "sender", "changed") if k in rr0)   # v4.0.65: which injection
+            self._ev(f"act {self.device} {tool} {_short(raw)}" + (f" on 「{_short(target, 50)}」" if target else "")
+                     + f" → {st}" + (f" [{how}]" if how else "") + f" ({(time.time() - t0) * 1000:.0f}ms)", warn=not ok)
+            if self.throttle is not None:
+                self.throttle.nudge()
+            self.force_frame = True
+            out = describe(tool, res)
+            r = res.get("result") if isinstance(res, dict) and isinstance(res.get("result"), dict) else {}
+            t = r.get("tree") or r.get("text") if isinstance(r, dict) else ""
+            if isinstance(t, str) and t.strip() and res.get("ok"):
+                self.last_tree_hash = hashlib.sha1(t.encode()).hexdigest()
+                self.last_tree_at = time.time()
+            return res, out, (t if isinstance(t, str) else "")
 
     # -- v4.0.57 screen_plan: a whole intent in one call; waits poll the device's tree here, no model turn per step
     async def _look(self) -> str:

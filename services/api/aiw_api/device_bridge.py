@@ -349,6 +349,11 @@ def validate_ui(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dict
             if i is None or i < 0 or i != int(i):
                 return "index 要是 ui_tree 返回的非负整数序号", a
             out["index"] = int(i)
+        elif a.get("x") is not None and a.get("y") is not None:
+            x, y = _num(a.get("x")), _num(a.get("y"))
+            if x is None or y is None or not (0 <= x <= 5000 and 0 <= y <= 5000):
+                return "x / y 超出屏幕范围", a
+            out["x"], out["y"] = x, y
         if search_target(tree, out.get("index")):   # v4.0.22: 「搜索微信」 → 「微信」 in a search box
             out["text"] = clean_search_query(t)
         err = _seq_arg(a, out)   # v4.0.58
@@ -585,6 +590,11 @@ def validate_mac(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dic
             if i is None or i < 0 or i != int(i):
                 return "index 要是 mac_tree 返回的非负整数序号", a
             out["index"] = int(i)
+        elif a.get("x") is not None and a.get("y") is not None:
+            x, y = _num(a.get("x")), _num(a.get("y"))
+            if x is None or y is None or not (-10000 <= x <= 20000 and -10000 <= y <= 20000):
+                return "x / y 超出屏幕范围", a
+            out["x"], out["y"] = x, y
         if search_target(tree, out.get("index")):
             out["text"] = clean_search_query(t)
         err, app = _mac_bg_app(a)   # v4.0.58
@@ -1271,7 +1281,7 @@ class DeviceHub:
         if cap == "mac.control":   # v4.0.48 「我的 Mac」
             if not mac_settings(self.store)["enabled"]:
                 return {"ok": False, "error": "「Mac 控制」已在 设置 › 进阶 里关闭"}
-            quick = bool((args or {}).get("quick")) and tool in ("mac_type", "mac_key", "mac_scroll")
+            quick = bool((args or {}).get("quick")) and tool in ("mac_type", "mac_key", "mac_scroll", "mac_drag")
             err, args = validate_mac(tool, args or {}, self.last_tree(device_id) if tool == "mac_type" else "")
             if err:
                 return {"ok": False, "error": err, "bad_args": True}

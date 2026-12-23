@@ -157,6 +157,34 @@ final class UIControl {
             r.removeValue(forKey: "note"); r.removeValue(forKey: "warning")
         }
         canvasPost(cpre, &r)
+        // v4.0.68: if a drag / draw / swipe in another app changed nothing, retry on the real touch screen's
+        // senders (same as tapVerified) and remember the working route + sender for that app
+        let own = Bundle.main.bundleIdentifier ?? ""
+        if let pre = pre, ["ui_drag", "ui_draw", "ui_swipe"].contains(tool), r["changed"] as? Bool == false, pre.fg != own {
+            var tried = ["\(lastRoute)/\(Self.hex(lastSender))"]
+            for (rt, sid) in retryCandidates(excluding: (lastRoute, lastSender)).prefix(2) {
+                activePref = (rt, sid)
+                let retryRes: [String: Any]
+                switch tool {
+                case "ui_draw": retryRes = try drawStrokes(a)
+                case "ui_drag": retryRes = try dragPath(a)
+                default: retryRes = try swipe(a)
+                }
+                var again = verifyAfter(pre, wait: 0.3)
+                canvasPost(cpre, &again)
+                tried.append("\(lastRoute)/\(Self.hex(sid))")
+                r.merge(retryRes) { _, b in b }
+                r.merge(again) { _, b in b }
+                r["route"] = lastRoute
+                r["sender"] = Self.hex(sid)
+                if again["changed"] as? Bool == true {
+                    UserDefaults.standard.set("\(lastRoute)|\(String(sid, radix: 16))", forKey: "uictl_app_\(pre.fg)")
+                    AiwDiag.log("界面", "\(pre.fg) 里拖动/画画改用 \(lastRoute) / sender \(Self.hex(sid)) 后生效，已记住")
+                    break
+                }
+            }
+            r["tried"] = tried.joined(separator: ",")
+        }
         return r
     }
     static func int(_ v: Any?) -> Int? { DeviceBridge.number(v).map { Int($0) } }
@@ -735,6 +763,7 @@ final class UIControl {
     /// that ran out of time proves nothing, so it never refuses.
     private func checkSeq(_ a: [String: Any]) throws {
         guard let want = a["seq"] as? String, !want.isEmpty else { return }
+        if skipTree(frontBundle() ?? "") { return }   // v4.0.68: apps without an AX tree (WeChat) must not stall 4.5s here
         let (nodes, _, _) = try readNodes(maxDepth: lastLimits.depth, maxNodes: lastLimits.nodes)
         guard !nodes.isEmpty, !lastReadPartial else { return }
         let now = Self.seqOf(nodes, fg: frontBundle() ?? "")
@@ -880,7 +909,15 @@ final class UIControl {
         }
         if nodes.isEmpty && !pastDeadline(), let objc = objcElements(maxNodes) { nodes = objc.0; source = "AXElement"; if pid == 0 { pid = objc.1 } }
         let partial = pastDeadline()
-        nodes = nodes.filter { !($0.label.isEmpty && $0.value.isEmpty && $0.frame == .zero) }
+        let sc = screen
+        nodes = nodes.filter { n in
+            if n.label.isEmpty && n.value.isEmpty {
+                if n.frame == .zero { return false }
+                // v4.0.68: drop WeChat's anonymous full-screen container shells ([0] element (0,0,390,844))
+                if n.role == "element" && n.frame.width >= sc.width * 0.95 && n.frame.height >= sc.height * 0.85 { return false }
+            }
+            return true
+        }
         return (nodes, source, pid, partial)
     }
     /// v4.0.23 unlock-fix: one given application element's nodes (SpringBoard by pid), same order as readOnce:
@@ -910,9 +947,11 @@ final class UIControl {
     private func render(_ nodes: [Node]) -> ([String], [[String: Any]]) {
         var lines: [String] = []
         var json: [[String: Any]] = []
+        let sc = screen
         for (i, n) in nodes.enumerated() {
             let f = n.frame
-            let t = Self.tappable(n)
+            let offScreen = f.width > 0 && f.height > 0 && (f.midX < 0 || f.midY < 0 || f.midX > sc.width || f.midY > sc.height)
+            let t = Self.tappable(n) && !offScreen
             var line = "[\(i)] \(String(repeating: " ", count: min(n.depth, 12)))\(n.role)"
             if !n.label.isEmpty { line += " \"\(n.label.prefix(80))\"" }
             if !n.value.isEmpty && n.value != n.label {
@@ -928,7 +967,7 @@ final class UIControl {
                 line += " (空)"
             }
             line += " (\(Int(f.minX)),\(Int(f.minY)),\(Int(f.width)),\(Int(f.height)))"
-            if t { line += " tap" }
+            if t { line += " tap" } else if offScreen { line += " (屏外)" }
             lines.append(line)
             json.append(["i": i, "role": n.role, "label": String(n.label.prefix(120)), "value": String(n.value.prefix(120)),
                          "frame": [Int(f.minX), Int(f.minY), Int(f.width), Int(f.height)], "tap": t])
@@ -1333,7 +1372,7 @@ final class UIControl {
     private(set) var lastRoute = ""
     private(set) var lastSender: UInt64 = 0
     /// v4.0.67: per app (front bundle id) the route and sender a tap first worked with
-    private var activePref: (String, UInt64)?
+    var activePref: (String, UInt64)?
     func prefFor(_ bundle: String) -> (String, UInt64)? {
         guard !bundle.isEmpty, let s = UserDefaults.standard.string(forKey: "uictl_app_\(bundle)") else { return nil }
         let parts = s.split(separator: "|")
@@ -1373,7 +1412,7 @@ final class UIControl {
         return rc == 0 && ((out as String?) ?? "").contains("\"ok\":true")
     }
     /// play steps on the given route (nil = touchRoute); the route that actually ran is in lastRoute
-    private func play(_ steps: [Step], sender: UInt64? = nil, coords: String? = nil, route: String? = nil) {
+    func play(_ steps: [Step], sender: UInt64? = nil, coords: String? = nil, route: String? = nil) {
         let sender = sender ?? activePref?.1, route = route ?? activePref?.0
         lastSender = sender ?? touchSender
         if (route ?? touchRoute) == "helper", helperGesture(steps, sender: sender, coords: coords) { lastRoute = "helper"; return }
@@ -1501,7 +1540,8 @@ final class UIControl {
             from = CGPoint(x: x1, y: y1); to = CGPoint(x: x2, y: y2)
         }
         drag(from, to, dur)
-        return ["swiped": true, "from": [Int(from.x), Int(from.y)], "to": [Int(to.x), Int(to.y)], "sender": Self.hex(touchSender)]
+        return ["swiped": true, "from": [Int(from.x), Int(from.y)], "to": [Int(to.x), Int(to.y)],
+                "route": lastRoute, "sender": Self.hex(lastSender)]
     }
 
     private func key(_ k: String) throws -> [String: Any] {
@@ -1531,6 +1571,15 @@ final class UIControl {
             try checkSeq(a)   // v4.0.58
             guard i >= 0, i < lastNodes.count else { throw Fail(msg: "没有序号 \(i) 的元素：先调用 ui_tree") }
             n = lastNodes[i]
+        } else if let x = DeviceBridge.number(a["x"]), let y = DeviceBridge.number(a["y"]) {
+            // v4.0.68: focus an input box by visual coordinate (WeChat / no-AX-tree apps) before typing
+            let s = screen
+            guard x >= 0, y >= 0, x <= s.width, y <= s.height else {
+                throw Fail(msg: "坐标 (\(Int(x)),\(Int(y))) 不在屏幕内（\(Int(s.width))x\(Int(s.height))）")
+            }
+            try needHID()
+            touchTap(CGPoint(x: x, y: y), hold: 0.08, sender: activePref?.1, route: activePref?.0)
+            Thread.sleep(forTimeInterval: 0.4)
         }
         lastTypeTarget = nil
         if let m = axInsert(text, n) {

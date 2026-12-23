@@ -65,35 +65,41 @@ extension UIControl {
         let speed = min(2500, max(60, DeviceBridge.number(a["speed"]) ?? 500))
         let penUp = min(0.8, max(0.02, (DeviceBridge.number(a["pen_up_ms"]) ?? 60) / 1000))
         let hold = min(0.5, max(0, (DeviceBridge.number(a["hold_ms"]) ?? 30) / 1000))
-        let step = max(1.5, speed * Self.moveInterval)          // points between two move events
+        let baseStep = max(4.0, speed * Self.moveInterval)          // points between two move events
         let t0 = Date()
         var drawn = 0, moves = 0, cut = false
         for s in raw {
             let pts = Self.points(s).map { clampToScreen($0) }
             guard let first = pts.first else { continue }
             if moves >= Self.maxDrawPoints || Date().timeIntervalSince(t0) > Self.maxDrawSeconds { cut = true; break }
-            touch(.down, first)
-            if hold > 0 { Thread.sleep(forTimeInterval: hold) }
+            var totalLen = 0.0
+            for i in 1..<pts.count { totalLen += Double(hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)) }
+            let step = max(baseStep, totalLen / 120.0)   // keep argv compact when played via root aiwhelper
+            var steps: [Step] = [.down(first)]
+            if hold > 0 { steps.append(.wait(hold)) }
             var last = first
             for p in pts.dropFirst() {
                 for q in Self.subdivide(last, p, step: step) {
-                    Thread.sleep(forTimeInterval: Self.moveInterval)
-                    touch(.move, q)
+                    steps.append(.wait(Self.moveInterval))
+                    steps.append(.move(q))
                     moves += 1
                 }
                 last = p
             }
             if pts.count == 1 {   // a dot: a tiny wiggle so the pen leaves a mark
-                Thread.sleep(forTimeInterval: Self.moveInterval)
-                touch(.move, CGPoint(x: first.x + 0.8, y: first.y + 0.8))
+                steps.append(.wait(Self.moveInterval))
+                steps.append(.move(CGPoint(x: first.x + 0.8, y: first.y + 0.8)))
                 moves += 1
             }
-            Thread.sleep(forTimeInterval: 0.012)
-            touch(.up, last)
+            steps.append(.wait(0.012))
+            steps.append(.up(last))
+            // v4.0.68: route every stroke through play() so cross-app drawing uses root aiwhelper + per-app real sender
+            play(steps)
             drawn += 1
             Thread.sleep(forTimeInterval: penUp)
         }
-        var out: [String: Any] = ["drawn": true, "strokes": drawn, "moves": moves, "sender": Self.hex(touchSender),
+        var out: [String: Any] = ["drawn": true, "strokes": drawn, "moves": moves,
+                                  "route": lastRoute, "sender": Self.hex(lastSender),
                                   "duration_ms": Int(Date().timeIntervalSince(t0) * 1000)]
         if cut { out["truncated"] = true }
         if let r = a["region"] { out["region"] = r }
@@ -108,25 +114,33 @@ extension UIControl {
         let dts = (a["dts"] as? [Any])?.compactMap { DeviceBridge.number($0) } ?? []
         let hold = min(3, max(0, (DeviceBridge.number(a["hold_ms"]) ?? 120) / 1000))
         let release = min(2, max(0, (DeviceBridge.number(a["release_ms"]) ?? 60) / 1000))
+        var totalLen = 0.0
+        for i in 1..<pts.count { totalLen += Double(hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)) }
+        let subStep = max(6.0, totalLen / 120.0)
         let t0 = Date()
-        touch(.down, pts[0])
-        if hold > 0 { Thread.sleep(forTimeInterval: hold) }
+        var steps: [Step] = [.down(pts[0])]
+        if hold > 0 { steps.append(.wait(hold)) }
         var last = pts[0]
+        var elapsed = hold
         for (i, p) in pts.enumerated().dropFirst() {
             let dt = min(0.5, max(0.004, (i - 1 < dts.count ? dts[i - 1] : 16) / 1000))
-            let sub = Self.subdivide(last, p, step: 6)    // a long hop is split, its time shared
+            let sub = Self.subdivide(last, p, step: subStep)    // a long hop is split, its time shared
+            let segDt = dt / Double(sub.count)
             for q in sub {
-                Thread.sleep(forTimeInterval: dt / Double(sub.count))
-                touch(.move, q)
+                steps.append(.wait(segDt))
+                steps.append(.move(q))
+                elapsed += segDt
             }
             last = p
-            if Date().timeIntervalSince(t0) > 10 { break }
+            if elapsed > 10 { break }
         }
-        if release > 0 { Thread.sleep(forTimeInterval: release) }   // the finger rests on the target before lifting
-        touch(.up, last)
+        if release > 0 { steps.append(.wait(release)) }   // the finger rests on the target before lifting
+        steps.append(.up(last))
+        // v4.0.68: play() sends via root aiwhelper + per-app real sender instead of in-app touch()
+        play(steps)
         var out: [String: Any] = ["dragged": true, "from": [Int(pts[0].x), Int(pts[0].y)], "to": [Int(last.x), Int(last.y)],
                                   "points": pts.count, "duration_ms": Int(Date().timeIntervalSince(t0) * 1000),
-                                  "sender": Self.hex(touchSender)]
+                                  "route": lastRoute, "sender": Self.hex(lastSender)]
         if let r = a["region"] { out["region"] = r }
         return out
     }
@@ -151,7 +165,7 @@ extension UIControl {
         case .up:   mask = 0x1 | 0x2
         }
         guard let hand = hid.digitizer?(kCFAllocatorDefault, t, 3, 0, 0, mask, 0, 0, 0, 0, 0, 0, touching, touching, 0) else { return }
-        let sid = touchSender
+        let sid = activePref?.1 ?? touchSender
         hid.setInt?(hand, 4, 1)
         hid.setInt?(hand, 0xB0019, 1)
         for (i, p) in [a, b].enumerated() {
@@ -187,7 +201,7 @@ extension UIControl {
         Thread.sleep(forTimeInterval: 0.04)
         touch2(.up, f1[n - 1], f2[n - 1])
         var out: [String: Any] = ["pinched": true, "points": n, "duration_ms": Int(Date().timeIntervalSince(t0) * 1000),
-                                  "sender": Self.hex(touchSender)]
+                                  "sender": Self.hex(activePref?.1 ?? touchSender)]
         if let r = a["region"] { out["region"] = r }
         return out
     }
@@ -238,6 +252,22 @@ extension UIControl {
         let gesture = ["ui_draw", "ui_drag", "ui_pinch"].contains(tool)
         guard gesture || (a["region_check"] as? Bool) == true, hasCaptureEntitlement else { return nil }
         var rect = Self.rectArg(a["region"])
+        if rect == nil, tool == "ui_drag" {
+            let pts = Self.points(a["path"])
+            if !pts.isEmpty {
+                let xs = pts.map { $0.x }, ys = pts.map { $0.y }
+                rect = CGRect(x: xs.min()! - 24, y: ys.min()! - 24,
+                              width: (xs.max()! - xs.min()!) + 48, height: (ys.max()! - ys.min()!) + 48)
+            }
+        }
+        if rect == nil, tool == "ui_draw", let raw = a["strokes"] as? [Any] {
+            let pts = raw.flatMap { Self.points($0) }
+            if !pts.isEmpty {
+                let xs = pts.map { $0.x }, ys = pts.map { $0.y }
+                rect = CGRect(x: xs.min()! - 24, y: ys.min()! - 24,
+                              width: (xs.max()! - xs.min()!) + 48, height: (ys.max()! - ys.min()!) + 48)
+            }
+        }
         if rect == nil, tool == "ui_swipe",
            let x1 = DeviceBridge.number(a["x1"]), let y1 = DeviceBridge.number(a["y1"]),
            let x2 = DeviceBridge.number(a["x2"]), let y2 = DeviceBridge.number(a["y2"]) {
@@ -264,6 +294,11 @@ extension UIControl {
             var diff = 0
             for i in 0..<full.count where abs(Int(full[i]) - Int(pre.screen[i])) > 10 { diff += 1 }
             r["screen_identical"] = diff == 0
+            // v4.0.68: thin strokes on a canvas miss pixelSig()'s 32x64 grid; if full-detail luma changed clearly, mark changed
+            if pre.rect == nil && diff >= 12 {
+                r["changed"] = true
+                if (r["note"] as? String)?.contains("界面没有变化") == true { r.removeValue(forKey: "note") }
+            }
         }
         guard let rect = pre.rect, !pre.region.isEmpty else { return }
         let now = luma(rect, stride: regionStride(rect))

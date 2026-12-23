@@ -36,7 +36,7 @@ def test_app_routes():
     u = _src(IOS / "Sources/UIControl.swift")
     assert 'UserDefaults.standard.string(forKey: "uictl_route")' in u
     assert "private func helperGesture(_ steps: [Step]" in u and "AIWSpawnHelper(path, args, 15, &out, &err)" in u
-    assert "private func play(_ steps: [Step]" in u
+    assert "func play(_ steps: [Step]" in u   # v4.0.68: internal so CanvasGestures.swift uses play() too
     # unlock keypad points never go on a helper command line; 自检 calibration stays on aiw's own window
     assert 'self.touchTap(p, hold: 0.07, route: "app")' in u
     assert 'touchTap(c, sender: s, coords: m, route: "app")' in u

@@ -113,7 +113,7 @@ final class MacControl: ObservableObject {
         }
         let gen = generation
         DispatchQueue.main.async { self.lastAction = tool }
-        if a.b("quick"), ["mac_type", "mac_key", "mac_scroll"].contains(tool) {
+        if a.b("quick"), ["mac_type", "mac_key", "mac_scroll", "mac_drag"].contains(tool) {
             var b = a; b["quick"] = false
             return try await Self.$quick.withValue(true) { try await self.run(tool, b) }
         }
@@ -591,6 +591,10 @@ final class MacControl: ObservableObject {
                 usleep(60_000)
             }
             usleep(80_000)
+        } else if let x = a.d("x"), let y = a.d("y") {
+            // v4.0.68: visual coordinate click + type in one call when an app exposes no AX field
+            try clickAt(CGPoint(x: x, y: y), button: "left", count: 1)
+            usleep(200_000)
         }
         try check(gen)
         typeText(text, gen: gen)

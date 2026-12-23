@@ -501,6 +501,15 @@ def cond_met(c: dict, tree: str, before: str) -> bool:
     return True
 
 
+def blind_step(st: Any) -> bool:
+    """v4.0.64: a plan step that needs no fresh tree to run (a key, a scroll, typing at the cursor)."""
+    if not isinstance(st, dict) or "wait" in st:
+        return False
+    if "key" in st or "scroll" in st:
+        return True
+    return "type" in st and st.get("into") is None and st.get("index") is None
+
+
 def plan_step(st: Any, tree: str) -> tuple[Optional[str], str, dict, str]:
     """One screen_plan step -> (error, screen_* tool, its args, a short label for the log). Words are resolved
     against the newest tree; a bare index is taken as is."""
@@ -663,6 +672,7 @@ class ScreenControl:
         self.active = False
         self.throttle: Optional[FrameThrottle] = None
         self.loop_task: Optional[asyncio.Task] = None
+        self._tree_job: Optional[asyncio.Task] = None
         self.actions: set = set()
         self.halt_until = 0.0
         self.last_tree_hash = ""
@@ -736,6 +746,10 @@ class ScreenControl:
             t.cancel()
             with contextlib.suppress(BaseException):
                 await t
+        tj, self._tree_job = getattr(self, "_tree_job", None), None   # v4.0.64: the tree read running beside frames
+        if tj is not None and not tj.done():
+            tj.cancel()
+        self.tree_inflight = False
         if self.throttle is not None:
             self.video_s_total += self.throttle.used_s
             self.stats["skipped"] += self.throttle.skipped
@@ -988,6 +1002,9 @@ class ScreenControl:
                 return report(f"前 {n - 1} 步已做完；第 {n} 步（{label}）要先问用户（{why}）。用一句话问用户，同意后单独用 "
                               f"{name} 带同样参数和 confirmed=true 做这一步，再继续后面的")
             pre = tree
+            nxt = steps[n] if n < len(steps) else None
+            if self.device == "mac" and tool in ("mac_type", "mac_key", "mac_scroll") and blind_step(nxt):
+                raw = {**raw, "quick": True}   # v4.0.64 (OpenSkydive P0-1): the next keyboard step needs no fresh tree
             res, desc, t = await self._exec(tool, raw, tree)
             if t:
                 tree = t
@@ -1030,7 +1047,9 @@ class ScreenControl:
                     await self.send_context("［屏幕画面额度已用完，之后只发控件列表］")
                 every = TREE_EVERY_S if (self.video_ok() and not th.exhausted()) else TREE_ONLY_EVERY_S
                 if time.time() - self.last_tree_at >= every and not self.tree_inflight:
-                    await self._tree_context()
+                    # v4.0.64 (OpenSkydive P0-3): the tree read runs beside the next frame instead of before it
+                    self.tree_inflight = True
+                    self._tree_job = asyncio.create_task(self._tree_context())
                 await asyncio.sleep(min(0.25, th.interval / 2))
         except asyncio.CancelledError:
             pass
@@ -1079,6 +1098,7 @@ class ScreenControl:
 
     async def _tree_context(self, force: bool = False):
         if not self.active or self.hub is None:
+            self.tree_inflight = False
             return
         self.tree_inflight = True
         try:

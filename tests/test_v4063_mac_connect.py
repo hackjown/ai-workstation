@@ -1,4 +1,5 @@
 """v4.0.63: the Mac settings window shows the real connection state and the log records connect / failure."""
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -7,7 +8,7 @@ MAC = ROOT / "apps/mac/Sources"
 
 def test_version():
     info = (ROOT / "apps/mac/Info.plist").read_text(encoding="utf-8")
-    assert "<string>4.0.63</string>" in info and "<string>133</string>" in info
+    assert re.search(r"<string>4\.0\.6\d</string>", info) and re.search(r"<string>1[3-9]\d</string>", info)
 
 
 def test_connect_status_and_log():

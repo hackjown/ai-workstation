@@ -113,6 +113,10 @@ final class MacControl: ObservableObject {
         }
         let gen = generation
         DispatchQueue.main.async { self.lastAction = tool }
+        if a.b("quick"), ["mac_type", "mac_key", "mac_scroll"].contains(tool) {
+            var b = a; b["quick"] = false
+            return try await Self.$quick.withValue(true) { try await self.run(tool, b) }
+        }
         switch tool {
         case "mac_tree": return try tree(maxDepth: a.i("max_depth") ?? 30, maxNodes: a.i("max_nodes") ?? 250)
         case "mac_screenshot": return try await screenshot(maxSide: a.i("max_side") ?? 1440, quality: a.d("quality") ?? 0.6)
@@ -310,7 +314,16 @@ final class MacControl: ObservableObject {
     /// after an action: read the tree every ~80 ms and return as soon as it changed and held still for one read (or at
     /// `wait`, the old fixed pause, now the ceiling); at least 150 ms first so the app can start reacting. v4.0.58:
     /// before, it always slept `wait` (0.35-1.5 s) and read once.
+    /// v4.0.64 (OpenSkydive P0-1): a plan step followed by another keyboard step skips the tree reads before and after
+    /// it; the last step of the run reads the screen once
+    @TaskLocal static var quick = false
     private func after(_ before: String, _ extra: JSON = [:], wait: Double = 0.45) async -> JSON {
+        if Self.quick {
+            var r: JSON = ["quick": true, "settle_ms": 0]
+            for (k, v) in extra { r[k] = v }
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            return r
+        }
         let t0 = Date()
         let ceiling = max(0.15, wait)
         try? await Task.sleep(nanoseconds: 150_000_000)
@@ -333,6 +346,7 @@ final class MacControl: ObservableObject {
     }
     private static func key(_ r: JSON) -> String { r.s("tree") + "|" + r.s("foreground") + "|" + r.s("window_title") }
     private func snapshot() -> String {
+        if Self.quick { return "" }
         let r = (try? tree()) ?? [:]
         return r.s("tree") + "|" + r.s("foreground") + "|" + r.s("window_title")
     }
@@ -821,29 +835,42 @@ final class MacControl: ObservableObject {
 
     // MARK: screenshot
     private func screenshot(maxSide: Int, quality: Double) async throws -> JSON {
-        guard let img = try await capture() else { throw MacError("截屏失败（检查「屏幕录制」授权）") }
+        // v4.0.64 (OpenSkydive 352feb0 P0): ScreenCaptureKit captures straight at the size the frame is sent at
+        // (4.0.48-4.0.63 took a 2x Retina frame, ~2940x1912, then scaled it down on the CPU), and the JPEG is encoded
+        // in memory with ImageIO instead of NSBitmapImageRep
+        let cap = CGFloat(max(400, min(2400, maxSide)))
+        guard let img = try await capture(maxSide: cap) else { throw MacError("截屏失败（检查「屏幕录制」授权）") }
         let screen = NSScreen.screens.first?.frame.size ?? CGSize(width: img.width, height: img.height)
         let side = CGFloat(max(img.width, img.height))
-        let k = min(1.0, CGFloat(max(400, min(2400, maxSide))) / side)
-        let w = Int(CGFloat(img.width) * k), h = Int(CGFloat(img.height) * k)
-        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
-            throw MacError("截屏缩放失败")
+        let k = min(1.0, cap / side)
+        var w = img.width, h = img.height
+        var out = img
+        if k < 0.999 {   // the legacy capture path (macOS 13) still comes back full size
+            w = Int(CGFloat(img.width) * k); h = Int(CGFloat(img.height) * k)
+            guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+                throw MacError("截屏缩放失败")
+            }
+            ctx.interpolationQuality = .medium
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+            guard let scaled = ctx.makeImage() else { throw MacError("截屏缩放失败") }
+            out = scaled
         }
-        ctx.interpolationQuality = .medium
-        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
-        guard let scaled = ctx.makeImage() else { throw MacError("截屏缩放失败") }
-        let rep = NSBitmapImageRep(cgImage: scaled)
-        guard let data = rep.representation(using: .jpeg, properties: [.compressionFactor: max(0.3, min(0.95, quality))]) else {
-            throw MacError("JPEG 编码失败")
-        }
+        guard let data = Self.jpeg(out, quality: max(0.3, min(0.95, quality))) else { throw MacError("JPEG 编码失败") }
         let app = frontApp()
         return ["jpeg_b64": data.base64EncodedString(), "width": w, "height": h,
                 "scale": Double(w) / Double(max(1, screen.width)), "screen": [Int(screen.width), Int(screen.height)],
                 "foreground": app?.bundleIdentifier ?? "", "foreground_name": app?.localizedName ?? ""]
     }
 
-    private func capture() async throws -> CGImage? {
+    static func jpeg(_ image: CGImage, quality: Double) -> Data? {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        return CGImageDestinationFinalize(dest) ? data as Data : nil
+    }
+
+    private func capture(maxSide: CGFloat = 0) async throws -> CGImage? {
         if #available(macOS 14.0, *) {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else { return nil }
@@ -851,8 +878,11 @@ final class MacControl: ObservableObject {
             let mine = content.applications.filter { $0.bundleIdentifier == Bundle.main.bundleIdentifier }
             let filter = SCContentFilter(display: display, excludingApplications: mine, exceptingWindows: [])
             let cfg = SCStreamConfiguration()
-            cfg.width = display.width * 2
-            cfg.height = display.height * 2
+            // v4.0.64: the capture is made at the frame's size (never above the 2x Retina size)
+            let full = CGFloat(max(display.width, display.height) * 2)
+            let k = maxSide > 0 ? min(1, maxSide / full) : 1
+            cfg.width = max(1, Int(CGFloat(display.width * 2) * k))
+            cfg.height = max(1, Int(CGFloat(display.height * 2) * k))
             cfg.showsCursor = true
             return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
         }

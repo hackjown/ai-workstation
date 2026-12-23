@@ -28,7 +28,12 @@ for s in (16, 32, 128, 256, 512):
 PY
   iconutil -c icns $OUT/AppIcon.iconset -o $APP/Contents/Resources/AppIcon.icns || echo "::warning::iconutil failed; no icon"
 fi
-codesign --force --deep --sign - --entitlements entitlements.plist $APP
+# v4.0.64: an ad-hoc signature's designated requirement is its cdhash, which changes with every build, so macOS asked
+# for 辅助功能 / 屏幕录制 again after each overwrite. An explicit requirement on the bundle id keeps the grants across
+# updates (granted once with a build signed this way).
+codesign --force --deep --sign - --entitlements entitlements.plist \
+  -r='designated => identifier "com.hackjown.aiworkstation.mac"' $APP
+codesign -d -r- $APP 2>&1 | grep -q 'identifier "com.hackjown.aiworkstation.mac"' || { echo "::error::designated requirement missing"; exit 1; }
 codesign -dv $APP 2>&1 | head -5
 ( cd $OUT && ditto -c -k --keepParent aiw.app ../AIW-mac.zip )
 ls -l AIW-mac.zip

@@ -1271,9 +1271,12 @@ class DeviceHub:
         if cap == "mac.control":   # v4.0.48 「我的 Mac」
             if not mac_settings(self.store)["enabled"]:
                 return {"ok": False, "error": "「Mac 控制」已在 设置 › 进阶 里关闭"}
+            quick = bool((args or {}).get("quick")) and tool in ("mac_type", "mac_key", "mac_scroll")
             err, args = validate_mac(tool, args or {}, self.last_tree(device_id) if tool == "mac_type" else "")
             if err:
                 return {"ok": False, "error": err, "bad_args": True}
+            if quick:   # v4.0.64: a plan step with another keyboard step after it skips the Mac's tree reads
+                args = {**args, "quick": True}
             if tool == "mac_click" and "text" in args and self._mac_feature(device_id, "click_text") is False:   # v4.0.59
                 return {"ok": False, "error": OLD_MAC_NOTE.format(what="按字点击（mac_click text）"), "bad_args": True}
             if tool == "mac_open" and args.get("background") and self._mac_feature(device_id, "open_background") is False:

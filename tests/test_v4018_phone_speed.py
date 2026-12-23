@@ -112,7 +112,7 @@ def test_open_app_waits_for_content_below_the_status_bar():
     src = _src()
     assert "static let openContentWait: Double = 2.0" in src
     va = _func(src, "private func verifyAfter(")
-    assert "while !Self.hasContent(post.nodes) && Date() < end" in va
+    assert "while !Self.hasContent(post.nodes) && !skipTree(post.fg) && Date() < end" in va   # v4.0.61: + skip apps without a tree
     run = _func(src, "private func runSync(")
     assert 'contentWait: tool == "ui_open_app" ? Self.openContentWait : 0' in run
 

@@ -101,7 +101,7 @@ def test_validate_normalises():
     assert validate_ui("ui_swipe", {"x1": 1, "y1": 2, "x2": 3, "y2": 4, "duration_ms": 1}) == (
         None, {"duration_ms": 50, "x1": 1.0, "y1": 2.0, "x2": 3.0, "y2": 4.0})
     assert validate_ui("ui_key", {"key": "HOME"}) == (None, {"key": "home"})
-    assert validate_ui("ui_screenshot", {"quality": 2}) == (None, {"max_side": 1280, "quality": 0.95})
+    assert validate_ui("ui_screenshot", {"quality": 2}) == (None, {"max_side": 1280, "quality": 0.95, "space": "points"})   # v4.0.61
 
 
 async def test_bad_args_never_reach_the_phone(tmp_path):
@@ -134,7 +134,7 @@ async def test_screenshot_becomes_image_for_the_next_step(tmp_path):
     fn = hub.tools()["device_ui_screenshot"][1]
     task = asyncio.create_task(fn({}))
     await asyncio.sleep(0.05)
-    assert sent[0]["args"] == {"max_side": 1280, "quality": 0.7}
+    assert sent[0]["args"] == {"max_side": 1280, "quality": 0.7, "space": "points"}   # v4.0.61
     await hub.on_result("iph", {"id": sent[0]["id"], "ok": True,
                                 "result": {"jpeg_b64": "/9j/AAAA", "width": 590, "height": 1280, "scale": 1.513}})
     res = await task

@@ -4,6 +4,8 @@
 #import <unistd.h>
 #import <limits.h>
 #import <dlfcn.h>
+#import <mach/mach_time.h>
+#import <math.h>
 #import <signal.h>
 #import <errno.h>
 #import <objc/message.h>
@@ -1522,6 +1524,83 @@ static const char *kWatchPidFile = "/tmp/aiw-keepalive-watch.pid";
 static const char *kWatchWantFile = "/tmp/aiw-keepalive-want";
 static const char *kWatchHbFile = "/tmp/aiw-keepalive-hb";
 
+
+// ------------------------------------------------------------------ v4.0.61 touch from root
+// The app's own IOHIDEventSystemClient reached aiw's window in the 自检 but not WeChat (12-23, two taps, screen
+// unchanged). A root process with event-dispatch is how TrollVNC injects into every app, so the app can hand a whole
+// gesture here: touch <senderHex> <norm|pixel> <screenWpt> <screenHpt> <nativeScale> <step>...
+// step = d,x,y (finger down) | m,x,y (move) | u,x,y (lift) | w,ms (wait). x / y are screen points. Same event shape
+// as UIControl.touch(): a hand event with one finger child, IsDisplayIntegrated 0xB0019, Range|Touch|Identity.
+typedef void *(*HIDClientCreate)(CFAllocatorRef);
+typedef void *(*HIDDigitizer)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                              double, double, double, double, double, uint8_t, uint8_t, uint32_t);
+typedef void *(*HIDFinger)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t,
+                           double, double, double, double, double, uint8_t, uint8_t, uint32_t);
+typedef void (*HIDAppend)(void *, void *, uint32_t);
+typedef void (*HIDSetInt)(void *, uint32_t, long);
+typedef void (*HIDSetFloat)(void *, uint32_t, double);
+typedef void (*HIDSetSender)(void *, uint64_t);
+typedef void (*HIDDispatch)(void *, void *);
+
+static int cmdTouch(int argc, const char **argv) {
+    // argv: aiwhelper touch sender coords w h scale steps...
+    if (argc < 8) { printf("{\"ok\":false,\"error\":\"usage\"}\n"); return 2; }
+    void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+    HIDClientCreate create = (HIDClientCreate)dlsym(iokit ?: RTLD_DEFAULT, "IOHIDEventSystemClientCreate");
+    HIDDigitizer digitizer = (HIDDigitizer)dlsym(RTLD_DEFAULT, "IOHIDEventCreateDigitizerEvent");
+    HIDFinger finger = (HIDFinger)dlsym(RTLD_DEFAULT, "IOHIDEventCreateDigitizerFingerEvent");
+    HIDAppend append = (HIDAppend)dlsym(RTLD_DEFAULT, "IOHIDEventAppendEvent");
+    HIDSetInt setInt = (HIDSetInt)dlsym(RTLD_DEFAULT, "IOHIDEventSetIntegerValue");
+    HIDSetFloat setFloat = (HIDSetFloat)dlsym(RTLD_DEFAULT, "IOHIDEventSetFloatValue");
+    HIDSetSender setSender = (HIDSetSender)dlsym(RTLD_DEFAULT, "IOHIDEventSetSenderID");
+    HIDDispatch dispatch = (HIDDispatch)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientDispatchEvent");
+    if (!create || !digitizer || !finger || !append || !setInt || !setFloat || !setSender || !dispatch) {
+        printf("{\"ok\":false,\"error\":\"HID symbols missing\"}\n"); return 3;
+    }
+    void *client = create(kCFAllocatorDefault);
+    if (!client) { printf("{\"ok\":false,\"error\":\"IOHIDEventSystemClientCreate failed\"}\n"); return 4; }
+    uint64_t sender = strtoull(argv[2], NULL, 16);
+    BOOL pixel = strcmp(argv[3], "pixel") == 0;
+    double sw = atof(argv[4]), sh = atof(argv[5]), scale = atof(argv[6]);
+    if (sw < 1 || sh < 1 || scale <= 0) { printf("{\"ok\":false,\"error\":\"bad screen\"}\n"); return 2; }
+    int events = 0;
+    for (int i = 7; i < argc; i++) {
+        const char *st = argv[i];
+        if (st[0] == 'w') { double ms = atof(st + 2); if (ms > 0 && ms < 10000) usleep((useconds_t)(ms * 1000)); continue; }
+        char ph = st[0];
+        if (ph != 'd' && ph != 'm' && ph != 'u') continue;
+        double px = 0, py = 0;
+        if (sscanf(st + 2, "%lf,%lf", &px, &py) != 2) continue;
+        double x = fmin(fmax(px / sw, 0), 1), y = fmin(fmax(py / sh, 0), 1);
+        if (pixel) { x = px * scale; y = py * scale; }
+        uint8_t touching = ph == 'u' ? 0 : 1;
+        uint32_t mask = ph == 'd' ? (0x1 | 0x2 | 0x20) : ph == 'm' ? 0x4 : (0x1 | 0x2);
+        uint64_t t = mach_absolute_time();
+        void *hand = digitizer(kCFAllocatorDefault, t, 3, 0, 0, mask, 0, 0, 0, 0, 0, 0, touching, touching, 0);
+        if (!hand) continue;
+        setInt(hand, 4, 1);
+        setInt(hand, 0xB0019, 1);
+        void *f = finger(kCFAllocatorDefault, t, 2, 2, mask, x, y, 0, touching ? 0.5 : 0, 0, touching, touching, 0);
+        if (f) {
+            setInt(f, 4, 1);
+            setInt(f, 0xB0019, 1);
+            setFloat(f, 0xB0014, touching ? 5 : 0);
+            setFloat(f, 0xB0015, touching ? 5 : 0);
+            setSender(f, sender);
+            append(hand, f, 0);
+            CFRelease(f);
+        }
+        setSender(hand, sender);
+        dispatch(client, hand);
+        CFRelease(hand);
+        events++;
+    }
+    usleep(20000);   // let the HID system take the last event before the client goes away
+    CFRelease(client);
+    printf("{\"ok\":true,\"events\":%d,\"uid\":%d}\n", events, getuid());
+    return 0;
+}
+
 static int cmdKeepaliveStop(void) {
     unlink(kWatchWantFile);
     NSString *oldStr = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:kWatchPidFile]
@@ -1759,6 +1838,9 @@ int main(int argc, const char *argv[]) {
         if ([cmd isEqualToString:@"keepalive-watch"] && argc >= 4) {
             pid_t pid = (pid_t)atoi(argv[2]);
             return cmdKeepaliveWatch(pid, [NSString stringWithUTF8String:argv[3]]);
+        }
+        if ([cmd isEqualToString:@"touch"]) {   // v4.0.61
+            return cmdTouch(argc, argv);
         }
         if ([cmd isEqualToString:@"keepalive-stop"]) {
             return cmdKeepaliveStop();

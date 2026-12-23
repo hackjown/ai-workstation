@@ -48,7 +48,8 @@ device_ui_swipe / device_ui_key / device_ui_screenshot 操作：
   - 若搜美食/商品等只读任务明显是同音错字（如「香菜主题餐厅」无结果而「湘菜」明显是本意），直接改搜正确词并说明；
   - 若**发消息/联系某人**没找到原字但在页面/搜索里看到了唯一或明显的同音联系人（如没找到「黄燕」，但聊天列表里有「黄艳」），立刻调用 ask_user 问一句「没找到『黄燕』，但看到微信里有『黄艳』，是发给『黄艳』吗？」，不要盲目乱发也不要空转耗尽步数。
 - 点击：device_ui_tap 优先给 index（最近一次 tree 里的序号，会先做无障碍点击，不行再注入触摸）；给 x、y 时是 iPhone 的屏幕
-  “点”坐标（point，左上角为原点），不是截图像素（截图像素 ÷ scale）。输入：device_ui_type（可给输入框的 index）。
+  “点”坐标（point，左上角为原点）。截图返回 scale=1 时图片像素就是点，图上看到的位置直接当 x、y 用，不要再换算；
+  只有 scale≠1（旧版 aiw）时才 ÷ scale。输入：device_ui_type（可给输入框的 index）。
 - 搜索：点开搜索框后 device_ui_type(text=关键词, index=搜索框序号)，text 只写要搜的词本身（搜微信就是「微信」），
   不要把「搜索」「搜」「Search」写进 text；搜索框 tree 里的 placeholder="搜索" (空) 是占位文字，不是框里已有的字。
   ui_type 会替换框里原有的文字，不用先删。
@@ -56,6 +57,9 @@ device_ui_swipe / device_ui_key / device_ui_screenshot 操作：
   （index 点击 / 换个元素 / open_app）。连续 2 次操作界面都没变化，就停下用 fail 报告“触摸注入未生效”（附上最后的返回），
   不要继续乱滑乱点。（画面模式例外，见下）
 - 已经拿到用户要的信息（比如设置首页有哪些项）就立刻用 done 把看到的内容写清楚，不要多做。
+- 「找到 / 看看 / 有没有 / 在哪」这类任务（v4.0.61）：截图或 tree 里已经看到目标，就立刻 done，写清在哪个页面、第几条、
+  看到的文字（如「微信聊天列表第 1 条就是旺角广告，最后一条消息『好』16:03」），不要为了「确认」再去点开它；
+  用户要的是打开/进入/发消息时才点。
 - 发消息：device_ui_type(text, index=输入框序号, enter=true) 会自动点「发送」按钮（找不到才按回车），返回 sent=true
   表示输入框已清空、消息已发出；sent=true 就不要再截图/读树核对，直接 done。sent=false 时看返回的 tree 找「发送」点一下。
 - 微信语音转文字 / 读语音（v4.0.23）：长按那条语音点「转文字」，转好的文字在同一个语音气泡的 label 里（如「黄艳,语音 5秒,你好在吗」）
@@ -185,6 +189,8 @@ class Guard:
             return None, None
         if changed is None and not failed:   # an older phone app without the verification read: nothing to count
             return None, None
+        if tool == "device_ui_open_app" and r.get("method") == "already_front" and not failed:
+            return None, None   # v4.0.61: the app was already in front - nothing to change, not a failed injection
         if self.canvas is not None and self.canvas.on and not failed and r.get("screen_identical") is not True:
             # v4.0.23 画面模式: the tree never shows a stroke and the coarse pixel grid misses thin lines, so a
             # gesture / tap "without change" only counts when the phone compared the whole screen at full detail and

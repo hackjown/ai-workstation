@@ -12,4 +12,7 @@
   <key>com.apple.private.memorystatus</key><true/>
   <!-- v4.0.58: scheduled wakes for the keep-alive watcher (IOPMSchedulePowerEvent; root also suffices) -->
   <key>com.apple.iokit.wakerequest</key><true/>
+  <!-- v4.0.61: inject touches from root (TrollVNC route) when the app's own injection does not reach other apps -->
+  <key>com.apple.private.hid.client.event-dispatch</key><true/>
+  <key>com.apple.private.hid.client.service-protected</key><true/>
 </dict></plist>

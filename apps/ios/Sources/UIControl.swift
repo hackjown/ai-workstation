@@ -117,7 +117,12 @@ final class UIControl {
         KeepAlive.shared.touchScreenAwake()
         switch tool {
         case "ui_tree": return try tree(maxDepth: Self.int(a["max_depth"]) ?? 25, maxNodes: Self.int(a["max_nodes"]) ?? 300)
-        case "ui_screenshot": return try screenshot(maxSide: Self.int(a["max_side"]) ?? 1280, quality: DeviceBridge.number(a["quality"]) ?? 0.7)
+        case "ui_screenshot":
+            // v4.0.61: space=points -> the image is exactly screen points (scale 1), so a position read off the image is
+            // the x / y ui_tap takes; the model no longer divides by scale (12-23 it mixed the two up in WeChat)
+            let pts = (a["space"] as? String) == "points"
+            let side = pts ? Int(max(screen.width, screen.height).rounded()) : (Self.int(a["max_side"]) ?? 1280)
+            return try screenshot(maxSide: side, quality: DeviceBridge.number(a["quality"]) ?? (pts ? 0.8 : 0.7))
         case "ui_selftest": return selfTestSync(remote: true)
         case "ui_cache_scan": return try cacheScanSync()
         case "ui_cache_clean": return try cacheCleanSync(a)
@@ -142,6 +147,12 @@ final class UIControl {
             // v4.0.18: open_app waits (≤2 s) for the app's own content, not just the status bar
             r.merge(verifyAfter(pre, wait: tool == "ui_open_app" ? 0.15 : 0.3,
                                 contentWait: tool == "ui_open_app" ? Self.openContentWait : 0)) { old, _ in old }
+        }
+        if tool == "ui_open_app", r["method"] as? String == "already_front" {
+            // v4.0.61: the app was already in front: nothing to change, not a failed injection
+            r["changed"] = true
+            r["already_front"] = true
+            r.removeValue(forKey: "note"); r.removeValue(forKey: "warning")
         }
         canvasPost(cpre, &r)
         return r
@@ -250,7 +261,7 @@ final class UIControl {
                     try self.needHID()
                     let s = self.screen
                     if pts.contains(where: { $0.x < 0 || $0.y < 0 || $0.x > s.width || $0.y > s.height }) { throw Fail(msg: "按键位置不在屏幕内") }
-                    for p in pts { self.touchTap(p, hold: 0.07); Thread.sleep(forTimeInterval: gap) }
+                    for p in pts { self.touchTap(p, hold: 0.07, route: "app"); Thread.sleep(forTimeInterval: gap) }   // v4.0.61: keypad points never go on a helper command line
                     c.resume(returning: ())
                 } catch { c.resume(throwing: error) }
             }
@@ -283,11 +294,30 @@ final class UIControl {
     /// a cheap look at the screen: the AX tree (≤200 nodes), the foreground bundle and a coarse luminance grid
     /// v4.0.18: the "before" look gets a short read budget and no empty-retry (it is only compared); the "after"
     /// look gets the full budget and the empty-tree retries (it becomes the tree the model works with)
+    /// v4.0.61: apps whose accessibility tree comes back empty (WeChat) cost ~2-3 s per verification read (budget +
+    /// empty retries) for nothing. After two empty reads in a row the app's reads are skipped for 20 s (pixels alone
+    /// decide `changed`); one real read every 20 s notices when the tree comes back.
+    private var emptyTree: [String: (count: Int, at: Date)] = [:]
+    static let emptySkipFor: Double = 20
+    private func skipTree(_ fg: String) -> Bool {
+        guard !fg.isEmpty, fg != "com.apple.springboard", let e = emptyTree[fg], e.count >= 2 else { return false }
+        return Date().timeIntervalSince(e.at) < Self.emptySkipFor
+    }
+    private func noteTree(_ fg: String, empty: Bool) {
+        guard !fg.isEmpty else { return }
+        if empty { let c = (emptyTree[fg]?.count ?? 0) + 1; emptyTree[fg] = (c, Date()) } else { emptyTree[fg] = nil }
+    }
     private func snapshot(store: Bool) -> Snap {
+        let fg0 = frontBundle() ?? ""
+        if skipTree(fg0) {
+            return Snap(nodes: [], fg: fg0, pix: pixelSig())
+        }
         let r = (try? readNodes(maxDepth: 25, maxNodes: 200, budget: store ? Self.readBudget : Self.preReadBudget,
                                 retries: store ? Self.emptyRetries : 0)) ?? ([], "", 0)
         if store && !r.0.isEmpty { lastNodes = r.0; lastLimits = (depth: 25, nodes: 200) }
-        return Snap(nodes: r.0, fg: frontBundle() ?? "", pix: pixelSig())
+        let fg = frontBundle() ?? ""
+        if fg == fg0 { noteTree(fg, empty: r.0.filter { $0.frame.minY > 60 }.isEmpty) }
+        return Snap(nodes: r.0, fg: fg, pix: pixelSig())
     }
 
     // ------------------------------------------------------------------ speed (v4.0.18)
@@ -359,7 +389,7 @@ final class UIControl {
         var post = snapshot(store: true)
         if contentWait > 0 {
             let end = t0.addingTimeInterval(contentWait)
-            while !Self.hasContent(post.nodes) && Date() < end {
+            while !Self.hasContent(post.nodes) && !skipTree(post.fg) && Date() < end {
                 Thread.sleep(forTimeInterval: 0.25)
                 post = snapshot(store: true)
             }
@@ -1214,8 +1244,57 @@ final class UIControl {
         send(hand, sender: sid)
         injecting = false
     }
-    private func touchTap(_ p: CGPoint, hold: Double = 0.08, sender: UInt64? = nil, coords: String? = nil) {
-        touch(.down, p, sender: sender, coords: coords); Thread.sleep(forTimeInterval: hold); touch(.up, p, sender: sender, coords: coords)
+    // ------------------------------------------------------------------ v4.0.61 touch routes
+    /// "app" = this process's IOHIDEventSystemClient (what 4.0.9-4.0.60 used; the 自检 only ever proved it on aiw's own
+    /// window), "helper" = the root aiwhelper injects the whole gesture (TrollVNC's way). The 自检 tries both on a row
+    /// in 设置 and saves the one that opened it; until then the helper goes first. A tap in another app that changes
+    /// nothing is tried once more on the other route, and the route that worked is saved.
+    static let helperPath: String? = {
+        let p = Bundle.main.bundleURL.appendingPathComponent("aiwhelper").path
+        return FileManager.default.fileExists(atPath: p) ? p : nil
+    }()
+    var touchRoute: String {
+        if let r = UserDefaults.standard.string(forKey: "uictl_route"), r == "app" || r == "helper" { return r }
+        return Self.helperPath != nil ? "helper" : "app"
+    }
+    private(set) var lastRoute = ""
+    enum Step { case down(CGPoint), move(CGPoint), up(CGPoint), wait(Double) }
+    /// one gesture through the root helper; false when it could not run (no helper, spawn failed, symbols missing)
+    private func helperGesture(_ steps: [Step], sender: UInt64? = nil, coords: String? = nil) -> Bool {
+        guard let path = Self.helperPath else { return false }
+        let s = screen
+        func pt(_ p: CGPoint) -> String { String(format: "%.1f,%.1f", p.x, p.y) }
+        var args = ["touch", Self.hex(sender ?? touchSender).replacingOccurrences(of: "0x", with: ""), coords ?? touchCoords,
+                    String(format: "%.1f", s.width), String(format: "%.1f", s.height), String(format: "%.3f", nativeScale)]
+        for st in steps {
+            switch st {
+            case .down(let p): args.append("d," + pt(p))
+            case .move(let p): args.append("m," + pt(p))
+            case .up(let p): args.append("u," + pt(p))
+            case .wait(let sec): args.append(String(format: "w,%.0f", sec * 1000))
+            }
+        }
+        var out: NSString?, err: NSString?
+        injecting = true
+        let rc = AIWSpawnHelper(path, args, 15, &out, &err)
+        injecting = false
+        return rc == 0 && ((out as String?) ?? "").contains("\"ok\":true")
+    }
+    /// play steps on the given route (nil = touchRoute); the route that actually ran is in lastRoute
+    private func play(_ steps: [Step], sender: UInt64? = nil, coords: String? = nil, route: String? = nil) {
+        if (route ?? touchRoute) == "helper", helperGesture(steps, sender: sender, coords: coords) { lastRoute = "helper"; return }
+        for st in steps {
+            switch st {
+            case .down(let p): touch(.down, p, sender: sender, coords: coords)
+            case .move(let p): touch(.move, p, sender: sender, coords: coords)
+            case .up(let p): touch(.up, p, sender: sender, coords: coords)
+            case .wait(let sec): Thread.sleep(forTimeInterval: sec)
+            }
+        }
+        lastRoute = "app"
+    }
+    private func touchTap(_ p: CGPoint, hold: Double = 0.08, sender: UInt64? = nil, coords: String? = nil, route: String? = nil) {
+        play([.down(p), .wait(hold), .up(p)], sender: sender, coords: coords, route: route)
     }
     /// keyboard / consumer keys keep 4.0.8's sender id: home worked with it on the real phone
     static let keySender: UInt64 = 0x8000000817319371
@@ -1269,21 +1348,37 @@ final class UIControl {
         touchTap(p, hold: hold)
         methods.append("touch")
         var out = what.merging(["tapped": true, "x": Int(p.x), "y": Int(p.y), "long": hold > 0.2,
-                                "method": methods.joined(separator: "+"), "sender": Self.hex(touchSender)]) { a, _ in a }
+                                "method": methods.joined(separator: "+"), "sender": Self.hex(touchSender), "route": lastRoute]) { a, _ in a }
         if let pre = pre { out.merge(verifyAfter(pre, wait: 0.3)) { a, _ in a } } else { Thread.sleep(forTimeInterval: 0.3) }
+        // v4.0.61: nothing changed in another app -> once more on the other route; keep the one that works
+        let own = Bundle.main.bundleIdentifier ?? ""
+        if let pre = pre, out["changed"] as? Bool == false, pre.fg != own, Self.helperPath != nil {
+            let other = lastRoute == "helper" ? "app" : "helper"
+            touchTap(p, hold: hold, route: other)
+            if lastRoute == other {
+                let again = verifyAfter(pre, wait: 0.3)
+                out.merge(again) { _, b in b }
+                out["route"] = other
+                out["method"] = (methods + ["touch(\(other))"]).joined(separator: "+")
+                if again["changed"] as? Bool == true {
+                    UserDefaults.standard.set(other, forKey: "uictl_route")
+                    AiwDiag.log("界面", "点击改用 \(other == "helper" ? "root 辅助程序" : "App 内") 注入后生效，已记住")
+                }
+            }
+        }
         return out
     }
 
-    private func drag(_ from: CGPoint, _ to: CGPoint, _ seconds: Double, sender: UInt64? = nil, coords: String? = nil) {
-        let steps = max(3, Int(seconds / 0.016))
-        touch(.down, from, sender: sender, coords: coords)
-        for i in 1...steps {
-            let t = Double(i) / Double(steps)
-            Thread.sleep(forTimeInterval: seconds / Double(steps))
-            touch(.move, CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t), sender: sender, coords: coords)
+    private func drag(_ from: CGPoint, _ to: CGPoint, _ seconds: Double, sender: UInt64? = nil, coords: String? = nil, route: String? = nil) {
+        let n = max(3, Int(seconds / 0.016))
+        var st: [Step] = [.down(from)]
+        for i in 1...n {
+            let t = Double(i) / Double(n)
+            st.append(.wait(seconds / Double(n)))
+            st.append(.move(CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)))
         }
-        Thread.sleep(forTimeInterval: 0.02)
-        touch(.up, to, sender: sender, coords: coords)
+        st.append(.wait(0.02)); st.append(.up(to))
+        play(st, sender: sender, coords: coords, route: route)   // v4.0.61: one helper spawn for the whole drag
     }
     private func swipe(_ a: [String: Any]) throws -> [String: Any] {
         try needHID()
@@ -1517,6 +1612,45 @@ final class UIControl {
         return out
     }
 
+    // ------------------------------------------------------------------ v4.0.61 跨 App 点击自检
+    private var crossAppDetail = ""
+    static let crossAppRows: [String] = ["通用", "General", "辅助功能", "Accessibility", "隐私与安全性", "Privacy & Security", "屏幕使用时间", "Screen Time"]
+    /// in 设置 (already in front): tap one row by touch only, route by route, and see whether the page changed
+    private func crossAppTap() -> Bool {
+        guard hid.ok else { crossAppDetail = "HID 不可用"; return false }
+        let s = screen
+        guard let read = try? readNodes(maxDepth: 25, maxNodes: 300), !read.0.isEmpty else {
+            crossAppDetail = "读不到设置的控件树，没法选一行来点"; return false
+        }
+        let nodes = read.0
+        let inScreen = nodes.filter { $0.frame.width > 40 && $0.frame.height >= 30 && $0.frame.height <= 90
+            && $0.frame.minY > s.height * 0.2 && $0.frame.maxY < s.height * 0.92 }
+        guard let row = inScreen.first(where: { Self.crossAppRows.contains($0.label.trimmingCharacters(in: .whitespaces)) })
+                ?? inScreen.first(where: { Self.tappable($0) }) else {
+            crossAppDetail = "设置页面上没找到可以点的一行"; return false
+        }
+        let c = CGPoint(x: row.frame.midX, y: row.frame.midY)
+        var routes = Self.helperPath != nil ? ["helper", "app"] : ["app"]
+        if touchRoute == "app" { routes.reverse() }
+        var tried: [String] = []
+        for r in routes {
+            let pre = snapshot(store: false)
+            touchTap(c, route: r)
+            let ran = lastRoute
+            let v = verifyAfter(pre, wait: 0.5)
+            let name = ran == "helper" ? "root 辅助程序" : "App 内注入"
+            if v["changed"] as? Bool == true {
+                UserDefaults.standard.set(ran, forKey: "uictl_route")
+                crossAppDetail = "点「\(row.label)」打开了下一页：\(name)（已保存，之后点其他 App 都走它）" + (tried.isEmpty ? "" : "；" + tried.joined(separator: "；"))
+                return true
+            }
+            tried.append(ran == r ? "\(name)点了没反应" : "root 辅助程序没能运行，改用了 App 内注入，也没反应")
+            if ran != r { break }
+        }
+        crossAppDetail = "点「\(row.label)」页面都没变：" + tried.joined(separator: "；") + "（sender \(Self.hex(touchSender))，坐标 \(touchCoords)）"
+        return false
+    }
+
     // ------------------------------------------------------------------ 界面控制自检 (v4.0.9)
     /// Run from 设置 › 设备能力 (aiw in front) or remotely (POST /api/ui_control/selftest → tool ui_selftest).
     /// Puts a test window over aiw with a button and a drag pad, then: touch tap on the button (calibrating the sender
@@ -1559,7 +1693,7 @@ final class UIControl {
             let c = CGPoint(x: btn.midX, y: btn.midY)
             for (s, m) in combos.prefix(8) {
                 DispatchQueue.main.sync { probe.taps = 0 }
-                touchTap(c, sender: s, coords: m)
+                touchTap(c, sender: s, coords: m, route: "app")   // calibrates the in-app route on aiw's own window
                 Thread.sleep(forTimeInterval: 0.45)
                 tried.append("\(Self.hex(s))/\(m)")
                 if DispatchQueue.main.sync(execute: { probe.taps }) > 0 { hit = (s, m); break }
@@ -1593,7 +1727,7 @@ final class UIControl {
             add("注入滑动", false, "滑动区没有显示出来或 HID 不可用", t0)
         } else {
             DispatchQueue.main.sync { probe.drag = 0 }
-            drag(CGPoint(x: pad.minX + pad.width * 0.15, y: pad.midY), CGPoint(x: pad.minX + pad.width * 0.85, y: pad.midY), 0.3)
+            drag(CGPoint(x: pad.minX + pad.width * 0.15, y: pad.midY), CGPoint(x: pad.minX + pad.width * 0.85, y: pad.midY), 0.3, route: "app")
             Thread.sleep(forTimeInterval: 0.3)
             let d = DispatchQueue.main.sync { probe.drag }
             add("注入滑动", d > 40, d > 0 ? "滑动区收到 \(Int(d)) pt 拖动" : "滑动区没收到拖动（sender \(Self.hex(touchSender))）", t0)
@@ -1611,12 +1745,15 @@ final class UIControl {
             let r = try screenshot(maxSide: 400, quality: 0.5)
             add("截图", true, "\(r["width"] ?? 0)x\(r["height"] ?? 0)，\(r["bytes"] ?? 0) 字节", t0)
         } catch { add("截图", false, error.localizedDescription, t0) }
-        // 6. open 设置 and come back
+        // 6. open 设置, tap a row there (v4.0.61: the first test of a tap in ANOTHER app; 4.0.9-4.0.60 only opened it),
+        //    trying the root helper and the in-app route and saving the one that opened the row, then come back
         t0 = Date()
         do {
             let r = try openApp("com.apple.Preferences")
             add("打开 App（设置）", true, "前台 \(r["foreground"] ?? "")，方式 \(r["method"] ?? "")", t0)
-            Thread.sleep(forTimeInterval: 0.5)
+            Thread.sleep(forTimeInterval: 0.8)
+            t0 = Date()
+            add("跨 App 点击（设置里点一行）", crossAppTap(), crossAppDetail, t0)
             t0 = Date()
             do { let b = try openApp(own); add("回到 aiw", true, "方式 \(b["method"] ?? "")", t0) } catch { add("回到 aiw", false, error.localizedDescription, t0) }
         } catch { add("打开 App（设置）", false, error.localizedDescription, t0) }
@@ -1625,7 +1762,7 @@ final class UIControl {
         let summary = "\(items.filter { $0["ok"] as? Bool == true }.count)/\(items.count) 通过"
         UserDefaults.standard.set(summary, forKey: "uictl_selftest_summary")
         return ["ok": ok, "items": items, "text": "aiw 界面控制自检（\(summary)）\n" + text, "summary": summary,
-                "touch": ["sender": Self.hex(touchSender), "coords": touchCoords, "calibrated": touchCalibrated],
+                "touch": ["sender": Self.hex(touchSender), "coords": touchCoords, "calibrated": touchCalibrated, "route": touchRoute],
                 "ios": UIDevice.current.systemVersion, "remote": remote, "at": Date().timeIntervalSince1970]
     }
 

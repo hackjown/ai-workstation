@@ -157,7 +157,7 @@ TOOLS: dict[str, tuple] = {
                {"key": {"type": "string", "enum": ["home", "back", "app_switcher", "lock", "volume_up", "volume_down",
                                                    "enter", "delete"]}}, ["key"]),
     "ui_screenshot": ("ui.control", False, "截 iPhone 全屏（包括其他 App），图片附在下一步给你看。慢（要看图），只在用户要求"
-                      "截图/看屏幕、或控件树为空/看不懂时用；平时靠 ui_tree 和动作返回的 tree。坐标按图片像素 ÷ scale 换算成屏幕点。"
+                      "截图/看屏幕、或控件树为空/看不懂时用；平时靠 ui_tree 和动作返回的 tree。返回 scale=1 时图片像素就是屏幕点，图上量到的 (x, y) 直接给 ui_tap；scale≠1（旧版 aiw）时先 ÷ scale。"
                       "画面模式核对：region=\"canvas\"（或 {x,y,w,h} 屏幕点）只截那一块的高清特写，grid=true 叠加 0-1 网格（画布坐标）",
                       {"max_side": {"type": "integer", "description": "长边像素上限 400-2000，默认 1280"},
                        "quality": {"type": "number", "description": "JPEG 质量 0.3-0.95，默认 0.7"},
@@ -375,8 +375,11 @@ def validate_ui(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dict
         return None, {"key": k}
     if tool == "ui_screenshot":
         m, q = _num(a.get("max_side")), _num(a.get("quality"))
-        return None, {"max_side": int(min(2000, max(400, m))) if m is not None else 1280,
-                      "quality": round(min(0.95, max(0.3, q)), 2) if q is not None else 0.7}
+        out = {"max_side": int(min(2000, max(400, m))) if m is not None else 1280,
+               "quality": round(min(0.95, max(0.3, q)), 2) if q is not None else 0.7}
+        if m is None:   # v4.0.61: aiw 4.0.61+ returns the image in screen points (scale 1); older apps ignore it
+            out["space"] = "points"
+        return None, out
     if tool == "ui_cache_scan":
         return None, {}
     if tool == "ui_cache_clean":

@@ -2,6 +2,7 @@
 by its text, a no-change tap says what was under it, screen_type finds the field, no false "done", and an old keep-alive
 watcher is replaced after an update."""
 import asyncio
+import re
 from pathlib import Path
 
 from aiw_api import screen_control as sc
@@ -21,7 +22,7 @@ def _src(p):
 
 def test_version():
     info = _src(IOS / "Info.plist")
-    assert "<string>4.0.62</string>" in info and "<key>CFBundleVersion</key><string>132</string>" in info
+    assert re.search(r"<string>4\.0\.6\d</string>", info) and re.search(r"<key>CFBundleVersion</key><string>1[3-9]\d</string>", info)
 
 
 def test_remap_index():

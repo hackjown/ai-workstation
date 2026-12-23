@@ -497,6 +497,7 @@ struct MenuPanel: View {
 
 struct SettingsView: View {
     @EnvironmentObject var config: Config
+    @ObservedObject private var bridge = Bridge.shared
     @State private var server = Config.shared.server
     @State private var token = Config.shared.token
     @State private var note = ""
@@ -518,7 +519,14 @@ struct SettingsView: View {
                     note = "已保存，正在连接…"
                 }
                 .keyboardShortcut(.defaultAction)
-                Text(note).font(.caption).foregroundColor(.secondary)
+                // v4.0.63: the real state of the connection, not just "saving" (12-23 it said 正在连接 forever)
+                Text(bridge.online ? "已连接" : (bridge.lastError.isEmpty ? note : "连不上：\(bridge.lastError)"))
+                    .font(.caption).foregroundColor(bridge.online ? .green : (bridge.lastError.isEmpty ? .secondary : .red))
+                    .lineLimit(3)
+            }
+            if !bridge.online && !bridge.lastError.isEmpty && Bridge.isLAN(config.server) {
+                Text("连局域网地址时，macOS 要允许 aiw 访问本地网络：系统设置 › 隐私与安全性 › 本地网络 › 打开 aiw，然后再点「保存并连接」。")
+                    .font(.caption).foregroundColor(.orange)
             }
             Text("设备 id：\(config.deviceId)").font(.caption).foregroundColor(.secondary)
         }

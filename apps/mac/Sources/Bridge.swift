@@ -37,11 +37,25 @@ final class Bridge: NSObject, ObservableObject {
 
     func restart() { stop(); start() }
 
+    static func isLAN(_ server: String) -> Bool {
+        guard let h = URLComponents(string: server)?.host else { return false }
+        return h.hasPrefix("192.168.") || h.hasPrefix("10.") || h.hasPrefix("172.") || h.hasSuffix(".local")
+    }
+
     private func connect() {
-        guard alive, let u = Config.shared.wsURL("/ws/device") else { return }
+        guard alive, let u = Config.shared.wsURL("/ws/device") else {
+            if alive { AppLog.write("bridge: server address is not a valid URL: \(Config.shared.server)") }
+            return
+        }
+        AppLog.write("bridge: connecting to \(Config.shared.server)/ws/device (device \(Config.shared.deviceId))")
         let t = URLSession.shared.webSocketTask(with: u)
         task = t
         t.resume()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in   // v4.0.63: a silent hang shows too
+            guard let self = self, self.alive, self.task === t, !self.online, self.lastError.isEmpty else { return }
+            self.lastError = "10 秒没有回应（地址、端口或本地网络权限）"
+            AppLog.write("bridge: no welcome after 10s")
+        }
         sendHello()
         receive(t)
         DispatchQueue.main.async {
@@ -95,7 +109,9 @@ final class Bridge: NSObject, ObservableObject {
                 if let d = data, let o = try? JSONSerialization.jsonObject(with: d) as? JSON { self.handle(o) }
                 self.receive(t)
             case .failure(let e):
-                DispatchQueue.main.async { self.online = false; self.lastError = e.localizedDescription }
+                let ns = e as NSError
+                AppLog.write("bridge: disconnected/failed: \(ns.domain) \(ns.code) \(e.localizedDescription); retry in \(Int(self.backoff))s")
+                DispatchQueue.main.async { self.online = false; self.lastError = "\(e.localizedDescription)（\(ns.code)）" }
                 let wait = self.backoff
                 self.backoff = min(self.backoff * 2, 60)
                 DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in self?.connect() }
@@ -106,6 +122,7 @@ final class Bridge: NSObject, ObservableObject {
     private func handle(_ m: JSON) {
         switch m["type"] as? String {
         case "welcome":
+            if backoff != 2 || !online { AppLog.write("bridge: connected (welcome)") }
             backoff = 2
             DispatchQueue.main.async { self.online = true; self.lastError = "" }
         case "cancel":

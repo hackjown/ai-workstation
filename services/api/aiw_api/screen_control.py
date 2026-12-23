@@ -196,9 +196,12 @@ NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac �
         "用户说「在输入框/对话框里输入 XX」或「我已经点到输入框了」，就直接 screen_type(text=XX) 不给 index（输入到光标所在处），"
         "说完的那句话就是要输入的内容，不要反问、不要让用户自己点；控件列表里找不到输入框时，照画面位置 screen_tap(x, y) 点一下再输入。"
         "Mac 上的「备忘录」不能手绘：要画画就 screen_open(app=\"无边记\") 新建白板，再用 screen_drag 画（一笔给几个关键点）。"
-        "用户要你画画时就动手画，不要推辞、不要劝用户换软件：先选画笔，再把画拆成简单线稿，一笔一次 screen_drag"
+        "用户要你画画时就动手画，不要推辞、不要劝用户换软件：先选画笔（iPhone 无边记：新建看板后点底部工具栏的笔/「绘图」按钮，"
+        "选一支笔），再把画拆成简单线稿，一笔一次 screen_drag"
         "（圆/轮子给 8-12 个点围一圈，身体、手脚、车架用直线），画在画布中间、够大（占画面三分之一以上），每画几笔看一眼画面再接着画，"
-        "画完再说画好了。画布、表格这类内容控件列表里看不到，判断有没有画上/写上以画面为准。"
+        "画完再说画好了；screen_drag 回「这一笔没有画上」时就是没画上，不许说画好了，先选笔再重画。"
+        "画布、表格这类内容控件列表里看不到，判断有没有画上/写上以画面为准。"
+        "语音识别会听错同音字：要画的东西名字说不通时按读音猜常见的（「提壶/题胡」多半是「鹈鹕」），拿不准就先问一句。"
         "做完调用 screen_control(action=\"stop\")。")
 
 
@@ -697,6 +700,8 @@ class ScreenControl:
         self._tree_job: Optional[asyncio.Task] = None
         self.screen_pts: Optional[tuple] = None
         self.fg = ""   # v4.0.66: the front app the last action / tree reported
+        self.draw_fail = 0   # v4.0.67: strokes that changed nothing / that did
+        self.draw_ok = 0
         self.actions: set = set()
         self.halt_until = 0.0
         self.last_tree_hash = ""
@@ -779,6 +784,11 @@ class ScreenControl:
             self.stats["skipped"] += self.throttle.skipped
         if was and not quiet:
             self._ev(f"stop {self.device}: {self.stats}")
+        if was and self.draw_fail and not self.draw_ok:   # v4.0.67: say it straight when nothing got drawn
+            msg = f"已停止控制屏幕。注意：这次 {self.draw_fail} 笔都没有画上，画布是空的，要如实告诉用户没画成，别说画好了"
+            self.draw_fail = self.draw_ok = 0
+            return msg
+        self.draw_fail = self.draw_ok = 0
         return "已停止控制屏幕" if was else "现在没有在控制屏幕"
 
     async def close(self):
@@ -876,6 +886,17 @@ class ScreenControl:
                 return (f"还没做：这一步要先问用户（{why}）。请用一句话复述要做的事问用户是否确认，用户明确同意后再用同样的参数加 "
                         "confirmed=true 调用；不同意就不做。")
         res, out, t = await self._exec(tool, raw, tree)
+        if tool in ("ui_drag", "mac_drag", "ui_draw") and isinstance(res, dict) and res.get("ok"):
+            # v4.0.67 (12-23 21:52 call): every stroke on the iPhone 无边记 canvas changed nothing (no pen tool picked,
+            # so the finger only panned the board) and the model still said 「画好了」
+            rr = res.get("result") if isinstance(res.get("result"), dict) else {}
+            if rr.get("changed") is False:
+                self.draw_fail += 1
+                out += ("。这一笔没有画上（画布没变）。" + ("iPhone 的无边记要先点底部工具栏的画笔（「绘图」/笔的图标）选中一支笔，"
+                        "再用手指画；" if self.device == "iphone" else "无边记先点工具栏的「绘图工具」选一支笔；")
+                        + "没画上的笔画不算，不能说画好了")
+            else:
+                self.draw_ok += 1
         if tool == "ui_tap" and raw.get("index") is None and isinstance(res, dict) and res.get("ok"):
             rr = res.get("result") if isinstance(res.get("result"), dict) else {}
             if rr.get("changed") is False:   # v4.0.62: say what was under the point, look again at the frame just sent

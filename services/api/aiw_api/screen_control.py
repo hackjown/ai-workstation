@@ -68,6 +68,10 @@ IPHONE_APPS = {
     "浏览器": "com.apple.mobilesafari", "相册": "com.apple.mobileslideshow", "照片": "com.apple.mobileslideshow",
     "备忘录": "com.apple.mobilenotes", "信息": "com.apple.MobileSMS", "短信": "com.apple.MobileSMS",
     "地图": "com.apple.Maps", "日历": "com.apple.mobilecal", "相机": "com.apple.camera", "app store": "com.apple.AppStore",
+    "无边记": "com.apple.freeform", "freeform": "com.apple.freeform", "提醒事项": "com.apple.reminders",
+    "文件": "com.apple.DocumentsApp", "时钟": "com.apple.mobiletimer", "计算器": "com.apple.calculator",
+    "天气": "com.apple.weather", "音乐": "com.apple.Music", "电话": "com.apple.mobilephone", "通讯录": "com.apple.MobileAddressBook",
+    "快捷指令": "com.apple.shortcuts", "健康": "com.apple.Health", "钱包": "com.apple.Passbook", "图书": "com.apple.iBooks",
     "支付宝": "com.alipay.iphoneclient",   # listed so the safety check names it (always refused)
 }
 # scheme -> bundle id, so a link-only open on the iPhone knows which app should end up in front
@@ -101,11 +105,15 @@ SCREEN_TOOL_SPECS = [
             "required": []}}},
     {"type": "function", "function": {
         "name": "screen_tap",
-        "description": "点屏幕上的元素：优先 index（控件列表里的 [序号]），否则 x、y（屏幕点坐标，左上角原点）；"
+        "description": "点屏幕上的元素：优先 index（控件列表里的 [序号]）；控件列表里没有时，照画面上看到的位置给 nx、ny"
+                       "（画面的 0-1000 比例坐标：左上 0,0，右下 1000,1000）；x、y 只在从控件列表的 (x,y,w,h) 算出屏幕点时用。"
                        "Mac 上也可以给 text（按钮/链接上的字）。"
                        "要点「发送/提交/付款」类按钮时，先口头问用户，用户同意后带 confirmed=true。",
         "parameters": {"type": "object", "properties": {
-            "index": {"type": "integer"}, "x": {"type": "number"}, "y": {"type": "number"},
+            "index": {"type": "integer"},
+            "nx": {"type": "number", "description": "画面上的横向比例位置 0-1000"},
+            "ny": {"type": "number", "description": "画面上的纵向比例位置 0-1000"},
+            "x": {"type": "number", "description": "屏幕点（从控件列表 frame 算出）"}, "y": {"type": "number"},
             "text": {"type": "string", "description": "Mac：按钮/链接上的字（不给 index、x、y 时用）"},
             "confirmed": {"type": "boolean", "description": "用户已口头同意这一步（发送/提交类）"}, "device": _DEV},
             "required": []}}},
@@ -133,12 +141,14 @@ SCREEN_TOOL_SPECS = [
             "device": _DEV}, "required": ["key"]}}},
     {"type": "function", "function": {
         "name": "screen_drag",
-        "description": "按住拖动：画笔画线/手写、框选、拖动图层/窗口/滑块、iPhone 拖动排序。points 只给几个关键点（屏幕点），"
+        "description": "按住拖动：画笔画线/手写、框选、拖动图层/窗口/滑块、iPhone 拖动排序。points 只给几个关键点"
+                       "（画面上的 0-1000 比例坐标，左上 0,0，右下 1000,1000；normalized=false 时才是屏幕点），"
                        "曲线在本地连成平滑线（smooth，默认多于 2 点时平滑；框选和直线给 smooth=false）。"
                        "Mac 上 modifiers 可按住 shift/cmd/option（如 PS 里 shift 拉直线）。",
         "parameters": {"type": "object", "properties": {
             "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}},
                        "description": "[[x,y],…] 2-40 个关键点"},
+            "normalized": {"type": "boolean", "description": "points 是 0-1000 比例坐标（默认 true）"},
             "smooth": {"type": "boolean"}, "duration_ms": {"type": "integer"},
             "hold_ms": {"type": "integer", "description": "按下后先停多久（拖动排序 400-800）"},
             "modifiers": {"type": "string"}, "device": _DEV}, "required": ["points"]}}},
@@ -175,13 +185,13 @@ NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac �
         "在 Mac 浏览器里搜索：直接 screen_open(url=\"https://www.google.com/search?q=<关键词>\")，比在地址栏打字可靠；"
         "在搜索框/地址栏输入关键词回车（带 index）是搜索，不用先问用户。"
         "连续几步能一口气做完时（打开→点→输入→等结果）用 screen_plan 一次发出，tap 写按钮上的字，中间用 wait 等页面出来，比一步一调快；"
-        "画线/框选/拖动用 screen_drag，只给几个关键点；游戏里要按住键用 screen_key 带 hold_ms。"
+        "画线/框选/拖动用 screen_drag，只给几个关键点（0-1000 比例坐标）；游戏里要按住键用 screen_key 带 hold_ms。"
         "点链接/按钮优先用控件列表里的 index；用户说「第二条」时先 screen_look 找到那一条的 link 序号再点，找不到再用画面坐标。"
         "没调用工具、或工具结果不是「已完成」、或写着「界面没有变化」时，不要说「已经打开了」「弹窗关掉了」，照实说没成功并换个方法。"
         "create_aiw_task 被拦下（没有交给后台）时，不要说「在后台帮您查」，接着自己在屏幕上做。"
         "打开 App 不确定 bundle id 时只给 app 名字（如 screen_open(app=\"飞猪旅行\")），不要编 bundle id。"
         "改出发地/目的地这类城市：先点城市，进入选城页后用 screen_type(index=选城页搜索框序号, text=城市名)，再点搜索结果里的那个城市，不要回车乱搜。"
-        "App 没有控件列表（微信等只给空列表）时，就看画面，用画面上的位置 screen_tap(x, y)（坐标就是屏幕点）。"
+        "App 没有控件列表（微信等只给空列表）时，就看画面，用画面上的位置 screen_tap(nx, ny)（0-1000 比例坐标）。"
         "用户自己切了 App 或问「看到这个程序了吗」时，先 screen_look 读当前前台 App 再回答，别按旧的控件列表说话。"
         "用户说「在输入框/对话框里输入 XX」或「我已经点到输入框了」，就直接 screen_type(text=XX) 不给 index（输入到光标所在处），"
         "说完的那句话就是要输入的内容，不要反问、不要让用户自己点；控件列表里找不到输入框时，照画面位置 screen_tap(x, y) 点一下再输入。"
@@ -673,6 +683,7 @@ class ScreenControl:
         self.throttle: Optional[FrameThrottle] = None
         self.loop_task: Optional[asyncio.Task] = None
         self._tree_job: Optional[asyncio.Task] = None
+        self.screen_pts: Optional[tuple] = None
         self.actions: set = set()
         self.halt_until = 0.0
         self.last_tree_hash = ""
@@ -836,6 +847,7 @@ class ScreenControl:
             return "用户刚说了停：已停下，先听用户的新要求再操作"
         if name == "screen_plan":   # v4.0.57
             return await self._plan(a)
+        a = self._to_points(name, a)   # v4.0.65: 0-1000 picture positions -> screen points
         err, tool, raw = route(self.device, name, a, self.store)
         if err:
             return err
@@ -865,6 +877,31 @@ class ScreenControl:
             out += "\n【屏幕控件】\n" + compact_tree(t, self.tree_limit)
         return out
 
+    def _to_points(self, name: str, a: dict) -> dict:
+        """v4.0.65 (12-23 21:19 call): Gemini gives positions on a picture as 0-1000 fractions (it tapped (463,142) and
+        (50,925) on a 390x844 iPhone). nx / ny and drag points are taken as 0-1000 and turned into screen points; an x / y
+        outside the screen is taken as 0-1000 too. x / y inside the screen stay screen points (read off the tree)."""
+        w, h = self.screen_pts or (0, 0)
+        if not (w and h):
+            return a
+        a = dict(a)
+        conv = lambda v, size: round(float(v) / 1000.0 * size, 1)   # noqa: E731
+        if name == "screen_tap":
+            if a.get("nx") is not None and a.get("ny") is not None:
+                with contextlib.suppress(TypeError, ValueError):
+                    a["x"], a["y"] = conv(a.pop("nx"), w), conv(a.pop("ny"), h)
+            else:
+                with contextlib.suppress(TypeError, ValueError):
+                    x, y = float(a.get("x")), float(a.get("y"))
+                    if (x > w or y > h) and x <= 1000 and y <= 1000:
+                        a["x"], a["y"] = conv(x, w), conv(y, h)
+                        self._ev(f"tap ({x:g},{y:g}) outside {w}x{h}: taken as 0-1000 -> ({a['x']},{a['y']})")
+        elif name == "screen_drag" and a.get("normalized", True) is not False and isinstance(a.get("points"), list):
+            with contextlib.suppress(TypeError, ValueError, IndexError):
+                a["points"] = [[conv(p[0], w), conv(p[1], h)] for p in a["points"]]
+            a.pop("normalized", None)
+        return a
+
     async def _exec(self, tool: str, raw: dict, tree: str) -> tuple:
         """Run one device action (cancellable by 「停」), log it on the 通话诊断 timeline. (res, what the model hears, new tree)."""
         t0 = time.time()
@@ -889,8 +926,10 @@ class ScreenControl:
         ok = isinstance(res, dict) and res.get("ok")   # v4.0.54: each device action on the 通话诊断 timeline
         st = "ok" if ok else ("REFUSED" if isinstance(res, dict) and res.get("refused") else
                               "error: " + _short((res or {}).get("error") if isinstance(res, dict) else res, 100))
+        rr0 = res.get("result") if isinstance(res, dict) and isinstance(res.get("result"), dict) else {}
+        how = " ".join(f"{k}={rr0[k]}" for k in ("method", "route", "changed") if k in rr0)   # v4.0.65: which injection
         self._ev(f"act {self.device} {tool} {_short(raw)}" + (f" on 「{_short(target, 50)}」" if target else "")
-                 + f" → {st} ({(time.time() - t0) * 1000:.0f}ms)", warn=not ok)
+                 + f" → {st}" + (f" [{how}]" if how else "") + f" ({(time.time() - t0) * 1000:.0f}ms)", warn=not ok)
         if self.throttle is not None:
             self.throttle.nudge()
         self.force_frame = True
@@ -993,6 +1032,7 @@ class ScreenControl:
             err, name, args, label = plan_step(st, tree)
             if err:
                 return report(f"第 {n} 步没做：{err}")
+            args = self._to_points(name, args)   # v4.0.65
             err, tool, raw = route(self.device, name, args, self.store)
             if err:
                 return report(f"第 {n} 步没做：{err}")
@@ -1073,12 +1113,13 @@ class ScreenControl:
         # takes (a 1280-wide frame of a 1449-point Mac screen used to make every coordinate tap land off target)
         scr = rr.get("screen")
         if isinstance(scr, (list, tuple)) and len(scr) == 2 and all(isinstance(v, (int, float)) and v > 0 for v in scr):
+            self.screen_pts = (float(scr[0]), float(scr[1]))   # v4.0.65: for 0-1000 picture positions
             want = int(max(400, min(1800, max(scr))))
             self.frame_side = want   # the next frame comes at the point size
             if not self.size_told and (rr.get("width"), rr.get("height")) == (int(scr[0]), int(scr[1])):
                 self.size_told = True
-                await self.send_context(f"［画面大小 {int(scr[0])}×{int(scr[1])}，和屏幕点坐标一致：画面上的位置就是 screen_tap 的 x、y。"
-                                        "能用控件序号 index 时优先用 index］")
+                await self.send_context(f"［画面大小 {int(scr[0])}×{int(scr[1])} 点。能用控件序号 index 时优先用 index；"
+                                        "照画面点时给 nx、ny（0-1000 比例坐标）］")
         # v4.0.56 (Skydive-style): only a screen that changed is sent; a still screen sends one frame every
         # FRAME_KEEPALIVE_S, and a frame right after an action always goes (the model wants to see the result)
         sig = frame_signature(b64)

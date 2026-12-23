@@ -487,6 +487,14 @@ final class UIControl {
                         for k in ["CFBundleDisplayName", "CFBundleName"] { if let v = st[k] as? String, !v.isEmpty { names.append(v) } }
                     }
                 }
+                // v4.0.65: Apple's own apps (无边记 = Freeform) keep their names in InfoPlist.loctable, keyed by locale
+                if let lt = NSDictionary(contentsOfFile: (d as NSString).appendingPathComponent("InfoPlist.loctable")) {
+                    for loc in ["zh_CN", "zh-Hans", "zh_Hans", "en"] {
+                        if let m = lt[loc] as? [String: Any] {
+                            for k in ["CFBundleDisplayName", "CFBundleName"] { if let v = m[k] as? String, !v.isEmpty { names.append(v) } }
+                        }
+                    }
+                }
                 out[b] = names
             }
         }

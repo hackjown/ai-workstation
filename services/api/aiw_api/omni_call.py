@@ -1382,6 +1382,10 @@ class ToolBridge:
                 "safari": "com.apple.mobilesafari", "浏览器": "com.apple.mobilesafari",
                 "相册": "com.apple.mobileslideshow", "照片": "com.apple.mobileslideshow",
                 "备忘录": "com.apple.mobilenotes", "信息": "com.apple.MobileSMS", "短信": "com.apple.MobileSMS",
+                "无边记": "com.apple.freeform", "freeform": "com.apple.freeform", "提醒事项": "com.apple.reminders",
+                "文件": "com.apple.DocumentsApp", "时钟": "com.apple.mobiletimer", "计算器": "com.apple.calculator",
+                "天气": "com.apple.weather", "相机": "com.apple.camera", "地图": "com.apple.Maps", "日历": "com.apple.mobilecal",
+                "快捷指令": "com.apple.shortcuts", "app store": "com.apple.AppStore",
             }
             app = str(args.get("app") or "").strip()
             # v4.0.62: the app's name, or a guessed id like com.fliggy whose word is a known app (飞猪 = com.taobao.travel)

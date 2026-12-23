@@ -918,7 +918,8 @@ PHONE_TOOL_SPECS = [
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["open_app", "key", "swipe", "cache_scan"],
                        "description": "要执行的即时动作"},
-            "bundle_id": {"type": "string", "description": "action=open_app 时的 App bundle_id，如微信 com.tencent.xin、设置 com.apple.Preferences、淘宝 com.taobao.taobao4iphone、小红书 com.xingin.discover、美团 com.meituan.imeituan、京东 com.360buy.jdmobile"},
+            "app": {"type": "string", "description": "action=open_app 时 App 的名字（如「飞猪旅行」「微信」）。不确定 bundle id 时只给名字，手机会按名字找已安装的 App，不要编 bundle id"},
+            "bundle_id": {"type": "string", "description": "action=open_app 时的 App bundle_id（确定才给），如微信 com.tencent.xin、飞猪 com.taobao.travel、设置 com.apple.Preferences、淘宝 com.taobao.taobao4iphone、小红书 com.xingin.discover、美团 com.meituan.imeituan、京东 com.360buy.jdmobile、携程 ctrip.wireless"},
             "key": {"type": "string", "enum": ["home", "back", "app_switcher", "volume_up", "volume_down", "enter", "delete"],
                     "description": "action=key 时的按键"},
             "direction": {"type": "string", "enum": ["up", "down", "left", "right"],
@@ -1382,7 +1383,20 @@ class ToolBridge:
                 "相册": "com.apple.mobileslideshow", "照片": "com.apple.mobileslideshow",
                 "备忘录": "com.apple.mobilenotes", "信息": "com.apple.MobileSMS", "短信": "com.apple.MobileSMS",
             }
-            raw_args["bundle_id"] = aliases.get(raw_b.lower(), aliases.get(raw_b, raw_b))
+            app = str(args.get("app") or "").strip()
+            # v4.0.62: the app's name, or a guessed id like com.fliggy whose word is a known app (飞猪 = com.taobao.travel)
+            hit = aliases.get(raw_b.lower()) or aliases.get(raw_b) or aliases.get(app.lower()) or aliases.get(app)
+            guessed = False
+            if not hit and raw_b:
+                hit = next((aliases[w] for w in raw_b.lower().split(".")[1:] if w in aliases), None)
+                guessed = bool(hit)
+            raw_args["bundle_id"] = hit or raw_b or app
+            if app or guessed:
+                raw_args["app"] = app or raw_b.split(".")[-1]
+            import re as _re
+            if not _re.match(r"^[A-Za-z0-9][A-Za-z0-9.\-]*$", raw_args["bundle_id"] or ""):
+                raw_args["app"] = raw_args.get("app") or raw_args["bundle_id"]   # a name only: the phone looks it up
+                raw_args["bundle_id"] = "app.byname"
         elif act == "key":
             raw_args["key"] = str(args.get("key") or "").strip().lower()
         elif act == "swipe":

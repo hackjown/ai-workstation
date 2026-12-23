@@ -177,7 +177,12 @@ NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac �
         "连续几步能一口气做完时（打开→点→输入→等结果）用 screen_plan 一次发出，tap 写按钮上的字，中间用 wait 等页面出来，比一步一调快；"
         "画线/框选/拖动用 screen_drag，只给几个关键点；游戏里要按住键用 screen_key 带 hold_ms。"
         "点链接/按钮优先用控件列表里的 index；用户说「第二条」时先 screen_look 找到那一条的 link 序号再点，找不到再用画面坐标。"
-        "没调用工具、或工具结果不是「已完成」、或写着「界面没有变化」时，不要说「已经打开了」，照实说没成功并换个方法。做完调用 screen_control(action=\"stop\")。")
+        "没调用工具、或工具结果不是「已完成」、或写着「界面没有变化」时，不要说「已经打开了」「弹窗关掉了」，照实说没成功并换个方法。"
+        "create_aiw_task 被拦下（没有交给后台）时，不要说「在后台帮您查」，接着自己在屏幕上做。"
+        "打开 App 不确定 bundle id 时只给 app 名字（如 screen_open(app=\"飞猪旅行\")），不要编 bundle id。"
+        "改出发地/目的地这类城市：先点城市，进入选城页后用 screen_type(index=选城页搜索框序号, text=城市名)，再点搜索结果里的那个城市，不要回车乱搜。"
+        "App 没有控件列表（微信等只给空列表）时，就看画面，用画面上的位置 screen_tap(x, y)（坐标就是屏幕点）。"
+        "做完调用 screen_control(action=\"stop\")。")
 
 
 # --------------------------------------------------------------------------- settings
@@ -371,6 +376,8 @@ def route(device: str, name: str, args: dict, store=None) -> tuple[Optional[str]
         if not bid and url:
             scheme = url.split(":", 1)[0].lower()
             bid = IPHONE_SCHEMES.get(scheme, "")
+        if not bid and app:   # v4.0.62: the phone looks the name up among its installed apps
+            bid = "app.byname"
         if not bid:
             return (f"不知道「{app or url}」在 iPhone 上的 bundle id：换成 App 的常用名，或 screen_key(home) 后用 Spotlight 搜",
                     "ui_open_app", {})
@@ -595,6 +602,21 @@ def needs_confirm(store, device: str, tool: str, args: dict, tree: str = "") -> 
     return why
 
 
+def entry_field(tree: str):
+    """v4.0.62: the index of the input to type into when screen_type gave none: the only search field, else the only
+    text field on screen; None when there is none or several."""
+    try:
+        from agent_runtime.canvas import parse_tree
+    except ImportError:
+        return None
+    nodes = parse_tree(tree)
+    for role in ("searchField", "textField"):
+        hits = [n["index"] for n in nodes if n["role"] == role]
+        if len(hits) == 1:
+            return hits[0]
+    return None
+
+
 def describe(tool: str, res: dict) -> str:
     """What the realtime model hears back from one device action (short; the tree is attached separately)."""
     if not isinstance(res, dict):
@@ -800,6 +822,10 @@ class ScreenControl:
         if err:
             return err
         tree = self.hub.last_tree(self.device_id) if self.hub is not None else ""
+        if tool == "ui_type" and raw.get("index") is None and tree:   # v4.0.62: type into the field on screen
+            fi = entry_field(tree)
+            if fi is not None:
+                raw = {**raw, "index": fi}
         if not bool(a.get("confirmed")):
             why = needs_confirm(self.store, self.device, tool, raw, tree)
             if why:
@@ -807,6 +833,15 @@ class ScreenControl:
                 return (f"还没做：这一步要先问用户（{why}）。请用一句话复述要做的事问用户是否确认，用户明确同意后再用同样的参数加 "
                         "confirmed=true 调用；不同意就不做。")
         res, out, t = await self._exec(tool, raw, tree)
+        if tool == "ui_tap" and raw.get("index") is None and isinstance(res, dict) and res.get("ok"):
+            rr = res.get("result") if isinstance(res.get("result"), dict) else {}
+            if rr.get("changed") is False:   # v4.0.62: say what was under the point, look again at the frame just sent
+                lab = ""
+                with contextlib.suppress(Exception):
+                    from . import device_bridge as _db
+                    lab = _db._tree_label(tree, None, raw.get("x"), raw.get("y"))
+                out += (f"。({raw.get('x')},{raw.get('y')}) 下面是{('「' + lab[:20] + '」') if lab else '没有文字的区域'}，"
+                        "可能没点到按钮：对照刚发来的画面重新找目标的位置（或用控件列表的序号），别再点同一处")
         # v4.0.58: a step refused as stale (the screen changed under its index) comes back with the new tree too
         if isinstance(t, str) and t.strip() and isinstance(res, dict) and (res.get("ok") or res.get("stale")):
             out += "\n【屏幕控件】\n" + compact_tree(t, self.tree_limit)

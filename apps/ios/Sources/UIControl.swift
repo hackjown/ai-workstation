@@ -135,7 +135,7 @@ final class UIControl {
         let pre = verify ? snapshot(store: false) : nil
         var r: [String: Any]
         switch tool {
-        case "ui_open_app": r = try openApp(a["bundle_id"] as? String ?? "", url: a["url"] as? String)
+        case "ui_open_app": r = try openApp(a["bundle_id"] as? String ?? "", url: a["url"] as? String, name: a["app"] as? String)
         case "ui_type": r = try type(a)
         case "ui_swipe": r = try swipe(a)
         case "ui_draw": r = try drawStrokes(a)
@@ -424,7 +424,7 @@ final class UIControl {
     /// v4.0.46: `url` (a deep link such as fliggy://… or an https universal link) is tried FIRST, so the app can land
     /// right on the page it names (a search, a chat); if it does not bring `bid` to the front the bundle-id launchers
     /// follow as before.
-    private func openApp(_ bid: String, url: String? = nil) throws -> [String: Any] {
+    private func openApp(_ bid: String, url: String? = nil, name: String? = nil, allowResolve: Bool = true) throws -> [String: Any] {
         guard !bid.isEmpty else { throw Fail(msg: "缺少 bundle_id") }
         var tried: [String] = []
         if let s = url?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
@@ -448,8 +448,71 @@ final class UIControl {
             if waitFront(bid, 1.5) { return ["opened": true, "bundle_id": bid, "foreground": bid, "method": name, "tried": tried] }
             tried.append("\(name): 调用成功但前台仍是 \(frontBundle() ?? "未知")")
         }
+        // v4.0.62: a guessed bundle id (12-23 the call model said com.fliggy for 飞猪旅行 = com.taobao.travel) or an app
+        // name: look it up among the installed apps by display name / bundle id words and open that one instead
+        if allowResolve, let alt = Self.resolveApp(name ?? bid, also: bid), alt != bid {
+            if PhoneSafety.appDenied(bundle: alt, name: name) {   // the safety list holds for a looked-up app too
+                throw Fail(msg: PhoneSafety.refusal("「\(name ?? bid)」是银行/支付类 App，不能打开操作"))
+            }
+            var r = try openApp(alt, url: nil, name: nil, allowResolve: false)
+            r["resolved_from"] = bid
+            r["tried"] = tried + ((r["tried"] as? [String]) ?? [])
+            return r
+        }
         let fg = frontBundle() ?? "未知"
         throw Fail(msg: "打不开 \(bid)（当前前台 \(fg)）。尝试过：" + tried.joined(separator: "；"))
+    }
+    /// v4.0.62: installed apps' names (Info.plist + zh-Hans / zh_CN InfoPlist.strings), built once per launch
+    private static var appNames: [String: [String]] = [:]
+    private static func installedAppNames() -> [String: [String]] {
+        if !appNames.isEmpty { return appNames }
+        var out: [String: [String]] = [:]
+        let fm = FileManager.default
+        for root in ["/var/containers/Bundle/Application", "/Applications"] {
+            guard let items = try? fm.contentsOfDirectory(atPath: root) else { continue }
+            for item in items {
+                let base = (root as NSString).appendingPathComponent(item)
+                var dir: String?
+                if item.hasSuffix(".app") { dir = base }
+                else if let subs = try? fm.contentsOfDirectory(atPath: base), let hit = subs.first(where: { $0.hasSuffix(".app") }) {
+                    dir = (base as NSString).appendingPathComponent(hit)
+                }
+                guard let d = dir, let info = NSDictionary(contentsOfFile: (d as NSString).appendingPathComponent("Info.plist")),
+                      let b = info["CFBundleIdentifier"] as? String, !b.isEmpty else { continue }
+                var names: [String] = []
+                for k in ["CFBundleDisplayName", "CFBundleName"] { if let v = info[k] as? String, !v.isEmpty { names.append(v) } }
+                for loc in ["zh-Hans.lproj", "zh_CN.lproj", "zh-Hans-CN.lproj", "Base.lproj", "en.lproj"] {
+                    let f = ((d as NSString).appendingPathComponent(loc) as NSString).appendingPathComponent("InfoPlist.strings")
+                    if let st = NSDictionary(contentsOfFile: f) {
+                        for k in ["CFBundleDisplayName", "CFBundleName"] { if let v = st[k] as? String, !v.isEmpty { names.append(v) } }
+                    }
+                }
+                out[b] = names
+            }
+        }
+        appNames = out
+        return out
+    }
+    static func resolveApp(_ query: String, also: String = "") -> String? {
+        let stop: Set<String> = ["com", "cn", "net", "org", "ios", "iphone", "app", "apple", "www", "mobile"]
+        func norm(_ x: String) -> String { x.lowercased().replacingOccurrences(of: " ", with: "") }
+        let q = norm(query)
+        let words = Set((query + "." + also).lowercased().split(whereSeparator: { ".-_ ".contains($0) }).map(String.init)
+            .filter { $0.count >= 3 && !stop.contains($0) })
+        var best: (String, Int)? = nil
+        for (b, names) in installedAppNames() {
+            let ns = names.map(norm)
+            var score = 0
+            if ns.contains(q) { score = 100 }
+            else if q.count >= 2, ns.contains(where: { $0.count >= 2 && ($0.hasPrefix(q) || q.hasPrefix($0)) }) { score = 80 }
+            else {
+                let bw = Set(b.lowercased().split(separator: ".").map(String.init))
+                let hits = words.filter { w in bw.contains(w) || ns.contains(where: { $0.contains(w) }) }
+                if !hits.isEmpty { score = 50 + hits.count }
+            }
+            if score > 0, score > (best?.1 ?? 0) { best = (b, score) }
+        }
+        return best?.0
     }
     private func waitFront(_ bid: String, _ seconds: Double) -> Bool {
         let end = Date().addingTimeInterval(seconds)
@@ -2352,18 +2415,32 @@ final class KeepAlive {
         // v4.0.45: keep a watcher that is already running (its crash-loop counters and backoff live in it)
         let cur = (try? String(contentsOfFile: "/tmp/aiw-keepalive-watch.pid", encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if let old = pid_t(cur), old > 1, kill(old, 0) == 0 || errno == EPERM {
-            helperArmed = true
-            AiwDiag.log("保活", "沿用已在运行的后台守护（aiwhelper pid=\(old)）")
-            return
-        }
         let path = Bundle.main.bundleURL.appendingPathComponent("aiwhelper").path
+        // v4.0.62: a watcher started by an older aiw keeps running the OLD helper binary after an update (12-23: pid
+        // 48979 from 10:20 was kept by 4.0.61, so 4.0.60's watcher fixes never ran). Keep it only when it was
+        // started by this build; otherwise stop it and start this build's.
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        let verPath = "/tmp/aiw-keepalive-watch.ver"
+        let oldVer = (try? String(contentsOfFile: verPath, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let old = pid_t(cur), old > 1, kill(old, 0) == 0 || errno == EPERM {
+            if oldVer == build {
+                helperArmed = true
+                AiwDiag.log("保活", "沿用已在运行的后台守护（aiwhelper pid=\(old)，build \(build)）")
+                return
+            }
+            var out: NSString?, err: NSString?
+            if FileManager.default.fileExists(atPath: path) { _ = AIWSpawnHelper(path, ["keepalive-stop"], 5, &out, &err) }
+            if kill(old, 0) == 0 { kill(old, SIGTERM) }
+            try? "\(getpid())\n".write(toFile: Self.watchWantPath, atomically: true, encoding: .utf8)
+            AiwDiag.log("保活", "后台守护是旧版本（pid=\(old)，build \(oldVer.isEmpty ? "未知" : oldVer)），已停掉，换成本版 \(build)")
+        }
         guard FileManager.default.fileExists(atPath: path) else { return }
         let bid = Bundle.main.bundleIdentifier ?? "com.hackjown.aiworkstation"
         let pid = AIWSpawnHelperDetached(path, ["keepalive-watch", "\(getpid())", bid])
         if pid > 0 {
             helperArmed = true
-            AiwDiag.log("保活", "已启用后台自拉起守护（aiwhelper pid=\(pid)）")
+            try? "\(build)\n".write(toFile: verPath, atomically: true, encoding: .utf8)
+            AiwDiag.log("保活", "已启用后台自拉起守护（aiwhelper pid=\(pid)，build \(build)）")
         }
     }
 

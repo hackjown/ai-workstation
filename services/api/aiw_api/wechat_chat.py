@@ -699,8 +699,15 @@ class WeChatChat:
         if not r.get("ok"):
             return f"没能打开微信：{str(r.get('error') or '')[:80]}"
         p = await self._page()
+        if p is None:   # v4.0.62: WeChat can be slow to expose its tree right after opening: one more read
+            await asyncio.sleep(1.2)
+            p = await self._page()
         if p is None:
-            return "打开了微信，但读不到界面（控件树为空），请稍后再试"
+            # v4.0.62 (12-23: two calls gave up here, the model was blind and swiped at random): no tree means no
+            # automatic search, but the screen can still be driven by sight
+            return ("打开了微信，但这版微信读不到控件列表，没法自动找人。改用看画面操作：调用 screen_control(action=\"start\", "
+                    "device=\"iphone\") 看微信画面，在聊天列表里找到她就 screen_tap(x, y) 点进去；没看到就点画面顶部的搜索框，"
+                    "screen_type 输入名字，再点搜索结果。不要说「稍后再试」")
         if mode == "current":
             if p.input_index is not None and p.title:
                 self.contact = p.title

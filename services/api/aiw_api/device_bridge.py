@@ -303,6 +303,9 @@ def validate_ui(tool: str, a: dict, tree: str = "") -> tuple[Optional[str], dict
             if len(u) > 2000 or not re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*:", u) or re.match(r"^(javascript|data|file):", u, re.I):
                 return "url 要是 App 的 scheme 链接（如 fliggy://…）或 https 链接", a
             out["url"] = u
+        name = str(a.get("app") or "").strip()
+        if name and len(name) <= 40:   # v4.0.62: the phone looks the name up when the bundle id does not open
+            out["app"] = name
         return None, out
     if tool == "ui_tree":
         d, n = _num(a.get("max_depth")), _num(a.get("max_nodes"))
@@ -457,6 +460,23 @@ def _mac_bg_app(a: dict) -> tuple[str | None, str]:
 # so a press never lands on whatever moved into that index. DeviceHub answers a refusal with the new tree.
 SEQ_RE = re.compile(r"^[0-9a-f]{4,16}$")
 STALE_MARK = "STALE"
+def remap_index(old_tree: str, new_tree: str, index) -> Optional[tuple]:
+    """v4.0.62: (new index, label) of the element `index` named in old_tree when exactly one element with the same role
+    and text is in new_tree; None otherwise (no text, gone, or ambiguous)."""
+    if index is None or not old_tree or not new_tree:
+        return None
+    try:
+        from agent_runtime.canvas import parse_tree
+        i = int(index)
+    except (ImportError, TypeError, ValueError):
+        return None
+    old = next((n for n in parse_tree(old_tree) if n["index"] == i), None)
+    if not old or not (old["label"] or "").strip():
+        return None
+    hits = [n for n in parse_tree(new_tree) if n["role"] == old["role"] and n["label"] == old["label"]]
+    return (hits[0]["index"], old["label"]) if len(hits) == 1 else None
+
+
 SEQ_INDEX_TOOLS = ("mac_press", "mac_type", "ui_tap", "ui_type")
 STALE_NOTE = "画面已经变了，这一步没有执行（序号对应的元素可能已经换了）。下面是最新的控件树，按新的序号重新选，或改用按钮上的字"
 
@@ -1240,8 +1260,9 @@ class DeviceHub:
             if err:
                 return {"ok": False, "error": err, "bad_args": True}
             self._fill_seq(tool, args, device_id)
+            old_tree = self.last_tree(device_id)
             res = await self._call(tool, args, ttl, device_id, fast)
-            res = await self._stale(tool, res, device_id)
+            res = await self._stale(tool, res, device_id, args=args, old_tree=old_tree, ttl=ttl, fast=fast)
             self._ui_last(tool, res)
             self._keep_tree(device_id, res)
             if shot and res.get("ok") and isinstance(res.get("result"), dict):
@@ -1258,8 +1279,9 @@ class DeviceHub:
             if tool == "mac_open" and args.get("background") and self._mac_feature(device_id, "open_background") is False:
                 args = {k: v for k, v in args.items() if k != "background"}   # an older app opens it the usual way
             self._fill_seq(tool, args, device_id)
+            old_tree = self.last_tree(device_id)
             res = await self._call(tool, args, ttl, device_id, fast)
-            res = await self._stale(tool, res, device_id)
+            res = await self._stale(tool, res, device_id, args=args, old_tree=old_tree, ttl=ttl, fast=fast)
             if tool != "mac_screenshot":
                 self._ui_last(tool, res)
             self._keep_tree(device_id, res)
@@ -1351,7 +1373,8 @@ class DeviceHub:
             if seq:
                 args["seq"] = seq
 
-    async def _stale(self, tool: str, res: dict, device_id: str = "") -> dict:
+    async def _stale(self, tool: str, res: dict, device_id: str = "", args: Optional[dict] = None,
+                     old_tree: str = "", ttl: Optional[float] = None, fast: bool = False) -> dict:
         """v4.0.58: the device refused an index action because its screen changed ("STALE ..."): nothing ran. Read the
         new tree and hand it back with the refusal, so the next step picks from what is on screen now."""
         if not (isinstance(res, dict) and not res.get("ok") and str(res.get("error") or "").startswith(STALE_MARK)):
@@ -1369,6 +1392,22 @@ class DeviceHub:
                                               "window_title") if k in r}
         if r.get("seq"):
             out["seq"] = r["seq"]
+        # v4.0.62: a screen that keeps moving (a carousel on 飞猪's home page refused 4 taps in one call, 12-23) changes
+        # the seq while the element is still there. When the element the index named (same role + text) is exactly once
+        # in the new tree, act on it at its new index instead of refusing.
+        again = remap_index(old_tree, tree if isinstance(tree, str) else "", (args or {}).get("index"))
+        if again is not None and r.get("seq"):
+            new_args = {**(args or {}), "index": again[0], "seq": r["seq"]}
+            res2 = await self._call(tool, new_args, ttl, device_id, fast)
+            if isinstance(res2, dict) and res2.get("ok"):
+                res2 = dict(res2)
+                res2["remapped"] = {"from": (args or {}).get("index"), "to": again[0], "label": again[1]}
+                if isinstance(res2.get("result"), dict):
+                    rr = dict(res2["result"])
+                    rr["note"] = (f"画面刚变过，已按「{again[1][:20]}」在新画面里找到序号 {again[0]} 并执行"
+                                  + (f"；{rr['note']}" if rr.get("note") else ""))
+                    res2["result"] = rr
+                return res2
         return out
 
     def _ui_last(self, tool: str, res: dict):

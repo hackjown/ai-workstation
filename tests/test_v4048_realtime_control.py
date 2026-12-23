@@ -326,7 +326,8 @@ def test_route_screen_tools_to_each_device():
     assert SC.route("iphone", "screen_open", {"app": "飞猪"}) == (None, "ui_open_app", {"bundle_id": "com.taobao.travel", "app": "飞猪"})
     e, t, a = SC.route("iphone", "screen_open", {"url": "fliggy://"})
     assert e is None and a == {"bundle_id": "com.taobao.travel", "url": "fliggy://"}
-    assert SC.route("iphone", "screen_open", {"app": "某个不存在的App"})[0]
+    # v4.0.62: an unknown name goes to the phone, which looks it up among the installed apps
+    assert SC.route("iphone", "screen_open", {"app": "某个不存在的App"}) == (None, "ui_open_app", {"bundle_id": "app.byname", "app": "某个不存在的App"})
     assert SC.route("iphone", "screen_scroll", {"direction": "down"}) == (None, "ui_swipe", {"direction": "up"})
     assert SC.route("iphone", "screen_key", {"key": "返回"}) == (None, "ui_key", {"key": "back"})
     assert SC.route("iphone", "screen_key", {"key": "cmd+t"})[0]

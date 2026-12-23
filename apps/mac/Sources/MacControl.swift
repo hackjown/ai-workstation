@@ -117,6 +117,11 @@ final class MacControl: ObservableObject {
             var b = a; b["quick"] = false
             return try await Self.$quick.withValue(true) { try await self.run(tool, b) }
         }
+        // v4.0.66 (12-23 21:27 call): Excel cells and a Freeform canvas change no accessibility element, so a stroke or
+        // a typed cell was reported "界面没有变化" and repeated; a small picture taken before the action settles it
+        if !Self.quick, ["mac_press", "mac_click", "mac_type", "mac_key", "mac_drag", "mac_scroll"].contains(tool) {
+            pixBefore = await pixelSig()
+        }
         switch tool {
         case "mac_tree": return try tree(maxDepth: a.i("max_depth") ?? 30, maxNodes: a.i("max_nodes") ?? 250)
         case "mac_screenshot": return try await screenshot(maxSide: a.i("max_side") ?? 1440, quality: a.d("quality") ?? 0.6)
@@ -317,6 +322,31 @@ final class MacControl: ObservableObject {
     /// v4.0.64 (OpenSkydive P0-1): a plan step followed by another keyboard step skips the tree reads before and after
     /// it; the last step of the run reads the screen once
     @TaskLocal static var quick = false
+    private var pixBefore: [UInt8]?
+
+    /// v4.0.66: a 360-wide grey picture of the screen (no cursor, not aiw's own panel) to tell whether anything changed
+    private func pixelSig() async -> [UInt8]? {
+        guard Self.screenOK, let img = try? await capture(maxSide: 480, cursor: false) else { return nil }
+        let w = 360, h = max(1, Int(Double(img.height) * 360.0 / Double(max(1, img.width))))
+        var buf = [UInt8](repeating: 0, count: w * h)
+        let ok: Bool = buf.withUnsafeMutableBytes { p in
+            guard let ctx = CGContext(data: p.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                      space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            ctx.interpolationQuality = .low
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        return ok ? buf : nil
+    }
+    static func pixDiffers(_ a: [UInt8], _ b: [UInt8]) -> Bool {
+        guard a.count == b.count, !a.isEmpty else { return false }
+        var n = 0
+        for i in 0..<a.count where abs(Int(a[i]) - Int(b[i])) > 18 {
+            n += 1
+            if n >= 4 { return true }
+        }
+        return false
+    }
     private func after(_ before: String, _ extra: JSON = [:], wait: Double = 0.45) async -> JSON {
         if Self.quick {
             var r: JSON = ["quick": true, "settle_ms": 0]
@@ -338,6 +368,10 @@ final class MacControl: ObservableObject {
             if k2 != before && k2 == prev { changed = true; break }   // changed, and still for one read
             changed = k2 != before
             prev = k2
+        }
+        if !changed, let p0 = pixBefore, let p1 = await pixelSig(), Self.pixDiffers(p0, p1) {   // v4.0.66
+            changed = true
+            r["pixel_changed"] = true
         }
         r["changed"] = changed
         r["settle_ms"] = Int(Date().timeIntervalSince(t0) * 1000)
@@ -870,7 +904,7 @@ final class MacControl: ObservableObject {
         return CGImageDestinationFinalize(dest) ? data as Data : nil
     }
 
-    private func capture(maxSide: CGFloat = 0) async throws -> CGImage? {
+    private func capture(maxSide: CGFloat = 0, cursor: Bool = true) async throws -> CGImage? {
         if #available(macOS 14.0, *) {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else { return nil }
@@ -883,7 +917,7 @@ final class MacControl: ObservableObject {
             let k = maxSide > 0 ? min(1, maxSide / full) : 1
             cfg.width = max(1, Int(CGFloat(display.width * 2) * k))
             cfg.height = max(1, Int(CGFloat(display.height * 2) * k))
-            cfg.showsCursor = true
+            cfg.showsCursor = cursor
             return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
         }
         return legacyCapture()

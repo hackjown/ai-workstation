@@ -196,6 +196,9 @@ NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac �
         "用户说「在输入框/对话框里输入 XX」或「我已经点到输入框了」，就直接 screen_type(text=XX) 不给 index（输入到光标所在处），"
         "说完的那句话就是要输入的内容，不要反问、不要让用户自己点；控件列表里找不到输入框时，照画面位置 screen_tap(x, y) 点一下再输入。"
         "Mac 上的「备忘录」不能手绘：要画画就 screen_open(app=\"无边记\") 新建白板，再用 screen_drag 画（一笔给几个关键点）。"
+        "用户要你画画时就动手画，不要推辞、不要劝用户换软件：先选画笔，再把画拆成简单线稿，一笔一次 screen_drag"
+        "（圆/轮子给 8-12 个点围一圈，身体、手脚、车架用直线），画在画布中间、够大（占画面三分之一以上），每画几笔看一眼画面再接着画，"
+        "画完再说画好了。画布、表格这类内容控件列表里看不到，判断有没有画上/写上以画面为准。"
         "做完调用 screen_control(action=\"stop\")。")
 
 
@@ -603,11 +606,20 @@ def _search_box(tree: str, index: Any) -> bool:
     return bool(_ADDR_RE.search(lab))
 
 
-def needs_confirm(store, device: str, tool: str, args: dict, tree: str = "") -> str:
+_DOC_APP_RE = re.compile(r"Excel|Numbers|表格|Word|Pages|文稿|PowerPoint|Keynote|讲演|无边记|Freeform|文本编辑|TextEdit|"
+                         r"备忘录|Notes|WPS|Sheets", re.I)
+
+
+def needs_confirm(store, device: str, tool: str, args: dict, tree: str = "", fg: str = "") -> str:
     """'' = may run now; else why the user has to say yes first (sending / submitting / high risk)."""
     from . import device_bridge as _db
     a = args if isinstance(args, dict) else {}
     level, why = _db.device_risk(tool, a, tree)
+    # v4.0.66 (12-23 21:27 call): return after typing in Excel / Numbers / Word / a canvas is not sending anything;
+    # every other front app (chat apps, browsers with web chats, an unknown one) still asks first
+    if tool == "mac_type" and a.get("enter") and fg and _DOC_APP_RE.search(fg) and not a.get("app") \
+            and not _db._PIN_RE.match(str(a.get("text") or "")) and not _db.HIGH_RISK_RE.search(str(a.get("text") or "")):
+        return ""
     if tool == "ui_type" and a.get("enter"):
         level, why = _db.RISK_HIGH, "输入并发送"
     # v4.0.54: typing a query into a search / address bar and pressing return is a search, not sending a message
@@ -684,6 +696,7 @@ class ScreenControl:
         self.loop_task: Optional[asyncio.Task] = None
         self._tree_job: Optional[asyncio.Task] = None
         self.screen_pts: Optional[tuple] = None
+        self.fg = ""   # v4.0.66: the front app the last action / tree reported
         self.actions: set = set()
         self.halt_until = 0.0
         self.last_tree_hash = ""
@@ -857,7 +870,7 @@ class ScreenControl:
             if fi is not None:
                 raw = {**raw, "index": fi}
         if not bool(a.get("confirmed")):
-            why = needs_confirm(self.store, self.device, tool, raw, tree)
+            why = needs_confirm(self.store, self.device, tool, raw, tree, self.fg)
             if why:
                 self._ev(f"ask-first {self.device} {tool} {_short(raw)}: {why}")
                 return (f"还没做：这一步要先问用户（{why}）。请用一句话复述要做的事问用户是否确认，用户明确同意后再用同样的参数加 "
@@ -926,6 +939,9 @@ class ScreenControl:
         ok = isinstance(res, dict) and res.get("ok")   # v4.0.54: each device action on the 通话诊断 timeline
         st = "ok" if ok else ("REFUSED" if isinstance(res, dict) and res.get("refused") else
                               "error: " + _short((res or {}).get("error") if isinstance(res, dict) else res, 100))
+        with contextlib.suppress(Exception):
+            _r = res.get("result") if isinstance(res, dict) and isinstance(res.get("result"), dict) else {}
+            self.fg = str(_r.get("foreground_name") or _r.get("foreground") or self.fg)
         rr0 = res.get("result") if isinstance(res, dict) and isinstance(res.get("result"), dict) else {}
         how = " ".join(f"{k}={rr0[k]}" for k in ("method", "route", "changed") if k in rr0)   # v4.0.65: which injection
         self._ev(f"act {self.device} {tool} {_short(raw)}" + (f" on 「{_short(target, 50)}」" if target else "")
@@ -1036,7 +1052,7 @@ class ScreenControl:
             err, tool, raw = route(self.device, name, args, self.store)
             if err:
                 return report(f"第 {n} 步没做：{err}")
-            why = needs_confirm(self.store, self.device, tool, raw, tree)
+            why = needs_confirm(self.store, self.device, tool, raw, tree, self.fg)
             if why:
                 self._ev(f"plan ask-first {self.device} {tool} {_short(raw)}: {why}")
                 return report(f"前 {n - 1} 步已做完；第 {n} 步（{label}）要先问用户（{why}）。用一句话问用户，同意后单独用 "
@@ -1157,6 +1173,8 @@ class ScreenControl:
                 return
             self.last_tree_hash = h
             fg = r.get("foreground_name") or r.get("foreground") or ""
+            if fg:
+                self.fg = str(fg)
             self.stats["trees"] += 1
             await self.send_context(f"［屏幕控件（{'Mac' if self.device == 'mac' else 'iPhone'}"
                                     + (f"，前台 {fg}" if fg else "") + "）］\n" + compact_tree(t, self.tree_limit))

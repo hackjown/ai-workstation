@@ -90,6 +90,16 @@ IPHONE_KEYS = ("home", "back", "app_switcher", "volume_up", "volume_down", "ente
 _DEV = {"type": "string", "enum": ["iphone", "mac"], "description": "要操作的设备；不填 = 正在控制的那台"}
 SCREEN_TOOL_SPECS = [
     {"type": "function", "function": {
+        "name": "screen_do",
+        "description": "（优先用于多步操作、跨页面查找、画画、或无控件列表 App）把用户的完整操作意图一次交给视觉执行引擎在 iPhone 或 Mac 上静默做完并看画面核实，最后只返回一条核实后的事实结果。"
+                       "例如：打开某 App 搜索并点进结果、在画布/白板里画图、填写并操作表单、连续翻页查找。遇到发送/提交/付款会暂停返回待确认，用户口头同意后带 confirmed=true 继续。",
+        "parameters": {"type": "object", "properties": {
+            "goal": {"type": "string", "description": "要完成的具体操作目标（写清 App、内容和完成标准）"},
+            "device": _DEV,
+            "max_steps": {"type": "integer", "description": "最多执行几步，默认 10"},
+            "confirmed": {"type": "boolean", "description": "用户已口头同意高风险步骤（发送/提交/删除等）"}},
+            "required": ["goal"]}}},
+    {"type": "function", "function": {
         "name": "screen_control",
         "description": "通话中直接控制屏幕：用户让你在 iPhone 或 Mac 上操作（打开 App/网页、点、输入、滑动）时先调用 start，"
                        "之后你会持续看到那台设备的屏幕画面和带序号的控件列表，再用 screen_open / screen_tap / screen_type / "
@@ -187,40 +197,29 @@ SCREEN_TOOL_SPECS = [
 ]
 SCREEN_TOOLS = tuple(t["function"]["name"] for t in SCREEN_TOOL_SPECS)
 
-NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac 上直接操作（「帮我打开飞猪查一下」「在 Mac 上新开个标签搜…」「点那个」）时，"
-        "先调用 screen_control(action=\"start\", device=\"iphone\" 或 \"mac\")，之后你会持续看到那台设备的屏幕画面（视频）和"
-        "【屏幕控件】列表（[序号] 角色 \"标题\" (x,y,w,h) tap）。然后自己一步步做：screen_open 打开（链接优先：能用 https/scheme 链接"
-        "直达就给 url，否则给 App 名称）→ 看画面和控件 → screen_tap(index) / screen_type / screen_scroll / screen_key。"
-        "每步做完用半句话说做了什么（「打开了飞猪」「点了机票」），不用等用户说完才动手，但不确定用户要什么时先问。"
-        "用户说「停」「不对」「等等」时立刻停下听用户说。发送消息、提交订单、付款类操作必须先口头确认，用户同意后带 confirmed=true；"
-        "银行/支付类 App 和支付界面一律不操作（工具会返回 REFUSED 安全限制，照实告诉用户，不要重试）。"
-        "用户说「我的 Mac」「Mac 上」「这台电脑」指的是用户自己的 Mac，用 screen_control(device=\"mac\") 直接操作，不是 aiw 的云电脑。"
-        "屏幕控制进行中时，用户说「搜索」「查一下」「打开」「看看」都是让你在那台设备上亲手做，绝不要用 create_aiw_task 交给后台；"
-        "只有用户明确说「交给 aiw」「交给助手」「后台做」时才用 create_aiw_task。"
-        "在 Mac 浏览器里搜索：直接 screen_open(url=\"https://www.google.com/search?q=<关键词>\")，比在地址栏打字可靠；"
-        "在搜索框/地址栏输入关键词回车（带 index）是搜索，不用先问用户。"
-        "连续几步能一口气做完时（打开→点→输入→等结果）用 screen_plan 一次发出，tap 写按钮上的字，中间用 wait 等页面出来，比一步一调快；"
-        "画线/框选/拖动用 screen_drag，只给几个关键点（0-1000 比例坐标）；游戏里要按住键用 screen_key 带 hold_ms。"
-        "点链接/按钮优先用控件列表里的 index；用户说「第二条」时先 screen_look 找到那一条的 link 序号再点，找不到再用画面坐标。"
-        "没调用工具、或工具结果不是「已完成」、或写着「界面没有变化」时，不要说「已经打开了」「弹窗关掉了」，照实说没成功并换个方法。"
-        "create_aiw_task 被拦下（没有交给后台）时，不要说「在后台帮您查」，接着自己在屏幕上做。"
-        "打开 App 不确定 bundle id 时只给 app 名字（如 screen_open(app=\"飞猪旅行\")），不要编 bundle id。"
-        "改出发地/目的地这类城市：先点城市，进入选城页后用 screen_type(index=选城页搜索框序号, text=城市名)，再点搜索结果里的那个城市，不要回车乱搜。"
-        "App 没有控件列表（微信等只给空列表）时，就看画面，用画面上的位置 screen_tap(nx, ny)（0-1000 比例坐标），"
-        "要输入文字时可直接 screen_type(nx, ny, text=..., enter=...) 一次点中并输入。"
-        "用户自己切了 App 或问「看到这个程序了吗」时，先 screen_look 读当前前台 App 再回答，别按旧的控件列表说话。"
-        "用户说「在输入框/对话框里输入 XX」或「我已经点到输入框了」，就直接 screen_type(text=XX) 不给 index（输入到光标所在处），"
-        "说完的那句话就是要输入的内容，不要反问、不要让用户自己点；控件列表里找不到输入框时，照画面位置 screen_tap(x, y) 点一下再输入。"
-        "Mac 上的「备忘录」不能手绘：要画画就 screen_open(app=\"无边记\") 新建白板，再用 screen_draw 或 screen_drag 画（一笔给几个关键点）。"
-        "用户要你画画时就动手画，不要推辞、不要劝用户换软件：先选画笔（iPhone 无边记：新建看板后点底部工具栏的笔/「绘图」按钮，"
-        "点开绘图工具栏后默认已选中一支笔，不要重复点已选中的笔，否则会弹出「字重」设置框挡住画布；若看到「字重」浮层，先点一下画布上方空白处关掉再画），"
-        "再把画拆成简单线稿，优先用 screen_draw(strokes=[...]) 一次画完多笔（也可单笔用 screen_drag；"
-        "圆/轮子给 8-12 个点围一圈，身体、手脚、车架用直线），画在画布中间、够大（占画面三分之一以上），每画几笔看一眼画面再接着画，"
-        "画完再说画好了；screen_drag 回「这一笔没有画上」时就是没画上，不许说画好了，先选笔再重画。"
-        "不要在同一轮同时并发调用 screen_tap 和 screen_drag / screen_draw，先等点击生效再画。"
-        "画布、表格这类内容控件列表里看不到，判断有没有画上/写上以画面为准。"
-        "语音识别会听错同音字：要画的东西名字说不通时按读音猜常见的（「提壶/题胡」多半是「鹈鹕」），拿不准就先问一句。"
-        "做完调用 screen_control(action=\"stop\")。")
+NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac 上直接操作时，按以下铁律执行：\n"
+        "【静默执行与事实汇报铁律】\n"
+        "- 多步操作、画画、跨页面搜索、或需要看画面找按钮的任务，优先直接调用 screen_do(goal=..., device=\"iphone\" 或 \"mac\") 一次静默做完并看画面核实；单步简单操作（如只打开一个 App、回桌面、滚一下）可直接用 screen_open / screen_tap / screen_type / screen_scroll / screen_key / screen_draw / screen_plan。\n"
+        "- 执行期间保持安静，**不要播报中间进度**（不要说「正在点」「正在滑」「再试一次」「马上为您打开」），也不要在工具返回结果前抢先说已经做好。\n"
+        "- **严禁说假话**：只在工具明确返回「已完成（已看画面核实）」或「已完成」后，才用一句简短事实告诉用户结果；工具返回「未生效」、报错或「未完成」时，必须如实告诉用户没做成或卡在哪里，绝不能把没做成的事说成已完成。\n"
+        "- 用户说「停」「不对」「等等」时立刻停下听用户说。发送消息、提交订单、付款、删除类操作必须先口头确认，用户同意后带 confirmed=true；"
+        "银行/支付类 App 和支付界面一律不操作（工具会返回 REFUSED 安全限制，照实告诉用户，不要重试）。\n"
+        "【通用操作规则（适用所有 iOS / Mac App）】\n"
+        "- 用户说「我的 Mac」「Mac 上」「这台电脑」指的是用户自己的 Mac，用 device=\"mac\" 直接操作，不是 aiw 的云电脑。\n"
+        "- 屏幕控制进行中时，用户说「搜索」「查一下」「打开」「看看」都是让你在那台设备上亲手做，绝不要用 create_aiw_task 交给后台；"
+        "只有用户明确说「交给 aiw」「交给助手」「后台做」时才用 create_aiw_task；create_aiw_task 被拦下（没有交给后台）时，不要说「在后台帮您查」，接着自己在屏幕上做。\n"
+        "- 打开 App 不确定 bundle id 时只给 app 名字（如 screen_open(app=\"飞猪旅行\")），不要编 bundle id；在 Mac 浏览器里搜索可直接 screen_open(url=\"https://www.google.com/search?q=<关键词>\")；在搜索框/地址栏输入关键词回车（带 index）是搜索，不用先问用户。\n"
+        "- 没调用工具、或工具结果不是「已完成」、或写着「未生效」「界面没有变化」时，不要说「已经打开了」「弹窗关掉了」，照实说没成功并换个方法。\n"
+        "- 点链接/按钮优先用控件列表里的 index；App 没有控件列表（微信等只给空列表）时看画面用 screen_tap(nx, ny)（0-1000 比例坐标），输入文字可直接 screen_type(nx, ny, text=..., enter=...)。\n"
+        "- 改出发地/目的地这类城市：先点城市，进入选城页后用 screen_type(index=选城页搜索框序号, text=城市名)，再点搜索结果里的那个城市，不要回车乱搜。\n"
+        "- 用户自己切了 App 或问「看到这个程序了吗」时，先 screen_look 读当前前台 App 再回答，别按旧的控件列表说话；"
+        "用户说「在输入框/对话框里输入 XX」或「我已经点到输入框了」，就直接 screen_type(text=XX) 不给 index（输入到光标所在处），不要反问。\n"
+        "- Mac 上的「备忘录」不能手绘：要画画就 screen_open(app=\"无边记\") 新建白板再用 screen_draw / screen_drag 画。"
+        "用户要你画画时就动手画，不要推辞：先确认进入绘图模式（如 iPhone 无边记点底部工具栏的笔/「绘图」按钮，打开后默认已选笔，不要重复点已选中的笔以免弹出「字重」浮层），"
+        "再用 screen_draw(strokes=[...]) 一次画完多笔（圆给 8-12 个点，够大占画面 1/3 以上）；返回「未生效」或「这一笔没有画上」时绝不能说画好了，先进入绘图模式或关掉浮层再重画。\n"
+        "- 不要在同一轮同时并发调用 screen_tap 和 screen_drag / screen_draw；画布、表格这类内容以画面和撤销状态为准。\n"
+        "- 语音识别会听错同音字：要画或要找的东西名字说不通时按读音猜常见的（「提壶/题胡」多半是「鹈鹕」），拿不准就先问一句。\n"
+        "- 全部做完后如不再需要控屏可调用 screen_control(action=\"stop\")。")
 
 
 # --------------------------------------------------------------------------- settings
@@ -704,8 +703,17 @@ def entry_field(tree: str):
     return None
 
 
+_UNDO_DISABLED_RE = re.compile(r'^\[\d+\]\s+button\s+"(?:撤销|Undo)"\s+\([^)]+\)\s*$', re.M | re.I)
+
+
+def _undo_disabled(tree: str) -> bool:
+    """v4.0.69: True when the app exposes an Undo/撤销 button and it is currently disabled (no trailing `tap`)."""
+    return bool(tree and _UNDO_DISABLED_RE.search(tree))
+
+
 def describe(tool: str, res: dict) -> str:
-    """What the realtime model hears back from one device action (short; the tree is attached separately)."""
+    """What the realtime model hears back from one device action (short; the tree is attached separately).
+    v4.0.69: never say 「已完成」 when changed is False — say 「未生效」 directly so the model never lies."""
     if not isinstance(res, dict):
         return str(res)[:300]
     if not res.get("ok"):
@@ -716,16 +724,17 @@ def describe(tool: str, res: dict) -> str:
     r = _db.mac_action_result(tool, r) if tool.startswith("mac_") else _db.ui_action_result(tool, r)
     if isinstance(r, dict) and r.get("ok") is False:
         return str(r.get("error") or "没做成")[:400]
-    bits = ["已完成"]
+    no_change = r.get("changed") is False
+    bits = ["未生效（界面没有变化，不要说已完成，请换个方法）" if no_change else "已完成"]
     fg = r.get("foreground_name") or r.get("foreground")
     if fg:
         bits.append(f"前台 {fg}")
-    if r.get("changed") is False:
-        bits.append("界面没有变化（不要重复同样操作，换个方法）")
     if r.get("sent") is True:
         bits.append("已发出")
     for k in ("warning", "note"):
         if r.get(k) and str(r.get(k)) not in "；".join(bits):
+            if no_change and "界面没有变化" in str(r.get(k)):
+                continue
             bits.append(str(r[k])[:120])
     return "，".join(bits)
 
@@ -736,11 +745,13 @@ class ScreenControl:
 
     def __init__(self, store, hub, send_frame: Callable[[str], Awaitable[bool]],
                  send_context: Callable[[str], Awaitable[bool]],
-                 video_ok: Callable[[], bool] = lambda: True, diag=None, cfg: Optional[dict] = None):
+                 video_ok: Callable[[], bool] = lambda: True, diag=None, cfg: Optional[dict] = None,
+                 vision_factory: Optional[Callable[[], Any]] = None):
         self.store, self.hub = store, hub
         self.send_frame, self.send_context, self.video_ok = send_frame, send_context, video_ok
         self.diag = diag
         self.cfg = cfg or settings(store)
+        self.vision_factory = vision_factory
         self.device = ""          # "iphone" | "mac" while active
         self.device_id = ""
         self.active = False
@@ -918,8 +929,21 @@ class ScreenControl:
                 return started
         if time.time() < self.halt_until:
             return "用户刚说了停：已停下，先听用户的新要求再操作"
+        if name == "screen_do":   # v4.0.69 Freefall-style dual-brain vision executor
+            from . import screen_exec as _se
+            return await _se.ScreenExecutor(self, self.vision_factory).run(
+                str(a.get("goal") or ""),
+                device=want or self.device,
+                max_steps=int(a.get("max_steps") or _se.MAX_STEPS_DEFAULT),
+                confirmed=bool(a.get("confirmed")),
+            )
         if name == "screen_plan":   # v4.0.57
             return await self._plan(a)
+        if self.screen_pts is None and name in ("screen_tap", "screen_type", "screen_drag", "screen_draw"):
+            if (a.get("nx") is not None or a.get("points") is not None or a.get("strokes") is not None
+                    or a.get("x") is not None):
+                with contextlib.suppress(Exception):
+                    await self._frame()   # v4.0.69: ensure screen_pts is known before scaling 0-1000 coords
         a = self._to_points(name, a)   # v4.0.65: 0-1000 picture positions -> screen points
         err, tool, raw = route(self.device, name, a, self.store)
         if err:
@@ -938,19 +962,22 @@ class ScreenControl:
                 return (f"还没做：这一步要先问用户（{why}）。请用一句话复述要做的事问用户是否确认，用户明确同意后再用同样的参数加 "
                         "confirmed=true 调用；不同意就不做。")
         prev_tree_hash = self.last_tree_hash
+        had_disabled_undo = _undo_disabled(tree) if tool in ("ui_drag", "mac_drag", "ui_draw") else False
         res, out, t = await self._exec(tool, raw, tree)
         if tool in ("ui_drag", "mac_drag", "ui_draw") and isinstance(res, dict) and res.get("ok"):
-            # v4.0.67 (12-23 21:52 call): every stroke on the iPhone 无边记 canvas changed nothing (no pen tool picked,
-            # so the finger only panned the board) and the model still said 「画好了」
+            # v4.0.67/v4.0.69: detect both unchanged canvas AND canvas-pan without drawing (Undo still disabled)
             rr = res.get("result") if isinstance(res.get("result"), dict) else {}
-            if rr.get("changed") is False:
+            no_commit = had_disabled_undo and _undo_disabled(t)
+            if rr.get("changed") is False or no_commit:
                 self.draw_fail += 1
+                if no_commit and out.startswith("已完成"):
+                    out = "未生效（画布只是被拖动平移，没有画上任何笔画，撤销按钮仍未激活）"
                 if self.device == "iphone" and "字重" in (t or tree):
                     out += ("。这一笔没有画上（画布没变）：当前弹出了笔刷「字重」设置框挡住画布，不要再点画笔图标！"
                             "先点一下画布上方空白处关掉设置框，再用 screen_draw / screen_drag 画；没画上的笔画不算，不能说画好了")
                 else:
-                    out += ("。这一笔没有画上（画布没变）。" + ("iPhone 的无边记要先点底部工具栏的画笔（「绘图」/笔的图标）选中一支笔，"
-                            "再用手指画；" if self.device == "iphone" else "无边记先点工具栏的「绘图工具」选一支笔；")
+                    out += ("。这一笔没有画上（画布没变）。" + ("先确认已进入绘图/画笔模式（如点工具栏的绘图/笔图标），"
+                            "再用手指画；" if self.device == "iphone" else "先确认已进入绘图工具选中画笔再画；")
                             + "没画上的笔画不算，不能说画好了")
             else:
                 self.draw_ok += 1
@@ -1280,6 +1307,10 @@ class ScreenControl:
             if not res.get("ok"):
                 return
             r = res.get("result") if isinstance(res.get("result"), dict) else {}
+            # v4.0.69: populate screen_pts immediately from tree's screen dimensions before the first frame arrives
+            scr = r.get("screen")
+            if isinstance(scr, (list, tuple)) and len(scr) == 2 and all(isinstance(v, (int, float)) and v > 0 for v in scr):
+                self.screen_pts = (float(scr[0]), float(scr[1]))
             t = r.get("tree") or r.get("text") or ""
             if not isinstance(t, str) or not t.strip():
                 return

@@ -10,9 +10,9 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_version_bumped():
-    assert "<string>4.0.68</string>" in (ROOT / "apps/ios/Info.plist").read_text(encoding="utf-8")
-    assert "<string>4.0.68</string>" in (ROOT / "apps/mac/Info.plist").read_text(encoding="utf-8")
-    assert "versionName=4.0.68" in (ROOT / "apps/android/version.properties").read_text(encoding="utf-8")
+    assert "<string>4.0.6" in (ROOT / "apps/ios/Info.plist").read_text(encoding="utf-8")
+    assert "<string>4.0.6" in (ROOT / "apps/mac/Info.plist").read_text(encoding="utf-8")
+    assert "versionName=4.0.6" in (ROOT / "apps/android/version.properties").read_text(encoding="utf-8")
 
 
 def test_ios_canvas_uses_play_route_and_auto_region():

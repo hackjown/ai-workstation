@@ -1088,7 +1088,8 @@ class ToolBridge:
             from . import home_assistant as _ha
             out.extend(_ha.SPECS)
         if self.phone_id:
-            out.extend(PHONE_TOOL_SPECS)
+            if self.screen is None:   # v4.0.69: when screen_control is active, unify all phone actions under screen_* / screen_do
+                out.extend(PHONE_TOOL_SPECS)
             if self.wechat_on():
                 out.append(WECHAT_CHAT_SPEC)
         if self.screen is not None:   # v4.0.48 通话中控制屏幕
@@ -1548,7 +1549,8 @@ def instructions_for(chat, video: bool) -> str:
           "2) 任务执行过程中，如果用户纠正了错字、改了主意、回答了任务提问，或让你立刻停掉重来，**马上调用 update_aiw_task**"
           "（action=\"instruct\" 实时把纠偏注入下一步、action=\"edit\" 立刻停止并改词重做、action=\"stop\" 立即停止），**绝对不要说“只能等这次任务做完再改”**。\n"
           "3) 任务在后台执行期间，你会不时收到系统发来的实时进展播报，请立刻用简短自然的一句话随口告诉用户当前做到哪了，不要冷场。\n"
-          "4) 当用户明确说“挂断、退出通话、退出吧、再见、拜拜、先这样”要结束通话时，立刻调用 end_call 工具并简短道别一句，通话会自动挂断退出。")
+          "4) 当用户明确说“挂断、退出通话、退出吧、再见、拜拜、先这样”要结束通话时，立刻调用 end_call 工具并简短道别一句，通话会自动挂断退出。\n"
+          "5) 严禁编造或提前宣称已完成：所有操作必须以工具返回并核实的事实为准；实时控屏执行多步操作时保持安静，不要重复汇报中间进度。")
     if hotwords:
         s += "\n\n<用户记忆与常用词（人名/地名/偏好优先按这里的正确汉字拼写）>\n" + hotwords + "\n</用户记忆与常用词>"
     if recent:   # v3.9.39: background only. Unframed, the model took an old chat request as a new one and made a task
@@ -2905,8 +2907,10 @@ class OmniCall:
             hub = _db.existing_hub(st)
             if hub is None:
                 return
+            sess = getattr(self.chat, "sessions", None)
+            vfactory = (lambda s=sess: s._vision_llm()) if sess is not None and hasattr(sess, "_vision_llm") else None
             sc = _sc.ScreenControl(st, hub, self._screen_frame, self._screen_context, self._screen_video_ok,
-                                   diag=self.diag, cfg=cfg)
+                                   diag=self.diag, cfg=cfg, vision_factory=vfactory)
             avail = sc.available()
             if not avail:
                 self.diag.ev("screen control on, but no iPhone / Mac to control")

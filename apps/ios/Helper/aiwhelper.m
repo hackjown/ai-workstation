@@ -9,6 +9,9 @@
 #import <signal.h>
 #import <errno.h>
 #import <objc/message.h>
+#import <sys/socket.h>
+#import <sys/un.h>
+#import <poll.h>
 
 // TrollStore root helper for safe iPhone system & app cache scanning and cleaning.
 // Only ever touches allowlisted cache/tmp directories (App Library/Caches, App tmp,
@@ -1542,31 +1545,41 @@ typedef void (*HIDSetFloat)(void *, uint32_t, double);
 typedef void (*HIDSetSender)(void *, uint64_t);
 typedef void (*HIDDispatch)(void *, void *);
 
-static int cmdTouch(int argc, const char **argv) {
-    // argv: aiwhelper touch sender coords w h scale steps...
-    if (argc < 8) { printf("{\"ok\":false,\"error\":\"usage\"}\n"); return 2; }
+typedef struct {
+    HIDClientCreate create;
+    HIDDigitizer digitizer;
+    HIDFinger finger;
+    HIDAppend append;
+    HIDSetInt setInt;
+    HIDSetFloat setFloat;
+    HIDSetSender setSender;
+    HIDDispatch dispatch;
+} AIWHIDApi;
+
+static BOOL loadHIDApi(AIWHIDApi *api) {
     void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
-    HIDClientCreate create = (HIDClientCreate)dlsym(iokit ?: RTLD_DEFAULT, "IOHIDEventSystemClientCreate");
-    HIDDigitizer digitizer = (HIDDigitizer)dlsym(RTLD_DEFAULT, "IOHIDEventCreateDigitizerEvent");
-    HIDFinger finger = (HIDFinger)dlsym(RTLD_DEFAULT, "IOHIDEventCreateDigitizerFingerEvent");
-    HIDAppend append = (HIDAppend)dlsym(RTLD_DEFAULT, "IOHIDEventAppendEvent");
-    HIDSetInt setInt = (HIDSetInt)dlsym(RTLD_DEFAULT, "IOHIDEventSetIntegerValue");
-    HIDSetFloat setFloat = (HIDSetFloat)dlsym(RTLD_DEFAULT, "IOHIDEventSetFloatValue");
-    HIDSetSender setSender = (HIDSetSender)dlsym(RTLD_DEFAULT, "IOHIDEventSetSenderID");
-    HIDDispatch dispatch = (HIDDispatch)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientDispatchEvent");
-    if (!create || !digitizer || !finger || !append || !setInt || !setFloat || !setSender || !dispatch) {
-        printf("{\"ok\":false,\"error\":\"HID symbols missing\"}\n"); return 3;
-    }
-    void *client = create(kCFAllocatorDefault);
-    if (!client) { printf("{\"ok\":false,\"error\":\"IOHIDEventSystemClientCreate failed\"}\n"); return 4; }
-    uint64_t sender = strtoull(argv[2], NULL, 16);
-    BOOL pixel = strcmp(argv[3], "pixel") == 0;
-    double sw = atof(argv[4]), sh = atof(argv[5]), scale = atof(argv[6]);
-    if (sw < 1 || sh < 1 || scale <= 0) { printf("{\"ok\":false,\"error\":\"bad screen\"}\n"); return 2; }
+    api->create = (HIDClientCreate)dlsym(iokit ?: RTLD_DEFAULT, "IOHIDEventSystemClientCreate");
+    api->digitizer = (HIDDigitizer)dlsym(RTLD_DEFAULT, "IOHIDEventCreateDigitizerEvent");
+    api->finger = (HIDFinger)dlsym(RTLD_DEFAULT, "IOHIDEventCreateDigitizerFingerEvent");
+    api->append = (HIDAppend)dlsym(RTLD_DEFAULT, "IOHIDEventAppendEvent");
+    api->setInt = (HIDSetInt)dlsym(RTLD_DEFAULT, "IOHIDEventSetIntegerValue");
+    api->setFloat = (HIDSetFloat)dlsym(RTLD_DEFAULT, "IOHIDEventSetFloatValue");
+    api->setSender = (HIDSetSender)dlsym(RTLD_DEFAULT, "IOHIDEventSetSenderID");
+    api->dispatch = (HIDDispatch)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientDispatchEvent");
+    return api->create && api->digitizer && api->finger && api->append && api->setInt && api->setFloat && api->setSender && api->dispatch;
+}
+
+static int dispatchTouchSteps(void *client, const AIWHIDApi *api, uint64_t sender, BOOL pixel,
+                              double sw, double sh, double scale, int nSteps, const char * const *steps) {
     int events = 0;
-    for (int i = 7; i < argc; i++) {
-        const char *st = argv[i];
-        if (st[0] == 'w') { double ms = atof(st + 2); if (ms > 0 && ms < 10000) usleep((useconds_t)(ms * 1000)); continue; }
+    for (int i = 0; i < nSteps; i++) {
+        const char *st = steps[i];
+        if (!st || !st[0]) continue;
+        if (st[0] == 'w' || st[0] == 'p') {
+            double ms = atof(st + 2);
+            if (ms > 0 && ms < 10000) usleep((useconds_t)(ms * 1000));
+            continue;
+        }
         char ph = st[0];
         if (ph != 'd' && ph != 'm' && ph != 'u') continue;
         double px = 0, py = 0;
@@ -1576,28 +1589,129 @@ static int cmdTouch(int argc, const char **argv) {
         uint8_t touching = ph == 'u' ? 0 : 1;
         uint32_t mask = ph == 'd' ? (0x1 | 0x2 | 0x20) : ph == 'm' ? 0x4 : (0x1 | 0x2);
         uint64_t t = mach_absolute_time();
-        void *hand = digitizer(kCFAllocatorDefault, t, 3, 0, 0, mask, 0, 0, 0, 0, 0, 0, touching, touching, 0);
+        void *hand = api->digitizer(kCFAllocatorDefault, t, 3, 0, 0, mask, 0, 0, 0, 0, 0, 0, touching, touching, 0);
         if (!hand) continue;
-        setInt(hand, 4, 1);
-        setInt(hand, 0xB0019, 1);
-        void *f = finger(kCFAllocatorDefault, t, 2, 2, mask, x, y, 0, touching ? 0.5 : 0, 0, touching, touching, 0);
+        api->setInt(hand, 4, 1);
+        api->setInt(hand, 0xB0019, 1);
+        void *f = api->finger(kCFAllocatorDefault, t, 2, 2, mask, x, y, 0, touching ? 0.5 : 0, 0, touching, touching, 0);
         if (f) {
-            setInt(f, 4, 1);
-            setInt(f, 0xB0019, 1);
-            setFloat(f, 0xB0014, touching ? 5 : 0);
-            setFloat(f, 0xB0015, touching ? 5 : 0);
-            setSender(f, sender);
-            append(hand, f, 0);
+            api->setInt(f, 4, 1);
+            api->setInt(f, 0xB0019, 1);
+            api->setFloat(f, 0xB0014, touching ? 5 : 0);
+            api->setFloat(f, 0xB0015, touching ? 5 : 0);
+            api->setSender(f, sender);
+            api->append(hand, f, 0);
             CFRelease(f);
         }
-        setSender(hand, sender);
-        dispatch(client, hand);
+        api->setSender(hand, sender);
+        api->dispatch(client, hand);
         CFRelease(hand);
         events++;
     }
+    return events;
+}
+
+static int cmdTouch(int argc, const char **argv) {
+    // argv: aiwhelper touch sender coords w h scale steps...
+    if (argc < 8) { printf("{\"ok\":false,\"error\":\"usage\"}\n"); return 2; }
+    AIWHIDApi api = {0};
+    if (!loadHIDApi(&api)) { printf("{\"ok\":false,\"error\":\"HID symbols missing\"}\n"); return 3; }
+    void *client = api.create(kCFAllocatorDefault);
+    if (!client) { printf("{\"ok\":false,\"error\":\"IOHIDEventSystemClientCreate failed\"}\n"); return 4; }
+    uint64_t sender = strtoull(argv[2], NULL, 16);
+    BOOL pixel = strcmp(argv[3], "pixel") == 0;
+    double sw = atof(argv[4]), sh = atof(argv[5]), scale = atof(argv[6]);
+    if (sw < 1 || sh < 1 || scale <= 0) { CFRelease(client); printf("{\"ok\":false,\"error\":\"bad screen\"}\n"); return 2; }
+    int events = dispatchTouchSteps(client, &api, sender, pixel, sw, sh, scale, argc - 7, argv + 7);
     usleep(20000);   // let the HID system take the last event before the client goes away
     CFRelease(client);
     printf("{\"ok\":true,\"events\":%d,\"uid\":%d}\n", events, getuid());
+    return 0;
+}
+
+// v4.0.69: Persistent root touch daemon over Unix domain socket (/tmp/aiw-touch.sock).
+// Keeps one warm IOHIDEventSystemClient open so each tap / drag / draw executes in <5 ms without posix_spawn.
+// Automatically exits after 10 minutes idle (zero battery overhead when screen control is not active).
+static const char *kTouchSockPath = "/tmp/aiw-touch.sock";
+static const char *kTouchPidPath = "/tmp/aiw-touch-daemon.pid";
+
+static int cmdTouchDaemon(void) {
+    signal(SIGPIPE, SIG_IGN);
+    AIWHIDApi api = {0};
+    if (!loadHIDApi(&api)) return 3;
+    void *client = api.create(kCFAllocatorDefault);
+    if (!client) return 4;
+
+    // Replace any older daemon if still around
+    NSString *oldStr = [NSString stringWithContentsOfFile:@(kTouchPidPath) encoding:NSUTF8StringEncoding error:nil];
+    pid_t oldPid = (pid_t)[oldStr intValue];
+    if (oldPid > 1 && oldPid != getpid() && kill(oldPid, 0) == 0) {
+        char oname[64] = {0};
+        proc_name(oldPid, oname, sizeof(oname));
+        if (strstr(oname, "aiwhelper") != NULL) kill(oldPid, SIGTERM);
+    }
+    unlink(kTouchSockPath);
+    int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (srv < 0) { CFRelease(client); return 5; }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, kTouchSockPath, sizeof(addr.sun_path) - 1);
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 8) != 0) {
+        close(srv); CFRelease(client); return 6;
+    }
+    chmod(kTouchSockPath, 0666);
+    [[NSString stringWithFormat:@"%d\n", getpid()] writeToFile:@(kTouchPidPath) atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    chmod(kTouchPidPath, 0666);
+
+    const int idleLimitMs = 10 * 60 * 1000;
+    for (;;) {
+        struct pollfd pfd = { .fd = srv, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, idleLimitMs);
+        if (pr == 0) break;             // 10 min idle -> exit cleanly
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        int cfd = accept(srv, NULL, NULL);
+        if (cfd < 0) continue;
+        struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        NSMutableData *buf = [NSMutableData dataWithCapacity:4096];
+        char tmp[4096];
+        ssize_t n = 0;
+        while ((n = read(cfd, tmp, sizeof(tmp))) > 0) {
+            [buf appendBytes:tmp length:(NSUInteger)n];
+            if (memchr(tmp, '\n', (size_t)n) != NULL || buf.length > 256 * 1024) break;
+        }
+        NSString *line = [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding];
+        line = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSArray<NSString *> *parts = line.length ? [line componentsSeparatedByString:@" "] : @[];
+        char resp[128];
+        if (parts.count >= 6) {
+            uint64_t sender = strtoull(parts[0].UTF8String, NULL, 16);
+            BOOL pixel = [parts[1] isEqualToString:@"pixel"];
+            double sw = parts[2].doubleValue, sh = parts[3].doubleValue, scale = parts[4].doubleValue;
+            if (sw >= 1 && sh >= 1 && scale > 0) {
+                int nSteps = (int)parts.count - 5;
+                const char **stepPtrs = (const char **)calloc((size_t)nSteps, sizeof(char *));
+                for (int i = 0; i < nSteps; i++) stepPtrs[i] = parts[(NSUInteger)(i + 5)].UTF8String;
+                int events = dispatchTouchSteps(client, &api, sender, pixel, sw, sh, scale, nSteps, stepPtrs);
+                free(stepPtrs);
+                snprintf(resp, sizeof(resp), "{\"ok\":true,\"events\":%d,\"daemon\":true,\"uid\":%d}\n", events, getuid());
+            } else {
+                snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"bad screen\"}\n");
+            }
+        } else {
+            snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"usage\"}\n");
+        }
+        ssize_t wr = write(cfd, resp, strlen(resp));
+        (void)wr;
+        close(cfd);
+    }
+    close(srv);
+    unlink(kTouchSockPath);
+    unlink(kTouchPidPath);
+    CFRelease(client);
     return 0;
 }
 
@@ -1841,6 +1955,9 @@ int main(int argc, const char *argv[]) {
         }
         if ([cmd isEqualToString:@"touch"]) {   // v4.0.61
             return cmdTouch(argc, argv);
+        }
+        if ([cmd isEqualToString:@"touch-daemon"]) {   // v4.0.69
+            return cmdTouchDaemon();
         }
         if ([cmd isEqualToString:@"keepalive-stop"]) {
             return cmdKeepaliveStop();

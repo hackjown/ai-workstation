@@ -3,6 +3,10 @@ on:
   push:
     paths: ["apps/mac/**", ".github/workflows/mac.yml"]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "runner label (macos-15-intel when arm64 macOS runners are short)"
+        default: macos-15
 # one build per ref at a time
 concurrency:
   group: mac-${{ github.ref }}
@@ -11,7 +15,7 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     steps:
       - uses: actions/checkout@v4
       - name: Tools

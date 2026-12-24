@@ -24,7 +24,7 @@ def test_helper_touch_command():
     m = _src(IOS / "Helper/aiwhelper.m")
     assert "static int cmdTouch(int argc, const char **argv)" in m
     assert '[cmd isEqualToString:@"touch"]' in m and "return cmdTouch(argc, argv);" in m
-    body = m[m.index("static int cmdTouch("):m.index("static int cmdKeepaliveStop(")]
+    body = m[m.index("static BOOL loadHIDApi("):m.index("static int cmdKeepaliveStop(")]
     for s in ("IOHIDEventSystemClientDispatchEvent", "IOHIDEventCreateDigitizerFingerEvent", "setInt(hand, 0xB0019, 1)",
               "(0x1 | 0x2 | 0x20)", "usleep((useconds_t)(ms * 1000))"):
         assert s in body, s

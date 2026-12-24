@@ -416,6 +416,10 @@ final class UIControl {
         let t0 = Date()
         Thread.sleep(forTimeInterval: wait)
         let settle = waitStable(maxWait: Self.settleMax)
+        // v4.0.69: if pixels visually changed (page transition in a hybrid app), clear stale emptyTree cache so the
+        // new screen's AX tree is read immediately instead of being skipped for 20s
+        let midPd = Self.pixDiff(pre.pix, pixelSig())
+        if midPd > 0.015, let curFg = frontBundle(), !curFg.isEmpty { emptyTree[curFg] = nil }
         var post = snapshot(store: true)
         if contentWait > 0 {
             let end = t0.addingTimeInterval(contentWait)
@@ -1390,7 +1394,72 @@ final class UIControl {
         return Array(out.prefix(3))
     }
     enum Step { case down(CGPoint), move(CGPoint), up(CGPoint), wait(Double) }
-    /// one gesture through the root helper; false when it could not run (no helper, spawn failed, symbols missing)
+    /// v4.0.69: top safe-area inset (47-59 pt on notched / Dynamic Island iPhones). Taps inside the status bar are
+    /// intercepted by iOS (scroll-to-top) and never reach an app's navigation bar.
+    private var topSafeInset: CGFloat {
+        onMain {
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            let top = scenes.flatMap { $0.windows }.map { $0.safeAreaInsets.top }.max() ?? 0
+            return top > 0 ? top : (screen.height >= 800 ? 47 : 20)
+        }
+    }
+    /// Persistent touch daemon over /tmp/aiw-touch.sock (<5 ms overhead); lazily starts on first use.
+    private static let touchSockPath = "/tmp/aiw-touch.sock"
+    private func connectTouchSock() -> Int32 {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return -1 }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(Self.touchSockPath.utf8)
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            for (i, b) in bytes.prefix(raw.count - 1).enumerated() { raw[i] = b }
+        }
+        let ok = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
+            }
+        }
+        if !ok { close(fd); return -1 }
+        var tv = timeval(tv_sec: 15, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var nosig: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
+        return fd
+    }
+    private func helperSocketGesture(_ payload: String, path: String) -> Bool {
+        var fd = connectTouchSock()
+        if fd < 0 {
+            let pid = AIWSpawnHelperDetached(path, ["touch-daemon"])
+            guard pid > 0 else { return false }
+            let end = Date().addingTimeInterval(0.35)
+            while Date() < end {
+                Thread.sleep(forTimeInterval: 0.025)
+                fd = connectTouchSock()
+                if fd >= 0 { break }
+            }
+        }
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        let line = payload + "\n"
+        let sent = line.withCString { cstr -> Bool in
+            var off = 0
+            let total = strlen(cstr)
+            while off < total {
+                let n = Darwin.write(fd, cstr.advanced(by: off), total - off)
+                if n <= 0 { return false }
+                off += n
+            }
+            return true
+        }
+        guard sent else { return false }
+        var buf = [UInt8](repeating: 0, count: 256)
+        let n = Darwin.read(fd, &buf, buf.count - 1)
+        guard n > 0 else { return false }
+        let reply = String(decoding: buf.prefix(n), as: UTF8.self)
+        return reply.contains("\"ok\":true")
+    }
+    /// one gesture through the root helper (warm Unix-socket daemon first, one-shot posix_spawn fallback)
     private func helperGesture(_ steps: [Step], sender: UInt64? = nil, coords: String? = nil) -> Bool {
         guard let path = Self.helperPath else { return false }
         let s = screen
@@ -1405,8 +1474,12 @@ final class UIControl {
             case .wait(let sec): args.append(String(format: "w,%.0f", sec * 1000))
             }
         }
-        var out: NSString?, err: NSString?
         injecting = true
+        if helperSocketGesture(args.dropFirst().joined(separator: " "), path: path) {
+            injecting = false
+            return true
+        }
+        var out: NSString?, err: NSString?
         let rc = AIWSpawnHelper(path, args, 15, &out, &err)
         injecting = false
         return rc == 0 && ((out as String?) ?? "").contains("\"ok\":true")
@@ -1449,11 +1522,18 @@ final class UIControl {
             guard i >= 0, i < lastNodes.count else { throw Fail(msg: "没有序号 \(i) 的元素：先调用 ui_tree（共 \(lastNodes.count) 个）") }
             let n = lastNodes[i]
             target = n
-            p = CGPoint(x: n.frame.midX, y: n.frame.midY)
+            let top = topSafeInset
+            // v4.0.69: if an element straddles the status bar, aim at its visible lower portion so iOS doesn't swallow the tap
+            let y = (top >= 44 && n.frame.minY < top && n.frame.maxY > top + 6) ? (top + n.frame.maxY) / 2 : n.frame.midY
+            p = CGPoint(x: n.frame.midX, y: y)
             what = ["index": i, "label": n.label]
         } else {
             guard let x = DeviceBridge.number(a["x"]), let y = DeviceBridge.number(a["y"]) else { throw Fail(msg: "缺少 x / y") }
-            p = CGPoint(x: x, y: y)
+            let top = topSafeInset
+            let fgNow = frontBundle() ?? ""
+            let safeY = (top >= 44 && fgNow != "com.apple.springboard" && y >= Double(top) - 14 && y < Double(top) + 2)
+                ? Double(top) + 4 : y
+            p = CGPoint(x: x, y: safeY)
         }
         let s = screen
         let longMs = Self.int(a["long_ms"])
@@ -1660,8 +1740,9 @@ final class UIControl {
             if let v = fieldText(n) { out["field_value"] = String(v.prefix(60)) }
             return out
         }
-        // a search box submits with the return key; no 发送 button hunt there
-        let search = n.map { $0.role == "searchField" || $0.label.contains("搜索") || $0.label.lowercased().contains("search") } ?? false
+        // a search / address box submits with the return key; no 发送 button hunt there (also any field in top 22% of screen)
+        let search = n.map { $0.role == "searchField" || $0.label.contains("搜索") || $0.label.lowercased().contains("search")
+                             || ($0.frame.height > 0 && $0.frame.midY < screen.height * 0.22) } ?? false
         var tried: [String] = []
         if !search {
             if let b = findSendButton(), let m = pressNode(b) {

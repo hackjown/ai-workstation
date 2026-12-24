@@ -171,7 +171,7 @@ def test_version_bumped():
     for f in ("apps/ios/Info.plist", "apps/ios/Share/Info.plist", "apps/mac/Info.plist"):
         t = (ROOT / f).read_text(encoding="utf-8")
         # v4.0.60 moved every platform on together; 4.0.59 / 129 or later
-        assert re.search(r"<string>4\.0\.(59|6\d)</string>", t) and re.search(r"<string>1(29|3\d)</string>", t), f
+        assert re.search(r"<string>4\.0\.(59|[6-9]\d)</string>", t) and re.search(r"<string>1(29|[3-9]\d)</string>", t), f
     v = (ROOT / "apps/android/version.properties").read_text()
-    assert re.search(r"versionName=4\.0\.(59|6\d)", v) and re.search(r"versionCode=1(29|3\d)", v)
+    assert re.search(r"versionName=4\.0\.(59|[6-9]\d)", v) and re.search(r"versionCode=1(29|[3-9]\d)", v)
     assert "NSAllowsLocalNetworking" in (ROOT / "apps/mac/Info.plist").read_text()

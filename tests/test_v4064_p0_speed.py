@@ -16,7 +16,7 @@ def _src(p):
 
 def test_version():
     info = _src(MAC / "Info.plist")
-    assert re.search(r"<string>4\.0\.6\d</string>", info) and re.search(r"<string>1[3-9]\d</string>", info)
+    assert re.search(r"<string>4\.0\.[6-9]\d</string>", info) and re.search(r"<string>1[3-9]\d</string>", info)
 
 
 def test_capture_at_frame_size_and_imageio_jpeg():

@@ -202,6 +202,8 @@ NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac �
         "- 多步操作、画画、跨页面搜索、或需要看画面找按钮的任务，优先直接调用 screen_do(goal=..., device=\"iphone\" 或 \"mac\") 一次静默做完并看画面核实；单步简单操作（如只打开一个 App、回桌面、滚一下）可直接用 screen_open / screen_tap / screen_type / screen_scroll / screen_key / screen_draw / screen_plan。\n"
         "- 执行期间保持安静，**不要播报中间进度**（不要说「正在点」「正在滑」「再试一次」「马上为您打开」），也不要在工具返回结果前抢先说已经做好。\n"
         "- **严禁说假话**：只在工具明确返回「已完成（已看画面核实）」或「已完成」后，才用一句简短事实告诉用户结果；工具返回「未生效」、报错或「未完成」时，必须如实告诉用户没做成或卡在哪里，绝不能把没做成的事说成已完成。\n"
+        "- **严禁没调工具就假装已在前台**：用户说「打开 XX」时，只要当前前台不是 XX，必须立刻调用 screen_open(app=\"XX\")，绝不能凭猜测说「已经在前台了」。\n"
+        "- **查询/查看类命令直接报真实结果**：执行完查看磁盘、内存、日志、网页等操作后，直接读工具返回的最新内容或最新画面说出具体真实数据，不要只说「命令已经执行了」或让用户自己看屏幕。\n"
         "- 用户说「停」「不对」「等等」时立刻停下听用户说。发送消息、提交订单、付款、删除类操作必须先口头确认，用户同意后带 confirmed=true；"
         "银行/支付类 App 和支付界面一律不操作（工具会返回 REFUSED 安全限制，照实告诉用户，不要重试）。\n"
         "【通用操作规则（适用所有 iOS / Mac App）】\n"
@@ -659,6 +661,17 @@ def _search_box(tree: str, index: Any) -> bool:
 
 _DOC_APP_RE = re.compile(r"Excel|Numbers|表格|Word|Pages|文稿|PowerPoint|Keynote|讲演|无边记|Freeform|文本编辑|TextEdit|"
                          r"备忘录|Notes|WPS|Sheets", re.I)
+# v4.0.70: terminal / IDE apps where Return runs a command the user just asked for (not sending a chat message).
+# Destructive shell commands still require confirmation.
+_CLI_APP_RE = re.compile(r"终端|Terminal|iTerm|Warp|Ghostty|kitty|Alacritty|Visual Studio Code|VS ?Code|Cursor|"
+                         r"Antigravity|Xcode|PyCharm|WebStorm|IntelliJ|Windsurf|Zed", re.I)
+_DANGEROUS_CMD_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:sudo\b|rm\s+-[a-z]*[rf]|mkfs\b|dd\s+if=|shutdown\b|reboot\b|halt\b|poweroff\b|"
+    r"killall\b|pkill\s+-9|diskutil\s+erase|chmod\s+-R\s+777\s+/|chown\s+-R\b|"
+    r"git\s+push\s+[^\n]*(?:--force|-f\b)|git\s+reset\s+--hard)|"
+    r"\|\s*(?:ba)?sh\b|\bDROP\s+(?:DATABASE|TABLE)\b",
+    re.I,
+)
 
 
 def needs_confirm(store, device: str, tool: str, args: dict, tree: str = "", fg: str = "") -> str:
@@ -666,16 +679,21 @@ def needs_confirm(store, device: str, tool: str, args: dict, tree: str = "", fg:
     from . import device_bridge as _db
     a = args if isinstance(args, dict) else {}
     level, why = _db.device_risk(tool, a, tree)
-    # v4.0.66 (12-23 21:27 call): return after typing in Excel / Numbers / Word / a canvas is not sending anything;
-    # every other front app (chat apps, browsers with web chats, an unknown one) still asks first
-    if tool == "mac_type" and a.get("enter") and fg and _DOC_APP_RE.search(fg) and not a.get("app") \
-            and not _db._PIN_RE.match(str(a.get("text") or "")) and not _db.HIGH_RISK_RE.search(str(a.get("text") or "")):
-        return ""
+    txt = str(a.get("text") or "")
+    # v4.0.66: return after typing in Excel / Numbers / Word / a canvas is not sending anything;
+    # v4.0.70: return in Terminal / IDE runs a CLI command directly (no confirm unless destructive)
+    if tool == "mac_type" and a.get("enter") and fg and not a.get("app") and not _db._PIN_RE.match(txt):
+        if _DOC_APP_RE.search(fg) and not _db.HIGH_RISK_RE.search(txt):
+            return ""
+        if _CLI_APP_RE.search(fg):
+            if _DANGEROUS_CMD_RE.search(txt):
+                return f"执行高风险终端命令「{txt[:40]}」"
+            return ""
     if tool == "ui_type" and a.get("enter"):
         level, why = _db.RISK_HIGH, "输入并发送"
     # v4.0.54: typing a query into a search / address bar and pressing return is a search, not sending a message
-    if tool in ("ui_type", "mac_type") and a.get("enter") and not _db._PIN_RE.match(str(a.get("text") or "")) \
-            and not _db.HIGH_RISK_RE.search(str(a.get("text") or "")) and _search_box(tree, a.get("index")):
+    if tool in ("ui_type", "mac_type") and a.get("enter") and not _db._PIN_RE.match(txt) \
+            and not _db.HIGH_RISK_RE.search(txt) and _search_box(tree, a.get("index")):
         return ""
     if tool in ("ui_tap", "mac_press", "mac_click"):
         lab = _db._tree_label(tree, a.get("index"), a.get("x"), a.get("y"))
@@ -826,7 +844,9 @@ class ScreenControl:
         await self._tree_context(force=True)
         name = "iPhone" if device == "iphone" else "Mac"
         mode = "画面和控件列表" if self.video_ok() and not self.throttle.exhausted() else "控件列表（不发画面）"
-        return f"开始控制 {name}：接下来你会持续收到它的{mode}。用 screen_open / screen_tap / screen_type / screen_scroll / screen_key 操作"
+        front_note = f"（当前前台：{self.fg}）" if self.fg else ""
+        return (f"开始控制 {name}{front_note}：接下来你会持续收到它的{mode}。"
+                "要操作其他 App 时请先 screen_open 或 screen_do，不要猜测它已在前台。")
 
     async def stop(self, quiet: bool = False) -> str:
         was = self.active

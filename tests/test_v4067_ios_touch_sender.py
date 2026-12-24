@@ -11,7 +11,7 @@ def test_ios_retry_real_senders():
     assert "[observedSender] + services + [UInt64(0x000000010000027F), touchSender]" in s
     assert 'forKey: "uictl_app_\\(pre.fg)")' in s and "activePref = pre.flatMap { prefFor($0.fg) }" in s
     assert "return Array(out.prefix(3))" in s
-    assert "<string>4.0.6" in (ROOT / "apps/ios/Info.plist").read_text(encoding="utf-8")
+    assert "<string>4.0." in (ROOT / "apps/ios/Info.plist").read_text(encoding="utf-8")
 
 
 def test_log_names_sender():

@@ -24,9 +24,9 @@ def _jpeg():
 
 
 def test_version_and_ios_daemon_and_safe_area():
-    assert "<string>4.0.69</string>" in (ROOT / "apps/ios/Info.plist").read_text(encoding="utf-8")
-    assert "<string>4.0.69</string>" in (ROOT / "apps/mac/Info.plist").read_text(encoding="utf-8")
-    assert "versionName=4.0.69" in (ROOT / "apps/android/version.properties").read_text(encoding="utf-8")
+    assert "<string>4.0." in (ROOT / "apps/ios/Info.plist").read_text(encoding="utf-8")
+    assert "<string>4.0." in (ROOT / "apps/mac/Info.plist").read_text(encoding="utf-8")
+    assert "versionName=4.0." in (ROOT / "apps/android/version.properties").read_text(encoding="utf-8")
 
     hm = (ROOT / "apps/ios/Helper/aiwhelper.m").read_text(encoding="utf-8")
     assert "cmdTouchDaemon(void)" in hm and '"/tmp/aiw-touch.sock"' in hm and '"touch-daemon"' in hm

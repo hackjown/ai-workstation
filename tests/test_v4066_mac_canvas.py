@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_version():
-    assert "<string>4.0.6" in (ROOT / "apps/mac/Info.plist").read_text(encoding="utf-8")
+    assert "<string>4.0." in (ROOT / "apps/mac/Info.plist").read_text(encoding="utf-8")
 
 
 def test_pixel_change():

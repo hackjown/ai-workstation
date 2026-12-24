@@ -262,7 +262,12 @@ final class MacControl: ObservableObject {
             if !n.label.isEmpty { line += " \"\(clean(n.label, 80))\"" }
             if !n.value.isEmpty && n.value != n.label {
                 let entry = ["textField", "textArea", "searchField", "comboBox"].contains(n.role)
-                line += entry ? " value=\"\(clean(n.value, 60))\"" : " value=\"\(clean(n.value, 40))\""
+                if n.role == "textArea" && n.value.count > 120 {
+                    // v4.0.70: terminal / log textAreas put newest output at the tail (prefix(60) only showed "Last login: ...")
+                    line += " tail=\"\(cleanTail(n.value, 800))\""
+                } else {
+                    line += entry ? " value=\"\(clean(n.value, 60))\"" : " value=\"\(clean(n.value, 40))\""
+                }
             } else if n.value.isEmpty && ["textField", "textArea", "searchField"].contains(n.role) {
                 line += " (空)"
             }
@@ -274,6 +279,11 @@ final class MacControl: ObservableObject {
     }
     private func clean(_ s: String, _ n: Int) -> String {
         String(s.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\"", with: "'").prefix(n))
+    }
+    private func cleanTail(_ s: String, _ n: Int) -> String {
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tail = trimmed.count > n ? String(trimmed.suffix(n)) : trimmed
+        return tail.replacingOccurrences(of: "\n", with: " | ").replacingOccurrences(of: "\"", with: "'")
     }
 
     private func screenPoints() -> [Int] {

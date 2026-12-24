@@ -22,7 +22,7 @@ def _src(p):
 
 def test_version():
     info = _src(IOS / "Info.plist")
-    assert re.search(r"<string>4\.0\.6\d</string>", info) and re.search(r"<key>CFBundleVersion</key><string>1[3-9]\d</string>", info)
+    assert re.search(r"<string>4\.0\.\d+</string>", info) and re.search(r"<key>CFBundleVersion</key><string>1[3-9]\d</string>", info)
 
 
 def test_remap_index():

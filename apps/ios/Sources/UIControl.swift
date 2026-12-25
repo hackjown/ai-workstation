@@ -1493,7 +1493,12 @@ final class UIControl {
     }
     func retryCandidates(excluding: (String, UInt64)) -> [(String, UInt64)] {
         var senders: [UInt64] = []
-        let candidates = [lastWorkingPref?.1 ?? 0] + observedSenders + services + [UInt64(0x000000010000027F), touchSender] + Self.knownSenders
+        var candidates: [UInt64] = []
+        if let w = lastWorkingPref?.1 { candidates.append(w) }
+        candidates.append(contentsOf: observedSenders + services)
+        candidates.append(0x000000010000027F)
+        candidates.append(touchSender)
+        candidates.append(contentsOf: Self.knownSenders)
         for v in candidates where v != 0 && !senders.contains(v) { senders.append(v) }
         var out: [(String, UInt64)] = []
         if Self.helperPath != nil {

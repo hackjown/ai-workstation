@@ -186,6 +186,15 @@ function callView(st) {
   el.innerHTML = `<video id="callVideo" playsinline muted autoplay></video>
     <div class="call-orb" id="callOrb"><span class="mate" id="callMate" role="img" aria-label="球球"></span></div>
     <div class="call-top"><span class="call-badge" id="callBadge">连接中…</span><span class="call-clock" id="callClock">00:00</span><span class="call-badge" id="callWx" hidden></span></div>
+    <section id="screenPanel" hidden aria-label="屏幕控制">
+      <div class="screen-row"><span id="screenStatus" role="status"></span><button id="screenTeach">教学</button>
+        <button id="screenStop">停止操作</button></div>
+      <div id="screenPreview" hidden>
+        <div id="screenPicture" hidden><img id="screenShot" alt="设备画面"/><span id="screenMark"></span></div>
+        <p id="screenHint"></p><p id="screenDraft"></p>
+        <div class="screen-row"><button id="screenDismiss">收起</button><button id="screenFill">确认填入，不发送</button></div>
+      </div>
+    </section>
     <div class="call-caps" id="callCaps" onclick="callInterrupt()" title="点一下打断"><div class="cap-u" id="capU"></div><div class="cap-a" id="capA">正在接通…</div></div>
     <div class="call-bar">
       <button class="cbtn" id="callMute" onclick="callMute()" aria-label="静音">${icon("mic")}</button>
@@ -402,6 +411,7 @@ function callOn(m) {
   if (m.type === "ready") {
     callMood("02");
     CALL.mode = m.mode;
+    if (m.screen_control) callScreenState({ state: "ready" });
     if (m.echo_gate === false) { CALL.gateOn = false; if (CALL.gate) CALL.gate.stats.on = false; }   // v3.9.37 防回声 off
     callGateReport("start", "start");
     $("callBadge").textContent = ({ realtime: "实时", gemini: "Gemini" }[m.mode] || "轮流") + " · " + (m.model || "");
@@ -414,6 +424,8 @@ function callOn(m) {
   } else if (m.type === "transcript") {
     if (m.role === "user") { CALL.caps.user = m.text; $("capU").textContent = m.text; if (m.final) $("capA").textContent = ""; callMood(m.final ? "30" : "31"); }
     else { CALL.caps.assistant = m.text; $("capA").textContent = m.text; if (m.final && m.speak) callSpeak(m.text); }
+  } else if (m.type === "screen_state") {
+    callScreenState(m);
   } else if (m.type === "tool") {
     callLog(`tool ${m.name} ${m.status}${m.text ? ": " + m.text : ""}`);   // v3.9.38: no toast during the call
     if (m.status === "running" && !CALL.sources.size) callMood("32");
@@ -495,6 +507,40 @@ async function callCamToggle() {
 async function callFlip() {
   CALL.facing = CALL.facing === "user" ? "environment" : "user";
   if (CALL.video) await callCamera(true);
+}
+
+function callScreenState(m) {
+  const device = id => ({ mac: "Mac", iphone: "iPhone" }[id] || "");
+  const send = action => {
+    if (CALL.ws && CALL.ws.readyState === 1) {
+      CALL.ws.send(JSON.stringify({type:"screen_command", action, enabled:!m.teaching, token:m.token}));
+      if (action === "stop") $("screenStatus").textContent = "停止中…";
+      if (action === "fill") $("screenFill").disabled = true;
+    }
+  };
+  $("screenPanel").hidden = false;
+  const status = {confirm:"待口头确认", paused:"已暂停", stopped:"已停止", filled:"已输入，请核对",
+    expired:"未确认填入，请重看", transfer:"跨端填入"}[m.state] || (m.teaching ? "只读教学" : "屏幕控制");
+  $("screenStatus").textContent = [device(m.device), status].filter(Boolean).join(" · ");
+  $("screenTeach").textContent = m.teaching ? "退出教学" : "教学";
+  $("screenTeach").onclick = () => send("teaching");
+  $("screenStop").onclick = () => send("stop");
+  const transfer = m.state === "transfer", guide = m.state === "guide";
+  $("screenPreview").hidden = !transfer && !guide;
+  $("screenPicture").hidden = !guide;
+  $("screenShot").removeAttribute("src");
+  if (guide) {
+    $("screenShot").src = "data:image/jpeg;base64," + m.jpeg;
+    $("screenMark").style.left = (m.nx / 10) + "%";
+    $("screenMark").style.top = (m.ny / 10) + "%";
+  }
+  $("screenHint").textContent = transfer ? [device(m.target), m.app, m.field].join(" · ") : m.hint || "";
+  $("screenDraft").textContent = transfer ? m.text : "";
+  $("screenDismiss").textContent = transfer ? "取消" : "收起";
+  $("screenDismiss").onclick = () => send("dismiss");
+  $("screenFill").hidden = !transfer;
+  $("screenFill").disabled = false;
+  $("screenFill").onclick = () => send("fill");
 }
 
 function callHangup() {

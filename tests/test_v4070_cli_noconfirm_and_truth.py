@@ -10,9 +10,14 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_version_4070():
-    assert "<string>4.0.70</string>" in (ROOT / "apps/mac/Info.plist").read_text(encoding="utf-8")
-    assert "<string>4.0.70</string>" in (ROOT / "apps/ios/Info.plist").read_text(encoding="utf-8")
-    assert "versionName=4.0.70" in (ROOT / "apps/android/version.properties").read_text(encoding="utf-8")
+    import plistlib
+    app = plistlib.loads((ROOT / "apps/ios/Info.plist").read_bytes())
+    version, build = app["CFBundleShortVersionString"], app["CFBundleVersion"]
+    assert tuple(map(int, version.split("."))) >= (4, 0, 70)
+    for name in ("mac", "ios/Share"):
+        other = plistlib.loads((ROOT / f"apps/{name}/Info.plist").read_bytes())
+        assert (version, build) == (other["CFBundleShortVersionString"], other["CFBundleVersion"])
+    assert f"versionName={version}" in (ROOT / "apps/android/version.properties").read_text().splitlines()
 
 
 def test_cli_commands_no_confirm_unless_destructive():

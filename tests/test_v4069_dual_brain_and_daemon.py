@@ -143,6 +143,7 @@ def test_screen_do_dual_brain_executor_end_to_end():
         json.dumps({"thought": "谎报完成", "action": "done", "args": {"summary": "假完成"}}),
         json.dumps({"thought": "换坐标点搜索", "action": "tap", "args": {"nx": 800, "ny": 90}}),
         json.dumps({"thought": "看到搜索框已打开", "action": "done", "args": {"summary": "已打开搜索页"}}),
+        json.dumps({"verified": True, "evidence": "显示搜索输入框和结果页", "summary": "已打开搜索页"}),
     ])
     ctrl = sc.ScreenControl(None, Hub(), noop, noop, vision_factory=lambda: eyes)
     ctrl.device, ctrl.device_id, ctrl.active = "iphone", "d1", True

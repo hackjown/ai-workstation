@@ -94,6 +94,7 @@ extension UIControl {
             steps.append(.wait(0.012))
             steps.append(.up(last))
             // v4.0.68: route every stroke through play() so cross-app drawing uses root aiwhelper + per-app real sender
+            try checkScreenAction()
             play(steps)
             drawn += 1
             Thread.sleep(forTimeInterval: penUp)

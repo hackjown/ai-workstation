@@ -18,6 +18,7 @@ final class Bridge: NSObject, ObservableObject {
     private var backoff: Double = 2
     private var pingTimer: Timer?
     private var jobs: [String: Task<Void, Never>] = [:]
+    private var intents: [String: String] = [:]
     private let jobsLock = NSLock()
 
     func start() {
@@ -29,6 +30,7 @@ final class Bridge: NSObject, ObservableObject {
     }
 
     func stop() {
+        cancelAll()
         alive = false
         pingTimer?.invalidate(); pingTimer = nil
         task?.cancel(with: .goingAway, reason: nil); task = nil
@@ -70,7 +72,7 @@ final class Bridge: NSObject, ObservableObject {
         let v = ProcessInfo.processInfo.operatingSystemVersion
         return ["macos": "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)", "version": Config.version,
                 "permissions": ["accessibility": MacControl.accessibilityOK, "screen": MacControl.screenOK],
-                "stopped": MacControl.shared.stopped, "arch": Self.arch,
+                "stopped": MacControl.shared.stopped, "arch": Self.arch, "screen_guide": true,
                 // v4.0.58: the SkyLight mode (auto / all / off) and whether tree replies carry `seq`
                 "skylight": SkyLight.available ? MacControl.shared.skylightMode : "unavailable", "seq": true,
                 // v4.0.59: Chrome 直连 (CDP): the switch and each installed Chromium browser's state; mac_click text,
@@ -109,6 +111,7 @@ final class Bridge: NSObject, ObservableObject {
                 if let d = data, let o = try? JSONSerialization.jsonObject(with: d) as? JSON { self.handle(o) }
                 self.receive(t)
             case .failure(let e):
+                self.cancelAll()
                 let ns = e as NSError
                 AppLog.write("bridge: disconnected/failed: \(ns.domain) \(ns.code) \(e.localizedDescription); retry in \(Int(self.backoff))s")
                 DispatchQueue.main.async { self.online = false; self.lastError = "\(e.localizedDescription)（\(ns.code)）" }
@@ -125,13 +128,26 @@ final class Bridge: NSObject, ObservableObject {
             if backoff != 2 || !online { AppLog.write("bridge: connected (welcome)") }
             backoff = 2
             DispatchQueue.main.async { self.online = true; self.lastError = "" }
+        case "guide":
+            DispatchQueue.main.async { GuidePanel.show(m) }
+        case "guide_clear":
+            DispatchQueue.main.async { GuidePanel.clear(m.s("id")) }
         case "cancel":
-            cancelAll()
+            if let intent = m["intent"] as? String {
+                jobsLock.lock()
+                let pending = jobs.filter { intents[$0.key] == intent }
+                jobsLock.unlock()
+                for job in pending.values { job.cancel() }
+            } else { cancelAll() }
         case "call":
             guard let id = m["id"] as? String, let tool = m["tool"] as? String else { return }
             if let exp = m.d("expires_at"), exp > 0, exp < Date().timeIntervalSince1970 { return }
-            let args = m["args"] as? JSON ?? [:]
+            var payload = m["args"] as? JSON ?? [:]
+            let live = m["live"] as? JSON ?? [:]
+            payload["_live"] = live
+            let args = payload
             DispatchQueue.main.async { self.lastCall = tool; self.running += 1 }
+            jobsLock.lock()
             let job = Task { [weak self] in
                 guard let self = self else { return }
                 defer { self.finish(id) }
@@ -151,14 +167,14 @@ final class Bridge: NSObject, ObservableObject {
                     self.send(["type": "result", "id": id, "ok": false, "error": error.localizedDescription])
                 }
             }
-            jobsLock.lock(); jobs[id] = job; jobsLock.unlock()
+            jobs[id] = job; intents[id] = live["intent"] as? String; jobsLock.unlock()
         default:
             break
         }
     }
 
     private func finish(_ id: String) {
-        jobsLock.lock(); jobs[id] = nil; jobsLock.unlock()
+        jobsLock.lock(); jobs[id] = nil; intents[id] = nil; jobsLock.unlock()
         DispatchQueue.main.async { self.running = max(0, self.running - 1) }
     }
 

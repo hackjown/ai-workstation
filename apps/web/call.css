@@ -28,3 +28,19 @@ body.in-call { overflow:hidden; }
 /* v3.9.36: mic level meter, 「没有收到麦克风声音」, and the tap-to-start-audio overlay (iOS Safari keeps audio off until a tap) */
 #callView .call-gate { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); z-index:3; display:flex; align-items:center; gap:8px; padding:10px 16px; border:0; border-radius:999px; background:rgba(0,0,0,.55); color:#fff; font-size:15px; cursor:pointer; }   /* v3.9.38: minimal */
 #callView .call-gate svg.i { width:20px; height:20px; }
+
+#screenPanel {position:absolute; top:calc(56px + var(--safe-t)); left:50%; transform:translateX(-50%); z-index:2;
+  width:min(92vw,480px); box-sizing:border-box; max-height:calc(100% - 180px - var(--safe-b) - var(--safe-t));
+  overflow:auto; padding:6px 10px; background:rgba(20,24,30,.94); border:1px solid #ffffff20; border-radius:18px; color:white}
+#screenPanel [hidden] {display:none}
+#screenPanel .screen-row {display:flex; align-items:center; justify-content:flex-end; gap:8px}
+#screenPanel .screen-row:first-child {position:sticky; top:0; background:#161a20; z-index:1}
+#screenStatus {font-size:13px; margin-right:auto}
+#screenPanel button {border:0; border-radius:12px; padding:9px 13px; min-height:40px; background:#ffffff20; color:white; white-space:nowrap}
+#screenPanel #screenStop {background:#bc353f}
+#screenPanel #screenFill {background:#167456}
+#screenPreview {text-align:center; font-size:15px; overflow-wrap:anywhere}
+#screenPicture {position:relative; display:inline-block; max-width:100%; margin-top:8px}
+#screenShot {display:block; max-width:100%; max-height:38vh}
+#screenMark {position:absolute; border:4px solid #ff9c22; width:26px; height:26px; border-radius:50%; transform:translate(-50%,-50%); box-shadow:0 0 0 2px #24180670}
+#screenDraft {white-space:pre-wrap; max-height:22vh; overflow:auto; text-align:left}

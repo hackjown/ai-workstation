@@ -100,12 +100,33 @@ final class UIControl {
     private var nativeBoundsSize: CGSize { onMain { UIScreen.main.nativeBounds.size } }
 
     // ------------------------------------------------------------------ dispatch
-    func run(_ tool: String, _ a: [String: Any]) async throws -> [String: Any] {
+    private var ticket: ScreenTicket?   // accessed only on q
+    private var liveAction: Bool { !(ticket?.intent ?? "").isEmpty }
+
+    func checkScreenAction() throws {
+        guard let ticket = ticket else { return }
+        if ticket.stopped { throw Fail(msg: "已停止或指令已过期") }
+        if !ticket.foreground.isEmpty && ticket.foreground != frontBundle() {
+            throw Fail(msg: "STALE 前台应用已改变，请重新查看")
+        }
+        let sz = screen
+        if ticket.size.count == 2 && ticket.size != [Double(sz.width), Double(sz.height)] {
+            throw Fail(msg: "STALE 屏幕尺寸已改变，请重新查看")
+        }
+    }
+
+    func run(_ tool: String, _ a: [String: Any], ticket: ScreenTicket? = nil) async throws -> [String: Any] {
         guard available else { throw Fail(msg: "这个安装包不是巨魔（TrollStore）安装的，没有界面控制所需的私有权限") }
         if let why = PhoneSafety.precheck(tool, a, front: { self.frontBundle() }) { throw Fail(msg: why) }   // v4.0.23 安全限制
         return try await withCheckedThrowingContinuation { (c: CheckedContinuation<[String: Any], Error>) in
             q.async {
-                do { c.resume(returning: try self.runSync(tool, a)) } catch { c.resume(throwing: error) }
+                self.ticket = ticket
+                defer { self.ticket = nil }
+                do {
+                    if Self.actionTools.contains(tool) { try self.checkScreenAction() }
+                    if ticket?.stopped == true { throw Fail(msg: "已取消") }
+                    c.resume(returning: try self.runSync(tool, a))
+                } catch { c.resume(throwing: error) }
             }
         }
     }
@@ -135,6 +156,7 @@ final class UIControl {
         let pre = verify ? snapshot(store: false) : nil
         activePref = pre.flatMap { prefFor($0.fg) }   // v4.0.67: the touch identity that worked in this app
         defer { activePref = nil }
+        try checkScreenAction()
         var r: [String: Any]
         switch tool {
         case "ui_open_app": r = try openApp(a["bundle_id"] as? String ?? "", url: a["url"] as? String, name: a["app"] as? String)
@@ -160,9 +182,10 @@ final class UIControl {
         // v4.0.68: if a drag / draw / swipe in another app changed nothing, retry on the real touch screen's
         // senders (same as tapVerified) and remember the working route + sender for that app
         let own = Bundle.main.bundleIdentifier ?? ""
-        if let pre = pre, ["ui_drag", "ui_draw", "ui_swipe"].contains(tool), r["changed"] as? Bool == false, pre.fg != own {
+        if !liveAction, let pre = pre, ["ui_drag", "ui_draw", "ui_swipe"].contains(tool), r["changed"] as? Bool == false, pre.fg != own {
             var tried = ["\(lastRoute)/\(Self.hex(lastSender))"]
             for (rt, sid) in retryCandidates(excluding: (lastRoute, lastSender)).prefix(2) {
+                try checkScreenAction()
                 activePref = (rt, sid)
                 let retryRes: [String: Any]
                 switch tool {
@@ -764,12 +787,12 @@ final class UIControl {
 
     /// v4.0.58: an index action carrying `seq` runs only on the screen the model saw. A fresh read with the same limits:
     /// another seq refuses ("STALE", the server answers with the new tree); the same one keeps the fresh nodes. A read
-    /// that ran out of time proves nothing, so it never refuses.
+    /// that ran out of time cannot safely resolve an index. Request a fresh observation instead.
     private func checkSeq(_ a: [String: Any]) throws {
         guard let want = a["seq"] as? String, !want.isEmpty else { return }
-        if skipTree(frontBundle() ?? "") { return }   // v4.0.68: apps without an AX tree (WeChat) must not stall 4.5s here
+        if skipTree(frontBundle() ?? "") { throw Fail(msg: "STALE 当前页面无控件，先重新看图") }   // v4.0.68: apps without an AX tree (WeChat) must not stall 4.5s here
         let (nodes, _, _) = try readNodes(maxDepth: lastLimits.depth, maxNodes: lastLimits.nodes)
-        guard !nodes.isEmpty, !lastReadPartial else { return }
+        guard !nodes.isEmpty, !lastReadPartial else { throw Fail(msg: "STALE 无法核对当前序号") }
         let now = Self.seqOf(nodes, fg: frontBundle() ?? "")
         if now != want { throw Fail(msg: "STALE 画面已经变了（序号 \(want) → \(now)），这一步没有执行：按最新控件树重新选序号") }
         lastNodes = nodes
@@ -980,7 +1003,21 @@ final class UIControl {
     }
     private func tree(maxDepth: Int, maxNodes: Int) throws -> [String: Any] {
         let t0 = Date()
-        let (nodes, source, pid) = try readNodes(maxDepth: maxDepth, maxNodes: maxNodes)
+        let app = frontBundle() ?? ""
+        if skipTree(app) {
+            lastNodes = []
+            return ["count": 0, "text": "", "bundle_id": app, "foreground": app, "empty_cached": true,
+                    "screen": [Int(screen.width), Int(screen.height)], "read_ms": 0]
+        }
+        let read: ([Node], String, Int32)
+        do { read = try readNodes(maxDepth: maxDepth, maxNodes: maxNodes) }
+        catch {
+            if app == frontBundle() { noteTree(app, empty: true); lastNodes = [] }
+            throw error
+        }
+        let (nodes, source, pid) = read
+        guard app == frontBundle() else { throw Fail(msg: "STALE 读取期间切换了应用") }
+        noteTree(app, empty: !Self.hasContent(nodes))
         let readMs = Int(Date().timeIntervalSince(t0) * 1000)
         lastNodes = nodes
         lastLimits = (depth: maxDepth, nodes: maxNodes)
@@ -1542,11 +1579,12 @@ final class UIControl {
         var methods: [String] = []
         let pre = verify ? snapshot(store: false) : nil
         var post: [String: Any] = [:]
+        try checkScreenAction()
         if let n = target, longMs == nil, mode != "touch" {
             if let m = axPress(n) {
                 methods.append(m)
                 if let pre = pre { post = verifyAfter(pre, wait: 0.3) }
-                if pre == nil || post["changed"] as? Bool == true || mode == "ax" {
+                if liveAction || pre == nil || post["changed"] as? Bool == true || mode == "ax" {
                     return what.merging(["tapped": true, "method": m, "x": Int(p.x), "y": Int(p.y)]) { a, _ in a }
                         .merging(post) { a, _ in a }
                 }
@@ -1559,6 +1597,7 @@ final class UIControl {
         if target != nil { guard target!.frame.width > 0, target!.frame.height > 0 else { throw Fail(msg: "元素没有位置信息，改用 x/y 或截图定位") } }
         guard p.x >= 0, p.y >= 0, p.x <= s.width, p.y <= s.height else { throw Fail(msg: "坐标 (\(Int(p.x)),\(Int(p.y))) 不在屏幕内（\(Int(s.width))x\(Int(s.height))）") }
         let pref = pre.flatMap { prefFor($0.fg) }   // v4.0.67: what worked in this app before
+        try checkScreenAction()
         touchTap(p, hold: hold, sender: pref?.1, route: pref?.0)
         methods.append("touch")
         var out = what.merging(["tapped": true, "x": Int(p.x), "y": Int(p.y), "long": hold > 0.2,
@@ -1570,9 +1609,10 @@ final class UIControl {
         // screen's ids (a real touch seen by the monitor, the touch-screen services) on both routes, at most 3 more
         // tries, and remember per app the one that worked.
         let own = Bundle.main.bundleIdentifier ?? ""
-        if let pre = pre, out["changed"] as? Bool == false, pre.fg != own {
+        if !liveAction, let pre = pre, out["changed"] as? Bool == false, pre.fg != own {
             var tried = ["\(lastRoute)/\(Self.hex(lastSender))"]
             for (r, sid) in retryCandidates(excluding: (lastRoute, lastSender)) {
+                try checkScreenAction()
                 touchTap(p, hold: hold, sender: sid, route: r)
                 let again = verifyAfter(pre, wait: 0.3)
                 tried.append("\(lastRoute)/\(Self.hex(sid))")
@@ -1661,16 +1701,23 @@ final class UIControl {
             touchTap(CGPoint(x: x, y: y), hold: 0.08, sender: activePref?.1, route: activePref?.0)
             Thread.sleep(forTimeInterval: 0.4)
         }
+        try checkScreenAction()
         lastTypeTarget = nil
         if let m = axInsert(text, n) {
             var out: [String: Any] = ["typed": text.count, "enter": enter, "method": m]
-            if enter { out.merge(submit(text, field: n)) { a, _ in a } }
+            if enter { try checkScreenAction(); out.merge(submit(text, field: n)) { a, _ in a } }
             return out
         }
         try needHID()
         let old: String? = DispatchQueue.main.sync { UIPasteboard.general.string }
         DispatchQueue.main.sync { UIPasteboard.general.string = text }
+        defer {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                if UIPasteboard.general.string == text { UIPasteboard.general.string = old }
+            }
+        }
         Thread.sleep(forTimeInterval: 0.15)
+        try checkScreenAction()
         if let d = hid.keyboard?(kCFAllocatorDefault, mach_absolute_time(), 0x07, 0xE3, 1, 0) { send(d, sender: Self.keySender) }   // ⌘ down
         Thread.sleep(forTimeInterval: 0.03)
         keyPress(0x07, 0x04)   // v4.0.22 ⌘A first: the paste replaces what the field holds instead of appending to it
@@ -1679,8 +1726,7 @@ final class UIControl {
         if let u = hid.keyboard?(kCFAllocatorDefault, mach_absolute_time(), 0x07, 0xE3, 0, 0) { send(u, sender: Self.keySender) }   // ⌘ up
         Thread.sleep(forTimeInterval: 0.3)
         var out: [String: Any] = ["typed": text.count, "enter": enter, "method": "paste"]
-        if enter { out.merge(submit(text, field: n)) { a, _ in a } }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if let o = old { UIPasteboard.general.string = o } }
+        if enter { try checkScreenAction(); out.merge(submit(text, field: n)) { a, _ in a } }
         return out
     }
 
@@ -1745,18 +1791,18 @@ final class UIControl {
                              || ($0.frame.height > 0 && $0.frame.midY < screen.height * 0.22) } ?? false
         var tried: [String] = []
         if !search {
-            if let b = findSendButton(), let m = pressNode(b) {
+            if let b = findSendButton(), ticket?.stopped != true, let m = pressNode(b) {
                 Thread.sleep(forTimeInterval: 0.35)
                 let c = cleared()
-                if c != false { return result("send_button(\(m))", c) }
+                if liveAction || c != false { return result("send_button(\(m))", c) }
                 tried.append("send_button")
             }
-            if let f = n, f.ref != nil, pressNode(f) != nil {   // focus the field: the keyboard (and its 发送 key) comes up
+            if ticket?.stopped != true, let f = n, f.ref != nil, pressNode(f) != nil {   // focus the field: the keyboard (and its 发送 key) comes up
                 Thread.sleep(forTimeInterval: 0.5)
-                if let b = findSendButton(), let m = pressNode(b) {
+                if let b = findSendButton(), ticket?.stopped != true, let m = pressNode(b) {
                     Thread.sleep(forTimeInterval: 0.35)
                     let c = cleared()
-                    if c != false { return result("focus+send_button(\(m))", c) }
+                    if liveAction || c != false { return result("focus+send_button(\(m))", c) }
                     tried.append("focus+send_button")
                 }
             }
@@ -1766,6 +1812,7 @@ final class UIControl {
             out["send_note"] = "没能按回车（没有按键注入权限）：如果是发消息，看 tree 找「发送」按钮再点"
             return out
         }
+        guard ticket?.stopped != true else { return result("cancelled", false) }
         keyPress(0x07, 0x28)
         Thread.sleep(forTimeInterval: 0.35)
         let c = cleared()

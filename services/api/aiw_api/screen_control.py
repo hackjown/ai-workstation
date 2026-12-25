@@ -28,10 +28,15 @@ import base64
 import contextlib
 import hashlib
 import io
+import json
+from dataclasses import dataclass
 import logging
 import re
 import time
+import uuid
 from typing import Any, Awaitable, Callable, Optional
+
+from . import screen_guidance as guidance
 
 log = logging.getLogger("aiw.omni.screen")
 
@@ -103,7 +108,7 @@ SCREEN_TOOL_SPECS = [
         "name": "screen_control",
         "description": "通话中直接控制屏幕：用户让你在 iPhone 或 Mac 上操作（打开 App/网页、点、输入、滑动）时先调用 start，"
                        "之后你会持续看到那台设备的屏幕画面和带序号的控件列表，再用 screen_open / screen_tap / screen_type / "
-                       "screen_scroll / screen_key 一步步直接做，边做边简短告诉用户。做完或用户说不用了就 stop。",
+                       "screen_scroll / screen_key 一步步直接做，执行时保持安静，有结果再简短说明。做完或用户说不用了就 stop。",
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["start", "stop", "status"]}, "device": _DEV}, "required": ["action"]}}},
     {"type": "function", "function": {
@@ -195,13 +200,19 @@ SCREEN_TOOL_SPECS = [
         "description": "重新读取当前屏幕的控件列表（带序号），画面看不清或刚切换页面时用。",
         "parameters": {"type": "object", "properties": {"device": _DEV}, "required": []}}},
 ]
+SCREEN_TOOL_SPECS.extend(guidance.specs(_DEV))
+for _spec in SCREEN_TOOL_SPECS:
+    if _spec["function"]["name"] in ("screen_tap", "screen_type"):
+        _spec["function"]["parameters"]["properties"]["seq"] = {
+            "type": "string", "description": "用 index 时带上看到的控件树序号 seq，画面变化后重新看"}
 SCREEN_TOOLS = tuple(t["function"]["name"] for t in SCREEN_TOOL_SPECS)
 
 NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac 上直接操作时，按以下铁律执行：\n"
+        "用户要教学或指位置时只用 screen_guide 标注，等用户自己点。跨设备转填文字使用 screen_transfer，不能自动发送。\n"
         "【静默执行与事实汇报铁律】\n"
         "- 多步操作、画画、跨页面搜索、或需要看画面找按钮的任务，优先直接调用 screen_do(goal=..., device=\"iphone\" 或 \"mac\") 一次静默做完并看画面核实；单步简单操作（如只打开一个 App、回桌面、滚一下）可直接用 screen_open / screen_tap / screen_type / screen_scroll / screen_key / screen_draw / screen_plan。\n"
         "- 执行期间保持安静，**不要播报中间进度**（不要说「正在点」「正在滑」「再试一次」「马上为您打开」），也不要在工具返回结果前抢先说已经做好。\n"
-        "- **严禁说假话**：只在工具明确返回「已完成（已看画面核实）」或「已完成」后，才用一句简短事实告诉用户结果；工具返回「未生效」、报错或「未完成」时，必须如实告诉用户没做成或卡在哪里，绝不能把没做成的事说成已完成。\n"
+        "- **严禁说假话**：仅当工具返回「已完成（已看画面核实）」或直接读到目标状态后，才用一句简短事实告诉用户结果；「已完成设备动作」仅表示已执行，不能推断目标达成。工具返回「未生效」、报错或「未完成」时，必须如实告诉用户没做成或卡在哪里，绝不能把没做成的事说成已完成。\n"
         "- **严禁没调工具就假装已在前台**：用户说「打开 XX」时，只要当前前台不是 XX，必须立刻调用 screen_open(app=\"XX\")，绝不能凭猜测说「已经在前台了」。\n"
         "- **查询/查看类命令直接报真实结果**：执行完查看磁盘、内存、日志、网页等操作后，直接读工具返回的最新内容或最新画面说出具体真实数据，不要只说「命令已经执行了」或让用户自己看屏幕。\n"
         "- 用户说「停」「不对」「等等」时立刻停下听用户说。发送消息、提交订单、付款、删除类操作必须先口头确认，用户同意后带 confirmed=true；"
@@ -376,7 +387,7 @@ def route(device: str, name: str, args: dict, store=None) -> tuple[Optional[str]
             return (None, "mac_open", out) if out else ("要给 url、app 或 bundle_id", "mac_open", out)
         if name == "screen_tap":
             if a.get("index") is not None:
-                return None, "mac_press", {"index": a.get("index")}
+                return None, "mac_press", {k: a[k] for k in ("index", "seq") if k in a}
             if a.get("x") is not None and a.get("y") is not None:
                 return None, "mac_click", {"x": a.get("x"), "y": a.get("y")}
             if str(a.get("text") or "").strip():   # v4.0.59: by the words on it (Chrome 直连 / the control tree)
@@ -385,7 +396,7 @@ def route(device: str, name: str, args: dict, store=None) -> tuple[Optional[str]
         if name == "screen_type":
             out = {"text": a.get("text"), "enter": bool(a.get("enter"))}
             if a.get("index") is not None:
-                out["index"] = a["index"]
+                out.update({k: a[k] for k in ("index", "seq") if k in a})
             elif a.get("x") is not None and a.get("y") is not None:
                 out["x"], out["y"] = a["x"], a["y"]
             return None, "mac_type", out
@@ -438,14 +449,14 @@ def route(device: str, name: str, args: dict, store=None) -> tuple[Optional[str]
         return None, "ui_open_app", out
     if name == "screen_tap":
         if a.get("index") is not None:
-            return None, "ui_tap", {"index": a.get("index")}
+            return None, "ui_tap", {k: a[k] for k in ("index", "seq") if k in a}
         if a.get("x") is not None and a.get("y") is not None:
             return None, "ui_tap", {"x": a.get("x"), "y": a.get("y")}
         return "要给 index，或 x 和 y", "ui_tap", {}
     if name == "screen_type":
         out = {"text": a.get("text"), "enter": bool(a.get("enter"))}
         if a.get("index") is not None:
-            out["index"] = a["index"]
+            out.update({k: a[k] for k in ("index", "seq") if k in a})
         elif a.get("x") is not None and a.get("y") is not None:
             out["x"], out["y"] = a["x"], a["y"]
         return None, "ui_type", out
@@ -729,6 +740,46 @@ def _undo_disabled(tree: str) -> bool:
     return bool(tree and _UNDO_DISABLED_RE.search(tree))
 
 
+@dataclass(frozen=True)
+class Receipt:
+    state: str
+    reason: str = ""
+
+    @classmethod
+    def action(cls, tool, raw, res):
+        if res.get("cancelled"):
+            return cls("cancelled")
+        if res.get("uncertain") or res.get("offline"):
+            return cls("unverified", "设备未确认结果")
+        if not res.get("ok"):
+            return cls("refused" if res.get("refused") else "failed")
+        r = res.get("result") or {}
+        if r.get("ok") is False or r.get("opened") is False or r.get("sent") is False:
+            return cls("failed")
+        if tool in ("mac_open", "ui_open_app"):
+            target = raw.get("bundle_id") or r.get("bundle_id")
+            if target == "app.byname":
+                target = r.get("bundle_id")
+            if target and r.get("foreground") != target:
+                return cls("unverified", "前台与目标不符")
+            if r.get("opened") and (target or (raw.get("app") and raw.get("app") == r.get("foreground_name"))):
+                return cls("verified", "前台匹配")
+        if r.get("changed") is False and not r.get("sent"):
+            return cls("failed", "界面没有变化")
+        if r.get("quick") or r.get("changed") or r.get("sent") or tool.endswith("_tree"):
+            return cls("dispatched")
+        return cls("unverified", "缺少操作回执")
+
+
+@dataclass
+class Approval:
+    key: str
+    expires: float
+    allowed: bool = False
+    goal: str = ""
+    resume: Optional[tuple] = None
+
+
 def describe(tool: str, res: dict) -> str:
     """What the realtime model hears back from one device action (short; the tree is attached separately).
     v4.0.69: never say 「已完成」 when changed is False — say 「未生效」 directly so the model never lies."""
@@ -743,7 +794,7 @@ def describe(tool: str, res: dict) -> str:
     if isinstance(r, dict) and r.get("ok") is False:
         return str(r.get("error") or "没做成")[:400]
     no_change = r.get("changed") is False
-    bits = ["未生效（界面没有变化，不要说已完成，请换个方法）" if no_change else "已完成"]
+    bits = ["未生效（界面没有变化，不要说已完成，请换个方法）" if no_change else "已完成设备动作，目标仍需核对"]
     fg = r.get("foreground_name") or r.get("foreground")
     if fg:
         bits.append(f"前台 {fg}")
@@ -758,6 +809,21 @@ def describe(tool: str, res: dict) -> str:
 
 
 # --------------------------------------------------------------------------- the per-call controller
+def quick_goal(goal: str, device: str):
+    """Only exact, reversible commands. Don't guess when a sentence carries extra constraints."""
+    s = goal.strip().rstrip("。！!")
+    if device == "iphone" and s in ("回桌面", "返回桌面", "回到主屏幕"):
+        return "screen_key", {"key": "home"}
+    if s in ("向下滚动", "向上滚动", "往下滚一下", "往上滚一下"):
+        return "screen_scroll", {"direction": "down" if "下" in s else "up"}
+    apps = set(IPHONE_APPS) if device == "iphone" else {"备忘录", "Safari", "访达", "无边记", "日历", "计算器", "微信"}
+    if s.startswith("打开") and s[2:] in apps:
+        return "screen_open", {"app": s[2:]}
+    if device == "mac" and s in ("在新标签页打开地址栏", "打开新标签页并聚焦地址栏"):
+        return "screen_plan", {"steps": [{"key": "cmd+t"}, {"key": "cmd+l"}]}
+    return None
+
+
 class ScreenControl:
     """One call's screen control: which device is being driven, its frame loop, the actions in flight."""
 
@@ -782,6 +848,22 @@ class ScreenControl:
         self.draw_ok = 0
         self._exec_lock = asyncio.Lock()   # v4.0.68: serialize concurrent tool calls on the same device
         self.actions: set = set()
+        self._intent_lock = asyncio.Lock()
+        self._reads = {}
+        self._latest = {}
+        self._revision = 0
+        self._running = None
+        self._await_user = False
+        self._visible_state = ""
+        self._epoch = self._running_epoch = 0
+        self.intent = ""
+        self.suspended = self.closed = False
+        self.notify = self.draft = self.marker = None
+        self.teaching = False
+        self.seen_seq = self.seen_tree = self.bundle = self.connection = ""
+        self.seen_partial = False
+        self.pending_confirm = None
+        self.receipt = Receipt("unverified")
         self.halt_until = 0.0
         self.last_tree_hash = ""
         self.last_tree_at = 0.0
@@ -796,6 +878,98 @@ class ScreenControl:
         self.size_told = False
         self.user_said: list = []  # v4.0.54: (time, text) of the user's recent words, for the create_aiw_task guard
         self.stats = {"frames": 0, "skipped": 0, "dropped_big": 0, "trees": 0, "actions": 0, "cancels": 0, "refused": 0}
+
+    async def publish(self, state, **data):
+        if self.marker and state != "guide":
+            device, marker = self.marker
+            self.marker = None
+            peer = getattr(self.hub, "online", {}).get(device)
+            if peer:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(peer["send"]({"type": "guide_clear", "id": marker}), 0.5)
+        self._visible_state = state
+        if self.notify and not self.suspended and not self.closed:
+            await self.notify({"type": "screen_state", "state": state, "teaching": self.teaching,
+                               "device": self.device if self.active else "", **data})
+
+    async def client_event(self, msg):
+        action = msg.get("action")
+        if action == "stop":
+            await self.run_tool("screen_control", {"action": "stop"})
+        elif action == "teaching":
+            self.teaching = msg.get("enabled") is True
+            if self._running or self.pending_confirm or self.draft:
+                await self.cancel("切换教学模式", quiet=True, pause=False)
+            await self.publish("ready")
+            await self.send_context("［教学模式开启，只用 screen_guide 标注，禁止操作］" if self.teaching else "［教学模式已关闭］")
+        elif action == "dismiss":
+            self.draft = None
+            await self.publish("ready")
+        elif action == "fill":
+            draft = self.draft
+            if not draft or not msg.get("token") == draft.token:
+                return
+            self.draft = None
+            if self.teaching or self._stopped() or time.monotonic() >= draft.expires:
+                await self.publish("expired")
+                return
+            await self.run_tool("screen_type", {"device": draft.device, "text": draft.text, "enter": False,
+                                                         "index": draft.index, "seq": draft.seq, "_draft": draft})
+            if not self._stopped():
+                ok = self.receipt.state in ("dispatched", "verified") and not self.pending_confirm
+                await self.publish("filled" if ok else "expired")
+                await self.send_context("［跨端输入已执行，未回车，请核对输入框］" if ok else "［跨端填入未确认，请勿重复提交］")
+
+    def _invalidate(self):
+        self._revision += 1
+        self._latest.clear()
+        for task in self._reads.values():
+            task.cancel()
+        self._reads.clear()
+
+    async def capture(self, kind, *, reuse=False):
+        """Share in-flight reads and short-lived observations, without crossing an action boundary."""
+        if self._disconnected():
+            return {"ok": False, "offline": True}
+        ttl = 0.30 if kind == "screenshot" else 0.65
+        if reuse and kind in self._latest:
+            at, res = self._latest[kind]
+            if time.monotonic() - at < ttl:
+                self.stats["reused"] = self.stats.get("reused", 0) + 1
+                return res
+        rev, did = self._revision, self.device_id
+        tool = ("mac_" if self.device == "mac" else "ui_") + kind
+        args = ({"max_side": self.frame_side or (1440 if self.device == "mac" else 844),
+                 "quality": 0.65 if reuse else 0.5} if kind == "screenshot" else {"max_nodes": 150})
+
+        async def read():
+            at = time.monotonic()
+            try:
+                result = await self.hub.capture(tool, args, did, ttl=6.0)
+                if rev == self._revision and did == self.device_id:
+                    self.stats[kind + "_ms"] = round(1000 * (time.monotonic() - at))
+                    if result.get("ok"):
+                        self._latest[kind] = (at, result)
+                    else:
+                        self._latest.pop(kind, None)
+                return result
+            finally:
+                if self._reads.get(kind) is asyncio.current_task():
+                    del self._reads[kind]
+
+        if kind not in self._reads:
+            self._reads[kind] = asyncio.create_task(read())
+        else:
+            self.stats["shared"] = self.stats.get("shared", 0) + 1
+        try:
+            result = await asyncio.shield(self._reads[kind])
+        except asyncio.CancelledError:
+            if self._revision == rev:
+                raise
+            return {"ok": False, "stale": True}
+        if rev != self._revision or did != self.device_id or self._disconnected():
+            return {"ok": False, "stale": True}
+        return result
 
     # -- devices
     def available(self) -> dict:
@@ -820,6 +994,8 @@ class ScreenControl:
 
     # -- lifecycle
     async def start(self, device: str = "") -> str:
+        if self.suspended or self.closed:
+            return "控屏已暂停"
         avail = self.available()
         if not avail:
             return "没有可控制的设备：iPhone 需要巨魔版 aiw 打开「控制 iPhone 界面」，Mac 需要打开 aiw 菜单栏 App"
@@ -832,15 +1008,29 @@ class ScreenControl:
             device = self.device or ("iphone" if "iphone" in avail else "mac")
         if device not in avail:
             return f"{'iPhone' if device == 'iphone' else 'Mac'} 现在不可用（没连接或没打开控制）"
-        if self.active and self.device == device:
+        online = getattr(self.hub, "online", None)
+        if isinstance(online, dict) and avail[device] not in online:
+            return "目标设备离线，请重新连接"
+        connection = online[avail[device]].get("connection", "") if isinstance(online, dict) else ""
+        if self.active and self.device == device and self.device_id == avail[device] and self.connection == connection:
             return f"已经在控制{'iPhone' if device == 'iphone' else ' Mac'}了"
         await self.stop(quiet=True)
+        if self._stopped():
+            return "控屏已暂停"
+        self.screen_pts = self.last_sig = None
+        self.frame_side = self.last_frame_at = 0
+        self.size_told = self.hidden_told = False
+        self.force_frame = True
+        self.fg = self.bundle = self.seen_seq = self.seen_tree = ""
+        self.pending_confirm = None
+        self.connection = connection
         self.device, self.device_id, self.active = device, avail[device], True
         fps = self.cfg["mac_fps"] if device == "mac" else self.cfg["fps"]
         self.throttle = FrameThrottle(fps, max(0.0, self.cfg["max_video_s"] - self.video_s_total))
         self.last_tree_hash, self.last_tree_at = "", 0.0
         self.loop_task = asyncio.create_task(self._loop())
         self._ev(f"start {device} {self.device_id} fps={fps} budget={self.throttle.max_video_s:.0f}s")
+        await self.publish("ready")
         await self._tree_context(force=True)
         name = "iPhone" if device == "iphone" else "Mac"
         mode = "画面和控件列表" if self.video_ok() and not self.throttle.exhausted() else "控件列表（不发画面）"
@@ -851,6 +1041,7 @@ class ScreenControl:
     async def stop(self, quiet: bool = False) -> str:
         was = self.active
         self.active = False
+        self._invalidate()
         t, self.loop_task = self.loop_task, None
         if t is not None and not t.done():
             t.cancel()
@@ -860,9 +1051,11 @@ class ScreenControl:
         if tj is not None and not tj.done():
             tj.cancel()
         self.tree_inflight = False
-        if self.throttle is not None:
+        if was and self.throttle is not None:
             self.video_s_total += self.throttle.used_s
             self.stats["skipped"] += self.throttle.skipped
+        if not quiet or self.marker:
+            await self.publish("stopped")
         if was and not quiet:
             self._ev(f"stop {self.device}: {self.stats}")
         if was and self.draw_fail and not self.draw_ok:   # v4.0.67: say it straight when nothing got drawn
@@ -873,6 +1066,7 @@ class ScreenControl:
         return "已停止控制屏幕" if was else "现在没有在控制屏幕"
 
     async def close(self):
+        self.closed = True
         await self.cancel("call_end", quiet=True)
         await self.stop(quiet=True)
 
@@ -886,11 +1080,40 @@ class ScreenControl:
         return self.active and self.throttle is not None and not self.throttle.exhausted() and self.video_ok()
 
     # -- v4.0.54: no hand-off to a background task while the user is having the screen operated
-    def note_user(self, text: str) -> None:
+    def note_user(self, text: str, final: bool = True) -> None:
         t = str(text or "").strip()
         if t:
             now = time.time()
+            if final and not is_stop(t):
+                self._await_user = False
+            if self.pending_confirm and final:
+                if re.fullmatch(r"(?:是|好|好的|可以|对|同意|确定|确认|发送|发吧|发|继续|提交|删除|执行|确认发送|确认删除|确认提交|确认执行|yes|ok)(?:吧|了)?[。！!.,， ]*", t, re.I):
+                    self.pending_confirm.allowed = True
+                else:
+                    self.pending_confirm = None
             self.user_said = [(w, x) for w, x in self.user_said if now - w < 60][-8:] + [(now, t)]
+
+    def _authorize(self, tool, raw, tree, confirmed, explicit=""):
+        why = explicit or needs_confirm(self.store, self.device, tool, raw, tree, self.fg)
+        if confirmed is True and self.pending_confirm and not why:
+            self.pending_confirm = None
+            self.receipt = Receipt("failed", "目标已变化")
+            return "目标已变化，请重新查看并发起操作"
+        if not why:
+            if not tool.endswith("_tree"):
+                self.pending_confirm = None
+            return ""
+        action = {k: v for k, v in raw.items() if k != "seq"}
+        key = json.dumps([self.device_id, self.bundle, self.fg, self._epoch, self.seen_seq, tree, tool, action],
+                         sort_keys=True, ensure_ascii=False)
+        now = time.monotonic()
+        old = self.pending_confirm
+        if confirmed is True and old and old.allowed and old.key == key and now < old.expires:
+            self.pending_confirm = None  # consume before the first await, even on timeout
+            return ""
+        self.pending_confirm = Approval(key, now + 45)
+        self.receipt = Receipt("needs_confirmation", why)
+        return why
 
     def handoff_refusal(self) -> str:
         """'' = create_aiw_task may go ahead; else what to tell the model instead (screen control is running and the
@@ -907,28 +1130,100 @@ class ScreenControl:
                 if self.device == "mac" else "") + "。只有用户明确说「交给 aiw / 后台做」才能用 create_aiw_task。")
 
     # -- barge-in
-    async def cancel(self, reason: str = "", quiet: bool = False) -> int:
+    async def cancel(self, reason: str = "", quiet: bool = False, *, pause: bool = True) -> int:
         """Stop the running action(s) now and refuse new ones for HALT_S seconds."""
-        self.halt_until = time.time() + HALT_S
-        n = 0
-        for j in list(self.actions):
-            if not j.done():
-                j.cancel()
-                n += 1
-        if self.hub is not None and self.device_id and (n or not quiet):
-            with contextlib.suppress(Exception):
-                await self.hub.cancel_device(self.device_id, reason or "barge-in")
+        self.draft = None
+        self._await_user = pause
+        self._epoch += 1
+        self._invalidate()
+        self.pending_confirm = None
+        self.halt_until = time.time() + HALT_S if pause else 0.0
+        intent, device = self.intent, self.device_id
+        job = self._running
+        n = int(job is not None and not job.done())
+        if n:
+            job.cancel()
+        if intent and device and n:
+            if hasattr(self.hub, "cancel_live"):
+                await self.hub.cancel_live(device, intent)
+            elif hasattr(self.hub, "cancel_device"):
+                await self.hub.cancel_device(device, reason)
         if n:
             self.stats["cancels"] += n
             self._ev(f"cancelled {n} action(s): {reason}")
+        if not quiet:
+            await self.publish("paused")
         return n
 
     # -- tools
+    def _observe_tree(self, r: dict):
+        self.bundle = str(r.get("foreground") or r.get("bundle_id") or self.bundle)
+        self.fg = str(r.get("foreground_name") or self.bundle or self.fg)
+        self.seen_tree = str(r.get("tree") or r.get("text") or "")
+        self.seen_seq = str(r.get("seq") or "")
+        self.seen_partial = bool(r.get("partial") or r.get("tree_partial"))
+
+    def _disconnected(self):
+        return bool(self.connection and self.hub.online.get(self.device_id, {}).get("connection") != self.connection)
+
+    def _stopped(self):
+        return (self.closed or self.suspended or self._await_user or time.time() < self.halt_until
+                or (self._running is not None and self._running_epoch != self._epoch))
+
     async def run_tool(self, name: str, args: Any) -> str:
+        """Serialize whole intents. Stop never queues behind a vision call or a plan."""
+        a = args if isinstance(args, dict) else {}
+        if name == "screen_control" and str(a.get("action") or "").strip().lower() in ("stop", "status"):
+            return await self._run_tool(name, a)
+        want = a.get("device")
+        if (self._running and not self._running.done() and self.active and want in ("mac", "iphone")
+                and want != self.device and name in SCREEN_TOOLS and name != "screen_transfer"
+                and not self._stopped() and not self.draft):
+            await self.cancel("切换设备", quiet=True, pause=False)
+        epoch = self._epoch
+        async with self._intent_lock:
+            if epoch != self._epoch or self._stopped():
+                return "用户刚说了停：已停下，先听用户的新要求再操作"
+            if self.active and self._disconnected():
+                await self.cancel("设备连接变化", quiet=True)
+                await self.stop()
+                return "设备离线或已重连，旧操作已取消，请用户重新指定目标"
+            if self._visible_state in ("paused", "confirm", "expired", "filled") and not self.pending_confirm:
+                await self.publish("ready")
+                if self._stopped() or epoch != self._epoch:
+                    return "已按用户要求停下"
+            self.intent = uuid.uuid4().hex
+            self._running_epoch = epoch
+            started_at = time.monotonic()
+            self._running = asyncio.create_task(self._run_tool(name, a))
+            try:
+                result = await self._running
+                if self.pending_confirm and epoch == self._epoch and not self.draft:
+                    await self.publish("confirm")
+                elif self._visible_state == "confirm" and epoch == self._epoch:
+                    await self.publish("ready")
+                return result if epoch == self._epoch else "已按用户要求停下"
+            except asyncio.CancelledError:
+                if epoch == self._epoch:
+                    if self.device_id and hasattr(self.hub, "cancel_live"):
+                        await self.hub.cancel_live(self.device_id, self.intent)
+                    raise
+                return "已按用户要求停下"
+            finally:
+                writers = getattr(self.hub, "live_writers", {})
+                if writers.get(self.device_id) == self.intent:
+                    writers.pop(self.device_id)
+                self.stats["intent_ms"] = round((time.monotonic() - started_at) * 1000)
+                self._running = None
+                self.intent = ""
+
+    async def _run_tool(self, name: str, args: Any, *, explicit="") -> str:
         a = args if isinstance(args, dict) else {}
         if name == "screen_control":
             act = str(a.get("action") or "").strip().lower()
             if act == "start":
+                if self.draft:
+                    return "请先确认或取消跨端填入"
                 return await self.start(str(a.get("device") or ""))
             if act == "stop":
                 await self.cancel("stop", quiet=True)
@@ -940,46 +1235,90 @@ class ScreenControl:
                 return (f"正在控制 {self.device}，已发 {th.sent if th else 0} 帧画面"
                         + ("（画面额度已用完，只发控件列表）" if th and th.exhausted() else ""))
             return f"不支持的动作：{act}"
+        self.receipt = Receipt("failed")
         if name not in SCREEN_TOOLS:
             return f"没有这个工具：{name}"
+        if name == "screen_guide":
+            self.teaching = True
+            self.draft = self.pending_confirm = None
+        if self.teaching and name not in ("screen_guide", "screen_look"):
+            return "只读教学中，不能操作设备。请用 screen_guide 标注，等待用户自己点击"
+        if self.draft and time.monotonic() >= self.draft.expires:
+            self.draft = None
+        if self.draft:
+            return "正在等待用户确认或取消跨设备填入"
+        if name == "screen_transfer":
+            self.pending_confirm = None
+            return await guidance.stage(self, a)
         want = str(a.get("device") or "").strip().lower()
         if not self.active or (want and want != self.device):
+            if self._stopped():
+                return "已按用户要求停下"
             started = await self.start(want)
-            if not self.active:
+            if not self.active or (want and self.device != want):
                 return started
-        if time.time() < self.halt_until:
+        if name == "screen_guide":
+            await self.publish("ready")
+            return await guidance.guide(self, a)
+        draft = a.get("_draft")
+        if draft is not None and (not isinstance(draft, guidance.Draft) or self.device_id != draft.target
+                                  or self.connection != draft.connection or self.bundle != draft.foreground or self.seen_seq != draft.seq
+                                  or time.monotonic() >= draft.expires):
+            return "目标窗口已变化，未填入"
+        writers = getattr(self.hub, "live_writers", None)
+        if writers is not None and writers.setdefault(self.device_id, self.intent) != self.intent:
+            return "目标设备正由另一个通话控制，请稍后重试"
+        if self._stopped():
             return "用户刚说了停：已停下，先听用户的新要求再操作"
         if name == "screen_do":   # v4.0.69 Freefall-style dual-brain vision executor
             from . import screen_exec as _se
-            return await _se.ScreenExecutor(self, self.vision_factory).run(
-                str(a.get("goal") or ""),
-                device=want or self.device,
-                max_steps=int(a.get("max_steps") or _se.MAX_STEPS_DEFAULT),
-                confirmed=bool(a.get("confirmed")),
-            )
+            goal = str(a.get("goal") or "")
+            quick = quick_goal(goal, self.device)
+            if quick and quick[0] == "screen_plan" and not re.search(r"Safari|Chrome|Edge|Firefox", self.fg, re.I):
+                quick = None
+            if self.throttle and self.throttle.exhausted() and not quick:
+                return "画面额度已用完，请使用 screen_look 或控件序号继续"
+            if quick and not self.pending_confirm:
+                self.stats["direct"] = self.stats.get("direct", 0) + 1
+                return await self._run_tool(*quick)
+            try:
+                return await asyncio.wait_for(_se.ScreenExecutor(self, self.vision_factory).run(
+                    goal, device=self.device, max_steps=int(a.get("max_steps") or _se.MAX_STEPS_DEFAULT),
+                    confirmed=a.get("confirmed") is True), _se.WALL_BUDGET_S)
+            except asyncio.TimeoutError:
+                if hasattr(self.hub, "cancel_live"):
+                    await self.hub.cancel_live(self.device_id, self.intent)
+                self._invalidate()
+                return "【未完成】已超时，结果未知，请先核对，勿重复提交"
         if name == "screen_plan":   # v4.0.57
             return await self._plan(a)
         if self.screen_pts is None and name in ("screen_tap", "screen_type", "screen_drag", "screen_draw"):
             if (a.get("nx") is not None or a.get("points") is not None or a.get("strokes") is not None
                     or a.get("x") is not None):
                 with contextlib.suppress(Exception):
-                    await self._frame()   # v4.0.69: ensure screen_pts is known before scaling 0-1000 coords
+                    shot = await self.capture("screenshot", reuse=True)
+                    pts = (shot.get("result") or {}).get("screen")
+                    if shot.get("ok") and pts and len(pts) == 2:
+                        self.screen_pts = tuple(pts)
+                if not self.screen_pts:
+                    return "无法确认屏幕尺寸，请重新查看"
         a = self._to_points(name, a)   # v4.0.65: 0-1000 picture positions -> screen points
         err, tool, raw = route(self.device, name, a, self.store)
         if err:
             return err
-        tree = self.hub.last_tree(self.device_id) if self.hub is not None else ""
+        tree = self.seen_tree
+        if not tree and not hasattr(self.hub, "live_writers") and self.hub is not None:
+            tree = self.hub.last_tree(self.device_id)
         if tool == "mac_draw":   # v4.0.68: multi-stroke batch drawing on Mac via sequential mac_drag
             return await self._draw_mac(raw, tree)
         if tool == "ui_type" and raw.get("index") is None and raw.get("x") is None and tree:   # v4.0.62: type into the field on screen
             fi = entry_field(tree)
             if fi is not None:
                 raw = {**raw, "index": fi}
-        if not bool(a.get("confirmed")):
-            why = needs_confirm(self.store, self.device, tool, raw, tree, self.fg)
-            if why:
-                self._ev(f"ask-first {self.device} {tool} {_short(raw)}: {why}")
-                return (f"还没做：这一步要先问用户（{why}）。请用一句话复述要做的事问用户是否确认，用户明确同意后再用同样的参数加 "
+        why = self._authorize(tool, raw, tree, a.get("confirmed"), explicit)
+        if why:
+            self._ev(f"ask-first {self.device} {tool}")
+            return (f"还没做：这一步要先问用户（{why}）。请用一句话复述要做的事问用户是否确认，用户明确同意后再用同样的参数加 "
                         "confirmed=true 调用；不同意就不做。")
         prev_tree_hash = self.last_tree_hash
         had_disabled_undo = _undo_disabled(tree) if tool in ("ui_drag", "mac_drag", "ui_draw") else False
@@ -990,6 +1329,7 @@ class ScreenControl:
             no_commit = had_disabled_undo and _undo_disabled(t)
             if rr.get("changed") is False or no_commit:
                 self.draw_fail += 1
+                self.receipt = Receipt("failed", "画布没有新增笔迹")
                 if no_commit and out.startswith("已完成"):
                     out = "未生效（画布只是被拖动平移，没有画上任何笔画，撤销按钮仍未激活）"
                 if self.device == "iphone" and "字重" in (t or tree):
@@ -1015,7 +1355,8 @@ class ScreenControl:
             if tool in ("ui_drag", "mac_drag", "ui_draw") and res.get("ok") and self.last_tree_hash == prev_tree_hash and prev_tree_hash:
                 out += "\n（控件列表未变）"
             else:
-                out += "\n【屏幕控件】\n" + compact_tree(t, self.tree_limit)
+                seq_note = f" seq={self.seen_seq}" if self.seen_seq else ""
+                out += "\n【屏幕控件】" + seq_note + "\n" + compact_tree(t, self.tree_limit)
         return out
 
     async def _draw_mac(self, raw: dict, tree: str) -> str:
@@ -1025,7 +1366,7 @@ class ScreenControl:
         done = 0
         last_res, last_out, last_t = {}, "", ""
         for idx, pts in enumerate(strokes):
-            if time.time() < self.halt_until:
+            if self._stopped():
                 return f"已按用户要求停下（已画 {done}/{len(strokes)} 笔）"
             args: dict = {"points": pts}
             if smooth is not None:
@@ -1033,7 +1374,7 @@ class ScreenControl:
             if idx + 1 < len(strokes):
                 args["quick"] = True
             last_res, last_out, last_t = await self._exec("mac_drag", args, tree)
-            if not (isinstance(last_res, dict) and last_res.get("ok")):
+            if not (isinstance(last_res, dict) and last_res.get("ok")) or self.receipt.state in ("failed", "unverified"):
                 return f"画到第 {idx + 1}/{len(strokes)} 笔失败：{last_out}"
             done += 1
         rr = last_res.get("result") if isinstance(last_res, dict) and isinstance(last_res.get("result"), dict) else {}
@@ -1042,7 +1383,7 @@ class ScreenControl:
             return (f"已执行 {done} 笔，但这一笔没有画上（画布没变）。无边记先点工具栏的「绘图工具」选一支笔；"
                     "没画上的笔画不算，不能说画好了")
         self.draw_ok += done
-        return f"已完成，共画了 {done} 笔（画面已更新）"
+        return f"已执行绘图指令，共画了 {done} 笔，请核对画面中实际笔迹"
 
     def _to_points(self, name: str, a: dict) -> dict:
         """v4.0.65 (12-23 21:19 call): Gemini gives positions on a picture as 0-1000 fractions (it tapped (463,142) and
@@ -1077,25 +1418,43 @@ class ScreenControl:
     async def _exec(self, tool: str, raw: dict, tree: str) -> tuple:
         """Run one device action (serialized per device & cancellable by 「停」), log it on the 通话诊断 timeline."""
         async with self._exec_lock:
-            if time.time() < self.halt_until:
+            if self._stopped() or (self.teaching and not tool.endswith("_tree")):
                 return {"ok": False, "error": "已按用户要求停下", "cancelled": True}, "已按用户要求停下", ""
             t0 = time.time()
-            target = ""
-            if tool in ("ui_tap", "mac_press", "mac_click", "mac_type", "ui_type") and tree:
-                with contextlib.suppress(Exception):
-                    from . import device_bridge as _db
-                    target = _db._tree_label(tree, raw.get("index"), raw.get("x"), raw.get("y"))
-            job = asyncio.create_task(self.hub.call(tool, raw, ttl=ACTION_TTL, device_id=self.device_id))
+            kwargs = {}
+            if hasattr(self.hub, "live_writers"):
+                kwargs["live"] = {"intent": self.intent, "generation": self._epoch,
+                                  "foreground": self.bundle, "screen": self.screen_pts, "connection": self.connection}
+            if raw.get("index") is not None:
+                if hasattr(self.hub, "live_writers") and (not tree or self.seen_partial):
+                    self.receipt = Receipt("failed", "没有可用控件树")
+                    return {"ok": False, "stale": True}, "画面控件已过期，请重新读取", ""
+                seq = raw.get("seq") or self.seen_seq
+                current = getattr(self.hub, "last_seq", lambda d: seq)(self.device_id)
+                if current != seq or seq != self.seen_seq:
+                    self.receipt = Receipt("failed", "控件序号已过期")
+                    return {"ok": False, "stale": True}, "画面已经变了，请重新读取控件树", ""
+                if seq:
+                    raw = {**raw, "seq": seq}
+            self._invalidate()
+            job = asyncio.create_task(self.hub.call(tool, raw, ttl=ACTION_TTL, device_id=self.device_id, **kwargs))
             self.actions.add(job)
             try:
                 res = await job
             except asyncio.CancelledError:
-                if time.time() < self.halt_until:
+                if self._stopped():
                     return {"ok": False, "error": "已按用户要求停下", "cancelled": True}, "已按用户要求停下", ""
                 raise
             finally:
                 self.actions.discard(job)
+                self._invalidate()
+            if self._stopped():
+                self.receipt = Receipt("cancelled")
+                return {"ok": False, "cancelled": True}, "已按用户要求停下", ""
+            if not isinstance(res, dict) or (res.get("result") is not None and not isinstance(res["result"], dict)):
+                res = {"ok": False, "uncertain": True, "error": "未收到有效设备回执"}
             self.stats["actions"] += 1
+            self.stats["device_ms"] = round((time.time() - t0) * 1000)
             if isinstance(res, dict) and res.get("refused"):
                 self.stats["refused"] += 1
             ok = isinstance(res, dict) and res.get("ok")   # v4.0.54: each device action on the 通话诊断 timeline
@@ -1106,14 +1465,27 @@ class ScreenControl:
                 self.fg = str(_r.get("foreground_name") or _r.get("foreground") or self.fg)
             rr0 = res.get("result") if isinstance(res, dict) and isinstance(res.get("result"), dict) else {}
             how = " ".join(f"{k}={rr0[k]}" for k in ("method", "route", "sender", "changed") if k in rr0)   # v4.0.65: which injection
-            self._ev(f"act {self.device} {tool} {_short(raw)}" + (f" on 「{_short(target, 50)}」" if target else "")
+            self._ev(f"act {self.device} {tool}"
                      + f" → {st}" + (f" [{how}]" if how else "") + f" ({(time.time() - t0) * 1000:.0f}ms)", warn=not ok)
             if self.throttle is not None:
                 self.throttle.nudge()
             self.force_frame = True
+            self.receipt = Receipt.action(tool, raw, res)
             out = describe(tool, res)
+            if self.receipt.state == "unverified":
+                out = "结果未核实：" + (res.get("error") or self.receipt.reason) + "，请查看画面，不要自动重试"
+            elif self.receipt.state == "failed" and out.startswith("已完成"):
+                out = "未生效，请核对目标状态"
+            elif self.receipt.state == "verified":
+                out = "已完成，" + self.receipt.reason + "，" + self.fg
             r = res.get("result") if isinstance(res, dict) and isinstance(res.get("result"), dict) else {}
             t = r.get("tree") or r.get("text") if isinstance(r, dict) else ""
+            if "tree" in r or "text" in r:
+                self._observe_tree(r)
+                if res.get("ok") and not r.get("tree_partial") and not r.get("partial") and not r.get("quick"):
+                    self._latest["tree"] = (time.monotonic(), res)
+            elif r.get("foreground") and r["foreground"] != self.bundle:
+                self._observe_tree(r)
             if isinstance(t, str) and t.strip() and res.get("ok"):
                 self.last_tree_hash = hashlib.sha1(t.encode()).hexdigest()
                 self.last_tree_at = time.time()
@@ -1121,9 +1493,9 @@ class ScreenControl:
 
     # -- v4.0.57 screen_plan: a whole intent in one call; waits poll the device's tree here, no model turn per step
     async def _look(self) -> str:
-        tool = "mac_tree" if self.device == "mac" else "ui_tree"
-        res = await self.hub.capture(tool, {"max_nodes": 150}, self.device_id, ttl=6.0)
+        res = await self.capture("tree")
         r = res.get("result") if isinstance(res, dict) and res.get("ok") and isinstance(res.get("result"), dict) else {}
+        self._observe_tree(r)
         t = r.get("tree") or r.get("text") or ""
         return t if isinstance(t, str) else ""
 
@@ -1133,7 +1505,7 @@ class ScreenControl:
         if c.get("ms") and len(c) == 1:
             end = t0 + c["ms"] / 1000.0
             while time.time() < end:
-                if time.time() < self.halt_until:
+                if self._stopped():
                     return False, "", time.time() - t0
                 await asyncio.sleep(min(0.2, max(0.0, end - time.time())))
             return True, "", time.time() - t0
@@ -1141,10 +1513,10 @@ class ScreenControl:
         limit = min(PLAN_WAIT_MAX_MS, max(300, int(tm or PLAN_WAIT_DEFAULT_MS))) / 1000.0
         tree = ""
         while True:
-            if time.time() < self.halt_until:
+            if self._stopped():
                 return False, tree, time.time() - t0
-            tree = await self._look() or tree
-            if tree and cond_met(c, tree, before):
+            tree = await self._look()
+            if tree and not self.seen_partial and cond_met(c, tree, before):
                 return True, tree, time.time() - t0
             if time.time() - t0 >= limit:
                 return False, tree, time.time() - t0
@@ -1175,7 +1547,7 @@ class ScreenControl:
             if err:
                 return "until：" + err
         t_start = time.time()
-        tree = (self.hub.last_tree(self.device_id) if self.hub is not None else "") or await self._look()
+        tree = self.seen_tree or await self._look()
         start_tree, done, notes = tree, [], []
         pre = tree   # the tree before the last action: {changed} waits compare against it
 
@@ -1184,11 +1556,12 @@ class ScreenControl:
             lines.append(f"（共 {(time.time() - t_start):.1f}s）")
             out = "\n".join(lines)
             if tree.strip():
-                out += "\n【屏幕控件】\n" + compact_tree(tree, self.tree_limit)
+                seq_note = f" seq={self.seen_seq}" if self.seen_seq else ""
+                out += "\n【屏幕控件】" + seq_note + "\n" + compact_tree(tree, self.tree_limit)
             return out
 
         for n, st in enumerate(steps, 1):
-            if time.time() < self.halt_until:
+            if self._stopped():
                 return report(f"已按用户要求停下：做到第 {n - 1} 步")
             if isinstance(st, dict) and "wait" in st:
                 err, c = _cond(st.get("wait"))
@@ -1197,7 +1570,7 @@ class ScreenControl:
                 ok, t, waited = await self._wait(c, st.get("timeout_ms"), pre)
                 tree = t or tree
                 if not ok:
-                    if time.time() < self.halt_until:
+                    if self._stopped():
                         return report(f"已按用户要求停下：做到第 {n - 1} 步")
                     return report(f"第 {n} 步没等到{self._cond_text(c)}（等了 {waited:.1f}s），停在这里，看画面换个办法")
                 done.append(f"等到{self._cond_text(c)} ✓ {waited:.1f}s")
@@ -1214,9 +1587,9 @@ class ScreenControl:
             err, tool, raw = route(self.device, name, args, self.store)
             if err:
                 return report(f"第 {n} 步没做：{err}")
-            why = needs_confirm(self.store, self.device, tool, raw, tree, self.fg)
+            why = self._authorize(tool, raw, tree, False)
             if why:
-                self._ev(f"plan ask-first {self.device} {tool} {_short(raw)}: {why}")
+                self._ev(f"plan ask-first {self.device} {tool}")
                 return report(f"前 {n - 1} 步已做完；第 {n} 步（{label}）要先问用户（{why}）。用一句话问用户，同意后单独用 "
                               f"{name} 带同样参数和 confirmed=true 做这一步，再继续后面的")
             pre = tree
@@ -1226,7 +1599,7 @@ class ScreenControl:
             res, desc, t = await self._exec(tool, raw, tree)
             if t:
                 tree = t
-            if not (isinstance(res, dict) and res.get("ok")) or not desc.startswith("已完成"):
+            if not (isinstance(res, dict) and res.get("ok")) or self.receipt.state not in ("verified", "dispatched"):
                 return report(f"第 {n} 步（{label}）没成功：{desc}")
             if "界面没有变化" in desc and name in ("screen_tap", "screen_open"):
                 return report(f"第 {n} 步（{label}）做了但界面没有变化，停在这里，换个办法")
@@ -1238,7 +1611,11 @@ class ScreenControl:
                 return report(f"步骤都做了，但没等到{self._cond_text(until)}（等了 {waited:.1f}s）")
             notes.append(f"等到{self._cond_text(until)} ✓ {waited:.1f}s")
         self._ev(f"plan {self.device} {len(steps)} steps ok ({(time.time() - t_start) * 1000:.0f}ms)")
-        return report(f"已完成全部 {len(steps)} 步")
+        if until and any(k in until for k in ("text", "gone")):
+            self.receipt = Receipt("verified", self._cond_text(until))
+            return report(f"已完成全部 {len(steps)} 步，已核对目标控件")
+        self.receipt = Receipt("dispatched")
+        return report(f"已完成全部 {len(steps)} 步操作，最终目标待核实")
 
     # -- the frame / tree loop
     async def _loop(self):
@@ -1246,6 +1623,9 @@ class ScreenControl:
         try:
             while self.active and th is not None:
                 now = time.time()
+                if self.actions:
+                    await asyncio.sleep(0.05)
+                    continue
                 if self.video_ok() and th.ready(now):
                     th.begin(now)
                     sent = False
@@ -1264,7 +1644,7 @@ class ScreenControl:
                     self._ev("video budget spent: tree only")
                     await self.send_context("［屏幕画面额度已用完，之后只发控件列表］")
                 every = TREE_EVERY_S if (self.video_ok() and not th.exhausted()) else TREE_ONLY_EVERY_S
-                if time.time() - self.last_tree_at >= every and not self.tree_inflight:
+                if time.time() - self.last_tree_at >= every and not self.tree_inflight and not self._running:
                     # v4.0.64 (OpenSkydive P0-3): the tree read runs beside the next frame instead of before it
                     self.tree_inflight = True
                     self._tree_job = asyncio.create_task(self._tree_context())
@@ -1273,10 +1653,7 @@ class ScreenControl:
             pass
 
     async def _frame(self) -> bool:
-        tool = "mac_screenshot" if self.device == "mac" else "ui_screenshot"
-        side = self.frame_side or (1440 if self.device == "mac" else 844)
-        args = {"max_side": side, "quality": 0.5}
-        res = await self.hub.capture(tool, args, self.device_id, ttl=6.0)
+        res = await self.capture("screenshot")
         if not res.get("ok"):
             if res.get("refused") and not self.hidden_told:
                 self.hidden_told = True
@@ -1291,7 +1668,8 @@ class ScreenControl:
         # takes (a 1280-wide frame of a 1449-point Mac screen used to make every coordinate tap land off target)
         scr = rr.get("screen")
         if isinstance(scr, (list, tuple)) and len(scr) == 2 and all(isinstance(v, (int, float)) and v > 0 for v in scr):
-            self.screen_pts = (float(scr[0]), float(scr[1]))   # v4.0.65: for 0-1000 picture positions
+            if not self._running or not self.screen_pts:
+                self.screen_pts = (float(scr[0]), float(scr[1]))
             want = int(max(400, min(1800, max(scr))))
             self.frame_side = want   # the next frame comes at the point size
             if not self.size_told and (rr.get("width"), rr.get("height")) == (int(scr[0]), int(scr[1])):
@@ -1321,8 +1699,10 @@ class ScreenControl:
             return
         self.tree_inflight = True
         try:
-            tool = "mac_tree" if self.device == "mac" else "ui_tree"
-            res = await self.hub.capture(tool, {"max_nodes": 150}, self.device_id, ttl=6.0)
+            res = await self.capture("tree")
+            if not force and self._running is not None:
+                self.last_tree_at = time.time()
+                return
             self.last_tree_at = time.time()
             if not res.get("ok"):
                 return
@@ -1331,19 +1711,20 @@ class ScreenControl:
             scr = r.get("screen")
             if isinstance(scr, (list, tuple)) and len(scr) == 2 and all(isinstance(v, (int, float)) and v > 0 for v in scr):
                 self.screen_pts = (float(scr[0]), float(scr[1]))
+            previous = self.bundle, self.seen_seq, self.seen_partial
+            self._observe_tree(r)
             t = r.get("tree") or r.get("text") or ""
             if not isinstance(t, str) or not t.strip():
                 return
             h = hashlib.sha1(t.encode()).hexdigest()
-            if h == self.last_tree_hash and not force:
+            if h == self.last_tree_hash and not force and previous == (self.bundle, self.seen_seq, self.seen_partial):
                 return
             self.last_tree_hash = h
-            fg = r.get("foreground_name") or r.get("foreground") or ""
-            if fg:
-                self.fg = str(fg)
+            fg = self.fg
+            seq_note = f"，seq={self.seen_seq}" if self.seen_seq else ""
             self.stats["trees"] += 1
             await self.send_context(f"［屏幕控件（{'Mac' if self.device == 'mac' else 'iPhone'}"
-                                    + (f"，前台 {fg}" if fg else "") + "）］\n" + compact_tree(t, self.tree_limit))
+                                    + (f"，前台 {fg}" if fg else "") + seq_note + "）］\n" + compact_tree(t, self.tree_limit))
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001

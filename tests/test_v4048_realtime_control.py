@@ -406,6 +406,10 @@ async def test_screen_send_asks_first_then_runs_when_confirmed(tmp_path):
     assert len([s for s in sims["mac"].sent if s[0] == "mac_type"]) == n
     out = await sc.run_tool("screen_tap", {"index": 2})          # 「发送」 button
     assert out.startswith("还没做")
+    # A different action invalidates the earlier pending confirmation.
+    out = await sc.run_tool("screen_type", {"text": "晚上见", "enter": True, "confirmed": True})
+    assert out.startswith("还没做")
+    sc.note_user("确认")
     out = await sc.run_tool("screen_type", {"text": "晚上见", "enter": True, "confirmed": True})
     assert "已完成" in out and sims["mac"].sent[-1][0] in ("mac_type", "mac_tree", "mac_screenshot")
     assert ("mac_type", {"text": "晚上见", "enter": True}) in sims["mac"].sent

@@ -19,7 +19,7 @@ def _loop():
 
 def test_version():
     info = _src("Info.plist")
-    assert re.search(r"<string>4\.0\.6\d</string>", info) and re.search(r"<key>CFBundleVersion</key><string>1[3-9]\d</string>", info)
+    assert re.search(r"<string>4\.0\.[6-9]\d</string>", info) and re.search(r"<key>CFBundleVersion</key><string>1[3-9]\d</string>", info)
 
 
 def test_no_percent_s_for_utf8_in_guard_log():

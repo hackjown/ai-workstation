@@ -1034,7 +1034,8 @@ class ToolBridge:
             if d is not None:
                 with contextlib.suppress(Exception):
                     blocked = name == "create_aiw_task" and str(out).startswith("没有交给后台")
-                    d.ev(f"tool {name} {tool_args_text(name, args)} → {_one_line(out, 160)} ({(time.time() - t0) * 1000:.0f}ms)"
+                    detail = "" if name.startswith("screen_") else f" {tool_args_text(name, args)} → {_one_line(out, 160)}"
+                    d.ev(f"tool {name}{detail} ({(time.time() - t0) * 1000:.0f}ms)"
                          + (" [控屏中，已拦截交给后台]" if blocked else ""), warn=blocked)
 
     async def prepare(self) -> str:
@@ -1171,6 +1172,8 @@ class ToolBridge:
                 args = {}
         args = args if isinstance(args, dict) else {}
         try:
+            if getattr(self.screen, "teaching", False) and not name.startswith("screen_") and name not in ("end_call", "task_status"):
+                return "只读教学中，请使用 screen_guide"
             if name == "create_aiw_task":
                 ref = self.screen.handoff_refusal() if self.screen is not None else ""   # v4.0.54
                 if ref:
@@ -2374,6 +2377,8 @@ class GeminiBackend:
         if isinstance(it, dict) and it.get("text"):
             self.heard += str(it["text"])
             await self.emit({"type": "transcript", "role": "user", "text": self.heard.strip(), "final": False})
+        if isinstance(it, dict) and it.get("finished") is True and "inputTranscription" in sc:
+            await self._end_heard()
         if sc.get("interrupted"):
             # v3.9.37: count and log every barge-in, so a call that keeps cutting itself off (the phone's own playback
             # echoed into the mic) shows it in the timeline / stats
@@ -2915,6 +2920,7 @@ class OmniCall:
             if not avail:
                 self.diag.ev("screen control on, but no iPhone / Mac to control")
                 return
+            sc.notify = self._emit
             self.screen = self.bridge.screen = sc
             self.instructions += _sc.NOTE + "（可控制：" + "、".join("iPhone" if k == "iphone" else "Mac" for k in avail) + "）"
             self.diag.ev(f"screen control ready: {', '.join(avail)} fps={cfg['fps']}/{cfg['mac_fps']} "
@@ -2946,12 +2952,12 @@ class OmniCall:
             self.diag.ev(f"screen context: {type(e).__name__}: {e}", warn=True)
             return False
 
-    def _screen_barge(self, text: str):
+    def _screen_barge(self, text: str, final: bool = True):
         """The user's words say stop: cancel the running device action now (does not wait for the model)."""
         sc = self.screen
         if sc is None:
             return
-        sc.note_user(text)   # v4.0.54: the create_aiw_task guard reads the user's recent words
+        sc.note_user(text, final=final)   # v4.0.54: the create_aiw_task guard reads the user's recent words
         if not sc.active:
             return
         from . import screen_control as _sc
@@ -3048,7 +3054,7 @@ class OmniCall:
             if ev.get("role") == "user":
                 self.diag.last_user_tr = time.time()
                 if self.screen is not None:   # v4.0.48 barge-in: 「停」「不对」 stops the device action at once
-                    self._screen_barge(str(ev.get("text") or ""))
+                    self._screen_barge(str(ev.get("text") or ""), bool(ev.get("final")))
             else:
                 self.diag.last_bot_tr = time.time()
             if ev.get("final") and str(ev.get("text") or "").strip():
@@ -3159,7 +3165,7 @@ class OmniCall:
         self.diag.ev(f"ready: {b.mode} {model}" + (f" (note: {'；'.join(notes)[:160]})" if notes else ""))
         voice = cfg["gemini_voice"] if b.mode == "gemini" else cfg["voice"]
         ready = {"type": "ready", "mode": b.mode, "voice": voice, "audio_out": b.audio_out,
-                 "model": model, "max_seconds": int(cfg["max_seconds"]),
+                 "model": model, "max_seconds": int(cfg["max_seconds"]), "screen_control": self.screen is not None,
                  "echo_gate": echo_gate_on(cfg), "barge_in": barge_in_on(cfg) if b.mode == "gemini" else True}
         if notes:
             ready["note"] = "；".join(notes)
@@ -3273,6 +3279,9 @@ class OmniCall:
     async def resumed(self):
         """v4.0.19: the app is back on the same call - say what was held meanwhile (one notice)."""
         self.parked = False
+        if getattr(self, "screen", None) is not None:
+            self.screen.suspended = False
+            await self.screen.publish("stopped")
         held, self.held_notices = self.held_notices, []
         if held:
             await self.announce("（通话恢复）" + " ".join(held))
@@ -3860,6 +3869,14 @@ def mount(app, store, secrets, chat, auth, ws_ok) -> None:
                     await call.on_frame(msg.get("data"))
                 elif t == "video":
                     call.video = bool(msg.get("on"))
+                elif t == "screen_command" and getattr(call, "screen", None) is not None:
+                    if msg.get("action") == "fill":
+                        # Keep the socket responsive to cancellation during device work.
+                        job = asyncio.create_task(call.screen.client_event(msg))
+                        call._bg.add(job)
+                        job.add_done_callback(call._bg.discard)
+                    else:
+                        await call.screen.client_event(msg)
                 elif t == "interrupt":
                     await call.interrupt()
                 elif t == "mute":   # v3.9.36: a muted client sends no audio on purpose - no no_mic warning then
@@ -3890,6 +3907,10 @@ def mount(app, store, secrets, chat, auth, ws_ok) -> None:
             # v4.0.17: the app's socket dropped (it was in the background driving another app, or the network
             # changed) - keep the call and its model connection, wait for the app to resume it
             link.detach()
+            if getattr(call, "screen", None) is not None:
+                call.screen.suspended = True
+                await call.screen.cancel("socket dropped")
+                await call.screen.stop(quiet=True)
             park_call(token, call, link, st)
             return
         _ACTIVE.discard(id(call))

@@ -405,7 +405,7 @@ def test_swift_phone_side_enforcement():
     assert "PhoneSafety.precheck(tool, a, front: { self.frontBundle() })" in run and "throw Fail(msg: why)" in run
     db = (IOS / "DeviceBridge.swift").read_text()
     h = db[db.index("private func handle("):db.index("static func number(")]
-    assert h.index("PhoneSafety.precheckCall(tool, args)") < h.index("try await self.run(tool, args)")
+    assert h.index("PhoneSafety.precheckCall(tool, args)") < h.index("try await self.run(tool, args, ticket: ticket)")
     assert h.index("PhoneSafety.refusal(tool: tool, result: r)") < h.index('"ok": true, "result": r')
     rec = (IOS / "PhoneSchedule.swift").read_text()
     assert "PhoneSafety.frontDenied" in rec and "deniedAt" in rec and "PhoneSafety.paymentUI" in rec

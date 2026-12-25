@@ -35,6 +35,7 @@ final class DeviceBridge: NSObject, ObservableObject {
     @Published var lastError = ""
     @Published var lastCall = ""
     private var task: URLSessionWebSocketTask?
+    private let screenTickets = ScreenTickets()
     private var alive = false
     private var backoff: Double = 2
     private var pingTimer: Timer?
@@ -108,6 +109,7 @@ final class DeviceBridge: NSObject, ObservableObject {
         }
     }
     private func reconnectImmediately() {
+        screenTickets.cancel()
         backoff = 1
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
@@ -180,7 +182,7 @@ final class DeviceBridge: NSObject, ObservableObject {
         if alive { startPingTimer(force: true) }
         connectNow()
     }
-    func stop() { alive = false; stopPingTimer(); task?.cancel(with: .goingAway, reason: nil); task = nil; DispatchQueue.main.async { self.online = false } }
+    func stop() { screenTickets.cancel(); alive = false; stopPingTimer(); task?.cancel(with: .goingAway, reason: nil); task = nil; DispatchQueue.main.async { self.online = false } }
     func restart() { stop(); start() }
 
     private func connect() {
@@ -223,6 +225,7 @@ final class DeviceBridge: NSObject, ObservableObject {
                 if let d = data, let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] { self.handle(o) }
                 self.receive(t)
             case .failure(let e):
+                self.screenTickets.cancel()
                 DispatchQueue.main.async { self.online = false; self.lastError = e.localizedDescription }
                 let wait = self.backoff; self.backoff = min(self.backoff * 2, 60)
                 DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in self?.connect() }
@@ -233,17 +236,23 @@ final class DeviceBridge: NSObject, ObservableObject {
         switch m["type"] as? String {
         case "welcome": backoff = 2; lastPongAt = Date(); DispatchQueue.main.async { self.online = true; self.lastError = "" }
         case "pong": lastPongAt = Date()
+        case "cancel":
+            screenTickets.cancel(m["intent"] as? String)
         case "call":
             guard let id = m["id"] as? String, let tool = m["tool"] as? String else { return }
             // v3.9.28: a call the server already gave up on (fast path ~8 s TTL) is dropped, never run late
             if let exp = Self.number(m["expires_at"]), exp > 0, exp < Date().timeIntervalSince1970 { return }
             let args = m["args"] as? [String: Any] ?? [:]
+            let ticket = tool.hasPrefix("ui_") ? ScreenTicket(m["live"] as? [String: Any] ?? [:],
+                expiry: Self.number(m["expires_at"]) ?? 0) : nil
+            if let ticket = ticket { screenTickets.register(id, ticket) }
             DispatchQueue.main.async { self.lastCall = tool }
             Task {
+                defer { if ticket != nil { self.screenTickets.finish(id) } }
                 do {
                     // v4.0.23 安全限制 (PhoneSafety.swift): no bank / payment app; a denied app's tree / screenshot never leaves
                     if let why = PhoneSafety.precheckCall(tool, args) { self.send(["type": "result", "id": id, "ok": false, "error": why]); return }
-                    let r = try await self.run(tool, args)
+                    let r = try await self.run(tool, args, ticket: ticket)
                     if let why = PhoneSafety.refusal(tool: tool, result: r) { self.send(["type": "result", "id": id, "ok": false, "error": why]); return }
                     self.send(["type": "result", "id": id, "ok": true, "result": r])
                 } catch {
@@ -280,7 +289,7 @@ final class DeviceBridge: NSObject, ObservableObject {
 
     /// `local`: the user asked for it in this app's own chat (v3.9.28 on-device fast answers), so the 设备能力 switch
     /// is not required; iOS permissions still are.
-    func run(_ tool: String, _ a: [String: Any], local: Bool = false) async throws -> [String: Any] {
+    func run(_ tool: String, _ a: [String: Any], local: Bool = false, ticket: ScreenTicket? = nil) async throws -> [String: Any] {
         if local {
             switch tool {
             case "reminders_list": return try await remindersList(a)
@@ -314,7 +323,7 @@ final class DeviceBridge: NSObject, ObservableObject {
             return await SiriWake.shared.handleRemoteWakeCall(a)
         case "ui_open_app", "ui_tree", "ui_tap", "ui_type", "ui_swipe", "ui_key", "ui_screenshot", "ui_selftest", "ui_cache_scan", "ui_cache_clean",
              "ui_draw", "ui_drag", "ui_pinch":   // v4.0.23 画面模式 (CanvasGestures.swift)   // v4.0.7 / v4.0.9 / v4.0.11
-            try need("ui.control"); return try await UIControl.shared.run(tool, a)
+            try need("ui.control"); return try await UIControl.shared.run(tool, a, ticket: ticket)
         case "phone_status", "phone_control", "phone_rules", "phone_history":   // v4.0.12 全面控制电话（巨魔）
             try need("phone.control"); return try await PhoneControl.shared.run(tool, a)
         default: throw BridgeError(msg: "这台手机不支持 \(tool)")

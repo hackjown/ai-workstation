@@ -1148,6 +1148,7 @@ class DeviceHub:
         self.ui_screens: dict[str, list] = {}   # v4.0.23: device_id -> [w, h] screen points (from a screenshot)
         self.ui_scales: dict[str, float] = {}   # v4.0.23: device_id -> the last screenshot's image px per point
         self.ui_seqs: dict[str, str] = {}       # v4.0.58: device_id -> seq of the last tree kept ("" = device sent none)
+        self.live_writers = {}  # physical device -> active voice intent, across calls
         self._reload()
 
     # ------------------------------------------------------------- persistence (v3.9.28)
@@ -1185,7 +1186,8 @@ class DeviceHub:
             self.pending.pop(cid, None)
         elif not p["future"].done():
             p["future"].set_result(res)
-        self._persist()
+        if not p.get("fast"):
+            self._persist()
 
     # ------------------------------------------------------------- registry
     def known(self) -> list[dict]:
@@ -1199,8 +1201,13 @@ class DeviceHub:
 
     async def register(self, device_id: str, platform: str, caps: list[str], send: Callable, name: str = "",
                        features: Optional[dict] = None) -> int:
-        self.online[device_id] = {"send": send, "platform": platform, "caps": list(caps or []), "name": name,
-                                  "features": features or {}}
+        prev = self.online.get(device_id)
+        if prev and prev["send"] is not send:
+            self._end_live_connection(device_id)
+            prev = None
+        connection = prev["connection"] if prev else uuid.uuid4().hex
+        self.online[device_id] = {"connection": connection, "send": send, "platform": platform,
+                                  "caps": list(caps or []), "name": name, "features": features or {}}
         rec = {"id": device_id, "platform": platform, "name": name or platform, "caps": list(caps or []),
                "features": features or {}, "last_seen": time.time()}
         self.store.kv_set("devices", [d for d in self.known() if d["id"] != device_id] + [rec])
@@ -1210,9 +1217,17 @@ class DeviceHub:
         cur = self.online.get(device_id)
         if cur and (send is None or cur["send"] is send):
             self.online.pop(device_id, None)
-            for p in self.pending.values():   # calls sent to a device that dropped go back to the queue
-                if p.get("sent_to") == device_id and not _done(p):
+            self._end_live_connection(device_id)
+            for p in self.pending.values():
+                if p.get("sent_to") == device_id and not p.get("live") and not _done(p):
                     p["sent_to"] = None
+
+    def _end_live_connection(self, device_id: str):
+        for cache in (self.ui_seqs, self.ui_trees, self.ui_screens, self.ui_scales):
+            cache.pop(device_id, None)
+        for cid, p in list(self.pending.items()):
+            if p.get("live") and p.get("sent_to") == device_id and not _done(p):
+                self._finish(cid, {"ok": False, "error": "设备掉线，执行结果未知，请重新查看", "offline": True})
 
     def _pick(self, cap: str, device_id: str = "") -> Optional[str]:
         for did, d in self.online.items():
@@ -1221,21 +1236,26 @@ class DeviceHub:
         return None
 
     async def _send(self, did: str, cid: str, p: dict) -> bool:
+        send = self.online.get(did, {}).get("send")
+        if send is None:
+            return False
         try:
-            await self.online[did]["send"]({"type": "call", "id": cid, "tool": p["tool"], "args": p["args"],
-                                            "expires_at": p["expires"]})
+            if p.get("live"):
+                p["sent_to"] = did  # a disconnect can arrive before send() returns
+            await send({"type": "call", "id": cid, "tool": p["tool"], "args": p["args"],
+                        "expires_at": p["expires"], **({"live": p["live"]} if p.get("live") else {})})
             p["sent_to"] = did
             return True
         except Exception as e:  # noqa: BLE001
             log.info("device %s send failed: %s", did, e)
-            self.unregister(did)
+            self.unregister(did, send)
             return False
 
     async def flush(self, device_id: str) -> int:
         self.expire()
         n = 0
         for cid, p in list(self.pending.items()):
-            if p.get("sent_to") or _done(p):
+            if p.get("live") or p.get("sent_to") or _done(p):
                 continue
             if self._pick(p["cap"], p.get("device_id") or "") == device_id and await self._send(device_id, cid, p):
                 n += 1
@@ -1248,12 +1268,20 @@ class DeviceHub:
                 if not _done(p):
                     self._finish(cid, {"ok": False, "error": "设备不在线，超过等待时间没有执行", "expired": True})
                 self.pending.pop(cid, None)
-                self._persist()
+                if not p.get("fast"):
+                    self._persist()
 
     # ------------------------------------------------------------- calls
-    async def call(self, tool: str, args: dict, ttl: Optional[float] = None, device_id: str = "", fast: bool = False) -> dict:
+    async def call(self, tool: str, args: dict, ttl: Optional[float] = None, device_id: str = "", fast: bool = False, *, live: Optional[dict] = None) -> dict:
         """fast (v3.9.28 phone fast path): wait at most AIW_DEVICE_FAST_TTL (wake push first), then
         "手机 App 未连接/不在前台"; a fast call is not persisted and is dropped when it times out."""
+        live_args = {"live": live} if live else {}
+        if live:
+            fast = True
+            if not device_id or device_id not in self.online:
+                return {"ok": False, "error": "设备离线，请重新连接", "offline": True}
+            if live.get("connection") and live["connection"] != self.online[device_id].get("connection"):
+                return {"ok": False, "error": "设备已重连，请重新查看", "offline": True}
         if tool not in TOOLS:
             return {"ok": False, "error": f"未知的设备工具 {tool}"}
         cap = TOOLS[tool][0]
@@ -1261,7 +1289,7 @@ class DeviceHub:
             if not ui_settings(self.store)["enabled"]:
                 return {"ok": False, "error": "「iPhone 界面控制」已在 设置 › 进阶 里关闭"}
             if tool in CANVAS_TOOLS:   # v4.0.23 画面模式 gestures
-                return await self._canvas_call(tool, args or {}, ttl, device_id, fast)
+                return await self._canvas_call(tool, args or {}, ttl, device_id, fast, live)
             shot = {}
             if tool == "ui_screenshot" and (args or {}).get("region"):   # v4.0.23: a high-res crop (+ grid)
                 shot = {"region": args["region"], "grid": bool(args.get("grid"))}
@@ -1269,10 +1297,11 @@ class DeviceHub:
             err, args = validate_ui(tool, args or {}, self.last_tree(device_id) if tool == "ui_type" else "")
             if err:
                 return {"ok": False, "error": err, "bad_args": True}
-            self._fill_seq(tool, args, device_id)
+            if not live:
+                self._fill_seq(tool, args, device_id)
             old_tree = self.last_tree(device_id)
-            res = await self._call(tool, args, ttl, device_id, fast)
-            res = await self._stale(tool, res, device_id, args=args, old_tree=old_tree, ttl=ttl, fast=fast)
+            res = await self._call(tool, args, ttl, device_id, fast, **live_args)
+            res = await self._stale(tool, res, device_id, args=args, old_tree=old_tree, ttl=ttl, fast=fast, remap=not live)
             self._ui_last(tool, res)
             self._keep_tree(device_id, res)
             if shot and res.get("ok") and isinstance(res.get("result"), dict):
@@ -1291,10 +1320,11 @@ class DeviceHub:
                 return {"ok": False, "error": OLD_MAC_NOTE.format(what="按字点击（mac_click text）"), "bad_args": True}
             if tool == "mac_open" and args.get("background") and self._mac_feature(device_id, "open_background") is False:
                 args = {k: v for k, v in args.items() if k != "background"}   # an older app opens it the usual way
-            self._fill_seq(tool, args, device_id)
+            if not live:
+                self._fill_seq(tool, args, device_id)
             old_tree = self.last_tree(device_id)
-            res = await self._call(tool, args, ttl, device_id, fast)
-            res = await self._stale(tool, res, device_id, args=args, old_tree=old_tree, ttl=ttl, fast=fast)
+            res = await self._call(tool, args, ttl, device_id, fast, **live_args)
+            res = await self._stale(tool, res, device_id, args=args, old_tree=old_tree, ttl=ttl, fast=fast, remap=not live)
             if tool != "mac_screenshot":
                 self._ui_last(tool, res)
             self._keep_tree(device_id, res)
@@ -1306,22 +1336,23 @@ class DeviceHub:
             return await self._call(tool, args, ttl, device_id, fast)
         return await self._call(tool, args, ttl, device_id, fast)
 
-    async def _canvas_call(self, tool: str, args: dict, ttl: Optional[float], device_id: str, fast: bool) -> dict:
+    async def _canvas_call(self, tool: str, args: dict, ttl: Optional[float], device_id: str, fast: bool, live=None) -> dict:
         """v4.0.23: draw / drag / pinch / slider -> dense screen-point polylines (prepare_canvas) -> the phone's
         IOHID gesture player. The result carries the region's pixel change (region_change) and, for ui_slider, passed."""
+        live_args = {"live": live} if live else {}
         key = device_id or ""
         pre_tree = self.last_tree(device_id)
-        err, ptool, pargs = prepare_canvas(tool, args, pre_tree, self.ui_screens.get(key) or self.ui_screens.get(""),
-                                           self.ui_scales.get(key) or self.ui_scales.get("") or 1.0)
+        err, ptool, pargs = prepare_canvas(tool, args, pre_tree, self.ui_screens.get(key),
+                                           self.ui_scales.get(key) or 1.0)
         if err:
             return {"ok": False, "error": err, "bad_args": True}
-        res = await self._call(ptool, pargs, ttl, device_id, fast, cap="ui.control")
+        res = await self._call(ptool, pargs, ttl, device_id, fast, cap="ui.control", **live_args)
         if not res.get("ok") and "不支持" in str(res.get("error") or ""):
             if ptool == "ui_drag":   # an older phone app: a straight timed swipe is the nearest it can do
                 p = pargs["path"]
                 res = await self._call("ui_swipe", {"x1": p[0][0], "y1": p[0][1], "x2": p[-1][0], "y2": p[-1][1],
                                                     "duration_ms": int(min(3000, max(50, sum(pargs["dts"]))))},
-                                       ttl, device_id, fast, cap="ui.control")
+                                       ttl, device_id, fast, cap="ui.control", **live_args)
                 if res.get("ok") and isinstance(res.get("result"), dict):
                     res["result"]["note"] = OLD_APP_NOTE.format(tool=tool) + "；已改用直线滑动代替"
             else:
@@ -1352,7 +1383,7 @@ class DeviceHub:
                 if r.get("jpeg_b64") and _num(r.get("scale")):
                     self.ui_scales[key] = self.ui_scales[""] = float(r["scale"])
             tree = r.get("tree") if isinstance(r.get("tree"), str) else r.get("text") if isinstance(r.get("text"), str) else None
-            if tree:
+            if tree is not None:
                 key = device_id or str(res.get("device") or "")
                 self.ui_trees[key] = tree[:20000]
                 self.ui_trees[""] = tree[:20000]
@@ -1373,7 +1404,7 @@ class DeviceHub:
         return bool((online[0].get("features") or {}).get(key))
 
     def last_tree(self, device_id: str = "") -> str:
-        return self.ui_trees.get(device_id or "", "") or self.ui_trees.get("", "")
+        return self.ui_trees.get(device_id or "", "")
 
     def last_seq(self, device_id: str = "") -> str:
         return self.ui_seqs.get(device_id or "", "") if device_id else self.ui_seqs.get("", "")
@@ -1387,7 +1418,7 @@ class DeviceHub:
                 args["seq"] = seq
 
     async def _stale(self, tool: str, res: dict, device_id: str = "", args: Optional[dict] = None,
-                     old_tree: str = "", ttl: Optional[float] = None, fast: bool = False) -> dict:
+                     old_tree: str = "", ttl: Optional[float] = None, fast: bool = False, remap: bool = True) -> dict:
         """v4.0.58: the device refused an index action because its screen changed ("STALE ..."): nothing ran. Read the
         new tree and hand it back with the refusal, so the next step picks from what is on screen now."""
         if not (isinstance(res, dict) and not res.get("ok") and str(res.get("error") or "").startswith(STALE_MARK)):
@@ -1409,7 +1440,7 @@ class DeviceHub:
         # the seq while the element is still there. When the element the index named (same role + text) is exactly once
         # in the new tree, act on it at its new index instead of refusing.
         again = remap_index(old_tree, tree if isinstance(tree, str) else "", (args or {}).get("index"))
-        if again is not None and r.get("seq"):
+        if remap and again is not None and r.get("seq"):
             new_args = {**(args or {}), "index": again[0], "seq": r["seq"]}
             res2 = await self._call(tool, new_args, ttl, device_id, fast)
             if isinstance(res2, dict) and res2.get("ok"):
@@ -1431,7 +1462,7 @@ class DeviceHub:
             log.info("ui last: %s", e)
 
     async def _call(self, tool: str, args: dict, ttl: Optional[float], device_id: str, fast: bool,
-                    cap: Optional[str] = None) -> dict:
+                    cap: Optional[str] = None, live=None) -> dict:
         cap = cap or TOOLS[tool][0]
         from . import phone_safety as _psf   # v4.0.23 安全限制: no bank / payment / securities app, in every mode
         from . import mac_safety as _msf   # v4.0.48: the same list for the Mac
@@ -1444,20 +1475,29 @@ class DeviceHub:
         ttl = (self.fast_ttl if fast else self.ttl) if ttl is None else ttl
         cid = uuid.uuid4().hex[:12]
         fut = asyncio.get_running_loop().create_future()
-        p = {"tool": tool, "args": args or {}, "cap": cap, "expires": time.time() + ttl, "future": fut,
+        p = {"live": live, "tool": tool, "args": args or {}, "cap": cap, "expires": time.time() + ttl, "future": fut,
              "sent_to": None, "device_id": device_id, "fast": fast}
         self.pending[cid] = p
-        self._persist()
-        did = self._pick(cap, device_id)
-        if not (did and await self._send(did, cid, p)):
-            await self._ask_open_app(tool)
+        if not fast:
+            self._persist()
         try:
+            did = self._pick(cap, device_id)
+            if not (did and await self._send(did, cid, p)):
+                if live:
+                    return {"ok": False, "error": "设备离线，已取消操作", "offline": True}
+                await self._ask_open_app(tool)
             res = await asyncio.wait_for(asyncio.shield(fut), ttl + 1)
+            if live and res.get("expired"):
+                raise asyncio.TimeoutError
         except asyncio.TimeoutError:
+            if live:
+                await self.cancel_live(device_id, live["intent"])
+                return {"ok": False, "error": "等待设备超时，结果未知，不要重复提交", "uncertain": True}
             res = {"ok": False, "error": "设备不在线，超过等待时间没有执行", "expired": True}
         finally:
             self.pending.pop(cid, None)
-            self._persist()
+            if not fast:
+                self._persist()
         if fast and res.get("expired"):
             res = {"ok": False, "error": "手机 App 未连接/不在前台", "expired": True, "offline": True}
         return res
@@ -1531,6 +1571,14 @@ class DeviceHub:
         return res
 
     # ------------------------------------------------------------- v4.0.48 stop / Mac status
+    async def cancel_live(self, device_id: str, intent: str) -> None:
+        d = self.online.get(device_id)
+        if d and intent:
+            try:
+                await asyncio.wait_for(d["send"]({"type": "cancel", "intent": intent}), 1.0)
+            except Exception as exc:
+                log.info("live cancel failed: %s", exc)
+
     async def cancel_device(self, device_id: str = "", reason: str = "") -> int:
         """Barge-in: tell the device(s) to drop the action they are running ({"type":"cancel"}); the waiting calls to
         that device end at once with ok=false cancelled. Returns how many calls were cancelled."""
@@ -1604,7 +1652,7 @@ class DeviceHub:
     async def on_result(self, device_id: str, msg: dict) -> bool:
         cid = str(msg.get("id") or "")
         p = self.pending.get(cid)
-        if not p or _done(p):
+        if not p or _done(p) or (p.get("device_id") and p["device_id"] != device_id):
             return False
         from . import phone_safety as _psf   # v4.0.23: a denied app's tree / screenshot never goes further
         msg = _psf.scrub(self.store, str(p.get("tool") or ""), msg, device_id)

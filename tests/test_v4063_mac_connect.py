@@ -8,7 +8,7 @@ MAC = ROOT / "apps/mac/Sources"
 
 def test_version():
     info = (ROOT / "apps/mac/Info.plist").read_text(encoding="utf-8")
-    assert re.search(r"<string>4\.0\.6\d</string>", info) and re.search(r"<string>1[3-9]\d</string>", info)
+    assert re.search(r"<string>4\.0\.[6-9]\d</string>", info) and re.search(r"<string>1[3-9]\d</string>", info)
 
 
 def test_connect_status_and_log():

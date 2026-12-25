@@ -6,3 +6,5 @@ __pycache__/
 .pytest_cache/
 apps/ios/build/
 apps/ios/*.ipa
+apps/mac/build/
+apps/mac/AIW-mac.zip

@@ -28,7 +28,7 @@ def test_ios_canvas_uses_play_route_and_auto_region():
     ui = (ROOT / "apps/ios/Sources/UIControl.swift").read_text(encoding="utf-8")
     assert 'func play(_ steps: [Step]' in ui and "private func play(" not in ui
     assert '["ui_drag", "ui_draw", "ui_swipe"].contains(tool)' in ui
-    assert 'if skipTree(frontBundle() ?? "") { return }' in ui
+    assert 'if skipTree(frontBundle() ?? "") { throw Fail(msg: "STALE' in ui
     assert "n.frame.width >= sc.width * 0.95 && n.frame.height >= sc.height * 0.85" in ui
     assert 'else if offScreen { line += " (屏外)" }' in ui
 

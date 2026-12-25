@@ -126,6 +126,8 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     @Published var ended = false
     @Published var error = ""
     @Published var seconds = 0
+    @Published var screenState: JSON = [:]
+    @Published var guideImage: UIImage?
     @Published var thinking = false   // v4.0.17: the user finished a sentence / a tool runs, no answer yet (球球 思考)
     @Published var hearing = false    // v4.0.17: the user is talking (a partial user transcript)
     @Published var reconnecting = false
@@ -615,6 +617,7 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     func finish() {
         guard !ended else { return }
         ended = true
+        screenState = [:]; guideImage = nil
         stopPlayback()
         clock?.invalidate(); pinger?.invalidate(); micChecker?.invalidate()
         restartWork?.cancel()
@@ -760,7 +763,11 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
 
     private func on(_ o: JSON) {
         switch o.s("type") {
+        case "screen_state":
+            guideImage = Data(base64Encoded: o.s("jpeg")).flatMap { UIImage(data: $0) }
+            screenState = o.filter { $0.key != "jpeg" }
         case "ready":
+            if o.b("screen_control") && screenState.isEmpty { screenState = ["state": "ready"] }
             let resumed = o.b("resumed")
             if !o.s("resume_token").isEmpty { resumeToken = o.s("resume_token") }
             reconnecting = false; reconnectTries = 0; reconnectSince = nil; lastPong = Date()
@@ -983,6 +990,15 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         voice.speak(u)
     }
 
+    func screenCommand(_ action: String) {
+        if action == "stop" {
+            screenState["state"] = "stopping"
+            guideImage = nil
+        }
+        send(["type": "screen_command", "action": action, "enabled": !screenState.b("teaching"),
+              "token": screenState.s("token")])
+    }
+
     func interrupt() {
         stopPlayback()
         send(["type": "interrupt"])
@@ -1100,6 +1116,53 @@ struct CallCameraPreview: UIViewRepresentable {
     func updateUIView(_ uiView: PreviewView, context: Context) {}
 }
 
+private struct CallScreenPanel: View {
+    @ObservedObject var c: CallEngine
+    private var m: JSON { c.screenState }
+    private var status: String {
+        let prefix = ["mac": "Mac · ", "iphone": "iPhone · "][m.s("device")] ?? ""
+        let label = ["paused": "已暂停", "stopped": "已停止", "stopping": "停止中", "confirm": "待口头确认",
+                     "expired": "未确认填入，请重看", "filled": "已输入，请核对", "transfer": "跨端填入"]
+        return prefix + (label[m.s("state")] ?? (m.b("teaching") ? "只读教学" : "屏幕控制"))
+    }
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack {
+                Text(status).font(.footnote).lineLimit(2).minimumScaleFactor(0.8)
+                Spacer()
+                Button(m.b("teaching") ? "退出教学" : "教学") { c.screenCommand("teaching") }
+                    .buttonStyle(.bordered)
+                Button("停止操作") { c.screenCommand("stop") }
+                    .buttonStyle(.borderedProminent).tint(.red)
+            }
+            if let image = c.guideImage {
+                Image(uiImage: image).resizable().scaledToFit()
+                    .overlay(GeometryReader { g in
+                        Circle().stroke(Color.orange, lineWidth: 4).frame(width: 26, height: 26)
+                            .position(x: g.size.width * CGFloat(m.d("nx") / 1000),
+                                      y: g.size.height * CGFloat(m.d("ny") / 1000))
+                    })
+                    .frame(maxHeight: 220)
+                HStack {
+                    Text(m.s("hint")).lineLimit(3)
+                    Button("收起") { c.screenCommand("dismiss") }
+                }
+            } else if m.s("state") == "transfer" {
+                Text((m.s("target") == "mac" ? "Mac" : "iPhone") + " · " + m.s("app") + " · " + m.s("field"))
+                    .font(.caption).lineLimit(2)
+                ScrollView { Text(m.s("text")).frame(maxWidth: .infinity, alignment: .leading) }.frame(height: 74)
+                HStack {
+                    Button("取消") { c.screenCommand("dismiss") }
+                    Button("确认填入，不发送") { c.screenCommand("fill") }.buttonStyle(.borderedProminent)
+                }
+            }
+        }
+        .font(.subheadline).padding(12)
+        .background(Color.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 18))
+        .padding(.horizontal, 16)
+    }
+}
+
 struct CallView: View {
     var video: Bool = true
     @StateObject private var c: CallEngine
@@ -1142,7 +1205,10 @@ struct CallView: View {
                 }
                 .padding(.top, 8)
                 Spacer()
-                if !c.cameraOn {
+                if !c.screenState.isEmpty && !c.ended {
+                    CallScreenPanel(c: c)
+                }
+                if !c.cameraOn && c.guideImage == nil && c.screenState.s("state") != "transfer" {
                     // v4.0.17: the real 球球 (MateView = mate.html, the home's white face in the amber ring), its face
                     // following the call, breathing a little bigger while it talks
                     MateView(status: "", threadId: nil, bus: false, animate: true, mood: mood)

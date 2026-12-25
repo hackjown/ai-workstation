@@ -122,6 +122,16 @@ final class MacControl: ObservableObject {
         if !Self.quick, ["mac_press", "mac_click", "mac_type", "mac_key", "mac_drag", "mac_scroll"].contains(tool) {
             pixBefore = await pixelSig()
         }
+        try check(gen)
+        if let live = a["_live"] as? JSON, !live.isEmpty, tool != "mac_tree" {
+            if !live.s("foreground").isEmpty && live.s("foreground") != frontApp()?.bundleIdentifier {
+                throw MacError("STALE 前台应用已改变，请重新查看")
+            }
+            if let size = live["screen"] as? [Double], let sz = NSScreen.screens.first?.frame.size,
+               size != [Double(sz.width), Double(sz.height)] {
+                throw MacError("STALE 屏幕尺寸已改变，请重新查看")
+            }
+        }
         switch tool {
         case "mac_tree": return try tree(maxDepth: a.i("max_depth") ?? 30, maxNodes: a.i("max_nodes") ?? 250)
         case "mac_screenshot": return try await screenshot(maxSide: a.i("max_side") ?? 1440, quality: a.d("quality") ?? 0.6)

@@ -44,7 +44,7 @@ DEFAULT_FPS = 1.0
 DEFAULT_MAC_FPS = 1.5
 DEFAULT_MINUTES = 10.0
 MAX_FPS = 2.0
-TREE_EVERY_S = 6.0          # tree context while frames go out
+TREE_EVERY_S = 10.0         # tree context while frames go out (v4.0.78: less redundant text token churn)
 TREE_ONLY_EVERY_S = 2.5     # tree context when the backend takes no images / the video budget is spent
 TREE_MAX_CHARS = 2500
 MAC_TREE_MAX_CHARS = 6000
@@ -208,11 +208,12 @@ for _spec in SCREEN_TOOL_SPECS:
 SCREEN_TOOLS = tuple(t["function"]["name"] for t in SCREEN_TOOL_SPECS)
 
 NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac 上直接操作时，按以下铁律执行：\n"
-        "用户要教学或指位置时只用 screen_guide 标注，等用户自己点。跨设备转填文字使用 screen_transfer，不能自动发送。\n"
+        "- **仅在用户明确说「教我点 / 指给我看、我自己点」或开启教学模式时才用 screen_guide**；用户说「帮我做题 / 在文档旁边写批注 / 标注过程 / 你来操作」是让你直接动手做，严禁调用 screen_guide。跨设备转填文字用 screen_transfer，不能自动发送。\n"
+        "- **单设备原则**：同一时刻只能控制一台设备（iPhone 或 Mac），严禁并行调用两次 screen_control(start) 连两台设备，也绝不能说「两台都已连接成功」；切换设备时会断开上一台。\n"
         "【静默执行与事实汇报铁律】\n"
-        "- 多步操作、画画、跨页面搜索、或需要看画面找按钮的任务，优先直接调用 screen_do(goal=..., device=\"iphone\" 或 \"mac\") 一次静默做完并看画面核实；单步简单操作（如只打开一个 App、回桌面、滚一下）可直接用 screen_open / screen_tap / screen_type / screen_scroll / screen_key / screen_draw / screen_plan。\n"
+        "- 多步操作、画画、跨页面搜索、Word 文档精准填表/填括号、或无控件列表的 App（如微信聊天列表），优先直接调用 screen_do(goal=..., device=\"iphone\" 或 \"mac\") 一次静默做完并看画面核实；单步简单操作（如只打开一个 App、回桌面、滚一下）可直接用 screen_open / screen_tap / screen_type / screen_scroll / screen_key / screen_draw / screen_plan。\n"
         "- 执行期间保持安静，**不要播报中间进度**（不要说「正在点」「正在滑」「再试一次」「马上为您打开」），也不要在工具返回结果前抢先说已经做好。\n"
-        "- **严禁说假话**：仅当工具返回「已完成（已看画面核实）」或直接读到目标状态后，才用一句简短事实告诉用户结果；「已完成设备动作」仅表示已执行，不能推断目标达成。工具返回「未生效」、报错或「未完成」时，必须如实告诉用户没做成或卡在哪里，绝不能把没做成的事说成已完成。\n"
+        "- **严禁说假话或自相矛盾**：仅当工具返回「已完成（已看画面核实）」或直接读到目标状态后，才用一句简短事实告诉用户结果；「已完成设备动作」仅表示已执行，不能推断目标达成。工具返回「未生效」、报错或「未完成」时，必须如实告诉用户没做成或卡在哪里，绝不能前一句说没做好、后一句又说已填好。\n"
         "- **严禁没调工具就假装已在前台**：用户说「打开 XX」时，只要当前前台不是 XX，必须立刻调用 screen_open(app=\"XX\")，绝不能凭猜测说「已经在前台了」。\n"
         "- **查询/查看类命令直接报真实结果**：执行完查看磁盘、内存、日志、网页等操作后，直接读工具返回的最新内容或最新画面说出具体真实数据，不要只说「命令已经执行了」或让用户自己看屏幕。\n"
         "- 用户说「停」「不对」「等等」时立刻停下听用户说。发送消息、提交订单、付款、删除类操作必须先口头确认，用户同意后带 confirmed=true；"
@@ -224,6 +225,8 @@ NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac �
         "- 打开 App 不确定 bundle id 时只给 app 名字（如 screen_open(app=\"飞猪旅行\")），不要编 bundle id；在 Mac 浏览器里搜索可直接 screen_open(url=\"https://www.google.com/search?q=<关键词>\")；在搜索框/地址栏输入关键词回车（带 index）是搜索，不用先问用户。\n"
         "- 没调用工具、或工具结果不是「已完成」、或写着「未生效」「界面没有变化」时，不要说「已经打开了」「弹窗关掉了」，照实说没成功并换个方法。\n"
         "- 点链接/按钮优先用控件列表里的 index；App 没有控件列表（微信等只给空列表）时看画面用 screen_tap(nx, ny)（0-1000 比例坐标），输入文字可直接 screen_type(nx, ny, text=..., enter=...)。\n"
+        "- **严禁在同一轮同时并发调用 screen_tap 和 screen_type**（点歪或点击未生效时会导致在错误光标处乱输字）：要点击输入框再输入，直接用一次 screen_type(index=...) 或 screen_type(nx=..., ny=..., text=...) 完成。\n"
+        "- **Word / Pages / WPS 等文档精准填括号/改字**：如果目标题目已在画面中，不要先滚动页面；优先用 screen_do 或键盘 `cmd+f` 搜索题号定位 + `escape` + 方向键精准移入括号内，不要靠像素反复盲点小括号。\n"
         "- 改出发地/目的地这类城市：先点城市，进入选城页后用 screen_type(index=选城页搜索框序号, text=城市名)，再点搜索结果里的那个城市，不要回车乱搜。\n"
         "- 用户自己切了 App 或问「看到这个程序了吗」时，先 screen_look 读当前前台 App 再回答，别按旧的控件列表说话；"
         "用户说「在输入框/对话框里输入 XX」或「我已经点到输入框了」，就直接 screen_type(text=XX) 不给 index（输入到光标所在处），不要反问。\n"
@@ -310,7 +313,7 @@ class FrameThrottle:
 
 
 FRAME_SAME_DIFF = 1.2      # v4.0.56: mean grey-level change (0-255) below which a frame counts as unchanged
-FRAME_KEEPALIVE_S = 8.0    # an unchanged screen still sends one frame this often
+FRAME_KEEPALIVE_S = 12.0   # an unchanged screen still sends one frame this often (v4.0.78: save idle tokens)
 
 
 def frame_signature(b64: str) -> Optional[bytes]:
@@ -864,6 +867,8 @@ class ScreenControl:
         self.seen_partial = False
         self.pending_confirm = None
         self.receipt = Receipt("unverified")
+        self._last_failed_tap_at = 0.0
+        self._last_failed_tap_epoch = -1
         self.halt_until = 0.0
         self.last_tree_hash = ""
         self.last_tree_at = 0.0
@@ -1014,6 +1019,7 @@ class ScreenControl:
         connection = online[avail[device]].get("connection", "") if isinstance(online, dict) else ""
         if self.active and self.device == device and self.device_id == avail[device] and self.connection == connection:
             return f"已经在控制{'iPhone' if device == 'iphone' else ' Mac'}了"
+        prev_device = self.device if self.active else ""
         await self.stop(quiet=True)
         if self._stopped():
             return "控屏已暂停"
@@ -1023,6 +1029,8 @@ class ScreenControl:
         self.force_frame = True
         self.fg = self.bundle = self.seen_seq = self.seen_tree = ""
         self.pending_confirm = None
+        self._last_failed_tap_at = 0.0
+        self._last_failed_tap_epoch = -1
         self.connection = connection
         self.device, self.device_id, self.active = device, avail[device], True
         fps = self.cfg["mac_fps"] if device == "mac" else self.cfg["fps"]
@@ -1035,7 +1043,11 @@ class ScreenControl:
         name = "iPhone" if device == "iphone" else "Mac"
         mode = "画面和控件列表" if self.video_ok() and not self.throttle.exhausted() else "控件列表（不发画面）"
         front_note = f"（当前前台：{self.fg}）" if self.fg else ""
-        return (f"开始控制 {name}{front_note}：接下来你会持续收到它的{mode}。"
+        switch_note = ""
+        if prev_device and prev_device != device:
+            prev_name = "iPhone" if prev_device == "iphone" else "Mac"
+            switch_note = f"（已从 {prev_name} 切换到 {name}：同一时刻只能控制一台设备，{prev_name} 已断开）"
+        return (f"开始控制 {name}{front_note}{switch_note}：接下来你会持续收到它的{mode}。"
                 "要操作其他 App 时请先 screen_open 或 screen_do，不要猜测它已在前台。")
 
     async def stop(self, quiet: bool = False) -> str:
@@ -1239,7 +1251,8 @@ class ScreenControl:
         if name not in SCREEN_TOOLS:
             return f"没有这个工具：{name}"
         if name == "screen_guide":
-            self.teaching = True
+            # v4.0.78: a one-off model screen_guide call must NOT lock self.teaching=True permanently;
+            # only the user's explicit UI toggle (client_event teaching=True) locks read-only teaching mode.
             self.draft = self.pending_confirm = None
         if self.teaching and name not in ("screen_guide", "screen_look"):
             return "只读教学中，不能操作设备。请用 screen_guide 标注，等待用户自己点击"
@@ -1303,8 +1316,17 @@ class ScreenControl:
                 if not self.screen_pts:
                     return "无法确认屏幕尺寸，请重新查看"
         a = self._to_points(name, a)   # v4.0.65: 0-1000 picture positions -> screen points
+        if (name == "screen_type" and a.get("index") is None and a.get("x") is None and a.get("_draft") is None
+                and self._last_failed_tap_epoch == self._epoch
+                and (time.monotonic() - self._last_failed_tap_at) < 2.5):
+            # v4.0.78: block a blind screen_type queued right behind a failed screen_tap in the same turn
+            self._last_failed_tap_at = 0.0
+            self.receipt = Receipt("failed", "前一步点击未生效，已取消盲输")
+            return "上一步点击未生效，已取消紧随其后的盲输（避免在错误光标位置输入）。请先确认焦点位置，或直接用 screen_type(nx=..., ny=..., text=...) 一步完成。"
         err, tool, raw = route(self.device, name, a, self.store)
         if err:
+            if name == "screen_tap":
+                self._last_failed_tap_at, self._last_failed_tap_epoch = time.monotonic(), self._epoch
             return err
         tree = self.seen_tree
         if not tree and not hasattr(self.hub, "live_writers") and self.hub is not None:
@@ -1323,6 +1345,11 @@ class ScreenControl:
         prev_tree_hash = self.last_tree_hash
         had_disabled_undo = _undo_disabled(tree) if tool in ("ui_drag", "mac_drag", "ui_draw") else False
         res, out, t = await self._exec(tool, raw, tree)
+        if name == "screen_tap":
+            if self.receipt.state in ("dispatched", "verified"):
+                self._last_failed_tap_at = 0.0
+            else:
+                self._last_failed_tap_at, self._last_failed_tap_epoch = time.monotonic(), self._epoch
         if tool in ("ui_drag", "mac_drag", "ui_draw") and isinstance(res, dict) and res.get("ok"):
             # v4.0.67/v4.0.69: detect both unchanged canvas AND canvas-pan without drawing (Undo still disabled)
             rr = res.get("result") if isinstance(res.get("result"), dict) else {}
@@ -1350,10 +1377,14 @@ class ScreenControl:
                     lab = _db._tree_label(tree, None, raw.get("x"), raw.get("y"))
                 out += (f"。({raw.get('x')},{raw.get('y')}) 下面是{('「' + lab[:20] + '」') if lab else '没有文字的区域'}，"
                         "可能没点到按钮：对照刚发来的画面重新找目标的位置（或用控件列表的序号），别再点同一处")
-        # v4.0.58: a step refused as stale (the screen changed under its index) comes back with the new tree too
+        # v4.0.58 / v4.0.78: attach the tree after an action or stale refusal, but deduplicate unchanged trees across
+        # repeated in-page actions (tap/swipe/scroll/drag/draw/key/type) so multi-step calls don't burn millions of
+        # duplicate text tokens (still attach full tree on open_app / screen_look / stale).
         if isinstance(t, str) and t.strip() and isinstance(res, dict) and (res.get("ok") or res.get("stale")):
-            if tool in ("ui_drag", "mac_drag", "ui_draw") and res.get("ok") and self.last_tree_hash == prev_tree_hash and prev_tree_hash:
-                out += "\n（控件列表未变）"
+            if (res.get("ok") and not tool.endswith("_tree") and tool not in ("ui_open_app", "mac_open")
+                    and self.last_tree_hash == prev_tree_hash and prev_tree_hash):
+                seq_note = f"，seq={self.seen_seq}" if self.seen_seq else ""
+                out += f"\n（控件列表未变{seq_note}）"
             else:
                 seq_note = f" seq={self.seen_seq}" if self.seen_seq else ""
                 out += "\n【屏幕控件】" + seq_note + "\n" + compact_tree(t, self.tree_limit)
@@ -1433,7 +1464,11 @@ class ScreenControl:
                 current = getattr(self.hub, "last_seq", lambda d: seq)(self.device_id)
                 if current != seq or seq != self.seen_seq:
                     self.receipt = Receipt("failed", "控件序号已过期")
-                    return {"ok": False, "stale": True}, "画面已经变了，请重新读取控件树", ""
+                    latest_t = "" if self.seen_partial else (getattr(self.hub, "last_tree", lambda d: "")(self.device_id) or self.seen_tree)
+                    if latest_t and current:
+                        self.seen_seq = current
+                        self.seen_tree = latest_t
+                    return {"ok": False, "stale": True}, "画面已经变了，已附最新控件列表，请按新序号或坐标重新操作", latest_t
                 if seq:
                     raw = {**raw, "seq": seq}
             self._invalidate()

@@ -1002,6 +1002,23 @@ def tool_args_text(name: str, args: Any) -> str:
         return _one_line(a, 160)
 
 
+def _screen_tool_detail(name: str, args: Any, out: Any) -> str:
+    """v4.0.78: safe diagnostic summary for screen_* tools on the call timeline (no user text / tree dumps)."""
+    a = args if isinstance(args, dict) else {}
+    safe: dict = {}
+    for k in ("device", "action", "index", "nx", "ny", "x", "y", "direction", "key", "app", "seq", "confirmed", "max_steps"):
+        if k in a and a[k] is not None and a[k] != "":
+            safe[k] = a[k]
+    for k in ("text", "goal", "hint"):
+        if isinstance(a.get(k), str) and a[k]:
+            safe[k] = f"<{len(a[k])}字>"
+    head = str(out or "").split("\n【屏幕控件】", 1)[0].split("\n（控件列表未变", 1)[0]
+    head = re.sub(r"\d{4,8}", "***", head)
+    arg_s = (" " + json.dumps(safe, ensure_ascii=False)) if safe else ""
+    out_s = _one_line(head, 90)
+    return f"{arg_s} → {out_s}" if out_s else arg_s
+
+
 class ToolBridge:
     """Functions a call may use: tasks (auto/iPhone/VM), verbal confirmation, optional Home Assistant and iPhone quick actions."""
     MAX_TASKS = 5
@@ -1034,7 +1051,8 @@ class ToolBridge:
             if d is not None:
                 with contextlib.suppress(Exception):
                     blocked = name == "create_aiw_task" and str(out).startswith("没有交给后台")
-                    detail = "" if name.startswith("screen_") else f" {tool_args_text(name, args)} → {_one_line(out, 160)}"
+                    detail = (_screen_tool_detail(name, args, out) if name.startswith("screen_")
+                              else f" {tool_args_text(name, args)} → {_one_line(out, 160)}")
                     d.ev(f"tool {name}{detail} ({(time.time() - t0) * 1000:.0f}ms)"
                          + (" [控屏中，已拦截交给后台]" if blocked else ""), warn=blocked)
 
@@ -2423,13 +2441,25 @@ class GeminiBackend:
         if txt:
             await self.emit({"type": "transcript", "role": "assistant", "text": txt + ("…" if cut else ""), "final": True})
 
+    def _tool_timeout_for(self, name: str) -> float:
+        """v4.0.78: screen_do (WALL_BUDGET_S=95s) and screen_plan need longer than the default 30s single-tool cap."""
+        if name == "screen_do":
+            return max(self.tool_timeout, 100.0)
+        if name == "screen_plan":
+            return max(self.tool_timeout, 65.0)
+        return self.tool_timeout
+
     async def _tool(self, name: str, args: Any, fid: str):
         await self.emit({"type": "tool", "name": name, "status": "running"})
+        limit = self._tool_timeout_for(name)
         try:
-            out = await asyncio.wait_for(self.bridge.run(name, args), self.tool_timeout) if self.bridge else "工具不可用"
+            out = await asyncio.wait_for(self.bridge.run(name, args), limit) if self.bridge else "工具不可用"
         except asyncio.TimeoutError:   # a blocking call must always get an answer, or the model waits forever
+            if name in ("screen_do", "screen_plan") and self.bridge and getattr(self.bridge, "screen", None):
+                with contextlib.suppress(Exception):
+                    await self.bridge.screen.cancel("timeout", quiet=True, pause=False)
             out = "超时了，没办成"
-            self.diag.ev(f"tool {name} timed out after {self.tool_timeout:.0f}s", warn=True)
+            self.diag.ev(f"tool {name} timed out after {limit:.0f}s", warn=True)
         except asyncio.CancelledError:
             await self.emit({"type": "tool", "name": name, "status": "error", "text": "已取消"})
             raise

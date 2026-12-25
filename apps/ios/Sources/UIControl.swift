@@ -179,10 +179,11 @@ final class UIControl {
             r.removeValue(forKey: "note"); r.removeValue(forKey: "warning")
         }
         canvasPost(cpre, &r)
-        // v4.0.68: if a drag / draw / swipe in another app changed nothing, retry on the real touch screen's
-        // senders (same as tapVerified) and remember the working route + sender for that app
+        // v4.0.68 / v4.0.78: if a drag / draw / swipe in another app changed nothing, retry on the real touch screen's
+        // senders (same as tapVerified) and remember the working route + sender for that app.
+        // Live calls still check ticket cancellation / foreground / screen size before every attempt.
         let own = Bundle.main.bundleIdentifier ?? ""
-        if !liveAction, let pre = pre, ["ui_drag", "ui_draw", "ui_swipe"].contains(tool), r["changed"] as? Bool == false, pre.fg != own {
+        if let pre = pre, ["ui_drag", "ui_draw", "ui_swipe"].contains(tool), r["changed"] as? Bool == false, pre.fg != own {
             var tried = ["\(lastRoute)/\(Self.hex(lastSender))"]
             for (rt, sid) in retryCandidates(excluding: (lastRoute, lastSender)).prefix(2) {
                 try checkScreenAction()
@@ -1584,10 +1585,12 @@ final class UIControl {
             if let m = axPress(n) {
                 methods.append(m)
                 if let pre = pre { post = verifyAfter(pre, wait: 0.3) }
-                if liveAction || pre == nil || post["changed"] as? Bool == true || mode == "ax" {
+                if pre == nil || post["changed"] as? Bool == true || mode == "ax" {
                     return what.merging(["tapped": true, "method": m, "x": Int(p.x), "y": Int(p.y)]) { a, _ in a }
                         .merging(post) { a, _ in a }
                 }
+                // v4.0.78: live calls also check stop/foreground/size before falling back to touch
+                try checkScreenAction()
             } else if mode == "ax" {
                 throw Fail(msg: "这个元素不支持无障碍点击（AXElement press/activate 不可用或返回 NO）")
             }
@@ -1608,8 +1611,9 @@ final class UIControl {
         // where a touch came from only takes the real touch screen's id. Nothing changed in another app -> try the real
         // screen's ids (a real touch seen by the monitor, the touch-screen services) on both routes, at most 3 more
         // tries, and remember per app the one that worked.
+        // v4.0.67 / v4.0.78: allow route/sender self-healing in live calls too, guarded by checkScreenAction() per retry
         let own = Bundle.main.bundleIdentifier ?? ""
-        if !liveAction, let pre = pre, out["changed"] as? Bool == false, pre.fg != own {
+        if let pre = pre, out["changed"] as? Bool == false, pre.fg != own {
             var tried = ["\(lastRoute)/\(Self.hex(lastSender))"]
             for (r, sid) in retryCandidates(excluding: (lastRoute, lastSender)) {
                 try checkScreenAction()

@@ -1301,7 +1301,7 @@ class DeviceHub:
                 self._fill_seq(tool, args, device_id)
             old_tree = self.last_tree(device_id)
             res = await self._call(tool, args, ttl, device_id, fast, **live_args)
-            res = await self._stale(tool, res, device_id, args=args, old_tree=old_tree, ttl=ttl, fast=fast, remap=not live)
+            res = await self._stale(tool, res, device_id, args=args, old_tree=old_tree, ttl=ttl, fast=fast, remap=True, live=live)
             self._ui_last(tool, res)
             self._keep_tree(device_id, res)
             if shot and res.get("ok") and isinstance(res.get("result"), dict):
@@ -1324,7 +1324,7 @@ class DeviceHub:
                 self._fill_seq(tool, args, device_id)
             old_tree = self.last_tree(device_id)
             res = await self._call(tool, args, ttl, device_id, fast, **live_args)
-            res = await self._stale(tool, res, device_id, args=args, old_tree=old_tree, ttl=ttl, fast=fast, remap=not live)
+            res = await self._stale(tool, res, device_id, args=args, old_tree=old_tree, ttl=ttl, fast=fast, remap=True, live=live)
             if tool != "mac_screenshot":
                 self._ui_last(tool, res)
             self._keep_tree(device_id, res)
@@ -1418,7 +1418,8 @@ class DeviceHub:
                 args["seq"] = seq
 
     async def _stale(self, tool: str, res: dict, device_id: str = "", args: Optional[dict] = None,
-                     old_tree: str = "", ttl: Optional[float] = None, fast: bool = False, remap: bool = True) -> dict:
+                     old_tree: str = "", ttl: Optional[float] = None, fast: bool = False,
+                     remap: bool = True, live: Optional[dict] = None) -> dict:
         """v4.0.58: the device refused an index action because its screen changed ("STALE ..."): nothing ran. Read the
         new tree and hand it back with the refusal, so the next step picks from what is on screen now."""
         if not (isinstance(res, dict) and not res.get("ok") and str(res.get("error") or "").startswith(STALE_MARK)):
@@ -1436,13 +1437,23 @@ class DeviceHub:
                                               "window_title") if k in r}
         if r.get("seq"):
             out["seq"] = r["seq"]
-        # v4.0.62: a screen that keeps moving (a carousel on 飞猪's home page refused 4 taps in one call, 12-23) changes
-        # the seq while the element is still there. When the element the index named (same role + text) is exactly once
-        # in the new tree, act on it at its new index instead of refusing.
+        # v4.0.62 / v4.0.78: a screen that keeps moving (a carousel or WeChat badge/keyboard update) changes
+        # the seq while the element is still there. When the element the index named (same role + text) is uniquely
+        # present in the new tree of the same foreground app (and not a send/high-risk button in live mode),
+        # act on it at its new index instead of failing.
         again = remap_index(old_tree, tree if isinstance(tree, str) else "", (args or {}).get("index"))
-        if remap and again is not None and r.get("seq"):
+        live_fg_ok = True
+        if live:
+            want_fg = str(live.get("foreground") or "")
+            got_fg = str(r.get("foreground") or r.get("bundle_id") or "")
+            if want_fg and got_fg and want_fg != got_fg:
+                live_fg_ok = False
+            if (args or {}).get("enter") or (again and (SEND_RE.search(again[1]) or HIGH_RISK_RE.search(again[1]))):
+                live_fg_ok = False
+        if remap and live_fg_ok and again is not None and r.get("seq"):
             new_args = {**(args or {}), "index": again[0], "seq": r["seq"]}
-            res2 = await self._call(tool, new_args, ttl, device_id, fast)
+            call_kw = {"live": live} if live else {}
+            res2 = await self._call(tool, new_args, ttl, device_id, fast, **call_kw)
             if isinstance(res2, dict) and res2.get("ok"):
                 res2 = dict(res2)
                 res2["remapped"] = {"from": (args or {}).get("index"), "to": again[0], "label": again[1]}

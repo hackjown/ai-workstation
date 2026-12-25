@@ -186,6 +186,7 @@ async def test_mac_guide_marker_removed_on_dismiss(tmp_path):
     c.notify = notify
     hub.online["mac1"].update(send=peer, features={"screen_guide": True})
     try:
+        await c.client_event({"action": "teaching", "enabled": True})
         await c.run_tool("screen_guide", {"device": "mac", "hint": "点击新闻", "nx": 75, "ny": 250})
         await c.client_event({"action": "dismiss"})
         guide, clear = [m for m in messages if m["type"].startswith("guide")]

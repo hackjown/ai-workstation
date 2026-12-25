@@ -14,8 +14,8 @@ def specs(device):
     return [
         {"type": "function", "function": {
             "name": "screen_guide",
-            "description": "用户要求指给我看、教我操作时调用。进入只读教学模式，在最新画面圈出一个位置并显示这一步说明，不点击。"
-                           "等用户自己操作，再看新画面给下一步。只有用户能在通话界面关闭教学。",
+            "description": "仅在用户明确说「教我怎么点 / 指给我看位置、我自己来点」或已开启教学模式时调用：在画面上圈出一个位置并显示提示，不替用户点击。"
+                           "注意：用户让你「帮我做题 / 在文档旁边写批注 / 标注解题过程 / 你来操作」时是让你直接动手操作，严禁调用本工具。",
             "parameters": {"type": "object", "properties": {
                 "device": device, "nx": {"type": "number"}, "ny": {"type": "number"},
                 "hint": {"type": "string", "description": "一句操作提示。nx、ny 为画面位置 0 到 1000。"}},

@@ -145,7 +145,9 @@ SCREEN_TOOL_SPECS = [
             "confirmed": {"type": "boolean"}, "device": _DEV}, "required": ["text"]}}},
     {"type": "function", "function": {
         "name": "screen_scroll",
-        "description": "滚动/翻页：direction 是想看的内容方向（down = 看下面的内容，up = 看上面的，left/right 横向翻）。",
+        "description": "滚动/翻页：direction 填想看的内容位置——看下面的内容 / 短视频下一条 / 聊天列表往下看必须填 \"down\""
+                       "（注意：中文口语说「往上滑 / 上滑看下一条」是指手指往上推，看的是下面下一条，direction 必须填 \"down\"！）；"
+                       "看上面的内容 / 回到上一条 / 滑回列表顶部才填 \"up\"；left/right 横向翻。",
         "parameters": {"type": "object", "properties": {
             "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
             "amount": {"type": "integer", "description": "Mac 滚动格数 1-20，默认 5"}, "device": _DEV},
@@ -224,7 +226,8 @@ NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac �
         "只有用户明确说「交给 aiw」「交给助手」「后台做」时才用 create_aiw_task；create_aiw_task 被拦下（没有交给后台）时，不要说「在后台帮您查」，接着自己在屏幕上做。\n"
         "- 打开 App 不确定 bundle id 时只给 app 名字（如 screen_open(app=\"飞猪旅行\")），不要编 bundle id；在 Mac 浏览器里搜索可直接 screen_open(url=\"https://www.google.com/search?q=<关键词>\")；在搜索框/地址栏输入关键词回车（带 index）是搜索，不用先问用户。\n"
         "- 没调用工具、或工具结果不是「已完成」、或写着「未生效」「界面没有变化」时，不要说「已经打开了」「弹窗关掉了」，照实说没成功并换个方法。\n"
-        "- 点链接/按钮优先用控件列表里的 index；App 没有控件列表（微信等只给空列表）时看画面用 screen_tap(nx, ny)（0-1000 比例坐标），输入文字可直接 screen_type(nx, ny, text=..., enter=...)。\n"
+        "- 点链接/按钮优先用控件列表里的 index；App 没有控件列表（微信聊天列表、抖音视频页等只给空列表）时，点击具体聊天行/按钮图标**优先调用 screen_do** 由视觉引擎精准定位，若自己调 screen_tap 必须用 nx、ny（0-1000 比例坐标），严禁乱传 x、y 屏幕点坐标。\n"
+        "- 短视频「下一条 / 往上滑看下一条」或列表往下翻页，screen_scroll 的 direction 必须填 \"down\"（看下面的内容），回到上一条或滑回顶部才填 \"up\"。\n"
         "- **严禁在同一轮同时并发调用 screen_tap 和 screen_type**（点歪或点击未生效时会导致在错误光标处乱输字）：要点击输入框再输入，直接用一次 screen_type(index=...) 或 screen_type(nx=..., ny=..., text=...) 完成。\n"
         "- **Word / Pages / WPS 等文档精准填括号/改字**：如果目标题目已在画面中，不要先滚动页面；优先用 screen_do 或键盘 `cmd+f` 搜索题号定位 + `escape` + 方向键精准移入括号内，不要靠像素反复盲点小括号。\n"
         "- 改出发地/目的地这类城市：先点城市，进入选城页后用 screen_type(index=选城页搜索框序号, text=城市名)，再点搜索结果里的那个城市，不要回车乱搜。\n"

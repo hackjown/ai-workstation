@@ -392,7 +392,9 @@ function callConnect(st) {
   const ws = new WebSocket(wsUrl("/ws/omni-call"));
   CALL.ws = ws;
   ws.onopen = () => {
-    ws.send(JSON.stringify({ type: "start", video: CALL.video, client: "web", ua: String(navigator.userAgent || "").slice(0, 160) }));
+    let tz = "";
+    try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch (_) {}
+    ws.send(JSON.stringify({ type: "start", video: CALL.video, client: "web", tz, ua: String(navigator.userAgent || "").slice(0, 160) }));
     if (CALL.muted) ws.send(JSON.stringify({ type: "mute", on: true }));
     CALL.pingT = setInterval(() => { if (ws.readyState === 1) ws.send(JSON.stringify({ type: "ping" })); }, 10000);
   };

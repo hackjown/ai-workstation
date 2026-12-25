@@ -1681,6 +1681,7 @@ async function saveModels(e) {
       body.omni_screen_control = f.omni_screen_control.value; body.omni_screen_fps = f.omni_screen_fps.value.trim();
       body.omni_screen_mac_fps = f.omni_screen_mac_fps.value.trim(); body.omni_screen_minutes = f.omni_screen_minutes.value.trim();
     }
+    if (f.omni_timezone) body.omni_timezone = f.omni_timezone.value.trim();
     if (f.omni_key && f.omni_key.value) await api("PUT", "/api/secrets/omni_realtime_key", { value: f.omni_key.value });
     if (f.omni_gemini_model) {   // v3.9.32 Gemini Live
       body.omni_gemini_model = f.omni_gemini_model.value.trim(); body.omni_gemini_voice = f.omni_gemini_voice.value.trim();

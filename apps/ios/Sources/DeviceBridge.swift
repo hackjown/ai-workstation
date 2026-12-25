@@ -802,15 +802,29 @@ struct RealtimeScreenControlSection: View {
     @State private var fps = "1"
     @State private var macFps = "1.5"
     @State private var minutes = "10"
+    @State private var timezone = "auto"
     @State private var loaded = false
     @State private var saving = false
     @State private var err = ""
     static let fpsOptions = ["0.5", "1", "2"]
     static let macFpsOptions = ["1", "1.5", "2"]
     static let minuteOptions = ["5", "10", "20", "30"]
+    static let tzOptions: [(String, String)] = [
+        ("auto", "自动跟随手机（\(TimeZone.current.identifier)）"),
+        ("Asia/Shanghai", "中国标准时间（Asia/Shanghai）"),
+        ("Asia/Hong_Kong", "香港（Asia/Hong_Kong）"),
+        ("Asia/Tokyo", "东京（Asia/Tokyo）"),
+        ("Asia/Singapore", "新加坡（Asia/Singapore）"),
+        ("Europe/London", "伦敦（Europe/London）"),
+        ("America/Los_Angeles", "美西（America/Los_Angeles）"),
+        ("America/New_York", "美东（America/New_York）"),
+    ]
     var body: some View {
-        Section(header: Text("通话中控制屏幕"),
-                footer: Text(err.isEmpty ? "开启后，语音/视频通话里让 aiw 操作 iPhone 或 Mac 时，通话模型会实时看到那台设备的屏幕并直接点按、输入，可以边说边做；说「停」「不对」立即中断。发送、提交、付款前仍会先问你。画面越快越流畅，也越费模型用量；超过每通电话的画面时长后只发控件列表。默认关闭。" : err)) {
+        Section(header: Text("通话与屏幕控制"),
+                footer: Text(err.isEmpty ? "开启后，语音/视频通话里让 aiw 操作 iPhone 或 Mac 时，通话模型会实时看到那台设备的屏幕并直接点按、输入，可以边说边做；说「停」「不对」立即中断。发送、提交、付款前仍会先问你。通话时区用于早中晚问候与报时。" : err)) {
+            Picker("通话时区", selection: Binding(get: { timezone }, set: { v in Task { await save(["omni_timezone": v == "auto" ? "" : v]) } })) {
+                ForEach(Self.tzOptions, id: \.0) { Text($0.1).tag($0.0) }
+            }
             Toggle("通话中控制屏幕", isOn: Binding(get: { on }, set: { v in Task { await save(["omni_screen_control": v ? "on" : "off"]) } }))
             if on {
                 Picker("iPhone 画面（帧/秒）", selection: Binding(get: { fps }, set: { v in Task { await save(["omni_screen_fps": v]) } })) {
@@ -838,6 +852,8 @@ struct RealtimeScreenControlSection: View {
         fps = Self.num(m.s("omni_screen_fps"), Self.fpsOptions, "1")
         macFps = Self.num(m.s("omni_screen_mac_fps"), Self.macFpsOptions, "1.5")
         minutes = Self.num(m.s("omni_screen_minutes"), Self.minuteOptions, "10")
+        let tz = m.s("omni_timezone").trimmingCharacters(in: .whitespacesAndNewlines)
+        timezone = tz.isEmpty ? "auto" : tz
     }
     func load() async {
         do {

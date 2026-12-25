@@ -8,9 +8,9 @@ ROOT = Path(__file__).resolve().parent.parent
 def test_ios_retry_real_senders():
     s = (ROOT / "apps/ios/Sources/UIControl.swift").read_text(encoding="utf-8")
     assert "func retryCandidates(excluding: (String, UInt64)) -> [(String, UInt64)]" in s
-    assert "[observedSender] + services + [UInt64(0x000000010000027F), touchSender]" in s
+    assert "observedSenders + services" in s and "lastWorkingPref" in s
     assert 'forKey: "uictl_app_\\(pre.fg)")' in s and "activePref = pre.flatMap { prefFor($0.fg) }" in s
-    assert "return Array(out.prefix(3))" in s
+    assert "return Array(out.prefix(5))" in s
     assert "<string>4.0." in (ROOT / "apps/ios/Info.plist").read_text(encoding="utf-8")
 
 

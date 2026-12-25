@@ -649,7 +649,8 @@ final class CallEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
 
     // MARK: socket
     private func connect() {
-        openSocket(first: ["type": "start", "video": cameraOn, "client": "ios", "ua": Self.ua])
+        openSocket(first: ["type": "start", "video": cameraOn, "client": "ios", "ua": Self.ua,
+                           "tz": TimeZone.current.identifier])
     }
 
     private static var ua: String {

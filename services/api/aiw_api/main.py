@@ -1157,6 +1157,7 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
                   # on | off (empty = off), iPhone / Mac frames per second while the call controls a screen, and the
                   # most minutes of screen video one call sends (then the model only gets the element tree)
                   "mac_control", "omni_screen_control", "omni_screen_fps", "omni_screen_mac_fps", "omni_screen_minutes",
+                  "omni_timezone",
                   # v3.9.33 model provider list: "<slot>_provider" = a provider id per model slot (empty = 默认)
                   *_pv.PROVIDER_FIELDS)
 
@@ -1252,6 +1253,17 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
                     raise HTTPException(400, f"{k} must be {lo}-{hi} (empty = default)")
             elif k in m and m[k] is not None:
                 m[k] = None
+        if m.get("omni_timezone") is not None:
+            tz_v = str(m["omni_timezone"]).strip()
+            if not tz_v or tz_v.lower() == "auto":
+                m["omni_timezone"] = None
+            else:
+                from zoneinfo import ZoneInfo
+                try:
+                    ZoneInfo(tz_v)
+                except Exception:
+                    raise HTTPException(400, f"无效的时区名称: {tz_v}（示例：Asia/Shanghai）")
+                m["omni_timezone"] = tz_v
         if m.get("omni_gemini_silence_ms") is not None:
             try:
                 if not 100 <= int(float(m["omni_gemini_silence_ms"])) <= 5000:

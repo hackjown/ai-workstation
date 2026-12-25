@@ -1587,9 +1587,10 @@ static int dispatchTouchSteps(void *client, const AIWHIDApi *api, uint64_t sende
         double x = fmin(fmax(px / sw, 0), 1), y = fmin(fmax(py / sh, 0), 1);
         if (pixel) { x = px * scale; y = py * scale; }
         uint8_t touching = ph == 'u' ? 0 : 1;
-        uint32_t mask = ph == 'd' ? (0x1 | 0x2 | 0x20) : ph == 'm' ? 0x4 : (0x1 | 0x2);
+        uint32_t mask = ph == 'd' ? ((0x1 | 0x2 | 0x20) | 0x4) : ph == 'm' ? 0x4 : ((0x1 | 0x2) | 0x4);
         uint64_t t = mach_absolute_time();
-        void *hand = api->digitizer(kCFAllocatorDefault, t, 3, 0, 0, mask, 0, 0, 0, 0, 0, 0, touching, touching, 0);
+        // v4.0.79: pass (x, y) on parent hand event too so backboardd multi-window hit-testing (WeChat) lands on target
+        void *hand = api->digitizer(kCFAllocatorDefault, t, 3, 0, 0, mask, 0, x, y, 0, 0, 0, touching, touching, 0);
         if (!hand) continue;
         api->setInt(hand, 4, 1);
         api->setInt(hand, 0xB0019, 1);

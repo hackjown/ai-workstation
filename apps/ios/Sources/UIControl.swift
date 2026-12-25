@@ -154,7 +154,7 @@ final class UIControl {
         let cpre = canvasPre(tool, a)   // v4.0.23 画面模式 (CanvasGestures.swift): full-detail pixels before the action
         if tool == "ui_tap" { var r = try tapVerified(a, verify: verify); canvasPost(cpre, &r); return r }
         let pre = verify ? snapshot(store: false) : nil
-        activePref = pre.flatMap { prefFor($0.fg) }   // v4.0.67: the touch identity that worked in this app
+        activePref = pre.flatMap { prefFor($0.fg) }   // v4.0.67 / v4.0.79: session-verified touch identity or lastWorkingPref
         defer { activePref = nil }
         try checkScreenAction()
         var r: [String: Any]
@@ -168,9 +168,10 @@ final class UIControl {
         default: r = try key(a["key"] as? String ?? "")
         }
         if let pre = pre {
-            // v4.0.18: open_app waits (≤2 s) for the app's own content, not just the status bar
-            r.merge(verifyAfter(pre, wait: tool == "ui_open_app" ? 0.15 : 0.3,
-                                contentWait: tool == "ui_open_app" ? Self.openContentWait : 0)) { old, _ in old }
+            // v4.0.18 / v4.0.79: skip 2s contentWait AX polling on apps known to expose no recursive AX content (WeChat/Douyin)
+            let wantWait = (tool == "ui_open_app" && !Self.noRecursiveWalkApps.contains(frontBundle() ?? "")) ? Self.openContentWait : 0
+            r.merge(verifyAfter(pre, wait: tool == "ui_open_app" ? 0.15 : 0.25,
+                                contentWait: wantWait)) { old, _ in old }
         }
         if tool == "ui_open_app", r["method"] as? String == "already_front" {
             // v4.0.61: the app was already in front: nothing to change, not a failed injection
@@ -179,35 +180,39 @@ final class UIControl {
             r.removeValue(forKey: "note"); r.removeValue(forKey: "warning")
         }
         canvasPost(cpre, &r)
-        // v4.0.68 / v4.0.78: if a drag / draw / swipe in another app changed nothing, retry on the real touch screen's
-        // senders (same as tapVerified) and remember the working route + sender for that app.
-        // Live calls still check ticket cancellation / foreground / screen size before every attempt.
+        // v4.0.68 / v4.0.79: record working touch route+sender across apps; if unchanged, drop poisoned pref and retry
+        // across all distinct touch senders (helper first).
         let own = Bundle.main.bundleIdentifier ?? ""
-        if let pre = pre, ["ui_drag", "ui_draw", "ui_swipe"].contains(tool), r["changed"] as? Bool == false, pre.fg != own {
-            var tried = ["\(lastRoute)/\(Self.hex(lastSender))"]
-            for (rt, sid) in retryCandidates(excluding: (lastRoute, lastSender)).prefix(2) {
-                try checkScreenAction()
-                activePref = (rt, sid)
-                let retryRes: [String: Any]
-                switch tool {
-                case "ui_draw": retryRes = try drawStrokes(a)
-                case "ui_drag": retryRes = try dragPath(a)
-                default: retryRes = try swipe(a)
+        if let pre = pre, ["ui_drag", "ui_draw", "ui_swipe"].contains(tool), pre.fg != own {
+            if r["changed"] as? Bool == true {
+                rememberWorkingPref(app: pre.fg, route: lastRoute, sender: lastSender)
+            } else if r["changed"] as? Bool == false {
+                invalidatePref(app: pre.fg)
+                var tried = ["\(lastRoute)/\(Self.hex(lastSender))"]
+                for (rt, sid) in retryCandidates(excluding: (lastRoute, lastSender)).prefix(4) {
+                    try checkScreenAction()
+                    activePref = (rt, sid)
+                    let retryRes: [String: Any]
+                    switch tool {
+                    case "ui_draw": retryRes = try drawStrokes(a)
+                    case "ui_drag": retryRes = try dragPath(a)
+                    default: retryRes = try swipe(a)
+                    }
+                    var again = verifyAfter(pre, wait: 0.2, settleLimit: 0.3)
+                    canvasPost(cpre, &again)
+                    tried.append("\(lastRoute)/\(Self.hex(sid))")
+                    r.merge(retryRes) { _, b in b }
+                    r.merge(again) { _, b in b }
+                    r["route"] = lastRoute
+                    r["sender"] = Self.hex(sid)
+                    if again["changed"] as? Bool == true {
+                        rememberWorkingPref(app: pre.fg, route: lastRoute, sender: sid)
+                        AiwDiag.log("界面", "\(pre.fg) 里拖动/滑动改用 \(lastRoute) / sender \(Self.hex(sid)) 后生效，已记住")
+                        break
+                    }
                 }
-                var again = verifyAfter(pre, wait: 0.3)
-                canvasPost(cpre, &again)
-                tried.append("\(lastRoute)/\(Self.hex(sid))")
-                r.merge(retryRes) { _, b in b }
-                r.merge(again) { _, b in b }
-                r["route"] = lastRoute
-                r["sender"] = Self.hex(sid)
-                if again["changed"] as? Bool == true {
-                    UserDefaults.standard.set("\(lastRoute)|\(String(sid, radix: 16))", forKey: "uictl_app_\(pre.fg)")
-                    AiwDiag.log("界面", "\(pre.fg) 里拖动/画画改用 \(lastRoute) / sender \(Self.hex(sid)) 后生效，已记住")
-                    break
-                }
+                r["tried"] = tried.joined(separator: ",")
             }
-            r["tried"] = tried.joined(separator: ",")
         }
         return r
     }
@@ -351,10 +356,13 @@ final class UIControl {
     /// v4.0.61: apps whose accessibility tree comes back empty (WeChat) cost ~2-3 s per verification read (budget +
     /// empty retries) for nothing. After two empty reads in a row the app's reads are skipped for 20 s (pixels alone
     /// decide `changed`); one real read every 20 s notices when the tree comes back.
+    static let noRecursiveWalkApps: Set<String> = ["com.tencent.xin", "com.ss.iphone.ugc.Aweme"]
     private var emptyTree: [String: (count: Int, at: Date)] = [:]
     static let emptySkipFor: Double = 20
     private func skipTree(_ fg: String) -> Bool {
-        guard !fg.isEmpty, fg != "com.apple.springboard", let e = emptyTree[fg], e.count >= 2 else { return false }
+        guard !fg.isEmpty, fg != "com.apple.springboard", let e = emptyTree[fg] else { return false }
+        let needed = Self.noRecursiveWalkApps.contains(fg) ? 1 : 2
+        guard e.count >= needed else { return false }
         return Date().timeIntervalSince(e.at) < Self.emptySkipFor
     }
     private func noteTree(_ fg: String, empty: Bool) {
@@ -366,8 +374,10 @@ final class UIControl {
         if skipTree(fg0) {
             return Snap(nodes: [], fg: fg0, pix: pixelSig())
         }
-        let r = (try? readNodes(maxDepth: 25, maxNodes: 200, budget: store ? Self.readBudget : Self.preReadBudget,
-                                retries: store ? Self.emptyRetries : 0)) ?? ([], "", 0)
+        let fastApp = Self.noRecursiveWalkApps.contains(fg0)
+        let bgt = fastApp ? 0.35 : (store ? Self.readBudget : Self.preReadBudget)
+        let r = (try? readNodes(maxDepth: fastApp ? 4 : 25, maxNodes: fastApp ? 80 : 200, budget: bgt,
+                                retries: (!fastApp && store) ? 1 : 0)) ?? ([], "", 0)
         if store && !r.0.isEmpty { lastNodes = r.0; lastLimits = (depth: 25, nodes: 200) }
         let fg = frontBundle() ?? ""
         if fg == fg0 { noteTree(fg, empty: r.0.filter { $0.frame.minY > 60 }.isEmpty) }
@@ -388,7 +398,7 @@ final class UIControl {
     static let emptyRetryWait: Double = 0.3
     /// screen settled = two pixel signatures in a row differ by less than this (1 %), checked every 0.12 s, ≤ settleMax
     static let stableDiff: Double = 0.01
-    static let settleMax: Double = 1.2
+    static let settleMax: Double = 0.55
     /// ui_open_app: wait up to this long for nodes below the status bar (the app's own content)
     static let openContentWait: Double = 2.0
     /// labels of a send button (input bar or the keyboard's return key) ui_type enter=true presses
@@ -436,18 +446,19 @@ final class UIControl {
     /// v4.0.18: after the short fixed wait, wait for the screen to settle (pixel diff, ≤1.2 s) before reading the
     /// tree, so a push / keyboard animation is not read half way; contentWait > 0 (open_app) keeps reading until the
     /// tree has more than the status bar.
-    private func verifyAfter(_ pre: Snap, wait: Double, contentWait: Double = 0) -> [String: Any] {
+    private func verifyAfter(_ pre: Snap, wait: Double, contentWait: Double = 0, settleLimit: Double? = nil) -> [String: Any] {
         let t0 = Date()
         Thread.sleep(forTimeInterval: wait)
-        let settle = waitStable(maxWait: Self.settleMax)
-        // v4.0.69: if pixels visually changed (page transition in a hybrid app), clear stale emptyTree cache so the
-        // new screen's AX tree is read immediately instead of being skipped for 20s
+        let settle = waitStable(maxWait: settleLimit ?? Self.settleMax)
+        // v4.0.69 / v4.0.79: clear emptyTree on visual transition except for non-AX table apps (WeChat/Douyin)
         let midPd = Self.pixDiff(pre.pix, pixelSig())
-        if midPd > 0.015, let curFg = frontBundle(), !curFg.isEmpty { emptyTree[curFg] = nil }
+        if midPd > 0.015, let curFg = frontBundle(), !curFg.isEmpty {
+            if !Self.noRecursiveWalkApps.contains(curFg) { emptyTree[curFg] = nil }
+        }
         var post = snapshot(store: true)
         if contentWait > 0 {
             let end = t0.addingTimeInterval(contentWait)
-            while !Self.hasContent(post.nodes) && !skipTree(post.fg) && Date() < end {
+            while !Self.hasContent(post.nodes) && !skipTree(post.fg) && !Self.noRecursiveWalkApps.contains(post.fg) && Date() < end {
                 Thread.sleep(forTimeInterval: 0.25)
                 post = snapshot(store: true)
             }
@@ -913,6 +924,8 @@ final class UIControl {
     private func readOnce(maxDepth: Int, maxNodes: Int) -> ([Node], String, Int32, Bool) {
         var nodes: [Node] = []
         var source = ""
+        let curBundle = frontBundle() ?? ""
+        let noWalk = Self.noRecursiveWalkApps.contains(curBundle)
         let (app, p) = appElement()
         var pid = p
         if let app = app {
@@ -929,10 +942,10 @@ final class UIControl {
                     break
                 }
             }
-            if nodes.isEmpty && source.isEmpty && !pastDeadline() {   // walk the children (5001) depth-first
+            if nodes.isEmpty && source.isEmpty && !noWalk && !pastDeadline() {   // walk the children (5001) depth-first
                 source = "children"
                 _ = ax.timeout?(app, Self.axMsgTimeout)
-                walk(app, depth: 0, maxDepth: maxDepth, maxNodes: maxNodes, into: &nodes)
+                walk(app, depth: 0, maxDepth: min(maxDepth, 8), maxNodes: min(maxNodes, 120), into: &nodes)
             }
         }
         if nodes.isEmpty && !pastDeadline(), let objc = objcElements(maxNodes) { nodes = objc.0; source = "AXElement"; if pid == 0 { pid = objc.1 } }
@@ -1033,10 +1046,23 @@ final class UIControl {
         if lastReadPartial { out["partial"] = true; out["note"] = "控件树读取超时，只返回了已读到的部分（界面可能还在加载/动画）" }
         return out
     }
+    private var automationInitializedOnce = false
     private func prepareNow() {
         typealias SetB = @convention(c) (Int32) -> Void
-        if let f: SetB = Self.sym("_AXSSetAutomationEnabled", ["/usr/lib/libAccessibility.dylib"]) { f(1); automationOn = true; Thread.sleep(forTimeInterval: 0.3) }
+        if let f: SetB = Self.sym("_AXSSetAutomationEnabled", ["/usr/lib/libAccessibility.dylib"]) {
+            let first = !automationInitializedOnce
+            f(1); automationOn = true; automationInitializedOnce = true
+            if first { Thread.sleep(forTimeInterval: 0.15) }
+        }
         if let f: SetB = Self.sym("_AXSApplicationAccessibilitySetEnabled") { f(1) }
+    }
+    func suspendAutomationIfIdle() {
+        q.async {
+            guard self.automationOn else { return }
+            typealias SetB = @convention(c) (Int32) -> Void
+            if let f: SetB = Self.sym("_AXSSetAutomationEnabled", ["/usr/lib/libAccessibility.dylib"]) { f(0) }
+            self.automationOn = false
+        }
     }
     private func walk(_ el: AXRef, depth: Int, maxDepth: Int, maxNodes: Int, into nodes: inout [Node]) {
         guard depth <= maxDepth, nodes.count < maxNodes, !pastDeadline() else { return }
@@ -1297,13 +1323,18 @@ final class UIControl {
     // built-in touch screen. Order: what the 自检 calibrated > the sender of a real touch seen by the monitor >
     // the touch-screen service's registry id > 0x8000000817319372 (ZXTouch / IOS13-SimulateTouch / TrollVNC).
     static let knownSenders: [UInt64] = [0x8000000817319372, 0x8000000817319371, 0x000000010000027F]
-    private var observedSender: UInt64 = 0
-    var injecting = false
+    private var observedSenders: [UInt64] = []
+    private var observedSender: UInt64 { observedSenders.first ?? 0 }
+    private var lastInjectEndAt: TimeInterval = 0
+    var injecting = false {
+        didSet { if oldValue && !injecting { lastInjectEndAt = ProcessInfo.processInfo.systemUptime } }
+    }
     var touchCalibrated: Bool { UserDefaults.standard.string(forKey: "uictl_sender") != nil }
     var touchCoords: String { UserDefaults.standard.string(forKey: "uictl_coords") ?? "norm" }
     var touchSender: UInt64 {
-        if let s = UserDefaults.standard.string(forKey: "uictl_sender"), let v = UInt64(s.replacingOccurrences(of: "0x", with: ""), radix: 16) { return v }
+        if let w = lastWorkingPref?.1, w != 0 { return w }
         if observedSender != 0 { return observedSender }
+        if let s = UserDefaults.standard.string(forKey: "uictl_sender"), let v = UInt64(s.replacingOccurrences(of: "0x", with: ""), radix: 16) { return v }
         return serviceSenders().first ?? Self.knownSenders[0]
     }
     private lazy var services: [UInt64] = discoverServices()
@@ -1316,15 +1347,22 @@ final class UIControl {
         guard let c = hid.client, let cs: CopyServices = Self.sym("IOHIDEventSystemClientCopyServices", Self.iokit),
               let cp: CopyProp = Self.sym("IOHIDServiceClientCopyProperty"), let gr: GetReg = Self.sym("IOHIDServiceClientGetRegistryID"),
               let arr = cs(c)?.takeRetainedValue() else { return [] }
-        var out: [UInt64] = []
+        var primaryTouch: [UInt64] = []
+        var secondaryIntegrated: [UInt64] = []
         for i in 0..<CFArrayGetCount(arr) {
             guard let sp = CFArrayGetValueAtIndex(arr, i) else { continue }
             func num(_ k: String) -> Int { (cp(sp, k as CFString)?.takeRetainedValue() as? NSNumber)?.intValue ?? -1 }
+            let isTouchScreen = (num("PrimaryUsagePage") == 0x0D && num("PrimaryUsage") == 0x04)
             let integrated = (cp(sp, "DisplayIntegrated" as CFString)?.takeRetainedValue() as? NSNumber)?.boolValue ?? false
-            guard (num("PrimaryUsagePage") == 0x0D && num("PrimaryUsage") == 0x04) || integrated else { continue }
-            if let id = (gr(sp)?.takeUnretainedValue() as? NSNumber)?.uint64Value, id != 0, !out.contains(id) { out.append(id) }
+            guard isTouchScreen || integrated,
+                  let id = (gr(sp)?.takeRetainedValue() as? NSNumber)?.uint64Value, id != 0 else { continue }
+            if isTouchScreen {
+                if !primaryTouch.contains(id) { primaryTouch.append(id) }
+            } else if !primaryTouch.contains(id) && !secondaryIntegrated.contains(id) {
+                secondaryIntegrated.append(id)
+            }
         }
-        return out
+        return primaryTouch + secondaryIntegrated.filter { !primaryTouch.contains($0) }
     }
     /// watch real touches (a monitor client) and remember their sender id; needs …hid.client.event-monitor
     private var monitorClient: UnsafeMutableRawPointer?
@@ -1342,13 +1380,31 @@ final class UIControl {
         monitorClient = c
         Self.monitorSink = { [weak self] s in
             guard let self = self, !self.injecting, s != 0 else { return }
-            self.observedSender = s
+            guard ProcessInfo.processInfo.systemUptime - self.lastInjectEndAt > 0.18 else { return }
+            self.observedSenders.removeAll { $0 == s }
+            self.observedSenders.insert(s, at: 0)
+            if self.observedSenders.count > 4 { self.observedSenders.removeLast() }
         }
         let cb: Callback = { _, _, _, ev in
             typealias GetType = @convention(c) (UnsafeMutableRawPointer) -> UInt32
             typealias GetSender = @convention(c) (UnsafeMutableRawPointer) -> UInt64
+            typealias GetInt = @convention(c) (UnsafeMutableRawPointer, UInt32) -> Int
+            typealias GetChildren = @convention(c) (UnsafeMutableRawPointer) -> Unmanaged<CFArray>?
             guard let ev = ev, let gt: GetType = UIControl.sym("IOHIDEventGetType"), gt(ev) == 11,   // digitizer
                   let gs: GetSender = UIControl.sym("IOHIDEventGetSenderID") else { return }
+            if let gi: GetInt = UIControl.sym("IOHIDEventGetIntegerValue") {
+                var touched = gi(ev, 0xB0009 /* kIOHIDEventFieldDigitizerTouch */) != 0
+                let tr = gi(ev, 0xB0004 /* kIOHIDEventFieldDigitizerType */)
+                if !touched, let gc: GetChildren = UIControl.sym("IOHIDEventGetChildren"), let kids = gc(ev)?.takeUnretainedValue() {
+                    for i in 0..<CFArrayGetCount(kids) {
+                        if let ch = CFArrayGetValueAtIndex(kids, i) {
+                            let mp = UnsafeMutableRawPointer(mutating: ch)
+                            if gi(mp, 0xB0009) != 0 { touched = true; break }
+                        }
+                    }
+                }
+                guard touched, (tr == 0 || tr == 2 || tr == 3) else { return }
+            }
             UIControl.monitorSink?(gs(ev))
         }
         reg(c, cb, nil, nil)
@@ -1376,11 +1432,12 @@ final class UIControl {
         let touching: UInt8 = phase == .up ? 0 : 1
         let mask: UInt32
         switch phase {
-        case .down: mask = 0x1 | 0x2 | 0x20    // Range | Touch | Identity
-        case .move: mask = 0x4                 // Position
-        case .up:   mask = 0x1 | 0x2           // Range | Touch (no Identity on lift)
+        case .down: mask = (0x1 | 0x2 | 0x20) | 0x4  // Range | Touch | Identity | Position
+        case .move: mask = 0x4                       // Position
+        case .up:   mask = (0x1 | 0x2) | 0x4         // Range | Touch | Position
         }
-        guard let hand = hid.digitizer?(kCFAllocatorDefault, t, 3 /* hand */, 0, 0, mask, 0, 0, 0, 0, 0, 0, touching, touching, 0)
+        // v4.0.79: pass (x, y) on parent hand event too for multi-window hit-testing (WeChat)
+        guard let hand = hid.digitizer?(kCFAllocatorDefault, t, 3 /* hand */, 0, 0, mask, 0, x, y, 0, 0, 0, touching, touching, 0)
         else { return }
         let sid = sender ?? touchSender
         hid.setInt?(hand, 4, 1)          // kIOHIDEventFieldIsBuiltIn
@@ -1413,23 +1470,37 @@ final class UIControl {
     }
     private(set) var lastRoute = ""
     private(set) var lastSender: UInt64 = 0
-    /// v4.0.67: per app (front bundle id) the route and sender a tap first worked with
     var activePref: (String, UInt64)?
+    private var sessionAppPrefs: [String: (String, UInt64)] = [:]
+    private var lastWorkingPref: (String, UInt64)?
     func prefFor(_ bundle: String) -> (String, UInt64)? {
-        guard !bundle.isEmpty, let s = UserDefaults.standard.string(forKey: "uictl_app_\(bundle)") else { return nil }
-        let parts = s.split(separator: "|")
-        guard parts.count == 2, let v = UInt64(parts[1], radix: 16), v != 0 else { return nil }
-        return (String(parts[0]), v)
+        if !bundle.isEmpty {
+            UserDefaults.standard.removeObject(forKey: "uictl_app_\(bundle)")
+            if let p = sessionAppPrefs[bundle], p.1 != 0 { return p }
+        }
+        return lastWorkingPref
     }
-    /// the real touch screen first (a real touch the monitor saw, the touch-screen services' registry ids), then
-    /// TrollVNC's digitizer id; each on the helper and in-app routes; at most 3, never the pair just tried
+    private func rememberWorkingPref(app: String, route: String, sender: UInt64) {
+        guard sender != 0, !route.isEmpty else { return }
+        lastWorkingPref = (route, sender)
+        if !app.isEmpty { sessionAppPrefs[app] = (route, sender) }
+    }
+    private func invalidatePref(app: String) {
+        if !app.isEmpty {
+            sessionAppPrefs.removeValue(forKey: app)
+            UserDefaults.standard.removeObject(forKey: "uictl_app_\(app)")
+        }
+    }
     func retryCandidates(excluding: (String, UInt64)) -> [(String, UInt64)] {
         var senders: [UInt64] = []
-        for v in [observedSender] + services + [UInt64(0x000000010000027F), touchSender] where v != 0 && !senders.contains(v) { senders.append(v) }
-        let routes = Self.helperPath != nil ? ["helper", "app"] : ["app"]
+        let candidates = [lastWorkingPref?.1 ?? 0] + observedSenders + services + [UInt64(0x000000010000027F), touchSender] + Self.knownSenders
+        for v in candidates where v != 0 && !senders.contains(v) { senders.append(v) }
         var out: [(String, UInt64)] = []
-        for v in senders { for r in routes where !(r == excluding.0 && v == excluding.1) { out.append((r, v)) } }
-        return Array(out.prefix(3))
+        if Self.helperPath != nil {
+            for v in senders where !("helper" == excluding.0 && v == excluding.1) { out.append(("helper", v)) }
+        }
+        for v in senders.prefix(2) where !("app" == excluding.0 && v == excluding.1) { out.append(("app", v)) }
+        return Array(out.prefix(5))
     }
     enum Step { case down(CGPoint), move(CGPoint), up(CGPoint), wait(Double) }
     /// v4.0.69: top safe-area inset (47-59 pt on notched / Dynamic Island iPhones). Taps inside the status bar are
@@ -1443,6 +1514,7 @@ final class UIControl {
     }
     /// Persistent touch daemon over /tmp/aiw-touch.sock (<5 ms overhead); lazily starts on first use.
     private static let touchSockPath = "/tmp/aiw-touch.sock"
+    private var touchDaemonRefreshed = false
     private func connectTouchSock() -> Int32 {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return -1 }
@@ -1466,6 +1538,12 @@ final class UIControl {
         return fd
     }
     private func helperSocketGesture(_ payload: String, path: String) -> Bool {
+        if !touchDaemonRefreshed {
+            touchDaemonRefreshed = true
+            // v4.0.79: ensure an upgraded IPA replaces any still-warm touch-daemon from an older build
+            _ = AIWSpawnHelperDetached(path, ["touch-daemon"])
+            Thread.sleep(forTimeInterval: 0.06)
+        }
         var fd = connectTouchSock()
         if fd < 0 {
             let pid = AIWSpawnHelperDetached(path, ["touch-daemon"])
@@ -1605,54 +1683,57 @@ final class UIControl {
         methods.append("touch")
         var out = what.merging(["tapped": true, "x": Int(p.x), "y": Int(p.y), "long": hold > 0.2,
                                 "method": methods.joined(separator: "+"), "sender": Self.hex(lastSender), "route": lastRoute]) { a, _ in a }
-        if let pre = pre { out.merge(verifyAfter(pre, wait: 0.3)) { a, _ in a } } else { Thread.sleep(forTimeInterval: 0.3) }
-        // v4.0.67 (12-23 21:52 call, 4.0.65): in WeChat every tap and swipe changed nothing on both routes, while taps in
-        // 飞猪 and 无边记 worked. The sender in use was the one the 自检 calibrated on aiw's own window; an app that checks
-        // where a touch came from only takes the real touch screen's id. Nothing changed in another app -> try the real
-        // screen's ids (a real touch seen by the monitor, the touch-screen services) on both routes, at most 3 more
-        // tries, and remember per app the one that worked.
-        // v4.0.67 / v4.0.78: allow route/sender self-healing in live calls too, guarded by checkScreenAction() per retry
+        if let pre = pre { out.merge(verifyAfter(pre, wait: 0.22)) { a, _ in a } } else { Thread.sleep(forTimeInterval: 0.22) }
+        // v4.0.67 / v4.0.79: share working sender across apps in-memory (and purge legacy uictl_app_* keys); on failure
+        // try all distinct candidate senders on root helper first, guarded by checkScreenAction() per retry.
         let own = Bundle.main.bundleIdentifier ?? ""
-        if let pre = pre, out["changed"] as? Bool == false, pre.fg != own {
-            var tried = ["\(lastRoute)/\(Self.hex(lastSender))"]
-            for (r, sid) in retryCandidates(excluding: (lastRoute, lastSender)) {
-                try checkScreenAction()
-                touchTap(p, hold: hold, sender: sid, route: r)
-                let again = verifyAfter(pre, wait: 0.3)
-                tried.append("\(lastRoute)/\(Self.hex(sid))")
-                out.merge(again) { _, b in b }
-                out["route"] = lastRoute
-                out["sender"] = Self.hex(sid)
-                if again["changed"] as? Bool == true {
-                    UserDefaults.standard.set("\(lastRoute)|\(String(sid, radix: 16))", forKey: "uictl_app_\(pre.fg)")
-                    AiwDiag.log("界面", "\(pre.fg) 里点击改用 \(lastRoute) / sender \(Self.hex(sid)) 后生效，已记住")
-                    break
+        if let pre = pre, pre.fg != own {
+            UserDefaults.standard.removeObject(forKey: "uictl_app_\(pre.fg)")
+            if out["changed"] as? Bool == true {
+                rememberWorkingPref(app: pre.fg, route: lastRoute, sender: lastSender)
+            } else if out["changed"] as? Bool == false {
+                invalidatePref(app: pre.fg)
+                var tried = ["\(lastRoute)/\(Self.hex(lastSender))"]
+                for (r, sid) in retryCandidates(excluding: (lastRoute, lastSender)) {
+                    try checkScreenAction()
+                    touchTap(p, hold: hold, sender: sid, route: r)
+                    let again = verifyAfter(pre, wait: 0.18, settleLimit: 0.3)
+                    tried.append("\(lastRoute)/\(Self.hex(sid))")
+                    out.merge(again) { _, b in b }
+                    out["route"] = lastRoute
+                    out["sender"] = Self.hex(sid)
+                    if again["changed"] as? Bool == true {
+                        rememberWorkingPref(app: pre.fg, route: lastRoute, sender: sid)
+                        AiwDiag.log("界面", "\(pre.fg) 里点击改用 \(lastRoute) / sender \(Self.hex(sid)) 后生效，已记住")
+                        break
+                    }
                 }
+                out["method"] = (methods + ["tried " + tried.joined(separator: ",")]).joined(separator: "+")
             }
-            out["method"] = (methods + ["tried " + tried.joined(separator: ",")]).joined(separator: "+")
         }
         return out
     }
 
     private func drag(_ from: CGPoint, _ to: CGPoint, _ seconds: Double, sender: UInt64? = nil, coords: String? = nil, route: String? = nil) {
-        let n = max(3, Int(seconds / 0.016))
-        var st: [Step] = [.down(from)]
+        let n = max(5, Int(seconds / 0.014))
+        var st: [Step] = [.down(from), .wait(0.025)]
         for i in 1...n {
             let t = Double(i) / Double(n)
+            let eased = 0.35 * t + 0.65 * t * t
             st.append(.wait(seconds / Double(n)))
-            st.append(.move(CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)))
+            st.append(.move(CGPoint(x: from.x + (to.x - from.x) * eased, y: from.y + (to.y - from.y) * eased)))
         }
-        st.append(.wait(0.02)); st.append(.up(to))
-        play(st, sender: sender, coords: coords, route: route)   // v4.0.61: one helper spawn for the whole drag
+        st.append(.up(to))
+        play(st, sender: sender, coords: coords, route: route)
     }
     private func swipe(_ a: [String: Any]) throws -> [String: Any] {
         try needHID()
         let s = screen
-        let dur = Double(Self.int(a["duration_ms"]) ?? 300) / 1000
+        let dur = Double(Self.int(a["duration_ms"]) ?? 230) / 1000
         var from: CGPoint, to: CGPoint
         if let d = a["direction"] as? String {
-            let c = CGPoint(x: s.width / 2, y: s.height / 2), dy = s.height * 0.3, dx = s.width * 0.35
-            switch d {   // direction = where the finger moves (up scrolls the content further down)
+            let c = CGPoint(x: s.width / 2, y: s.height * 0.52), dy = s.height * 0.34, dx = s.width * 0.36
+            switch d {
             case "up": from = CGPoint(x: c.x, y: c.y + dy); to = CGPoint(x: c.x, y: c.y - dy)
             case "down": from = CGPoint(x: c.x, y: c.y - dy); to = CGPoint(x: c.x, y: c.y + dy)
             case "left": from = CGPoint(x: c.x + dx, y: c.y); to = CGPoint(x: c.x - dx, y: c.y)
@@ -1841,11 +1922,18 @@ final class UIControl {
         return (surf, w, h, bpr)
     }
     private var sigSurface: (IOSurfaceRef, Int, Int, Int)?
+    private var shotSurface: (IOSurfaceRef, Int, Int, Int)?
+    private func reusableSurface(_ slot: inout (IOSurfaceRef, Int, Int, Int)?) -> (IOSurfaceRef, Int, Int, Int)? {
+        let nb = nativeBoundsSize
+        let wantW = Int(min(nb.width, nb.height)), wantH = Int(max(nb.width, nb.height))
+        if let cur = slot, cur.1 == wantW && cur.2 == wantH { return cur }
+        slot = makeSurface()
+        return slot
+    }
     /// 32x64 luminance grid of the whole screen below the status bar (empty without capture)
     private func pixelSig() -> [UInt8] {
         guard hasCaptureEntitlement, let render = renderFn else { return [] }
-        if sigSurface == nil { sigSurface = makeSurface() }
-        guard let sv = sigSurface else { return [] }
+        guard let sv = reusableSurface(&sigSurface) else { return [] }
         let (surf, w, h, bpr) = sv
         render(0, "LCD" as CFString, Unmanaged.passUnretained(surf).toOpaque(), 0, 0)
         IOSurfaceLock(surf, .readOnly, nil)
@@ -1866,7 +1954,7 @@ final class UIControl {
     }
     private func screenshot(maxSide: Int, quality: Double) throws -> [String: Any] {
         guard let render = renderFn else { throw Fail(msg: "CARenderServerRenderDisplay 不可用") }
-        guard let sv = makeSurface() else { throw Fail(msg: "IOSurfaceCreate 失败") }
+        guard let sv = reusableSurface(&shotSurface) else { throw Fail(msg: "IOSurfaceCreate 失败") }
         let (surf, w, h, bpr) = sv
         render(0, "LCD" as CFString, Unmanaged.passUnretained(surf).toOpaque(), 0, 0)
         IOSurfaceLock(surf, .readOnly, nil)
@@ -2961,6 +3049,7 @@ final class KeepAlive {
                 }
                 self.pmAssertion = 0
             }
+            UIControl.shared.suspendAutomationIfIdle()
         }
     }
 

@@ -1537,7 +1537,73 @@ class ToolBridge:
         return _wc.failure_notice(why or f"手机上的任务没完成（{status or '失败'}）")
 
 
-def instructions_for(chat, video: bool) -> str:
+DEFAULT_CALL_TZ = "Asia/Shanghai"
+_WEEKDAYS_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def resolve_call_tz(tz_name: Any = "", chat=None) -> tuple[str, Any]:
+    """v4.0.79: Resolve user's IANA timezone (explicit models.omni_timezone/profile.timezone override -> client start.tz -> AIW_TZ/non-UTC TZ -> Asia/Shanghai)."""
+    from datetime import timedelta, timezone
+    from zoneinfo import ZoneInfo
+
+    cands: list[str] = []
+    if chat is not None and getattr(chat, "store", None) is not None:
+        with contextlib.suppress(Exception):
+            models = chat.store.kv_get("models", {}) or {}
+            mtz = str(models.get("omni_timezone") or "").strip()
+            if mtz and mtz.lower() != "auto":
+                cands.append(mtz[:64])
+            prof = chat.store.kv_get("profile", {}) or {}
+            ptz = str(prof.get("timezone") or "").strip()
+            if ptz and ptz.lower() != "auto":
+                cands.append(ptz[:64])
+    if isinstance(tz_name, str) and tz_name.strip():
+        cands.append(tz_name.strip()[:64])
+    aiw_tz = os.environ.get("AIW_TZ", "").strip()
+    if aiw_tz:
+        cands.append(aiw_tz)
+    sys_tz = os.environ.get("TZ", "").strip()
+    if sys_tz and sys_tz.upper() not in ("UTC", "ETC/UTC", "GMT"):
+        cands.append(sys_tz)
+    cands.append(DEFAULT_CALL_TZ)
+    for name in cands:
+        try:
+            return name, ZoneInfo(name)
+        except Exception:  # noqa: BLE001
+            continue
+    return DEFAULT_CALL_TZ, timezone(timedelta(hours=8))
+
+
+def local_time_info(tz_name: Any = "", chat=None, now_ts: Optional[float] = None) -> dict:
+    """v4.0.79: Exact local datetime & Chinese time-of-day greeting guidance for voice/video calls."""
+    from datetime import datetime
+
+    name, z = resolve_call_tz(tz_name, chat)
+    dt = datetime.fromtimestamp(time.time() if now_ts is None else float(now_ts), tz=z)
+    h = dt.hour
+    if h < 5:
+        period, greet = "凌晨", "晚上好（或夜深了注意休息，严禁说早上好或下午好）"
+    elif h < 9:
+        period, greet = "早上", "早上好"
+    elif h < 11:
+        period, greet = "上午", "上午好"
+    elif h < 14:
+        period, greet = "中午", "中午好"
+    elif h < 18:
+        period, greet = "下午", "下午好"
+    else:
+        period, greet = "晚上", "晚上好（严禁说早上好或下午好）"
+    return {
+        "tz": name,
+        "text": dt.strftime("%Y-%m-%d %H:%M"),
+        "weekday": _WEEKDAYS_ZH[dt.weekday()],
+        "period": period,
+        "hour": h,
+        "greet": greet,
+    }
+
+
+def instructions_for(chat, video: bool, tz: str = "") -> str:
     name = "小秘"
     who, recent, hotwords = "", "", ""
     if chat is not None:
@@ -1556,8 +1622,11 @@ def instructions_for(chat, video: bool) -> str:
                 hotwords = "\n".join(f"- {str(r.get('text') or '')[:120]}" for r in m_items if r.get("text"))[:1200]
         except Exception:  # noqa: BLE001
             pass
-    s = (f"你是{name}，正在和用户{'视频' if video else '语音'}通话。{who}用自然口语回答，简短（通常一到三句），"
-         "不要用 Markdown、列表、表情符号或网址。")
+    ti = local_time_info(tz, chat)
+    s = (f"你是{name}，正在和用户{'视频' if video else '语音'}通话。{who}"
+         f"当前用户本地时间：{ti['text']}（{ti['weekday']}{ti['period']}，时区 {ti['tz']}）；"
+         f"打招呼或涉及时间时必须严格以此本地时段为准（当前应问候“{ti['greet']}”）。"
+         "用自然口语回答，简短（通常一到三句），不要用 Markdown、列表、表情符号或网址。")
     if video:
         s += "你能看到用户摄像头的画面，问到眼前的东西时结合画面回答，看不清就直说。"
     s += ("需要在电脑上做的较长工作（查资料写文档、操作软件、画图、写代码）调用 create_aiw_task 交给 aiw，然后告诉用户已交给 aiw、"
@@ -1994,9 +2063,11 @@ class GeminiBackend:
     QUICK_S = 20.0             # a connection that ends this soon without any serverContent is a "quick drop"
     MAX_QUICK_DROPS = 3        # this many in a row: the call ends with the last close reason
 
-    def __init__(self, cfg: dict, emit: Emit, bridge: Optional[ToolBridge], instructions: str, video: bool, diag=None):
+    def __init__(self, cfg: dict, emit: Emit, bridge: Optional[ToolBridge], instructions: str, video: bool,
+                 diag=None, greet_note: str = ""):
         self.cfg, self.emit, self.bridge = with_defaults(cfg), emit, bridge
         self.instructions, self.video = instructions, video
+        self.greet_note = greet_note
         self.proactive = proactive_video_on(self.cfg, video)   # v4.0.4 setup.proactivity (gemini-4* video calls)
         self.diag = diag if diag is not None else _NoDiag()
         self.ws = None
@@ -2135,7 +2206,7 @@ class GeminiBackend:
             await asyncio.sleep(0.4)   # let the audio/frame pipeline settle before the opening turn
             if self.closed or self.heard or self.responding:
                 return
-            greet = self.GREET_TEXT if self.video else self.GREET_VOICE_TEXT
+            greet = (self.GREET_TEXT if self.video else self.GREET_VOICE_TEXT) + self.greet_note
             await self._send({"clientContent": {"turns": [{"role": "user", "parts": [{"text": greet}]}],
                                                 "turnComplete": True}})
             self.diag.ev("proactive greeting sent" + (" (voice)" if not self.video else " (video)"))
@@ -2862,7 +2933,7 @@ class OmniCall:
 
     def __init__(self, cfg: dict, send: Callable[[dict], Awaitable[None]], chat=None, video: bool = True,
                  voice: Optional[str] = None, diag: Optional[CallDiag] = None,
-                 usage_sink: Optional[Callable[[dict], None]] = None):
+                 usage_sink: Optional[Callable[[dict], None]] = None, tz: str = ""):
         self.cfg = with_defaults(cfg)
         self.usage_sink = usage_sink         # v3.9.38: Usage.record (token_usage rows, role "call")
         self.usage_batch: dict = {}          # model -> {"in", "out"} not written yet
@@ -2897,7 +2968,11 @@ class OmniCall:
         self._bg: set = set()     # v4.0.23: voice readbacks running off the task listener
         self._last_progress_at: dict[str, float] = {}
         self._hangup_task: Optional[asyncio.Task] = None
-        self.instructions = instructions_for(chat, video)
+        ti = local_time_info(tz, chat)
+        self.tz_name = ti["tz"]
+        self.greet_note = (f"（当前用户本地时间：{ti['text']} {ti['weekday']}{ti['period']}，"
+                           f"请严格按当前时段问候“{ti['greet']}”，不要说错早中晚。）")
+        self.instructions = instructions_for(chat, video, tz=self.tz_name)
         self.screen = None        # v4.0.48 通话中控制屏幕 (screen_control.ScreenControl)
         self.frames_shadowed = 0  # camera frames dropped while the call streams a device screen
 
@@ -3124,7 +3199,8 @@ class OmniCall:
         if cfg["mode"] == "auto" and time.time() - _RT_FAIL.get(key, 0) < _env_f("AIW_OMNI_RT_SKIP", 300):
             return f"{label}刚才连不上"
         if kind == "gemini":
-            b: Any = GeminiBackend(cfg, self._emit, self.bridge, self.instructions, self.video, diag=self.diag)
+            b: Any = GeminiBackend(cfg, self._emit, self.bridge, self.instructions, self.video,
+                                   diag=self.diag, greet_note=getattr(self, "greet_note", ""))
             limit = cfg["gemini_timeout"] + 4
             self.diag.ev(f"backend gemini: model {cfg['gemini_model']} url {cfg['gemini_url'].split('?')[0]}"
                          f" proxy={'yes' if cfg.get('proxy') else ('env' if env_proxy(cfg['gemini_url']) else 'no')}"
@@ -3791,8 +3867,10 @@ def mount(app, store, secrets, chat, auth, ws_ok) -> None:
         except Exception:  # noqa: BLE001
             ua_h = ""
         diag.ua = re.sub(r"\s+", " ", str(first.get("ua") or ua_h or ""))[:160]
+        client_tz = re.sub(r"[^A-Za-z0-9_./+-]", "", str(first.get("tz") or ""))[:64]
+        eff_tz = resolve_call_tz(client_tz, chat)[0]
         diag.ev(f"call from {peer or '?'}: client={diag.client} video={bool(first.get('video', True))} mode={cfg['mode']}"
-                f" slot={cfg['model'] or '-'} gemini_route={bool(cfg.get('gemini_route'))}"
+                f" slot={cfg['model'] or '-'} gemini_route={bool(cfg.get('gemini_route'))} tz={eff_tz}"
                 + (f" ua={diag.ua}" if diag.ua else ""))
 
         def _record(row: dict, _app=app):   # v3.9.38: token_usage via the app's Usage (set up by v3924)
@@ -3800,7 +3878,7 @@ def mount(app, store, secrets, chat, auth, ws_ok) -> None:
             if u is not None:
                 u.record(row)
         call = OmniCall(cfg, link.send, chat, video=bool(first.get("video", True)), voice=first.get("voice"), diag=diag,
-                        usage_sink=_record)
+                        usage_sink=_record, tz=client_tz)
         _ACTIVE.add(id(call))
         try:
             ready = await call.start()

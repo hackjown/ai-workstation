@@ -1630,11 +1630,87 @@ static int cmdTouch(int argc, const char **argv) {
     return 0;
 }
 
-// v4.0.69: Persistent root touch daemon over Unix domain socket (/tmp/aiw-touch.sock).
-// Keeps one warm IOHIDEventSystemClient open so each tap / drag / draw executes in <5 ms without posix_spawn.
+// v4.0.69 / v4.0.81: Persistent root touch daemon over Unix domain socket (/tmp/aiw-touch.sock).
+// Keeps one warm IOHIDEventSystemClient open so each tap / drag / draw executes in <5 ms without posix_spawn,
+// AND monitors system-wide hardware digitizer touches (type=1 Monitor client) so we always know the real boot sender ID.
 // Automatically exits after 10 minutes idle (zero battery overhead when screen control is not active).
 static const char *kTouchSockPath = "/tmp/aiw-touch.sock";
 static const char *kTouchPidPath = "/tmp/aiw-touch-daemon.pid";
+
+typedef void *(*HIDClientCreateWithType)(CFAllocatorRef, int32_t, CFDictionaryRef);
+typedef void (*HIDEventCallback)(void *, void *, void *, void *);
+typedef void (*HIDRegisterCallback)(void *, HIDEventCallback, void *, void *);
+typedef void (*HIDScheduleRunLoop)(void *, CFRunLoopRef, CFStringRef);
+typedef uint32_t (*HIDGetType)(void *);
+typedef uint64_t (*HIDGetSender)(void *);
+typedef CFIndex (*HIDGetInt)(void *, uint32_t);
+typedef CFArrayRef (*HIDGetChildren)(void *);
+
+static volatile int gDaemonInjecting = 0;
+static volatile uint64_t gDaemonLastInjectMs = 0;
+static volatile uint64_t gDaemonRealSender = 0;
+static HIDGetType gFnGetType = NULL;
+static HIDGetSender gFnGetSender = NULL;
+static HIDGetInt gFnGetInt = NULL;
+static HIDGetChildren gFnGetChildren = NULL;
+
+static uint64_t daemonNowMs(void) {
+    return (uint64_t)([[NSProcessInfo processInfo] systemUptime] * 1000.0);
+}
+
+static BOOL isSyntheticTouchSender(uint64_t s) {
+    return s == 0 || s == 0x8000000817319372ULL || s == 0x8000000817319371ULL || s == 0x000000010000027FULL;
+}
+
+static void daemonTouchMonitorCallback(void *target, void *refcon, void *sender, void *event) {
+    (void)target; (void)refcon; (void)sender;
+    if (!event || !gFnGetType || !gFnGetSender) return;
+    if (__atomic_load_n(&gDaemonInjecting, __ATOMIC_ACQUIRE) != 0) return;
+    uint64_t lastMs = __atomic_load_n(&gDaemonLastInjectMs, __ATOMIC_ACQUIRE);
+    uint64_t now = daemonNowMs();
+    if (now >= lastMs && (now - lastMs) < 250) return;
+    if (gFnGetType(event) != 11 /* kIOHIDEventTypeDigitizer */) return;
+    if (gFnGetInt) {
+        BOOL touched = gFnGetInt(event, 0xB0009 /* kIOHIDEventFieldDigitizerTouch */) != 0;
+        if (!touched && gFnGetChildren) {
+            CFArrayRef kids = gFnGetChildren(event);
+            if (kids) {
+                CFIndex cnt = CFArrayGetCount(kids);
+                for (CFIndex i = 0; i < cnt; i++) {
+                    void *ch = (void *)CFArrayGetValueAtIndex(kids, i);
+                    if (ch && gFnGetInt(ch, 0xB0009) != 0) { touched = YES; break; }
+                }
+            }
+        }
+        if (!touched) return;
+    }
+    uint64_t sid = gFnGetSender(event);
+    if (!isSyntheticTouchSender(sid)) {
+        __atomic_store_n(&gDaemonRealSender, sid, __ATOMIC_RELEASE);
+    }
+}
+
+static void startDaemonTouchMonitor(void) {
+    void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+    void *h = iokit ?: RTLD_DEFAULT;
+    HIDClientCreateWithType cwt = (HIDClientCreateWithType)dlsym(h, "IOHIDEventSystemClientCreateWithType");
+    HIDClientCreate create = (HIDClientCreate)dlsym(h, "IOHIDEventSystemClientCreate");
+    HIDRegisterCallback reg = (HIDRegisterCallback)dlsym(h, "IOHIDEventSystemClientRegisterEventCallback");
+    HIDScheduleRunLoop sched = (HIDScheduleRunLoop)dlsym(h, "IOHIDEventSystemClientScheduleWithRunLoop");
+    gFnGetType = (HIDGetType)dlsym(RTLD_DEFAULT, "IOHIDEventGetType");
+    gFnGetSender = (HIDGetSender)dlsym(RTLD_DEFAULT, "IOHIDEventGetSenderID");
+    gFnGetInt = (HIDGetInt)dlsym(RTLD_DEFAULT, "IOHIDEventGetIntegerValue");
+    gFnGetChildren = (HIDGetChildren)dlsym(RTLD_DEFAULT, "IOHIDEventGetChildren");
+    if (!reg || !sched || !gFnGetType || !gFnGetSender) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        void *mon = cwt ? cwt(kCFAllocatorDefault, 1 /* kIOHIDEventSystemClientTypeMonitor */, NULL) : NULL;
+        if (!mon && create) mon = create(kCFAllocatorDefault);
+        if (!mon) return;
+        reg(mon, daemonTouchMonitorCallback, NULL, NULL);
+        sched(mon, CFRunLoopGetCurrent(), kCFRunLoopCommonModes);
+        CFRunLoopRun();
+    });
+}
 
 static int cmdTouchDaemon(void) {
     signal(SIGPIPE, SIG_IGN);
@@ -1664,6 +1740,7 @@ static int cmdTouchDaemon(void) {
     chmod(kTouchSockPath, 0666);
     [[NSString stringWithFormat:@"%d\n", getpid()] writeToFile:@(kTouchPidPath) atomically:YES encoding:NSUTF8StringEncoding error:nil];
     chmod(kTouchPidPath, 0666);
+    startDaemonTouchMonitor();
 
     const int idleLimitMs = 10 * 60 * 1000;
     for (;;) {
@@ -1687,21 +1764,35 @@ static int cmdTouchDaemon(void) {
         NSString *line = [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding];
         line = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         NSArray<NSString *> *parts = line.length ? [line componentsSeparatedByString:@" "] : @[];
-        char resp[128];
+        char resp[192];
         if (parts.count >= 6) {
             uint64_t sender = strtoull(parts[0].UTF8String, NULL, 16);
+            uint64_t realSid = __atomic_load_n(&gDaemonRealSender, __ATOMIC_ACQUIRE);
+            if (realSid != 0 && isSyntheticTouchSender(sender)) {
+                sender = realSid;
+            }
             BOOL pixel = [parts[1] isEqualToString:@"pixel"];
             double sw = parts[2].doubleValue, sh = parts[3].doubleValue, scale = parts[4].doubleValue;
             if (sw >= 1 && sh >= 1 && scale > 0) {
                 int nSteps = (int)parts.count - 5;
                 const char **stepPtrs = (const char **)calloc((size_t)nSteps, sizeof(char *));
                 for (int i = 0; i < nSteps; i++) stepPtrs[i] = parts[(NSUInteger)(i + 5)].UTF8String;
+                __atomic_store_n(&gDaemonInjecting, 1, __ATOMIC_RELEASE);
                 int events = dispatchTouchSteps(client, &api, sender, pixel, sw, sh, scale, nSteps, stepPtrs);
+                __atomic_store_n(&gDaemonLastInjectMs, daemonNowMs(), __ATOMIC_RELEASE);
+                __atomic_store_n(&gDaemonInjecting, 0, __ATOMIC_RELEASE);
                 free(stepPtrs);
-                snprintf(resp, sizeof(resp), "{\"ok\":true,\"events\":%d,\"daemon\":true,\"uid\":%d}\n", events, getuid());
+                realSid = __atomic_load_n(&gDaemonRealSender, __ATOMIC_ACQUIRE);
+                snprintf(resp, sizeof(resp),
+                         "{\"ok\":true,\"events\":%d,\"daemon\":true,\"uid\":%d,\"used_sender\":\"%llx\",\"real_sender\":\"%llx\"}\n",
+                         events, getuid(), (unsigned long long)sender, (unsigned long long)realSid);
             } else {
                 snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"bad screen\"}\n");
             }
+        } else if (parts.count >= 1 && [parts[0] isEqualToString:@"ping"]) {
+            uint64_t realSid = __atomic_load_n(&gDaemonRealSender, __ATOMIC_ACQUIRE);
+            snprintf(resp, sizeof(resp), "{\"ok\":true,\"daemon\":true,\"real_sender\":\"%llx\"}\n",
+                     (unsigned long long)realSid);
         } else {
             snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"usage\"}\n");
         }

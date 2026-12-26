@@ -23,9 +23,9 @@ from typing import Any, Callable, Optional
 
 log = logging.getLogger("aiw.omni.exec")
 
-MAX_STEPS_DEFAULT = 10
-MAX_STEPS_LIMIT = 14
-MAX_STEPS_EXTENDED = 18
+MAX_STEPS_DEFAULT = 12
+MAX_STEPS_LIMIT = 16
+MAX_STEPS_EXTENDED = 20
 WALL_BUDGET_S = 95.0
 WALL_BUDGET_MAX_S = 130.0
 VISION_TIMEOUT_S = 28.0
@@ -41,6 +41,7 @@ _ACT_LABEL = {
     "key": "执行快捷键",
     "drag": "拖动操作",
     "draw": "绘制图形",
+    "annotate": "屏幕浮层标注",
 }
 
 
@@ -63,7 +64,14 @@ SYSTEM = """你是通用跨端屏幕视觉执行引擎（支持任意 iOS / Mac 
 - "scroll": 滚动/翻页。args: {"direction": "down"|"up"|"left"|"right", "amount": 5(Mac可选)}
 - "key": 按键。iPhone: home/back/app_switcher/enter/delete；Mac: cmd+t/cmd+l/return/escape/tab 等
 - "drag": 单笔拖动/框选/滑块。args: {"points": [[x,y],...], "smooth": true/false}（坐标 0-1000）
-- "draw": 一次画多笔（任何画画/批注/线稿需求优先用它一次画完）。args: {"strokes": [[[x,y],...], ...], "smooth": true}（坐标 0-1000，1-25 笔）
+- "draw": 一次画多笔（白板/无边记真实手绘画图用）。args: {"strokes": [[[x,y],...], ...], "smooth": true}（坐标 0-1000，1-25 笔）
+- "annotate": **Skydive 式全屏透明浮层标注**（可在屏幕**任意位置、任意软件之上**——无论是 Word、PDF、图片、网页、图表还是桌面——直接弹出带指向箭头的解题/说明气泡卡、原位写红字答案、画框、画圈或画箭头，不改动底层文件、一步即成！）。
+  args: {"items": [
+    {"kind": "callout", "nx": 目标点0-1000, "ny": 目标点0-1000, "title": "短标题(如 第8题解析)", "text": "详细解题过程或批注文字", "color": "orange"|"red"|"green"|"blue"},
+    {"kind": "text", "nx": 括号或空白处0-1000, "ny": 0-1000, "text": "原位直接书写的答案(如 5 或 ✓)", "color": "red", "size": 22},
+    {"kind": "box"|"circle", "nx": 中心x, "ny": 中心y, "w": 宽0-1000, "h": 高0-1000, "text": "说明(可选)", "color": "red"},
+    {"kind": "arrow", "from_nx": 起点x, "from_ny": 起点y, "nx": 终点x, "ny": 终点y, "text": "说明(可选)", "color": "red"}
+  ], "append": false}（清除标注用 {"action": "clear"}）
 - "wait": 等待加载。args: {"ms": 1000}
 - "need_confirm": 即将执行发送消息、提交订单、付款、删除等高风险操作且用户尚未确认。args: {"what": "一句话说明待确认的具体操作", "next": {"action": "tap或type或key", "args": {"index": 1}}}，next 必须给出拟执行的具体动作
 - "done": 目标已**在当前最新画面上亲眼确认完成**。args: {"summary": "一句简短客观的完成事实"}
@@ -73,12 +81,13 @@ SYSTEM = """你是通用跨端屏幕视觉执行引擎（支持任意 iOS / Mac 
 1. **绝不谎报**：只有在当前最新截图里亲眼看到目标结果已出现（例如已进入目标页面、画布上能看到画出的线条且撤销按钮可用、列表已显示目标结果）才允许输出 "done"。上一动作回「未生效」时绝不能输出 "done"。
 2. **失败必换法**：如果上一动作回「未生效 / 界面没有变化」，严禁重复完全相同的参数；必须分析画面原因并换方法（比如改点真正可见的图标坐标、先点工具栏进入绘图/编辑模式、先点空白处关闭遮挡浮层、或先滚动）。
 3. **画画/编辑通用规则**：任何白板/笔记/绘图软件，先看画面确认已处于绘图/画笔模式（而非平移/浏览模式），确认没有粗细/设置浮层挡住画布，再用 "draw" 一次画完清晰、居中、足够大的线稿（画布 1/3 以上），画完下一轮看新截图确认画布上真有线条才输出 "done"。
-4. **文档/表格精准编辑与旁注规则（Word / Pages / WPS / Excel）**：
-   - 如果目标题目或段落**已经在当前画面可见，严禁先滚动页面**（避免把目标滚出视野做错题）；
+4. **Skydive 全屏浮层标注 vs 文档填空规则（适用图片 / PDF / 网页 / Word / Pages / Excel 等一切界面）**：
+   - 如果目标题目或内容**已经在当前画面可见，严禁先滚动页面**；
    - **做题必须看清原图真实符号与数量**：仔细辨认并数清画面里的图形符号个数、数字和运算符号（如 `☆－△－△－△－△－△＝0` 是减去 5 个 `△`，得 `☆＝5×△，☆÷△＝5`），严禁凭空臆造与题目无关的算式；
-   - 正文里的空括号 `(  )` / 横线极窄，不要反复用像素盲点硬戳；优先用快捷键精准定位（如 Mac 按 `cmd+f` 搜索题号或题干关键词，按 `escape` 回到正文后用 `right`/`left` 方向键将光标移入括号内，或选中括号文本直接替换）；
-   - **在某题旁边标注 / 写计算过程 / 写解析**：必须把光标严格定位在**该题题号所在的同一行句末**（例如把光标移到该题末尾句号 `。` 后面再输入 `  （计算过程：...）`，或选中该题后点 Word 顶部 `审阅` -> `新建批注`）；**严禁点击或把算式输进上一题（如第 7 题末尾）或下一大题的行内**！
-   - 输出 `"done"` 前必须核对最新截图：答案确实落在目标题号的括号/横线内，如有旁注也确实在目标题号本行末尾或批注内，且**相邻上下题目未被误改或污染**。
+   - **凡是用户要求「标注 / 批注 / 写解题过程 / 圈出重点 / 在图片或 PDF 上做题或标注」**：**直接使用 `"annotate"` 动作在屏幕透明浮层上一步标出**！**严禁在 Word / PDF 顶部菜单栏里到处乱点找“审阅/新建批注”**！
+     - 在 **PDF / 图片 / 网页**等不可直接打字的画面上做题：可在 `"annotate"` 的 `items` 里同时放一条 `{"kind": "text", "nx": 括号中心x, "ny": 括号中心y, "text": "5", "color": "red"}` 原位填入答案 + 一条 `{"kind": "callout", "nx": 该题末尾x, "ny": 该题y, "title": "第8题解题过程", "text": "☆ - 5×△ = 0 ⇒ ☆ = 5×△\n所以 ☆ ÷ △ = 5"}` 指向该题展示完整推导过程，一步到位！
+     - 在 **Word / Pages** 等可编辑文档里，若用户既要「把答案填进文档括号里」又要「标注/批注计算过程」：先用快捷键（如 Mac 按 `cmd+f` 搜题号或关键词 -> `escape` -> 方向键移入括号内）输入答案数字，再用 `"annotate"` 在该题旁弹出 `callout` 屏幕浮层标注计算过程（不会污染或打乱相邻上下题排版！）；若用户只要求用标注/批注写出答案和解题过程，直接一步 `"annotate"` 完成即可！
+   - 输出 `"done"` 前必须核对最新截图：答案或浮层标注确实准确指向目标题号/位置，且**相邻上下题目未被误改或污染**。
 5. **安全底线**：银行/支付 App 或付款界面直接输出 "failed" 说明安全限制；发送/提交/删除前若未获确认必须输出 "need_confirm"。"""
 
 
@@ -137,6 +146,7 @@ _ACTION_MAP = {
     "key": "screen_key",
     "drag": "screen_drag",
     "draw": "screen_draw",
+    "annotate": "screen_annotate",
 }
 
 
@@ -250,6 +260,9 @@ class ScreenExecutor:
             fg = str(tr.get("foreground_name") or tr.get("foreground") or tr.get("bundle_id") or fg)
         if fg:
             sc.fg = fg
+        if b64 and getattr(sc, "active_annotations", None):
+            from . import screen_guidance as _sg
+            b64 = _sg.render_annotations_jpeg(b64, sc.active_annotations) or b64
         return b64, tree, fg
 
     async def run(self, goal: str, device: str = "", max_steps: int = MAX_STEPS_DEFAULT,

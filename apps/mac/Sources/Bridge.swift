@@ -72,7 +72,7 @@ final class Bridge: NSObject, ObservableObject {
         let v = ProcessInfo.processInfo.operatingSystemVersion
         return ["macos": "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)", "version": Config.version,
                 "permissions": ["accessibility": MacControl.accessibilityOK, "screen": MacControl.screenOK],
-                "stopped": MacControl.shared.stopped, "arch": Self.arch, "screen_guide": true,
+                "stopped": MacControl.shared.stopped, "arch": Self.arch, "screen_guide": true, "screen_annotate": true,
                 // v4.0.58: the SkyLight mode (auto / all / off) and whether tree replies carry `seq`
                 "skylight": SkyLight.available ? MacControl.shared.skylightMode : "unavailable", "seq": true,
                 // v4.0.59: Chrome 直连 (CDP): the switch and each installed Chromium browser's state; mac_click text,
@@ -132,6 +132,10 @@ final class Bridge: NSObject, ObservableObject {
             DispatchQueue.main.async { GuidePanel.show(m) }
         case "guide_clear":
             DispatchQueue.main.async { GuidePanel.clear(m.s("id")) }
+        case "annotate":
+            DispatchQueue.main.async { GuidePanel.annotate(m) }
+        case "annotate_clear":
+            DispatchQueue.main.async { GuidePanel.clearAnnotations() }
         case "cancel":
             if let intent = m["intent"] as? String {
                 jobsLock.lock()

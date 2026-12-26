@@ -2558,6 +2558,8 @@ class GeminiBackend:
             if fid:
                 fr["id"] = fid
             ok = await self._send({"toolResponse": {"functionResponses": [fr]}})
+            if ok:
+                self._content()   # reset watchdog clock so a 35s screen_do never fires a false no_response 0.8s after toolResponse
             sched_note = " (SILENT)" if resp.get("scheduling") == "SILENT" else ""
             self.diag.ev(f"tool {name} done, response {'sent' + sched_note if ok else 'NOT sent (no connection)'}")
         finally:
@@ -2608,7 +2610,12 @@ class GeminiBackend:
                 and os.environ.get("AIW_OMNI_GEMINI_STREAM_END", "1") != "0":
             self.stream_open = False   # docs: a paused stream (mic off) sends audioStreamEnd so cached audio is flushed
             await self._send({"realtimeInput": {"audioStreamEnd": True}})
-        if self.wd_s <= 0 or self.jobs:
+        if self.wd_s <= 0:
+            return
+        if self.jobs:
+            # While a tool (e.g. multi-step screen_do) is running locally, keep resetting the upstream silence timer so
+            # ambient speech during execution does not trip the watchdog the second the tool finishes.
+            self.last_up, self.voiced_s = now, 0.0
             return
         quiet = now - self.last_up
         if quiet < self.wd_s or self.voiced_s < self.wd_voiced:

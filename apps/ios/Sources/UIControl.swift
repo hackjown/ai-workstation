@@ -29,16 +29,16 @@ final class UIControl {
     private static let RTLD_DEFAULT_ = UnsafeMutableRawPointer(bitPattern: -2)
     private static let bootSendersKey = "uictl_boot_senders"
 
-    /// v4.0.80: kernel boot timestamp tag (minute-rounded tv_sec) — stays constant across app restarts/IPA upgrades
-    /// on the same phone boot, and automatically changes whenever iOS reboots.
+    /// v4.0.80 / v4.0.81: kernel boot timestamp tag (v2 prefix purges v4.0.80 non-digitizer 0x100000918 cache) —
+    /// stays constant across app restarts/IPA upgrades on the same phone boot, and resets whenever iOS reboots.
     static let bootTag: String = {
         var bt = timeval(tv_sec: 0, tv_usec: 0)
         var sz = MemoryLayout<timeval>.size
         if sysctlbyname("kern.boottime", &bt, &sz, nil, 0) == 0, bt.tv_sec > 0 {
-            return String(bt.tv_sec / 60)
+            return "v2-\(bt.tv_sec / 60)"
         }
         let approx = Int(Date().timeIntervalSince1970 - ProcessInfo.processInfo.systemUptime) / 120
-        return "up\(approx)"
+        return "v2-up\(approx)"
     }()
 
     // ------------------------------------------------------------------ environment
@@ -57,7 +57,14 @@ final class UIControl {
         hasCaptureEntitlement = Self.entitlement("com.apple.QuartzCore.global-capture")
         loadBootSenders()
         if isTrollStore || hasHIDEntitlement {
-            startTouchMonitor()
+            // v4.0.81: attach HID Monitor client AFTER UIApplication / UIEventFetcher finishes initializing on main run loop,
+            // and pre-warm root touch-daemon so tapping "开始通话" captures the real hardware touch sender immediately.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.startTouchMonitor()
+            }
+            q.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                self?.warmTouchDaemon()
+            }
         }
     }
 
@@ -212,8 +219,11 @@ final class UIControl {
                 invalidatePref(app: pre.fg)
                 let fastScroll = ["ui_swipe", "ui_drag"].contains(tool)
                 let pxOnly = fastScroll && Self.noRecursiveWalkApps.contains(pre.fg)
+                let origRoute = lastRoute
+                let origSender = lastSender
+                var won = false
                 var tried = ["\(lastRoute)/\(Self.hex(lastSender))"]
-                for (rt, sid) in retryCandidates(excluding: (lastRoute, lastSender)).prefix(4) {
+                for (rt, sid) in retryCandidates(excluding: (lastRoute, lastSender)).prefix(6) {
                     try checkScreenAction()
                     activePref = (rt, sid)
                     let retryRes: [String: Any]
@@ -234,10 +244,15 @@ final class UIControl {
                     r["route"] = lastRoute
                     r["sender"] = Self.hex(sid)
                     if again["changed"] as? Bool == true {
+                        won = true
                         rememberWorkingPref(app: pre.fg, route: lastRoute, sender: sid)
                         AiwDiag.log("界面", "\(pre.fg) 里拖动/滑动改用 \(lastRoute) / sender \(Self.hex(sid)) 后生效，已记住")
                         break
                     }
+                }
+                if !won {
+                    r["route"] = origRoute
+                    r["sender"] = Self.hex(origSender)
                 }
                 r["tried"] = tried.joined(separator: ",")
             }
@@ -1379,7 +1394,8 @@ final class UIControl {
         }
         var list: [UInt64] = []
         for h in parts[1].split(separator: ",") {
-            if let v = UInt64(h.replacingOccurrences(of: "0x", with: ""), radix: 16), v != 0, !list.contains(v) {
+            if let v = UInt64(h.replacingOccurrences(of: "0x", with: ""), radix: 16),
+               v != 0, !Self.knownSenders.contains(v), !list.contains(v) {
                 list.append(v)
             }
         }
@@ -1395,14 +1411,20 @@ final class UIControl {
         UserDefaults.standard.set("\(Self.bootTag)|\(hexes)", forKey: Self.bootSendersKey)
     }
     private func recordObservedSender(_ s: UInt64) {
-        guard s != 0 else { return }
+        guard s != 0, !Self.knownSenders.contains(s) else { return }
         senderLock.lock()
+        let alreadyFirst = (observedSenders.first == s)
         observedSenders.removeAll { $0 == s }
         observedSenders.insert(s, at: 0)
         if observedSenders.count > 4 { observedSenders.removeLast() }
+        if lastWorkingPref == nil || Self.knownSenders.contains(lastWorkingPref?.1 ?? 0) {
+            lastWorkingPref = (Self.helperPath != nil ? "helper" : "app", s)
+        }
         let snap = observedSenders
         senderLock.unlock()
-        saveBootSenders(snap)
+        if !alreadyFirst {
+            saveBootSenders(snap)
+        }
     }
     private var lastInjectEndAt: TimeInterval = 0
     var injecting = false {
@@ -1411,14 +1433,18 @@ final class UIControl {
     var touchCalibrated: Bool { UserDefaults.standard.string(forKey: "uictl_sender") != nil }
     var touchCoords: String { UserDefaults.standard.string(forKey: "uictl_coords") ?? "norm" }
     var touchSender: UInt64 {
+        let obs = observedSender
+        if obs != 0 { return obs }
+        if let w = lastWorkingPref?.1, w != 0, !Self.knownSenders.contains(w) { return w }
+        if let s = UserDefaults.standard.string(forKey: "uictl_sender"),
+           let v = UInt64(s.replacingOccurrences(of: "0x", with: ""), radix: 16), v != 0 { return v }
         if let w = lastWorkingPref?.1, w != 0 { return w }
-        if observedSender != 0 { return observedSender }
-        if let s = UserDefaults.standard.string(forKey: "uictl_sender"), let v = UInt64(s.replacingOccurrences(of: "0x", with: ""), radix: 16) { return v }
         return serviceSenders().first ?? Self.knownSenders[0]
     }
     private lazy var services: [UInt64] = discoverServices()
     func serviceSenders() -> [UInt64] { services }
-    /// registry ids of the touch-screen HID services (PrimaryUsagePage 0x0D Digitizer, PrimaryUsage 0x04 TouchScreen)
+    /// registry ids of actual Digitizer HID services (PrimaryUsagePage 0x0D Digitizer, prioritizing 0x04 TouchScreen).
+    /// v4.0.81: excludes non-digitizer DisplayIntegrated sensors (such as ALS / Backlight 0x100000918) that cannot dispatch touches.
     private func discoverServices() -> [UInt64] {
         typealias CopyServices = @convention(c) (UnsafeMutableRawPointer) -> Unmanaged<CFArray>?
         typealias CopyProp = @convention(c) (UnsafeRawPointer, CFString) -> Unmanaged<CFTypeRef>?
@@ -1431,8 +1457,17 @@ final class UIControl {
         for i in 0..<CFArrayGetCount(arr) {
             guard let sp = CFArrayGetValueAtIndex(arr, i) else { continue }
             func num(_ k: String) -> Int { (cp(sp, k as CFString)?.takeRetainedValue() as? NSNumber)?.intValue ?? -1 }
-            let isTouchScreen = (num("PrimaryUsagePage") == 0x0D && num("PrimaryUsage") == 0x04)
-            let integrated = (cp(sp, "DisplayIntegrated" as CFString)?.takeRetainedValue() as? NSNumber)?.boolValue ?? false
+            let page = num("PrimaryUsagePage")
+            let usage = num("PrimaryUsage")
+            var isDigitizer = (page == 0x0D)
+            if !isDigitizer, let pairs = cp(sp, "DeviceUsagePairs" as CFString)?.takeRetainedValue() as? [[String: Any]] {
+                for pair in pairs {
+                    if (pair["DeviceUsagePage"] as? NSNumber)?.intValue == 0x0D { isDigitizer = true; break }
+                }
+            }
+            guard isDigitizer else { continue }
+            let isTouchScreen = (page == 0x0D && usage == 0x04)
+            let integrated = (cp(sp, "DisplayIntegrated" as CFString)?.takeRetainedValue() as? NSNumber)?.boolValue ?? true
             guard isTouchScreen || integrated,
                   let id = (gr(sp)?.takeRetainedValue() as? NSNumber)?.uint64Value, id != 0 else { continue }
             if isTouchScreen {
@@ -1441,25 +1476,27 @@ final class UIControl {
                 secondaryIntegrated.append(id)
             }
         }
-        return primaryTouch + secondaryIntegrated.filter { !primaryTouch.contains($0) }
+        return primaryTouch + secondaryIntegrated
     }
-    /// watch real touches (a monitor client) and remember their sender id; needs …hid.client.event-monitor
+    /// watch real touches (a type=1 Monitor client) and remember their sender id; needs …hid.client.event-monitor
     private var monitorClient: UnsafeMutableRawPointer?
     static var monitorSink: ((UInt64) -> Void)?
     private func startTouchMonitor() {
         guard monitorClient == nil else { return }
+        typealias CreateWithType = @convention(c) (CFAllocator?, Int32, CFDictionary?) -> UnsafeMutableRawPointer?
         typealias Create = @convention(c) (CFAllocator?) -> UnsafeMutableRawPointer?
         typealias Callback = @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UnsafeMutableRawPointer?) -> Void
         typealias Register = @convention(c) (UnsafeMutableRawPointer, Callback, UnsafeMutableRawPointer?, UnsafeMutableRawPointer?) -> Void
         typealias Schedule = @convention(c) (UnsafeMutableRawPointer, CFRunLoop, CFString) -> Void
-        guard let create: Create = Self.sym("IOHIDEventSystemClientCreate", Self.iokit),
-              let reg: Register = Self.sym("IOHIDEventSystemClientRegisterEventCallback"),
-              let sched: Schedule = Self.sym("IOHIDEventSystemClientScheduleWithRunLoop"),
-              let c = create(kCFAllocatorDefault) else { return }
+        let cwt: CreateWithType? = Self.sym("IOHIDEventSystemClientCreateWithType", Self.iokit)
+        let create: Create? = Self.sym("IOHIDEventSystemClientCreate", Self.iokit)
+        guard let reg: Register = Self.sym("IOHIDEventSystemClientRegisterEventCallback", Self.iokit),
+              let sched: Schedule = Self.sym("IOHIDEventSystemClientScheduleWithRunLoop", Self.iokit),
+              let c = cwt?(kCFAllocatorDefault, 1 /* kIOHIDEventSystemClientTypeMonitor */, nil) ?? create?(kCFAllocatorDefault) else { return }
         monitorClient = c
         Self.monitorSink = { [weak self] s in
-            guard let self = self, !self.injecting, s != 0 else { return }
-            guard ProcessInfo.processInfo.systemUptime - self.lastInjectEndAt > 0.18 else { return }
+            guard let self = self, !self.injecting, s != 0, !Self.knownSenders.contains(s) else { return }
+            guard ProcessInfo.processInfo.systemUptime - self.lastInjectEndAt > 0.25 else { return }
             self.recordObservedSender(s)
         }
         let cb: Callback = { _, _, _, ev in
@@ -1471,7 +1508,6 @@ final class UIControl {
                   let gs: GetSender = UIControl.sym("IOHIDEventGetSenderID") else { return }
             if let gi: GetInt = UIControl.sym("IOHIDEventGetIntegerValue") {
                 var touched = gi(ev, 0xB0009 /* kIOHIDEventFieldDigitizerTouch */) != 0
-                let tr = gi(ev, 0xB0004 /* kIOHIDEventFieldDigitizerType */)
                 if !touched, let gc: GetChildren = UIControl.sym("IOHIDEventGetChildren"), let kids = gc(ev)?.takeUnretainedValue() {
                     for i in 0..<CFArrayGetCount(kids) {
                         if let ch = CFArrayGetValueAtIndex(kids, i) {
@@ -1480,7 +1516,7 @@ final class UIControl {
                         }
                     }
                 }
-                guard touched, (tr == 0 || tr == 2 || tr == 3) else { return }
+                guard touched else { return }
             }
             UIControl.monitorSink?(gs(ev))
         }
@@ -1556,16 +1592,27 @@ final class UIControl {
             UserDefaults.standard.removeObject(forKey: "uictl_app_\(bundle)")
         }
         senderLock.lock(); defer { senderLock.unlock() }
-        if !bundle.isEmpty, let p = sessionAppPrefs[bundle], p.1 != 0 { return p }
+        let obs = observedSenders.first ?? 0
+        if !bundle.isEmpty, let p = sessionAppPrefs[bundle], p.1 != 0 {
+            if obs != 0 && Self.knownSenders.contains(p.1) {
+                return (Self.helperPath != nil ? "helper" : p.0, obs)
+            }
+            return p
+        }
+        if obs != 0 {
+            return (Self.helperPath != nil ? "helper" : (lastWorkingPref?.0 ?? touchRoute), obs)
+        }
         return lastWorkingPref
     }
     private func rememberWorkingPref(app: String, route: String, sender: UInt64) {
         guard sender != 0, !route.isEmpty else { return }
         senderLock.lock()
-        lastWorkingPref = (route, sender)
-        if !app.isEmpty { sessionAppPrefs[app] = (route, sender) }
+        let obs = observedSenders.first ?? 0
+        if obs == 0 || !Self.knownSenders.contains(sender) {
+            lastWorkingPref = (route, sender)
+            if !app.isEmpty { sessionAppPrefs[app] = (route, sender) }
+        }
         senderLock.unlock()
-        recordObservedSender(sender)
     }
     private func invalidatePref(app: String) {
         senderLock.lock()
@@ -1582,9 +1629,9 @@ final class UIControl {
         let w = lastWorkingPref?.1
         let observedSenders = self.observedSenders
         senderLock.unlock()
+        candidates.append(contentsOf: observedSenders)
         if let w = w { candidates.append(w) }
-        candidates.append(contentsOf: observedSenders + services)
-        candidates.append(0x000000010000027F)
+        candidates.append(contentsOf: services)
         candidates.append(touchSender)
         candidates.append(contentsOf: Self.knownSenders)
         for v in candidates where v != 0 && !senders.contains(v) { senders.append(v) }
@@ -1593,7 +1640,7 @@ final class UIControl {
             for v in senders where !("helper" == excluding.0 && v == excluding.1) { out.append(("helper", v)) }
         }
         for v in senders.prefix(2) where !("app" == excluding.0 && v == excluding.1) { out.append(("app", v)) }
-        return Array(out.prefix(5))
+        return Array(out.prefix(6))
     }
     enum Step { case down(CGPoint), move(CGPoint), up(CGPoint), wait(Double) }
     /// v4.0.69: top safe-area inset (47-59 pt on notched / Dynamic Island iPhones). Taps inside the status bar are
@@ -1666,7 +1713,31 @@ final class UIControl {
         let n = Darwin.read(fd, &buf, buf.count - 1)
         guard n > 0 else { return false }
         let reply = String(decoding: buf.prefix(n), as: UTF8.self)
+        parseDaemonSenders(reply)
         return reply.contains("\"ok\":true")
+    }
+    private func warmTouchDaemon() {
+        guard let path = Self.helperPath else { return }
+        _ = helperSocketGesture("ping", path: path)
+    }
+    private func parseDaemonSenders(_ reply: String) {
+        if let r = reply.range(of: "\"real_sender\":\"") {
+            let sub = reply[r.upperBound...]
+            if let end = sub.firstIndex(of: "\""),
+               let rs = UInt64(String(sub[..<end]).replacingOccurrences(of: "0x", with: ""), radix: 16),
+               rs != 0, !Self.knownSenders.contains(rs) {
+                recordObservedSender(rs)
+                lastSender = rs
+            }
+        }
+        if let r = reply.range(of: "\"used_sender\":\"") {
+            let sub = reply[r.upperBound...]
+            if let end = sub.firstIndex(of: "\""),
+               let us = UInt64(String(sub[..<end]).replacingOccurrences(of: "0x", with: ""), radix: 16),
+               us != 0 {
+                lastSender = us
+            }
+        }
     }
     /// one gesture through the root helper (warm Unix-socket daemon first, one-shot posix_spawn fallback)
     private func helperGesture(_ steps: [Step], sender: UInt64? = nil, coords: String? = nil) -> Bool {
@@ -1821,21 +1892,22 @@ final class UIControl {
             st.append(.wait(seconds / Double(n)))
             st.append(.move(CGPoint(x: from.x + (to.x - from.x) * eased, y: from.y + (to.y - from.y) * eased)))
         }
+        st.append(.wait(0.012))
         st.append(.up(to))
         play(st, sender: sender, coords: coords, route: route)
     }
     private func swipe(_ a: [String: Any]) throws -> [String: Any] {
         try needHID()
         let s = screen
-        let dur = Double(Self.int(a["duration_ms"]) ?? 230) / 1000
+        let dur = Double(Self.int(a["duration_ms"]) ?? 220) / 1000
         var from: CGPoint, to: CGPoint
         if let d = a["direction"] as? String {
-            let c = CGPoint(x: s.width / 2, y: s.height * 0.52), dy = s.height * 0.34, dx = s.width * 0.36
+            let cx = s.width * 0.5, cy = s.height * 0.52, dx = s.width * 0.36
             switch d {
-            case "up": from = CGPoint(x: c.x, y: c.y + dy); to = CGPoint(x: c.x, y: c.y - dy)
-            case "down": from = CGPoint(x: c.x, y: c.y - dy); to = CGPoint(x: c.x, y: c.y + dy)
-            case "left": from = CGPoint(x: c.x + dx, y: c.y); to = CGPoint(x: c.x - dx, y: c.y)
-            default: from = CGPoint(x: c.x - dx, y: c.y); to = CGPoint(x: c.x + dx, y: c.y)
+            case "up": from = CGPoint(x: cx, y: s.height * 0.74); to = CGPoint(x: cx, y: s.height * 0.24)
+            case "down": from = CGPoint(x: cx, y: s.height * 0.28); to = CGPoint(x: cx, y: s.height * 0.74)
+            case "left": from = CGPoint(x: cx + dx, y: cy); to = CGPoint(x: cx - dx, y: cy)
+            default: from = CGPoint(x: cx - dx, y: cy); to = CGPoint(x: cx + dx, y: cy)
             }
         } else {
             guard let x1 = DeviceBridge.number(a["x1"]), let y1 = DeviceBridge.number(a["y1"]),

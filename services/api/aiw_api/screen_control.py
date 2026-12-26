@@ -234,7 +234,7 @@ for _spec in SCREEN_TOOL_SPECS:
 SCREEN_TOOLS = tuple(t["function"]["name"] for t in SCREEN_TOOL_SPECS)
 
 NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac 上直接操作时，按以下铁律执行：\n"
-        "- **仅在用户明确说「教我点 / 指给我看、我自己点」或开启教学模式时才用 screen_guide**；用户说「帮我做题 / 在文档旁边写批注 / 标注过程 / 你来操作」是让你直接动手做，严禁调用 screen_guide。跨设备转填文字用 screen_transfer，不能自动发送。\n"
+        "- **仅在用户明确说「教我点 / 指给我看、我自己点」或开启教学模式时才用 screen_guide**；当用户要求「在屏幕上标注 / 旁边标注计算过程 / 用批注写解题过程 / 在 PDF、图片、网页或 Word 上圈出或标注」时，采用 **Skydive 式全屏透明浮层标注**（优先调 `screen_do` 让视觉引擎看清坐标后用 `annotate` 原位标出，或简单单点直接调 `screen_annotate`；用户说「清除标注 / 关掉批注」时调 `screen_annotate(action=\"clear\")`），无需去点 Word 自带的批注菜单！跨设备转填文字用 screen_transfer，不能自动发送。\n"
         "- **单设备原则**：同一时刻只能控制一台设备（iPhone 或 Mac），严禁并行调用两次 screen_control(start) 连两台设备，也绝不能说「两台都已连接成功」；切换设备时会断开上一台。\n"
         "【静默执行与事实汇报铁律】\n"
         "- 多步操作、画画、跨页面搜索、Word 文档精准填表/填括号、或无控件列表的 App（如微信聊天列表），优先直接调用 screen_do(goal=..., device=\"iphone\" 或 \"mac\") 一次静默做完并看画面核实；单步简单操作（如只打开一个 App、回桌面、滚一下）可直接用 screen_open / screen_tap / screen_type / screen_scroll / screen_key / screen_draw / screen_plan。\n"
@@ -250,12 +250,12 @@ NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac �
         "只有用户明确说「交给 aiw」「交给助手」「后台做」时才用 create_aiw_task；create_aiw_task 被拦下（没有交给后台）时，不要说「在后台帮您查」，接着自己在屏幕上做。\n"
         "- 打开 App 不确定 bundle id 时只给 app 名字（如 screen_open(app=\"飞猪旅行\")），不要编 bundle id；在 Mac 浏览器里搜索可直接 screen_open(url=\"https://www.google.com/search?q=<关键词>\")；在搜索框/地址栏输入关键词回车（带 index）是搜索，不用先问用户。\n"
         "- 没调用工具、或工具结果不是「已完成」、或写着「未生效」「界面没有变化」时，不要说「已经打开了」「弹窗关掉了」，照实说没成功并换个方法。\n"
-        "- 点链接/按钮优先用控件列表里的 index；App 没有控件列表（微信聊天列表、抖音视频页等只给空列表）时，点击具体聊天行/按钮图标**优先调用 screen_do** 由视觉引擎精准定位，若自己调 screen_tap 必须用 nx、ny（0-1000 比例坐标），严禁乱传 x、y 屏幕点坐标。\n"
+        "- 点链接/按钮优先用控件列表里的 index；App 没有控件列表（微信聊天列表、抖音视频页等只给空列表或极少导航按钮）时，点击具体聊天行/评论按钮**优先调用 screen_do** 由视觉引擎精准定位，若自己调 screen_tap 必须用 nx、ny（0-1000 比例坐标），**严禁为了「返回」去盲点 index=0**（微信首页的 index=0 往往是搜索或右上角「+」菜单，点错会弹出浮层挡住列表；若 screen_key(key=\"back\") 返回未生效说明已在 App 首页，如实告知用户或确认是否要回手机桌面 home）。\n"
         "- 短视频「下一条 / 往上滑看下一条」或列表往下翻页，screen_scroll 的 direction 必须填 \"down\"（看下面的内容），回到上一条或滑回顶部才填 \"up\"。"
         "用户说「向下滑 / 往上滑 / 继续滑」等单次滑动指令时，调用一次 screen_scroll 返回「已完成滚动」即代表已滑动成功，**严禁在同一轮紧接着又补调一次 screen_drag**。\n"
         "- **严禁在同一轮同时并发调用 screen_tap 和 screen_type**（点歪或点击未生效时会导致在错误光标处乱输字）：要点击输入框再输入，直接用一次 screen_type(index=...) 或 screen_type(nx=..., ny=..., text=...) 完成。\n"
-        "- **screen_do 执行期间严禁穿插单步工具**：一旦调用了 screen_do，在它返回最终结果前，严禁并发调用 screen_tap / screen_type / screen_scroll / screen_drag 抢夺焦点；如果用户在 screen_do 运行中途补充了新要求（如「然后把计算过程标注在旁边」），直接调用 `screen_do(goal=\"补充要求：...\")` 并入当前任务，禁止自己盲输。\n"
-        "- **Word / Pages / WPS / Excel 等文档做题、填括号、写计算过程或旁注**：一律交给 `screen_do` 由高清视觉引擎看清原图符号与题号后精准定位填写，**严禁语音模型自己猜算式并用 `screen_type(nx, ny)` 往文档里盲输**（极易算错题或误输到相邻的上一题/下一题行尾）。\n"
+        "- **screen_do 执行期间严禁穿插单步工具，也严禁抢先汇报完成**：一旦调用了 screen_do，在收到它的最终 functionResponse 前，严禁并发调用 screen_tap / screen_type / screen_scroll / screen_drag；如果用户在 screen_do 运行中途又说了补充的话（如「来写解题过程」「把过程标注在旁边」），**此时任务还没做完，绝对禁止抢先对用户说「已经填好了 / 批注已成功插入」**！系统会自动把补充话语并入当前 screen_do（你也可再调一次 `screen_do(goal=\"补充要求：...\")` 静默合并），等最终结果返回后再开口汇报。\n"
+        "- **Skydive 全屏任意位置标注 vs 文档填字**：只要用户说「标注 / 批注 / 圈出来 / 在图片或 PDF 上写答案或解题过程 / 在旁边标出计算步骤」，无论当前是 **Word、PDF、图片、网页还是任意软件**，一律交给 `screen_do`（或 `screen_annotate`）用**屏幕透明浮层**直接在题目旁边弹出带箭头的解题批注卡、画框画圈或原位写红字答案，不要去翻找软件菜单栏里的“插入批注”，更严禁语音模型自己用 `screen_type(nx, ny)` 盲输算式。\n"
         "- 改出发地/目的地这类城市：先点城市，进入选城页后用 screen_type(index=选城页搜索框序号, text=城市名)，再点搜索结果里的那个城市，不要回车乱搜。\n"
         "- 用户自己切了 App 或问「看到这个程序了吗」时，先 screen_look 读当前前台 App 再回答，别按旧的控件列表说话；"
         "用户说「在输入框/对话框里输入 XX」或「我已经点到输入框了」，就直接 screen_type(text=XX) 不给 index（输入到光标所在处），不要反问。\n"
@@ -704,6 +704,8 @@ def _search_box(tree: str, index: Any) -> bool:
 
 _DOC_APP_RE = re.compile(r"Excel|Numbers|表格|Word|Pages|文稿|PowerPoint|Keynote|讲演|无边记|Freeform|文本编辑|TextEdit|"
                          r"备忘录|Notes|WPS|Sheets", re.I)
+_CANVAS_APP_RE = re.compile(r"无边记|Freeform|备忘录|Notes|mobilenotes|画图|Paint|Sketch|Procreate|Photoshop|Illustrator|"
+                            r"GoodNotes|Notability", re.I)
 # v4.0.70: terminal / IDE apps where Return runs a command the user just asked for (not sending a chat message).
 # Destructive shell commands still require confirmation.
 _CLI_APP_RE = re.compile(r"终端|Terminal|iTerm|Warp|Ghostty|kitty|Alacritty|Visual Studio Code|VS ?Code|Cursor|"
@@ -827,11 +829,18 @@ def describe(tool: str, res: dict) -> str:
         return str(r.get("error") or "没做成")[:400]
     no_change = r.get("changed") is False
     if no_change:
-        lead = "未生效（界面没有变化，不要说已完成，请换个方法）"
+        if tool == "ui_key" and r.get("pressed") == "back":
+            lead = ("未生效（当前界面没有变化，可能已在该 App 首页/一级列表页，无法再返回上一页；"
+                    "除非画面左上角真有「返回/<」按钮，严禁盲点 index=0 以免误触搜索或+号菜单；若想回桌面请用 home）")
+        elif tool in ("ui_swipe", "mac_scroll"):
+            lead = "未生效（滚动后界面没有变化，严禁对用户说「已经滑动 / 已经在往下拉了」，可能已到列表顶/底部或有弹窗浮层遮挡）"
+        else:
+            lead = "未生效（界面没有变化，不要说已完成，请换个方法）"
     elif tool in ("ui_swipe", "mac_scroll"):
         lead = "已完成滚动（画面已更新，单步滚动无需再补调 screen_drag）"
     else:
-        lead = "已完成设备动作，目标仍需核对"
+        lbl = str(r.get("label") or "").strip()[:24]
+        lead = f"已完成设备动作（点中「{lbl}」），目标仍需核对" if (lbl and tool in ("ui_tap", "mac_press", "mac_click")) else "已完成设备动作，目标仍需核对"
     bits = [lead]
     fg = r.get("foreground_name") or r.get("foreground")
     if fg:
@@ -898,6 +907,7 @@ class ScreenControl:
         self.intent = ""
         self.suspended = self.closed = False
         self.notify = self.draft = self.marker = None
+        self.active_annotations: list = []
         self.teaching = False
         self.seen_seq = self.seen_tree = self.bundle = self.connection = ""
         self.seen_partial = False
@@ -1072,6 +1082,7 @@ class ScreenControl:
         self.force_frame = True
         self.fg = self.bundle = self.seen_seq = self.seen_tree = ""
         self.pending_confirm = None
+        self.active_annotations = []
         self._last_failed_tap_at = 0.0
         self._last_failed_tap_epoch = -1
         self.connection = connection
@@ -1095,8 +1106,15 @@ class ScreenControl:
 
     async def stop(self, quiet: bool = False) -> str:
         was = self.active
+        prev_dev, prev_id = self.device, self.device_id
         self.active = False
         self._active_exec = None
+        if self.active_annotations:
+            self.active_annotations = []
+            peer = getattr(self.hub, "online", {}).get(prev_id)
+            if prev_dev == "mac" and peer:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(peer["send"]({"type": "annotate_clear"}), 0.5)
         self._invalidate()
         t, self.loop_task = self.loop_task, None
         if t is not None and not t.done():
@@ -1151,7 +1169,13 @@ class ScreenControl:
             ex = self._active_exec
             if (final and ex is not None and not ex.finished and self.active and not self._stopped()
                     and (now - getattr(ex, "started_wall", now)) >= 2.2 and _is_followup_supplement(t)):
-                ex.append_goal(t, source="user")
+                status, _ = ex.append_goal(t, source="user")
+                if status == "merged":
+                    with contextlib.suppress(RuntimeError):
+                        asyncio.create_task(self.send_context(
+                            f"［系统提醒：screen_do 仍在后台执行中（尚未完成！），已自动将用户补充的「{t[:40]}」并入当前任务。"
+                            "在收到 screen_do 最终结果前，严禁对用户说已完成/已插入，保持安静或仅简短应一句「好，一并写上」］"
+                        ))
 
     def _authorize(self, tool, raw, tree, confirmed, explicit=""):
         why = explicit or needs_confirm(self.store, self.device, tool, raw, tree, self.fg)
@@ -1263,8 +1287,10 @@ class ScreenControl:
                 if same_app and not url:
                     return f"［静默忽略］screen_do 正在目标应用中执行（第 {step_no} 步），已停下重复打开"
                 await self.cancel("切换应用", quiet=True, pause=False)
+            if name == "screen_annotate" and str(a.get("action") or "").strip().lower() == "clear":
+                return await guidance.clear_annotations(self)
             elif name in ("screen_tap", "screen_type", "screen_scroll", "screen_drag",
-                          "screen_draw", "screen_key", "screen_plan"):
+                          "screen_draw", "screen_key", "screen_plan", "screen_annotate"):
                 self.stats["coalesced"] = self.stats.get("coalesced", 0) + 1
                 self._ev(f"ignored concurrent {name} while screen_do active (step {step_no})")
                 return (f"［静默忽略］视觉执行引擎 screen_do 正在执行当前任务（第 {step_no} 步），"
@@ -1332,8 +1358,8 @@ class ScreenControl:
             # v4.0.78: a one-off model screen_guide call must NOT lock self.teaching=True permanently;
             # only the user's explicit UI toggle (client_event teaching=True) locks read-only teaching mode.
             self.draft = self.pending_confirm = None
-        if self.teaching and name not in ("screen_guide", "screen_look"):
-            return "只读教学中，不能操作设备。请用 screen_guide 标注，等待用户自己点击"
+        if self.teaching and name not in ("screen_guide", "screen_annotate", "screen_look"):
+            return "只读教学中，不能操作设备。请用 screen_guide 或 screen_annotate 标注，等待用户自己点击"
         if self.draft and time.monotonic() >= self.draft.expires:
             self.draft = None
         if self.draft:
@@ -1351,6 +1377,8 @@ class ScreenControl:
         if name == "screen_guide":
             await self.publish("ready")
             return await guidance.guide(self, a)
+        if name == "screen_annotate":
+            return await guidance.annotate(self, a)
         draft = a.get("_draft")
         if draft is not None and (not isinstance(draft, guidance.Draft) or self.device_id != draft.target
                                   or self.connection != draft.connection or self.bundle != draft.foreground or self.seen_seq != draft.seq
@@ -1435,22 +1463,26 @@ class ScreenControl:
             else:
                 self._last_failed_tap_at, self._last_failed_tap_epoch = time.monotonic(), self._epoch
         if tool in ("ui_drag", "mac_drag", "ui_draw") and isinstance(res, dict) and res.get("ok"):
-            # v4.0.67/v4.0.69: detect both unchanged canvas AND canvas-pan without drawing (Undo still disabled)
+            # v4.0.67/v4.0.69/v4.0.81: only treat ui_drag/mac_drag as canvas brush drawing when actually in a canvas/drawing app
             rr = res.get("result") if isinstance(res.get("result"), dict) else {}
-            no_commit = had_disabled_undo and _undo_disabled(t)
+            is_canvas = (tool == "ui_draw") or bool(_CANVAS_APP_RE.search(f"{self.fg} {self.bundle}"))
+            no_commit = is_canvas and had_disabled_undo and _undo_disabled(t)
             if rr.get("changed") is False or no_commit:
-                self.draw_fail += 1
-                self.receipt = Receipt("failed", "画布没有新增笔迹")
-                if no_commit and out.startswith("已完成"):
-                    out = "未生效（画布只是被拖动平移，没有画上任何笔画，撤销按钮仍未激活）"
-                if self.device == "iphone" and "字重" in (t or tree):
-                    out += ("。这一笔没有画上（画布没变）：当前弹出了笔刷「字重」设置框挡住画布，不要再点画笔图标！"
-                            "先点一下画布上方空白处关掉设置框，再用 screen_draw / screen_drag 画；没画上的笔画不算，不能说画好了")
+                self.receipt = Receipt("failed", "画布没有新增笔迹" if is_canvas else "界面没有变化")
+                if is_canvas:
+                    self.draw_fail += 1
+                    if no_commit and out.startswith("已完成"):
+                        out = "未生效（画布只是被拖动平移，没有画上任何笔画，撤销按钮仍未激活）"
+                    if self.device == "iphone" and "字重" in (t or tree):
+                        out += ("。这一笔没有画上（画布没变）：当前弹出了笔刷「字重」设置框挡住画布，不要再点画笔图标！"
+                                "先点一下画布上方空白处关掉设置框，再用 screen_draw / screen_drag 画；没画上的笔画不算，不能说画好了")
+                    else:
+                        out += ("。这一笔没有画上（画布没变）。" + ("先确认已进入绘图/画笔模式（如点工具栏的绘图/笔图标），"
+                                "再用手指画；" if self.device == "iphone" else "先确认已进入绘图工具选中画笔再画；")
+                                + "没画上的笔画不算，不能说画好了")
                 else:
-                    out += ("。这一笔没有画上（画布没变）。" + ("先确认已进入绘图/画笔模式（如点工具栏的绘图/笔图标），"
-                            "再用手指画；" if self.device == "iphone" else "先确认已进入绘图工具选中画笔再画；")
-                            + "没画上的笔画不算，不能说画好了")
-            else:
+                    out += "。拖动未生效（界面没有变化，严禁对用户说「已经在往下拉了 / 已经滑动」，请先核对画面是否有菜单浮层遮挡或已到列表顶/底部）"
+            elif is_canvas:
                 self.draw_ok += 1
         if tool == "ui_tap" and raw.get("index") is None and isinstance(res, dict) and res.get("ok"):
             rr = res.get("result") if isinstance(res.get("result"), dict) else {}

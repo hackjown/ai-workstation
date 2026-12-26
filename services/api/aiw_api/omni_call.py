@@ -2080,6 +2080,7 @@ class GeminiBackend:
         self.heard = ""
         self.responding = False
         self.jobs: dict = {}       # function call id -> task
+        self._active_tools: set = set()   # tasks whose toolResponse has not yet chosen scheduling
         self.side: set = set()
         self.reconnecting: Optional[asyncio.Task] = None
         self.again = False         # the new connection died while a reconnect was still running: go round again
@@ -2451,6 +2452,8 @@ class GeminiBackend:
                 self.diag.ev(f"tool call {name} id={fid or '-'}")
                 j = asyncio.create_task(self._tool(name, fc.get("args") or {}, fid))
                 self.jobs[fid or id(j)] = j
+                self._active_tools.add(j)
+                j.add_done_callback(self._active_tools.discard)
                 j.add_done_callback(lambda _j, k=fid or id(j): self.jobs.pop(k, None))
         if "toolCallCancellation" in ev:
             self._content()
@@ -2514,36 +2517,52 @@ class GeminiBackend:
             await self.emit({"type": "transcript", "role": "assistant", "text": txt + ("…" if cut else ""), "final": True})
 
     def _tool_timeout_for(self, name: str) -> float:
-        """v4.0.78: screen_do (WALL_BUDGET_S=95s) and screen_plan need longer than the default 30s single-tool cap."""
+        """v4.0.78 / v4.0.81: screen_do (WALL_BUDGET_MAX_S=130s with mid-flight goal extension) and screen_plan need longer than 30s."""
         if name == "screen_do":
-            return max(self.tool_timeout, 100.0)
+            return max(self.tool_timeout, 138.0)
         if name == "screen_plan":
             return max(self.tool_timeout, 65.0)
         return self.tool_timeout
 
     async def _tool(self, name: str, args: Any, fid: str):
-        await self.emit({"type": "tool", "name": name, "status": "running"})
-        limit = self._tool_timeout_for(name)
+        cur = asyncio.current_task()
+        if cur is not None:
+            self._active_tools.add(cur)
         try:
-            out = await asyncio.wait_for(self.bridge.run(name, args), limit) if self.bridge else "工具不可用"
-        except asyncio.TimeoutError:   # a blocking call must always get an answer, or the model waits forever
-            if name in ("screen_do", "screen_plan") and self.bridge and getattr(self.bridge, "screen", None):
-                with contextlib.suppress(Exception):
-                    await self.bridge.screen.cancel("timeout", quiet=True, pause=False)
-            out = "超时了，没办成"
-            self.diag.ev(f"tool {name} timed out after {limit:.0f}s", warn=True)
-        except asyncio.CancelledError:
-            await self.emit({"type": "tool", "name": name, "status": "error", "text": "已取消"})
-            raise
-        await self.emit({"type": "tool", "name": name, "status": "done", "text": out[:200]})
-        resp: dict = {"result": out}
-        if "3.1-flash-live" not in self.cfg["gemini_model"]:
-            resp["scheduling"] = "WHEN_IDLE"   # non-blocking calls (gemini-3.8-live / gemini-4-live fast mode): speak it when free
-        fr = {"name": name, "response": resp}
-        if fid:
-            fr["id"] = fid
-        ok = await self._send({"toolResponse": {"functionResponses": [fr]}})
-        self.diag.ev(f"tool {name} done, response {'sent' if ok else 'NOT sent (no connection)'}")
+            await self.emit({"type": "tool", "name": name, "status": "running"})
+            limit = self._tool_timeout_for(name)
+            try:
+                out = await asyncio.wait_for(self.bridge.run(name, args), limit) if self.bridge else "工具不可用"
+            except asyncio.TimeoutError:   # a blocking call must always get an answer, or the model waits forever
+                if name in ("screen_do", "screen_plan") and self.bridge and getattr(self.bridge, "screen", None):
+                    with contextlib.suppress(Exception):
+                        await self.bridge.screen.cancel("timeout", quiet=True, pause=False)
+                out = "超时了，没办成"
+                self.diag.ev(f"tool {name} timed out after {limit:.0f}s", warn=True)
+            except asyncio.CancelledError:
+                await self.emit({"type": "tool", "name": name, "status": "error", "text": "已取消"})
+                raise
+            await self.emit({"type": "tool", "name": name, "status": "done", "text": out[:200]})
+            resp: dict = {"result": out}
+            if cur is not None:
+                self._active_tools.discard(cur)
+            other_running = any(not t.done() for t in self._active_tools)
+            silent_out = str(out or "").lstrip().startswith(("［静默忽略］", "［静默合并］"))
+            sc_obj = getattr(self.bridge, "screen", None) if self.bridge is not None else None
+            sc_busy = bool(name != "screen_do" and sc_obj is not None and getattr(sc_obj, "_active_exec", None) is not None)
+            if "3.1-flash-live" not in self.cfg["gemini_model"]:
+                # v4.0.81: silenced concurrent/merged tool replies and intermediate siblings of multi-tool bursts use
+                # SILENT so only the final authoritative tool completion triggers a spoken model turn (no triple repeat).
+                resp["scheduling"] = "SILENT" if (silent_out or other_running or sc_busy) else "WHEN_IDLE"
+            fr = {"name": name, "response": resp}
+            if fid:
+                fr["id"] = fid
+            ok = await self._send({"toolResponse": {"functionResponses": [fr]}})
+            sched_note = " (SILENT)" if resp.get("scheduling") == "SILENT" else ""
+            self.diag.ev(f"tool {name} done, response {'sent' + sched_note if ok else 'NOT sent (no connection)'}")
+        finally:
+            if cur is not None:
+                self._active_tools.discard(cur)
 
     # -- client input
     async def audio(self, pcm_b64: str, pcm: bytes):

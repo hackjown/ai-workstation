@@ -59,6 +59,30 @@ PLAN_POLL_S = 0.4
 STOP_RE = re.compile(r"^[\s，,。.!！]*(?:哎|唉|啊|嗯|喂|诶)?[\s，,]*(?:停下|停止|停一下|先停|快停|停|别点|别动|别按|别打开|不对|"
                      r"不是这个|错了|等等|等一下|取消|(?:stop|wait|cancel)(?![a-z]))", re.I)
 
+_EXEC_FILLER_RE = re.compile(
+    r"^(?:嗯+|啊+|哦+|噢+|诶+|好|好的|好嘞|行|可以|对|是的|没错|快点|快一点|你来做|你做|帮我做|你操作|你来操作|"
+    r"继续|加油|好了吗|做完了吗|还在做吗|弄好了吗|看看|看一下|ok|okay|yes|go ahead)$",
+    re.I,
+)
+_EXEC_SWITCH_RE = re.compile(
+    r"^(?:打开|切换到?|切到|连接|连上|回到?(?:桌面|主屏|首屏)|返回(?:桌面|主屏|首屏)|退出|关闭)",
+    re.I,
+)
+
+
+def _is_followup_supplement(text: str) -> bool:
+    """True when a final user utterance during an active screen_do is a substantive mid-task addition (e.g.
+    '然后把计算的那个过程标注在旁边'), rather than a short filler/urging ('你来做') or an app/device switch ('打开微信')."""
+    clean = re.sub(r"^[\s，,。.!！?？:：;；]+|[\s，,。.!！?？:：;；]+$", "", str(text or ""))
+    if len(clean) < 4 or is_stop(clean):
+        return False
+    stripped = re.sub(r"[\s，,。.!！?？]+", "", clean)
+    if _EXEC_FILLER_RE.match(clean) or _EXEC_FILLER_RE.match(stripped):
+        return False
+    if _EXEC_SWITCH_RE.match(clean):
+        return False
+    return True
+
 HANDOFF_RE = re.compile(r"交给\s*(?:aiw|AIW|助手|后台|你的助手|小秘)|后台(?:做|处理|跑|去)|让\s*(?:aiw|助手|后台)|云电脑|云\s*vm", re.I)
 
 IPHONE_APPS = {
@@ -96,8 +120,8 @@ _DEV = {"type": "string", "enum": ["iphone", "mac"], "description": "要操作�
 SCREEN_TOOL_SPECS = [
     {"type": "function", "function": {
         "name": "screen_do",
-        "description": "（优先用于多步操作、跨页面查找、画画、或无控件列表 App）把用户的完整操作意图一次交给视觉执行引擎在 iPhone 或 Mac 上静默做完并看画面核实，最后只返回一条核实后的事实结果。"
-                       "例如：打开某 App 搜索并点进结果、在画布/白板里画图、填写并操作表单、连续翻页查找。遇到发送/提交/付款会暂停返回待确认，用户口头同意后带 confirmed=true 继续。",
+        "description": "（优先用于多步操作、跨页面查找、画画、Word/文档做题填括号与旁注、或无控件列表 App）把用户的完整操作意图一次交给视觉执行引擎在 iPhone 或 Mac 上静默做完并看画面核实，最后只返回一条核实后的事实结果。"
+                       "例如：打开某 App 搜索并点进结果、在 Word/Pages/Excel 里看题解答并填入括号或标注计算过程、在画布/白板里画图、填写表单。screen_do 执行期间若用户补充新要求，再次调用 screen_do(goal=\"补充要求：...\") 会自动静默并入当前任务，严禁在 screen_do 运行期间穿插调用 screen_tap / screen_type。遇到发送/提交/付款会暂停返回待确认，用户口头同意后带 confirmed=true 继续。",
         "parameters": {"type": "object", "properties": {
             "goal": {"type": "string", "description": "要完成的具体操作目标（写清 App、内容和完成标准）"},
             "device": _DEV,
@@ -230,7 +254,8 @@ NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac �
         "- 短视频「下一条 / 往上滑看下一条」或列表往下翻页，screen_scroll 的 direction 必须填 \"down\"（看下面的内容），回到上一条或滑回顶部才填 \"up\"。"
         "用户说「向下滑 / 往上滑 / 继续滑」等单次滑动指令时，调用一次 screen_scroll 返回「已完成滚动」即代表已滑动成功，**严禁在同一轮紧接着又补调一次 screen_drag**。\n"
         "- **严禁在同一轮同时并发调用 screen_tap 和 screen_type**（点歪或点击未生效时会导致在错误光标处乱输字）：要点击输入框再输入，直接用一次 screen_type(index=...) 或 screen_type(nx=..., ny=..., text=...) 完成。\n"
-        "- **Word / Pages / WPS 等文档精准填括号/改字**：如果目标题目已在画面中，不要先滚动页面；优先用 screen_do 或键盘 `cmd+f` 搜索题号定位 + `escape` + 方向键精准移入括号内，不要靠像素反复盲点小括号。\n"
+        "- **screen_do 执行期间严禁穿插单步工具**：一旦调用了 screen_do，在它返回最终结果前，严禁并发调用 screen_tap / screen_type / screen_scroll / screen_drag 抢夺焦点；如果用户在 screen_do 运行中途补充了新要求（如「然后把计算过程标注在旁边」），直接调用 `screen_do(goal=\"补充要求：...\")` 并入当前任务，禁止自己盲输。\n"
+        "- **Word / Pages / WPS / Excel 等文档做题、填括号、写计算过程或旁注**：一律交给 `screen_do` 由高清视觉引擎看清原图符号与题号后精准定位填写，**严禁语音模型自己猜算式并用 `screen_type(nx, ny)` 往文档里盲输**（极易算错题或误输到相邻的上一题/下一题行尾）。\n"
         "- 改出发地/目的地这类城市：先点城市，进入选城页后用 screen_type(index=选城页搜索框序号, text=城市名)，再点搜索结果里的那个城市，不要回车乱搜。\n"
         "- 用户自己切了 App 或问「看到这个程序了吗」时，先 screen_look 读当前前台 App 再回答，别按旧的控件列表说话；"
         "用户说「在输入框/对话框里输入 XX」或「我已经点到输入框了」，就直接 screen_type(text=XX) 不给 index（输入到光标所在处），不要反问。\n"
@@ -866,6 +891,7 @@ class ScreenControl:
         self._latest = {}
         self._revision = 0
         self._running = None
+        self._active_exec = None
         self._await_user = False
         self._visible_state = ""
         self._epoch = self._running_epoch = 0
@@ -906,6 +932,13 @@ class ScreenControl:
         if self.notify and not self.suspended and not self.closed:
             await self.notify({"type": "screen_state", "state": state, "teaching": self.teaching,
                                "device": self.device if self.active else "", **data})
+
+    async def progress(self, text: str) -> None:
+        """Show non-final silent step progress on the call caption bar during multi-step screen_do runs."""
+        if self.notify and not self.suspended and not self.closed and self.active and text:
+            with contextlib.suppress(Exception):
+                await self.notify({"type": "transcript", "role": "assistant", "text": text,
+                                   "final": False, "speak": False})
 
     async def client_event(self, msg):
         action = msg.get("action")
@@ -1063,6 +1096,7 @@ class ScreenControl:
     async def stop(self, quiet: bool = False) -> str:
         was = self.active
         self.active = False
+        self._active_exec = None
         self._invalidate()
         t, self.loop_task = self.loop_task, None
         if t is not None and not t.done():
@@ -1114,6 +1148,10 @@ class ScreenControl:
                 else:
                     self.pending_confirm = None
             self.user_said = [(w, x) for w, x in self.user_said if now - w < 60][-8:] + [(now, t)]
+            ex = self._active_exec
+            if (final and ex is not None and not ex.finished and self.active and not self._stopped()
+                    and (now - getattr(ex, "started_wall", now)) >= 2.2 and _is_followup_supplement(t)):
+                ex.append_goal(t, source="user")
 
     def _authorize(self, tool, raw, tree, confirmed, explicit=""):
         why = explicit or needs_confirm(self.store, self.device, tool, raw, tree, self.fg)
@@ -1155,6 +1193,7 @@ class ScreenControl:
     async def cancel(self, reason: str = "", quiet: bool = False, *, pause: bool = True) -> int:
         """Stop the running action(s) now and refuse new ones for HALT_S seconds."""
         self.draft = None
+        self._active_exec = None
         self._await_user = pause
         self._epoch += 1
         self._invalidate()
@@ -1202,6 +1241,35 @@ class ScreenControl:
                 and want != self.device and name in SCREEN_TOOLS and name != "screen_transfer"
                 and not self._stopped() and not self.draft):
             await self.cancel("切换设备", quiet=True, pause=False)
+        active_exec = self._active_exec
+        if (active_exec is not None and not active_exec.finished and self._running is not None
+                and not self._running.done() and self.active and not self._stopped()
+                and a.get("_draft") is None):
+            step_no = max(1, getattr(active_exec, "current_step", 1))
+            if name == "screen_do" and not a.get("confirmed"):
+                _, msg = active_exec.append_goal(str(a.get("goal") or ""), source="tool")
+                return msg
+            if name == "screen_open":
+                app = str(a.get("app") or "").strip()
+                bid = str(a.get("bundle_id") or "").strip()
+                url = str(a.get("url") or "").strip()
+                t_bid = bid or (IPHONE_APPS.get(app.lower(), IPHONE_APPS.get(app, ""))
+                                if self.device == "iphone" and app else "")
+                same_app = bool(
+                    (t_bid and t_bid == self.bundle)
+                    or (app and ((self.fg and app.lower() in self.fg.lower())
+                                 or app.lower() in active_exec.full_goal.lower()))
+                )
+                if same_app and not url:
+                    return f"［静默忽略］screen_do 正在目标应用中执行（第 {step_no} 步），已停下重复打开"
+                await self.cancel("切换应用", quiet=True, pause=False)
+            elif name in ("screen_tap", "screen_type", "screen_scroll", "screen_drag",
+                          "screen_draw", "screen_key", "screen_plan"):
+                self.stats["coalesced"] = self.stats.get("coalesced", 0) + 1
+                self._ev(f"ignored concurrent {name} while screen_do active (step {step_no})")
+                return (f"［静默忽略］视觉执行引擎 screen_do 正在执行当前任务（第 {step_no} 步），"
+                        f"已停下并发单步 {name}（严禁在 screen_do 运行期间穿插点击或盲输；"
+                        "若用户补充了新要求，请调用 screen_do 并入当前任务）")
         epoch = self._epoch
         async with self._intent_lock:
             if epoch != self._epoch or self._stopped():
@@ -1304,15 +1372,21 @@ class ScreenControl:
             if quick and not self.pending_confirm:
                 self.stats["direct"] = self.stats.get("direct", 0) + 1
                 return await self._run_tool(*quick)
+            executor = _se.ScreenExecutor(self, self.vision_factory)
+            self._active_exec = executor
             try:
-                return await asyncio.wait_for(_se.ScreenExecutor(self, self.vision_factory).run(
+                return await asyncio.wait_for(executor.run(
                     goal, device=self.device, max_steps=int(a.get("max_steps") or _se.MAX_STEPS_DEFAULT),
-                    confirmed=a.get("confirmed") is True), _se.WALL_BUDGET_S)
+                    confirmed=a.get("confirmed") is True), _se.WALL_BUDGET_MAX_S + 5.0)
             except asyncio.TimeoutError:
                 if hasattr(self.hub, "cancel_live"):
                     await self.hub.cancel_live(self.device_id, self.intent)
                 self._invalidate()
                 return "【未完成】已超时，结果未知，请先核对，勿重复提交"
+            finally:
+                executor.finished = True
+                if self._active_exec is executor:
+                    self._active_exec = None
         if name == "screen_plan":   # v4.0.57
             return await self._plan(a)
         if self.screen_pts is None and name in ("screen_tap", "screen_type", "screen_drag", "screen_draw"):

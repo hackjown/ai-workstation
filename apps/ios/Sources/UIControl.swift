@@ -25,7 +25,21 @@ final class UIControl {
     struct Fail: LocalizedError { let msg: String; var errorDescription: String? { msg } }
 
     private let q = DispatchQueue(label: "aiw.uicontrol", qos: .userInitiated)
+    private let senderLock = NSLock()
     private static let RTLD_DEFAULT_ = UnsafeMutableRawPointer(bitPattern: -2)
+    private static let bootSendersKey = "uictl_boot_senders"
+
+    /// v4.0.80: kernel boot timestamp tag (minute-rounded tv_sec) — stays constant across app restarts/IPA upgrades
+    /// on the same phone boot, and automatically changes whenever iOS reboots.
+    static let bootTag: String = {
+        var bt = timeval(tv_sec: 0, tv_usec: 0)
+        var sz = MemoryLayout<timeval>.size
+        if sysctlbyname("kern.boottime", &bt, &sz, nil, 0) == 0, bt.tv_sec > 0 {
+            return String(bt.tv_sec / 60)
+        }
+        let approx = Int(Date().timeIntervalSince1970 - ProcessInfo.processInfo.systemUptime) / 120
+        return "up\(approx)"
+    }()
 
     // ------------------------------------------------------------------ environment
     /// TrollStore puts a `_TrollStore` (or `_TrollStoreLite`) marker next to the .app it installed
@@ -41,6 +55,10 @@ final class UIControl {
         hasHIDEntitlement = Self.entitlement("com.apple.private.hid.client.event-dispatch")
         hasAXEntitlement = Self.entitlement("com.apple.accessibility.api")
         hasCaptureEntitlement = Self.entitlement("com.apple.QuartzCore.global-capture")
+        loadBootSenders()
+        if isTrollStore || hasHIDEntitlement {
+            startTouchMonitor()
+        }
     }
 
     var status: [String: Any] {
@@ -153,7 +171,8 @@ final class UIControl {
         let verify = (a["verify"] as? Bool) ?? true
         let cpre = canvasPre(tool, a)   // v4.0.23 画面模式 (CanvasGestures.swift): full-detail pixels before the action
         if tool == "ui_tap" { var r = try tapVerified(a, verify: verify); canvasPost(cpre, &r); return r }
-        let pre = verify ? snapshot(store: false) : nil
+        let isGesture = ["ui_swipe", "ui_drag", "ui_draw", "ui_pinch"].contains(tool)
+        let pre = verify ? (isGesture ? pixelSnapshot() : snapshot(store: false)) : nil
         activePref = pre.flatMap { prefFor($0.fg) }   // v4.0.67 / v4.0.79: session-verified touch identity or lastWorkingPref
         defer { activePref = nil }
         try checkScreenAction()
@@ -168,10 +187,13 @@ final class UIControl {
         default: r = try key(a["key"] as? String ?? "")
         }
         if let pre = pre {
-            // v4.0.18 / v4.0.79: skip 2s contentWait AX polling on apps known to expose no recursive AX content (WeChat/Douyin)
-            let wantWait = (tool == "ui_open_app" && !Self.noRecursiveWalkApps.contains(frontBundle() ?? "")) ? Self.openContentWait : 0
-            r.merge(verifyAfter(pre, wait: tool == "ui_open_app" ? 0.15 : 0.25,
-                                contentWait: wantWait)) { old, _ in old }
+            let fgAfter = frontBundle() ?? pre.fg
+            // v4.0.80: WeChat/Douyin swipe & drag skip blocking 400ms post-AX query and exit waitStable as soon as scroll starts
+            let fastScroll = ["ui_swipe", "ui_drag"].contains(tool)
+            let pxOnly = fastScroll && Self.noRecursiveWalkApps.contains(fgAfter)
+            let wantWait = (tool == "ui_open_app" && !Self.noRecursiveWalkApps.contains(fgAfter)) ? Self.openContentWait : 0
+            let wSec = tool == "ui_open_app" ? 0.15 : (fastScroll ? 0.12 : 0.25)
+            r.merge(verifyAfter(pre, wait: wSec, contentWait: wantWait, pixelsOnly: pxOnly, fastScroll: fastScroll)) { old, _ in old }
         }
         if tool == "ui_open_app", r["method"] as? String == "already_front" {
             // v4.0.61: the app was already in front: nothing to change, not a failed injection
@@ -180,14 +202,16 @@ final class UIControl {
             r.removeValue(forKey: "note"); r.removeValue(forKey: "warning")
         }
         canvasPost(cpre, &r)
-        // v4.0.68 / v4.0.79: record working touch route+sender across apps; if unchanged, drop poisoned pref and retry
-        // across all distinct touch senders (helper first).
+        // v4.0.68 / v4.0.80: record working touch route+sender across apps; if unchanged, drop poisoned pref and retry
+        // across all distinct touch senders (helper first), stripping stale failure notes on success.
         let own = Bundle.main.bundleIdentifier ?? ""
         if let pre = pre, ["ui_drag", "ui_draw", "ui_swipe"].contains(tool), pre.fg != own {
             if r["changed"] as? Bool == true {
                 rememberWorkingPref(app: pre.fg, route: lastRoute, sender: lastSender)
             } else if r["changed"] as? Bool == false {
                 invalidatePref(app: pre.fg)
+                let fastScroll = ["ui_swipe", "ui_drag"].contains(tool)
+                let pxOnly = fastScroll && Self.noRecursiveWalkApps.contains(pre.fg)
                 var tried = ["\(lastRoute)/\(Self.hex(lastSender))"]
                 for (rt, sid) in retryCandidates(excluding: (lastRoute, lastSender)).prefix(4) {
                     try checkScreenAction()
@@ -198,9 +222,13 @@ final class UIControl {
                     case "ui_drag": retryRes = try dragPath(a)
                     default: retryRes = try swipe(a)
                     }
-                    var again = verifyAfter(pre, wait: 0.2, settleLimit: 0.3)
+                    var again = verifyAfter(pre, wait: 0.14, settleLimit: 0.25, pixelsOnly: pxOnly, fastScroll: fastScroll)
                     canvasPost(cpre, &again)
                     tried.append("\(lastRoute)/\(Self.hex(sid))")
+                    if again["changed"] as? Bool == true {
+                        r.removeValue(forKey: "note")
+                        r.removeValue(forKey: "warning")
+                    }
                     r.merge(retryRes) { _, b in b }
                     r.merge(again) { _, b in b }
                     r["route"] = lastRoute
@@ -349,7 +377,10 @@ final class UIControl {
     }
 
     // ------------------------------------------------------------------ verification (v4.0.9)
-    struct Snap { let nodes: [Node]; let fg: String; let pix: [UInt8] }
+    struct Snap { let nodes: [Node]; let fg: String; let pix: [UInt8]; var pixelsOnly = false }
+    private func pixelSnapshot() -> Snap {
+        Snap(nodes: [], fg: frontBundle() ?? "", pix: pixelSig(), pixelsOnly: true)
+    }
     /// a cheap look at the screen: the AX tree (≤200 nodes), the foreground bundle and a coarse luminance grid
     /// v4.0.18: the "before" look gets a short read budget and no empty-retry (it is only compared); the "after"
     /// look gets the full budget and the empty-tree retries (it becomes the tree the model works with)
@@ -446,24 +477,31 @@ final class UIControl {
     /// v4.0.18: after the short fixed wait, wait for the screen to settle (pixel diff, ≤1.2 s) before reading the
     /// tree, so a push / keyboard animation is not read half way; contentWait > 0 (open_app) keeps reading until the
     /// tree has more than the status bar.
-    private func verifyAfter(_ pre: Snap, wait: Double, contentWait: Double = 0, settleLimit: Double? = nil) -> [String: Any] {
+    private func verifyAfter(_ pre: Snap, wait: Double, contentWait: Double = 0, settleLimit: Double? = nil,
+                             pixelsOnly: Bool = false, fastScroll: Bool = false) -> [String: Any] {
         let t0 = Date()
         Thread.sleep(forTimeInterval: wait)
-        let settle = waitStable(maxWait: settleLimit ?? Self.settleMax)
+        let midPix = pixelSig()
+        let midPd = Self.pixDiff(pre.pix, midPix)
+        // v4.0.80: when scrolling/dragging already moved pixels visibly, return right away instead of stalling WeChat's
+        // main thread waiting 550ms for momentum deceleration to stop.
+        let settle: (ms: Int, stable: Bool) = (fastScroll && midPd > 0.025)
+            ? (0, true)
+            : waitStable(maxWait: settleLimit ?? Self.settleMax)
         // v4.0.69 / v4.0.79: clear emptyTree on visual transition except for non-AX table apps (WeChat/Douyin)
-        let midPd = Self.pixDiff(pre.pix, pixelSig())
         if midPd > 0.015, let curFg = frontBundle(), !curFg.isEmpty {
             if !Self.noRecursiveWalkApps.contains(curFg) { emptyTree[curFg] = nil }
         }
-        var post = snapshot(store: true)
-        if contentWait > 0 {
+        var post = pixelsOnly ? Snap(nodes: [], fg: frontBundle() ?? pre.fg, pix: settle.ms == 0 ? midPix : pixelSig(), pixelsOnly: true)
+                              : snapshot(store: true)
+        if contentWait > 0 && !pixelsOnly {
             let end = t0.addingTimeInterval(contentWait)
             while !Self.hasContent(post.nodes) && !skipTree(post.fg) && !Self.noRecursiveWalkApps.contains(post.fg) && Date() < end {
                 Thread.sleep(forTimeInterval: 0.25)
                 post = snapshot(store: true)
             }
         }
-        let treeChanged = Self.signature(pre.nodes) != Self.signature(post.nodes)
+        let treeChanged = !pixelsOnly && !pre.pixelsOnly && Self.signature(pre.nodes) != Self.signature(post.nodes)
         let fgChanged = !pre.fg.isEmpty && !post.fg.isEmpty && pre.fg != post.fg
         let pd = Self.pixDiff(pre.pix, post.pix)
         let changed = treeChanged || fgChanged || pd > 0.02
@@ -1324,7 +1362,48 @@ final class UIControl {
     // the touch-screen service's registry id > 0x8000000817319372 (ZXTouch / IOS13-SimulateTouch / TrollVNC).
     static let knownSenders: [UInt64] = [0x8000000817319372, 0x8000000817319371, 0x000000010000027F]
     private var observedSenders: [UInt64] = []
-    private var observedSender: UInt64 { observedSenders.first ?? 0 }
+    private var observedSender: UInt64 {
+        senderLock.lock(); defer { senderLock.unlock() }
+        return observedSenders.first ?? 0
+    }
+    private func snapshotObservedSenders() -> [UInt64] {
+        senderLock.lock(); defer { senderLock.unlock() }
+        return observedSenders
+    }
+    private func loadBootSenders() {
+        guard let raw = UserDefaults.standard.string(forKey: Self.bootSendersKey) else { return }
+        let parts = raw.split(separator: "|", maxSplits: 1)
+        guard parts.count == 2, String(parts[0]) == Self.bootTag else {
+            UserDefaults.standard.removeObject(forKey: Self.bootSendersKey)
+            return
+        }
+        var list: [UInt64] = []
+        for h in parts[1].split(separator: ",") {
+            if let v = UInt64(h.replacingOccurrences(of: "0x", with: ""), radix: 16), v != 0, !list.contains(v) {
+                list.append(v)
+            }
+        }
+        guard !list.isEmpty else { return }
+        senderLock.lock()
+        observedSenders = Array(list.prefix(4))
+        lastWorkingPref = (Self.helperPath != nil ? "helper" : "app", list[0])
+        senderLock.unlock()
+    }
+    private func saveBootSenders(_ list: [UInt64]) {
+        guard !list.isEmpty else { return }
+        let hexes = list.prefix(4).map { String($0, radix: 16) }.joined(separator: ",")
+        UserDefaults.standard.set("\(Self.bootTag)|\(hexes)", forKey: Self.bootSendersKey)
+    }
+    private func recordObservedSender(_ s: UInt64) {
+        guard s != 0 else { return }
+        senderLock.lock()
+        observedSenders.removeAll { $0 == s }
+        observedSenders.insert(s, at: 0)
+        if observedSenders.count > 4 { observedSenders.removeLast() }
+        let snap = observedSenders
+        senderLock.unlock()
+        saveBootSenders(snap)
+    }
     private var lastInjectEndAt: TimeInterval = 0
     var injecting = false {
         didSet { if oldValue && !injecting { lastInjectEndAt = ProcessInfo.processInfo.systemUptime } }
@@ -1381,9 +1460,7 @@ final class UIControl {
         Self.monitorSink = { [weak self] s in
             guard let self = self, !self.injecting, s != 0 else { return }
             guard ProcessInfo.processInfo.systemUptime - self.lastInjectEndAt > 0.18 else { return }
-            self.observedSenders.removeAll { $0 == s }
-            self.observedSenders.insert(s, at: 0)
-            if self.observedSenders.count > 4 { self.observedSenders.removeLast() }
+            self.recordObservedSender(s)
         }
         let cb: Callback = { _, _, _, ev in
             typealias GetType = @convention(c) (UnsafeMutableRawPointer) -> UInt32
@@ -1408,7 +1485,8 @@ final class UIControl {
             UIControl.monitorSink?(gs(ev))
         }
         reg(c, cb, nil, nil)
-        DispatchQueue.main.async { sched(c, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) }
+        let attach = { sched(c, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) }
+        if Thread.isMainThread { attach() } else { DispatchQueue.main.async(execute: attach) }
     }
 
     func send(_ ev: UnsafeMutableRawPointer, sender: UInt64? = nil) {
@@ -1476,25 +1554,35 @@ final class UIControl {
     func prefFor(_ bundle: String) -> (String, UInt64)? {
         if !bundle.isEmpty {
             UserDefaults.standard.removeObject(forKey: "uictl_app_\(bundle)")
-            if let p = sessionAppPrefs[bundle], p.1 != 0 { return p }
         }
+        senderLock.lock(); defer { senderLock.unlock() }
+        if !bundle.isEmpty, let p = sessionAppPrefs[bundle], p.1 != 0 { return p }
         return lastWorkingPref
     }
     private func rememberWorkingPref(app: String, route: String, sender: UInt64) {
         guard sender != 0, !route.isEmpty else { return }
+        senderLock.lock()
         lastWorkingPref = (route, sender)
         if !app.isEmpty { sessionAppPrefs[app] = (route, sender) }
+        senderLock.unlock()
+        recordObservedSender(sender)
     }
     private func invalidatePref(app: String) {
+        senderLock.lock()
+        if !app.isEmpty { sessionAppPrefs.removeValue(forKey: app) }
+        senderLock.unlock()
         if !app.isEmpty {
-            sessionAppPrefs.removeValue(forKey: app)
             UserDefaults.standard.removeObject(forKey: "uictl_app_\(app)")
         }
     }
     func retryCandidates(excluding: (String, UInt64)) -> [(String, UInt64)] {
         var senders: [UInt64] = []
         var candidates: [UInt64] = []
-        if let w = lastWorkingPref?.1 { candidates.append(w) }
+        senderLock.lock()
+        let w = lastWorkingPref?.1
+        let observedSenders = self.observedSenders
+        senderLock.unlock()
+        if let w = w { candidates.append(w) }
         candidates.append(contentsOf: observedSenders + services)
         candidates.append(0x000000010000027F)
         candidates.append(touchSender)
@@ -1702,8 +1790,13 @@ final class UIControl {
                 for (r, sid) in retryCandidates(excluding: (lastRoute, lastSender)) {
                     try checkScreenAction()
                     touchTap(p, hold: hold, sender: sid, route: r)
-                    let again = verifyAfter(pre, wait: 0.18, settleLimit: 0.3)
+                    let pxOnly = Self.noRecursiveWalkApps.contains(pre.fg)
+                    let again = verifyAfter(pre, wait: 0.16, settleLimit: 0.25, pixelsOnly: pxOnly)
                     tried.append("\(lastRoute)/\(Self.hex(sid))")
+                    if again["changed"] as? Bool == true {
+                        out.removeValue(forKey: "note")
+                        out.removeValue(forKey: "warning")
+                    }
                     out.merge(again) { _, b in b }
                     out["route"] = lastRoute
                     out["sender"] = Self.hex(sid)

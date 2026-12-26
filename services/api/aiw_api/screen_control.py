@@ -227,7 +227,8 @@ NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac �
         "- 打开 App 不确定 bundle id 时只给 app 名字（如 screen_open(app=\"飞猪旅行\")），不要编 bundle id；在 Mac 浏览器里搜索可直接 screen_open(url=\"https://www.google.com/search?q=<关键词>\")；在搜索框/地址栏输入关键词回车（带 index）是搜索，不用先问用户。\n"
         "- 没调用工具、或工具结果不是「已完成」、或写着「未生效」「界面没有变化」时，不要说「已经打开了」「弹窗关掉了」，照实说没成功并换个方法。\n"
         "- 点链接/按钮优先用控件列表里的 index；App 没有控件列表（微信聊天列表、抖音视频页等只给空列表）时，点击具体聊天行/按钮图标**优先调用 screen_do** 由视觉引擎精准定位，若自己调 screen_tap 必须用 nx、ny（0-1000 比例坐标），严禁乱传 x、y 屏幕点坐标。\n"
-        "- 短视频「下一条 / 往上滑看下一条」或列表往下翻页，screen_scroll 的 direction 必须填 \"down\"（看下面的内容），回到上一条或滑回顶部才填 \"up\"。\n"
+        "- 短视频「下一条 / 往上滑看下一条」或列表往下翻页，screen_scroll 的 direction 必须填 \"down\"（看下面的内容），回到上一条或滑回顶部才填 \"up\"。"
+        "用户说「向下滑 / 往上滑 / 继续滑」等单次滑动指令时，调用一次 screen_scroll 返回「已完成滚动」即代表已滑动成功，**严禁在同一轮紧接着又补调一次 screen_drag**。\n"
         "- **严禁在同一轮同时并发调用 screen_tap 和 screen_type**（点歪或点击未生效时会导致在错误光标处乱输字）：要点击输入框再输入，直接用一次 screen_type(index=...) 或 screen_type(nx=..., ny=..., text=...) 完成。\n"
         "- **Word / Pages / WPS 等文档精准填括号/改字**：如果目标题目已在画面中，不要先滚动页面；优先用 screen_do 或键盘 `cmd+f` 搜索题号定位 + `escape` + 方向键精准移入括号内，不要靠像素反复盲点小括号。\n"
         "- 改出发地/目的地这类城市：先点城市，进入选城页后用 screen_type(index=选城页搜索框序号, text=城市名)，再点搜索结果里的那个城市，不要回车乱搜。\n"
@@ -800,7 +801,13 @@ def describe(tool: str, res: dict) -> str:
     if isinstance(r, dict) and r.get("ok") is False:
         return str(r.get("error") or "没做成")[:400]
     no_change = r.get("changed") is False
-    bits = ["未生效（界面没有变化，不要说已完成，请换个方法）" if no_change else "已完成设备动作，目标仍需核对"]
+    if no_change:
+        lead = "未生效（界面没有变化，不要说已完成，请换个方法）"
+    elif tool in ("ui_swipe", "mac_scroll"):
+        lead = "已完成滚动（画面已更新，单步滚动无需再补调 screen_drag）"
+    else:
+        lead = "已完成设备动作，目标仍需核对"
+    bits = [lead]
     fg = r.get("foreground_name") or r.get("foreground")
     if fg:
         bits.append(f"前台 {fg}")

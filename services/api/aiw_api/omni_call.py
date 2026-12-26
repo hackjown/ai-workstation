@@ -1580,16 +1580,17 @@ def local_time_info(tz_name: Any = "", chat=None, now_ts: Optional[float] = None
 
     name, z = resolve_call_tz(tz_name, chat)
     dt = datetime.fromtimestamp(time.time() if now_ts is None else float(now_ts), tz=z)
-    h = dt.hour
-    if h < 5:
+    h, m = dt.hour, dt.minute
+    hm = (h, m)
+    if hm < (5, 0):
         period, greet = "凌晨", "晚上好（或夜深了注意休息，严禁说早上好或下午好）"
-    elif h < 9:
+    elif hm < (9, 0):
         period, greet = "早上", "早上好"
-    elif h < 11:
+    elif hm < (11, 30):
         period, greet = "上午", "上午好"
-    elif h < 14:
+    elif hm < (13, 30):
         period, greet = "中午", "中午好"
-    elif h < 18:
+    elif hm < (18, 0):
         period, greet = "下午", "下午好"
     else:
         period, greet = "晚上", "晚上好（严禁说早上好或下午好）"

@@ -11,6 +11,10 @@ struct AiwApp: App {
     @AppStorage("appearance") private var appearance = "system"
     @AppStorage(HighRefresh.key) private var force120 = false   // v4.0.20 强制 120Hz (HighRefresh.swift)
     @Environment(\.scenePhase) private var phase
+    init() {
+        // v4.0.80: attach touch-sender monitor on .commonModes before the first tap (e.g. tapping Call)
+        if UIControl.shared.available { _ = UIControl.shared }
+    }
     var body: some Scene {
         WindowGroup {
             Group {

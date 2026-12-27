@@ -32,8 +32,16 @@
         if (q.get("g")) { BT.cid = null; BT.gid = null; localStorage.setItem("aiw_bot_conv", "g:" + q.get("g")); }   // v3.9.61 群聊
         go("bots"); return;
       }
-      if (kind === "social" && /^[a-f0-9]{32}$/.test(parts[1])) {
-        await socialOpen(parts[1]); return;
+      if (kind === "social") {
+        const t = q.get("tab") || "";
+        if (/^[a-f0-9]{32}$/.test(parts[1] || "")) {
+          await socialOpen(parts[1], false, "", t); return;
+        }
+        const plat = ["douyin", "xhs", "wechat"].includes(parts[1] || "") ? parts[1] : "";
+        await socialOpen("", false, plat, t); return;
+      }
+      if (kind === "xhs") {
+        await socialOpen("", false, "xhs", q.get("tab") || "inbox"); return;
       }
       if (kind === "monitor") {
         go("tracking");

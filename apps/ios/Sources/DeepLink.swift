@@ -13,7 +13,7 @@ import UserNotifications
 // notification tap) stores the target here, and RootView takes it as soon as it is on screen (after sign-in).
 
 enum DeepTarget: Equatable {
-    case social(String)
+    case social(String, tab: String?)
     case task(String)
     case takeover(machine: String, task: String?)
     case monitor(String)
@@ -38,8 +38,12 @@ enum DeepTarget: Equatable {
         case "takeover":
             self = .takeover(machine: parts.first ?? "", task: param("task"))
         case "social":
-            guard let id = parts.first, id.count == 32, id.allSatisfy({ $0.isHexDigit }) else { return nil }
-            self = .social(id)
+            let id = parts.first ?? ""
+            let okId = (id.count == 32 && id.allSatisfy({ $0.isHexDigit })) || ["xhs", "douyin", "wechat", ""].contains(id.lowercased())
+            guard okId else { return nil }
+            self = .social(id, tab: param("tab"))
+        case "xhs":
+            self = .social("xhs", tab: param("tab") ?? "inbox")
         case "monitor":
             guard let id = parts.first, !id.isEmpty else { return nil }
             self = .monitor(id)

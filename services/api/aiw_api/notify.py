@@ -42,6 +42,7 @@ WAITING_KINDS = ("confirm", "input")
 WATCH_KINDS = ("watch", "watch_error")
 GROUPS = {"done": "任务", "failed": "任务", "confirm": "需要你", "input": "需要你", "watch": "价格监控",
           "watch_error": "价格监控", "xhs_warning": "小红书", "xhs_login": "小红书",
+          "social": "自媒体运营", "social_comment": "自媒体运营", "social_review": "自媒体运营",
           "review": "每日回顾", "callrec_todo": "通话提醒", "reply": "消息", "checkin": "自动签到",
           "event": "日程", "health": "健康", "muse_auth_expired": "登录授权", "connector": "登录授权"}
 
@@ -60,6 +61,11 @@ SOUNDS = {
     "xiadan": ("aiw-xiadan", "商品已提交订单"),          # watch: auto-order submitted
     "jiankong": ("aiw-jiankong", "监控出错了"),         # watch_error
     "xiaohongshu": ("aiw-xiaohongshu", "小红书需要你处理"),
+    "yy_shenhe": ("aiw-yunying-shenhe", "运营有新稿件待审核"),     # social: new draft pending review
+    "yy_pinglun": ("aiw-yunying-pinglun", "运营有评论需要你审核"),  # social_comment: comment/reply awaiting approval
+    "yy_fabu": ("aiw-yunying-fabu", "作品已发布成功"),             # social: post published & verified
+    "yy_yanzheng": ("aiw-yunying-yanzheng", "运营触发验证，请处理"),# social: SMS/captcha/login guard triggered
+    "yy_fupan": ("aiw-yunying-fupan", "今日运营复盘已生成"),       # social: daily ops report generated
     "tonghua": ("aiw-tonghua", "有新的通话待办"),        # callrec_todo: action item extracted from call recording
     "yinqing": ("aiw-yinqing", "引擎有新回复"),          # reply: Cue / Muse / Codex / Claude / etc.
     "qunliao": ("aiw-qunliao", "引擎群聊有新消息"),      # reply: bot group chat
@@ -77,6 +83,8 @@ SOUNDS = {
 BUILTIN = {"shouquan": "alarm", "tianxie": "multiwayinvitation", "jieguan": "alarm", "kazhu": "alarm",
            "huida": "multiwayinvitation", "wancheng": "glass", "zidonghua": "glass", "shibai": "descent",
            "jiangjia": "bell", "xiadan": "bell", "jiankong": "descent", "xiaohongshu": "bell",
+           "yy_shenhe": "bell", "yy_pinglun": "multiwayinvitation", "yy_fabu": "glass",
+           "yy_yanzheng": "alarm", "yy_fupan": "newsflash",
            "tonghua": "bell", "yinqing": "glass", "qunliao": "glass", "huifu": "newsflash",
            "qiandao": "glass", "richeng": "bell", "huigu": "newsflash", "jiankang": "newsflash",
            "denglu": "alarm", "tixing": "newsflash"}
@@ -126,6 +134,21 @@ def sound_for(kind: str, title: str = "", path: str = "") -> str:
             key = "huifu"
     elif k in ("muse_auth_expired", "connector"):
         key = "denglu"
+    elif k == "social_comment":
+        key = "yy_pinglun"
+    elif k == "social_review":
+        key = "yy_shenhe"
+    elif k == "social":
+        if "tab=inbox" in p or any(w in t for w in ("评论", "回复", "收件箱")):
+            key = "yy_pinglun"
+        elif any(w in t for w in ("发布成功", "已发布", "已核实", "提交发布")):
+            key = "yy_fabu"
+        elif any(w in t for w in ("验证", "风控", "暂停", "滑块", "扫码", "登录", "未完成", "结果未知")):
+            key = "yy_yanzheng"
+        elif "tab=report" in p or any(w in t for w in ("复盘", "日报", "近 7 天")):
+            key = "yy_fupan"
+        else:
+            key = "yy_shenhe"
     else:
         key = {
             "failed": "shibai",
@@ -248,7 +271,7 @@ class Notifier:
         path = deep or str(row.get("deep") or "").strip() or deep_path(
             kind, row.get("task_id"), None, None
         )
-        eff_level = level or ("timeSensitive" if (kind in WAITING_KINDS or kind in ("callrec_todo", "review", "muse_auth_expired")) else "active")
+        eff_level = level or ("timeSensitive" if (kind in WAITING_KINDS or kind in ("callrec_todo", "review", "muse_auth_expired", "social_comment", "social_review")) else "active")
         return {
             **row,
             "deep": path,

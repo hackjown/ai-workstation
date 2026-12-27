@@ -111,7 +111,7 @@ MODEL_ROLES.forEach((r) => { if (HINTS[r.key]) r.hint = HINTS[r.key]; });
 loadThreads();
 
 /* ---------- settings: grouped page (模型 / 电脑 / 集成 / 通知 / 你 / 关于), same handlers */
-const SECTIONS = [["g-model", "模型"], ["g-web", "联网"], ["g-home", "智能家居"], ["g-pc", "电脑"], ["g-conn", "连接器"], ["g-int", "集成"], ["g-skill", "技能"], ["g-travel", "出行"], ["g-social", "运营"], ["g-notify", "通知"], ["g-me", "你和记忆"], ["g-upd", "更新"], ["g-about", "关于"]];
+const SECTIONS = [["g-model", "模型"], ["g-web", "联网"], ["g-home", "智能家居"], ["g-pc", "电脑"], ["g-conn", "连接器"], ["g-int", "集成"], ["g-skill", "技能"], ["g-travel", "出行"], ["g-notify", "通知"], ["g-me", "你和记忆"], ["g-upd", "更新"], ["g-about", "关于"]];
 // v3.9.95: 不常用的分组不放导航条（页面里照样在，往下滑能找到；编号只数导航条上的）
 const NAV_HIDE = new Set(["g-travel", "g-me"]);
 const NAV_SECTIONS = SECTIONS.filter(([id]) => !NAV_HIDE.has(id));
@@ -399,11 +399,6 @@ loadSettings = async function () {
 
   ${typeof travelSettingsHTML === "function" ? travelSettingsHTML(travelCfg, secNo("g-travel")) : ""}
 
-  <section class="grp" id="g-social">
-    <div class="grp-h"><h2>${secNo("g-social")}自媒体运营中心</h2>
-      <div class="act"><button type="button" class="btn sm primary" onclick="socialOpen()">打开运营中心</button></div></div>
-    <div class="grp-d">小红书、抖音、微信公众号 · 多账号创作、发布日历、评论和复盘</div>
-  </section>
   <form class="grp" id="g-notify" onsubmit="saveNotify(event)"><span id="sNotify" hidden></span>
     <div class="grp-h"><h2>${secNo("g-notify")}通知</h2>${pill(!!(notify.app_online || notify.bark_url || notify.ntfy_url || notify.webhook_url), notify.app_online ? "Aiw 直推在线" : "已配置", "未配置")}
       <div class="act"><button type="button" class="btn sm" onclick="api('POST','/api/settings/notify/test').then(()=>toast('已发送测试通知'))">发送测试</button><button class="btn sm primary">保存</button></div></div>

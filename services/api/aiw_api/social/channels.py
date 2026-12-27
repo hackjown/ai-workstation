@@ -157,9 +157,9 @@ class Channels:
         if kind == "reply" and not job["origin"].get("synced"):
             raise Manual("导入的评论仅供人工回复")
         if p == "xhs":
-            return await self.xhs(a, job, live)
+            return await self.xhs(a, job, live, checkpoint)
         if is_douyin_browser(a):
-            return await self.douyin_browser(a, job, live)
+            return await self.douyin_browser(a, job, live, checkpoint)
         token = await self.token(a, COMMENTS if kind == "reply" else "")
         if kind == "reply":
             link = job["origin"]
@@ -272,23 +272,92 @@ class Channels:
                              params={"item_id": post, "cursor": cursor, "count": 30})
         return data.get("list", []), int(data.get("cursor", 0)) if data.get("has_more") else 0
 
-    async def xhs(self, a, job, live):
+    async def xhs(self, a, job, live, checkpoint=None):
         from .. import uploads, xhs
         if not a["machine"] or not a["identity"]:
-            raise Manual("请绑定登录电脑与小红书用户 ID")
+            raise Manual("请绑定登录电脑与小红书账号标识")
         if xhs.pause_state(self.store) or self.sessions.busy_session(a["machine"]):
             raise Manual("小红书已暂停或电脑正忙")
         computer = self.sessions.computer(a["machine"])
         snap = await xhs.probe(computer)
-        if xhs.classify(snap) != "ok" or snap.get("owner") != a["identity"]:
-            raise Manual("请在指定电脑打开并核对小红书账号")
+        st = xhs.classify(snap)
+        if st in xhs.WARN_KINDS:
+            await xhs.trigger_pause(
+                self.store, None, st,
+                " ".join(snap.get("alerts") or [])[:200] or snap.get("title", ""),
+                snap.get("url", ""), sessions=self.sessions,
+            )
+            raise Manual(f"小红书触发{xhs.WARN_CN.get(st, st)}，已暂停 24 小时，请在本地 VM 接管处理")
+        if st == "no_browser":
+            raise Manual("本地 VM 的 Chrome 未就绪，请确认 Chrome 已启动")
+        if st == "login":
+            raise Manual("请在本地 VM 的 Chrome 打开 https://creator.xiaohongshu.com 扫码登录小红书")
+        if st == "ok" and not xhs.owner_matches(a["identity"], snap, a.get("name", "")):
+            raise Manual(f"本地 VM Chrome 登录的小红书账号与 {a['name']} / {a['identity']} 不一致，请切换账号")
+
         paths = []
-        for key in job["assets"]:
+        assets = job.get("assets") or []
+        for key in assets:
             live()
             name = "uploads/social-" + key
             await uploads.push_to_vm(computer, str(self.lib.path(key)), name)
             paths.append("~/workspace/" + name)
         live()
+
+        if job["kind"] in ("post", "draft"):
+            base_receipt = {k: v for k, v in (job.get("receipt") or {}).items() if k not in ("task", "evidence", "verify_detail")}
+            def _on_step(stage: str, steps: list[str], extra: dict):
+                if checkpoint:
+                    checkpoint({**base_receipt, "mode": "workflow", "task": "", "wf_stage": stage, "steps": steps, **extra})
+
+            res = await xhs.publish_workflow(computer, a, job, assets, on_step=_on_step)
+            rstate = res.get("state") or ""
+            if rstate in xhs.WARN_KINDS:
+                detail = " ".join(res.get("alerts") or [])[:240] or res.get("error", "")
+                await xhs.trigger_pause(
+                    self.store, None, rstate, detail,
+                    res.get("url", ""), sessions=self.sessions,
+                )
+                if checkpoint:
+                    checkpoint({
+                        **base_receipt, "mode": "workflow", "task": "", "wf_stage": rstate,
+                        "steps": res.get("steps") or [], "verify_detail": detail,
+                        "evidence": f"小红书触发{xhs.WARN_CN.get(rstate, rstate)}，等待你在本地 VM 完成验证",
+                    })
+                raise Manual(f"小红书触发{xhs.WARN_CN.get(rstate, rstate)}，请在本地 VM 桌面完成验证后点「我已完成验证」")
+            if rstate == "login":
+                raise Manual("请在本地 VM 的 Chrome 打开 https://creator.xiaohongshu.com 扫码登录小红书")
+            if not res.get("ok"):
+                err = res.get("error") or "小红书自动发布流程失败"
+                if res.get("submitted"):
+                    return "uncertain", {**base_receipt, "mode": "workflow", "task": "", "wf_stage": "uncertain",
+                                         "steps": res.get("steps") or [], "evidence": err}
+                if checkpoint:
+                    checkpoint({**base_receipt, "mode": "workflow", "task": "", "wf_stage": "error",
+                                "steps": res.get("steps") or [], "evidence": err})
+                raise Manual(f"自动发布未完成（未点击发布，可重新编辑后重试）：{err}")
+
+            work = res.get("work") or {}
+            receipt = {
+                **base_receipt,
+                "mode": "workflow",
+                "task": "",
+                "wf_stage": "done",
+                "steps": res.get("steps") or [],
+                "tags_mounted": res.get("tags_mounted") or [],
+                "evidence": res.get("toast") or ("已在小红书创作者中心核实" if work else "已通过固定工作流自动提交发布"),
+            }
+            if work.get("url"):
+                receipt["url"] = work["url"]
+            if work.get("item_id"):
+                receipt["item_id"] = work["item_id"]
+                receipt["post"] = work["item_id"]
+            if res.get("status") == "published" and job["kind"] == "post":
+                return "published", receipt
+            if res.get("status") == "stored" and job["kind"] == "draft":
+                return "stored", receipt
+            return "reviewing", receipt
+
         origin = job["origin"]
         # Only an explicitly closed attempt may release the one-draft-per-job slot.
         self.store._x("UPDATE xhs_drafts SET social_id='' WHERE social_id=? AND status IN ('failed','skipped')", (job["id"],))
@@ -306,7 +375,7 @@ class Channels:
             prompt, a["machine"], source="xhs", max_steps=80, timeout_s=1200, title="小红书 · " + job["title"][:30])
         return "reviewing", {"draft": did, "task": task.get("task", {}).get("id")}
 
-    async def douyin_browser(self, a, job, live):
+    async def douyin_browser(self, a, job, live, checkpoint=None):
         from .. import douyin_browser as dyb, uploads
         if not a.get("machine"):
             raise Manual("请先绑定登录了抖音创作者中心的本地 VM 电脑")
@@ -334,8 +403,8 @@ class Channels:
             raise Manual("本地 VM 的 Chrome 未就绪，请确认 Chrome 已启动")
         if st == "login":
             raise Manual("请在本地 VM 的 Chrome 打开 https://creator.douyin.com 扫码登录个人抖音号")
-        if st == "ok" and not dyb.owner_matches(a["identity"], snap):
-            raise Manual(f"本地 VM Chrome 登录的抖音号与账号 {a['identity']} 不一致，请切换账号")
+        if st == "ok" and not dyb.owner_matches(a["identity"], snap, a.get("name", "")):
+            raise Manual(f"本地 VM Chrome 登录的抖音号与账号 {a['name']} / {a['identity']} 不一致，请切换账号")
 
         for key in assets:
             live()
@@ -344,18 +413,62 @@ class Channels:
 
         jid = job["id"]
         if job["kind"] in ("post", "draft"):
-            mode_label = "存入抖音草稿箱" if job["kind"] == "draft" else "发布抖音作品"
-            is_video = any(k.endswith(".mp4") for k in assets)
-            target_url = dyb.CREATOR_UPLOAD_VIDEO if is_video else dyb.CREATOR_UPLOAD_IMAGE
-            prompt = (
-                f"【技能：douyin】执行运营中心任务 {jid}（{mode_label}，账号 {a['name']} / {a['identity']}）。\n"
-                f"1. 先调用 douyin_status 检查本地 VM Chrome 登录态；若未打开创作者中心，先打开 {target_url}。\n"
-                f"2. 调用 douyin_begin(job_id='{jid}') 获取核准的标题、正文与本地素材路径。\n"
-                f"3. 严格按返回步骤上传素材、原样填入标题和简介，只点击一次「{'存草稿' if job['kind'] == 'draft' else '发布'}」。\n"
-                f"4. 完成后打开 {dyb.CREATOR_MANAGE} 核实作品已出现，再调用 douyin_done(job_id='{jid}', ...) 登记结果。"
-                "严禁重复提交；若遇验证码或风控弹窗立刻调用 douyin_warning 并结束。"
-            )
-            title = ("抖音草稿 · " if job["kind"] == "draft" else "抖音发布 · ") + (job["title"] or a["name"])[:26]
+            base_receipt = {k: v for k, v in (job.get("receipt") or {}).items() if k not in ("task", "evidence", "verify_detail")}
+            def _on_step(stage: str, steps: list[str], extra: dict):
+                if checkpoint:
+                    checkpoint({**base_receipt, "mode": "workflow", "task": "", "wf_stage": stage, "steps": steps, **extra})
+
+            res = await dyb.publish_workflow(computer, a, job, assets, on_step=_on_step)
+            rstate = res.get("state") or ""
+            if rstate in dyb.WARN_KINDS:
+                detail = " ".join(res.get("alerts") or [])[:240] or res.get("error", "")
+                await dyb.trigger_pause(
+                    self.store, None, rstate, detail,
+                    res.get("url", ""), sessions=self.sessions,
+                )
+                if checkpoint:
+                    checkpoint({
+                        **base_receipt,
+                        "mode": "workflow",
+                        "task": "",
+                        "wf_stage": rstate,
+                        "steps": res.get("steps") or [],
+                        "verify_detail": detail,
+                        "evidence": f"抖音触发{dyb.WARN_CN.get(rstate, rstate)}，等待你在本地 VM 完成验证",
+                    })
+                raise Manual(f"抖音触发{dyb.WARN_CN.get(rstate, rstate)}，请在本地 VM 桌面完成验证后点「我已完成验证」")
+            if rstate == "login":
+                raise Manual("请在本地 VM 的 Chrome 打开 https://creator.douyin.com 扫码登录个人抖音号")
+            if not res.get("ok"):
+                err = res.get("error") or "抖音自动发布流程失败"
+                if res.get("submitted"):
+                    return "uncertain", {**base_receipt, "mode": "workflow", "task": "", "wf_stage": "uncertain",
+                                         "steps": res.get("steps") or [], "evidence": err}
+                if checkpoint:
+                    checkpoint({**base_receipt, "mode": "workflow", "task": "", "wf_stage": "error",
+                                "steps": res.get("steps") or [], "evidence": err})
+                raise Manual(f"自动发布未完成（未点击发布，可重新编辑后重试）：{err}")
+
+            work = res.get("work") or {}
+            receipt = {
+                **base_receipt,
+                "mode": "workflow",
+                "task": "",
+                "wf_stage": "done",
+                "steps": res.get("steps") or [],
+                "tags_mounted": res.get("tags_mounted") or [],
+                "evidence": res.get("toast") or ("已在创作者中心核实" if work else "已通过固定工作流自动提交发布"),
+            }
+            if work.get("url"):
+                receipt["url"] = work["url"]
+            if work.get("item_id"):
+                receipt["item_id"] = work["item_id"]
+                receipt["post"] = work["item_id"]
+            if res.get("status") == "published" and job["kind"] == "post":
+                return "published", receipt
+            if res.get("status") == "stored" and job["kind"] == "draft":
+                return "stored", receipt
+            return "reviewing", receipt
         else:
             origin = job.get("origin") or {}
             prompt = (
@@ -383,7 +496,7 @@ class Channels:
         if a.get("machine"):
             try:
                 snap = await dyb.probe(self.sessions.computer(a["machine"]))
-                if dyb.classify(snap) == "ok" and dyb.owner_matches(a["identity"], snap):
+                if dyb.classify(snap) == "ok" and dyb.owner_matches(a["identity"], snap, a.get("name", "")):
                     matched = dyb._match_work(job, snap.get("works") or [])
                     if matched:
                         ev = {"url": matched.get("url") or receipt.get("url", ""),
@@ -405,62 +518,41 @@ class Channels:
         return "uncertain", {"evidence": "本地 VM 任务已结束但未自动核实回执，请人工核对创作者中心，禁止自动重发"}
 
     async def douyin_browser_comments(self, a, post):
+        """Pure 9222 Google Chrome CDP comment sync (never spawns LLM tasks, touches BrowserOS, or steals focus)."""
         from .. import douyin_browser as dyb
         if dyb.pause_state(self.store):
             raise Manual("抖音个人号风控暂停中")
+        if self.sessions.busy_session(a["machine"]):
+            return [], 0
         computer = self.sessions.computer(a["machine"])
-        snap = await dyb.probe(computer)
+        snap = await dyb.probe(computer, "check_comments", timeout=25)
         st = dyb.classify(snap)
         if st in dyb.WARN_KINDS:
             await dyb.trigger_pause(self.store, None, st, snap.get("title", ""), snap.get("url", ""), sessions=self.sessions)
             raise Manual(f"抖音触发{dyb.WARN_CN.get(st, st)}，已暂停 24 小时")
         if st == "login":
-            raise Manual("请在本地 VM 的 Chrome 扫码登录 https://creator.douyin.com")
+            raise Manual("本地 VM Chrome 尚未登录抖音创作者中心（请在运营工作台点「打开创作者中心扫码」）")
         if st == "no_browser":
             raise Manual("本地 VM Chrome 未运行或未开启调试端口")
-        if st == "ok" and not dyb.owner_matches(a["identity"], snap):
-            raise Manual(f"本地 VM Chrome 登录账号与 {a['identity']} 不一致")
+        if st == "ok" and not dyb.owner_matches(a["identity"], snap, a.get("name", "")):
+            raise Manual(f"本地 VM Chrome 登录账号与 {a['name']} / {a['identity']} 不一致")
 
         rows = snap.get("visible_comments") or []
-        if rows:
-            if post and post != "all":
-                filtered = [r for r in rows if post in str(r.get("post") or "")]
-                if filtered:
-                    rows = filtered
-            return rows, 0
-
-        # Autonomous fallback: if the VM isn't busy, dispatch a lightweight browser read task to scrape comments
-        if not self.sessions.busy_session(a["machine"]):
-            prompt = (
-                f"【技能：douyin】只读同步抖音个人号评论（账号 {a['name']} / {a['identity']}，account_id={a['id']}）。\n"
-                f"1. 调用 douyin_status 检查登录态；\n"
-                f"2. 打开 {dyb.CREATOR_COMMENTS}，浏览当前可见的最新评论（不要点击回复或发送）；\n"
-                f"3. 将读到的评论整理成列表，调用 douyin_sync_comments(account_id='{a['id']}', items=[...]) 导入，然后 done。"
-            )
-            await self.sessions.submit(
-                prompt, a["machine"], source=dyb.SOURCE, max_steps=30, timeout_s=300,
-                title="抖音同步评论 · " + a["name"][:24])
-            return [], 0
-        raise Manual("请在本地 VM 的 Chrome 打开抖音创作者中心评论管理页，或稍后再同步")
+        if rows and post and post != "all":
+            filtered = [r for r in rows if post in str(r.get("post") or "")]
+            if filtered:
+                rows = filtered
+        return rows, 0
 
     async def douyin_browser_metrics(self, a):
+        """Pure 9222 Google Chrome CDP works metrics sync (never spawns LLM tasks or steals focus)."""
         from .. import douyin_browser as dyb
-        if dyb.pause_state(self.store):
+        if dyb.pause_state(self.store) or self.sessions.busy_session(a["machine"]):
             return []
         computer = self.sessions.computer(a["machine"])
-        snap = await dyb.probe(computer)
+        snap = await dyb.probe(computer, "check_manage", timeout=25)
         st = dyb.classify(snap)
-        if st == "ok" and dyb.owner_matches(a["identity"], snap) and snap.get("works"):
-            return snap["works"]
-        if st in ("ok", "no_tab") and not self.sessions.busy_session(a["machine"]):
-            prompt = (
-                f"【技能：douyin】只读回查抖音个人号近期作品数据（账号 {a['name']} / {a['identity']}，account_id={a['id']}）。\n"
-                f"1. 调用 douyin_status 检查登录态；\n"
-                f"2. 打开 {dyb.CREATOR_MANAGE} 查看近 7 天作品的播放、点赞、评论、收藏数据；\n"
-                f"3. 调用 douyin_report_metrics(account_id='{a['id']}', works=[...]) 回填，然后 done。"
-            )
-            await self.sessions.submit(
-                prompt, a["machine"], source=dyb.SOURCE, max_steps=30, timeout_s=300,
-                title="抖音数据复盘 · " + a["name"][:24])
+        if st == "ok" and dyb.owner_matches(a["identity"], snap, a.get("name", "")):
+            return snap.get("works") or []
         return []
 

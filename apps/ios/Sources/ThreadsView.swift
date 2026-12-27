@@ -34,7 +34,7 @@ struct RootView: View {
                 .navigationDestination(for: Route.self) { r in
                     switch r {
                     case .task(let id, let take): TaskPage(threadId: id, takeover: take)
-                    case .social(let id): SocialView(account: id)
+                    case .social(let id, let tab): SocialView(account: id, initialTab: tab ?? "")
                     case .newTask: ChatView(threadId: nil)
                     case .callrec(let id): CallRecordDetail(id: id)
                     case .callrecs: CallRecordsView()
@@ -78,8 +78,8 @@ struct RootView: View {
             // v3.9.14: aiw://chat?m=<id> (a search hit) scrolls the chat to that message
             let info: [String: String]? = msg.map { ["m": $0] }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NotificationCenter.default.post(name: .aiwShowChat, object: nil, userInfo: info) }
-        case .social(let id):
-            sheet = nil; path = [.social(id)]
+        case .social(let id, let tab):
+            sheet = nil; path = [.social(id, tab: tab)]
         case .monitor(let id):
             path = []; links.focusWatch = id
             sheet = .tracking

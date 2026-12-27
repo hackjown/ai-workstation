@@ -1,34 +1,65 @@
 """Content-addressed, immutable local media for review and delivery."""
 import array
 import asyncio
+import base64
 import hashlib
 import io
+import json
+import logging
 import math
 import re
 import subprocess
 import tempfile
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+import httpx
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
-from .content import extract_spoken_line, split_video_segments, video_plan
+from .content import extract_spoken_line, pick_video_style, split_video_segments, video_plan
 
+log = logging.getLogger("aiw.social.video")
 MAX_BYTES = 120 * 1024 * 1024
 FRAME_W, FRAME_H = 720, 1280
 
-_FONT_CANDIDATES = (
+_SERIF_FONTS = (
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+    "/System/Library/Fonts/Supplemental/Songti.ttc",
+    "/System/Library/AssetsV2/com_apple_MobileAsset_Font8/6372627020b45393e500bb1661c460d4a93aff49.asset/AssetData/LiSongPro.ttf",
+    "/System/Library/AssetsV2/com_apple_MobileAsset_Font8/259e8f5a322e8dae602d51ac00aefb3d6b05c224.asset/AssetData/SimSong.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+)
+
+_SANS_FONTS = (
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-    "/System/Library/Fonts/PingFang.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/System/Library/AssetsV2/com_apple_MobileAsset_Font8/86ba2c91f017a3749571a82f2c6d890ac7ffb2fb.asset/AssetData/PingFang.ttc",
     "/System/Library/Fonts/STHeiti Medium.ttc",
-    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
 )
 
 
-def _load_cjk_font(size: int) -> ImageFont.FreeTypeFont:
-    for path in _FONT_CANDIDATES:
-        if Path(path).is_file():
+def _load_cjk_font(size: int, style: str = "serif") -> ImageFont.FreeTypeFont:
+    """Load Simplified Chinese (SC) Noto Serif / Sans CJK font from TTC/TTF."""
+    candidates = _SERIF_FONTS if style == "serif" else _SANS_FONTS
+    for path in candidates:
+        if not Path(path).is_file():
+            continue
+        if path.lower().endswith(".ttc"):
+            best = None
+            for idx in range(6):
+                try:
+                    f = ImageFont.truetype(path, size=size, index=idx)
+                    name = " ".join(str(x) for x in f.getname()).upper()
+                    if "SC" in name or "PINGFANG SC" in name or "SONGTI SC" in name:
+                        return f
+                    if best is None:
+                        best = f
+                except Exception:
+                    break
+            if best is not None:
+                return best
+        else:
             try:
                 return ImageFont.truetype(path, size=size)
             except Exception:
@@ -88,12 +119,10 @@ def detect_speech_bounds(path: Path, total_dur: float) -> tuple[float, float]:
         p15 = ordered[int(len(ordered) * 0.15)]
         if p95 < 250:
             return 0.0, total_dur
-        # Adaptive threshold between ambient floor and active speech
         thr = max(240.0, p15 + (p95 - p15) * 0.22)
         active = [idx for idx, val in enumerate(rms) if val >= thr]
         if not active:
             return 0.0, total_dur
-        # Require >= 2 nearby active windows to ignore a single click/pop
         first_idx = next((idx for idx in active if any(idx < j <= idx + 3 for j in active)), active[0])
         last_idx = next((idx for idx in reversed(active) if any(idx - 3 <= j < idx for j in active)), active[-1])
         start_s = max(0.0, first_idx * 0.05)
@@ -111,7 +140,6 @@ def _wrap_cjk(text: str, max_chars: int) -> list[str]:
         return []
     if len(s) <= max_chars:
         return [s]
-    # Prefer splitting near punctuation near the middle
     mid = len(s) // 2
     best = None
     for m in re.finditer(r"[？?！!，,。：:｜|、\s]", s):
@@ -142,7 +170,6 @@ def split_caption_chunks(spoken: str, max_chars: int = 12) -> list[str]:
         if len(part) <= max_chars:
             chunks.append(part)
         else:
-            # Split long clauses evenly
             n = math.ceil(len(part) / max_chars)
             step = math.ceil(len(part) / n)
             for i in range(0, len(part), step):
@@ -152,71 +179,388 @@ def split_caption_chunks(spoken: str, max_chars: int = 12) -> list[str]:
     return chunks
 
 
-def _render_title_png(title: str, out_path: Path) -> bool:
-    """Render a crisp Douyin-style top title banner (transparent 720x1280 RGBA PNG)."""
+def _draw_sparkle(draw: ImageDraw.ImageDraw, cx: float, cy: float, r: float, fill=(255, 252, 240, 235)):
+    inner = r * 0.24
+    pts = [
+        (cx, cy - r), (cx + inner, cy - inner),
+        (cx + r, cy), (cx + inner, cy + inner),
+        (cx, cy + r), (cx - inner, cy + inner),
+        (cx - r, cy), (cx - inner, cy - inner),
+    ]
+    draw.polygon(pts, fill=fill)
+
+
+def _draw_soft_shadow_text(canvas: Image.Image, pos: tuple[float, float], text: str, font, fill,
+                           blur_radius: int = 8, shadow_alpha: int = 175, stroke_w: int = 0):
+    sh = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    sd = ImageDraw.Draw(sh)
+    sd.text((pos[0], pos[1] + 3), text, font=font, fill=(0, 0, 0, shadow_alpha),
+            stroke_width=max(2, stroke_w + 1), stroke_fill=(0, 0, 0, shadow_alpha))
+    sh = sh.filter(ImageFilter.GaussianBlur(radius=blur_radius))
+    canvas.alpha_composite(sh)
+    d = ImageDraw.Draw(canvas)
+    if stroke_w > 0:
+        d.text(pos, text, font=font, fill=fill, stroke_width=stroke_w, stroke_fill=(15, 16, 22, 160))
+    else:
+        d.text(pos, text, font=font, fill=fill)
+
+
+def _draw_tracked_text(canvas: Image.Image, center_x: int, top_y: int, text: str, font, fill,
+                       tracking: int = 4, blur_radius: int = 8, shadow_alpha: int = 175, stroke_w: int = 0) -> int:
+    """Draw horizontally centered text with custom letter-spacing (tracking) sharing one baseline."""
+    tmp = ImageDraw.Draw(canvas)
+    advances = [int(round(tmp.textlength(ch, font=font))) for ch in text]
+    full_bb = tmp.textbbox((0, 0), text, font=font)
+    total_w = sum(advances) + tracking * max(0, len(text) - 1)
+    x = center_x - total_w // 2
+    y = top_y - full_bb[1]
+    for ch, adv in zip(text, advances):
+        _draw_soft_shadow_text(canvas, (x, y), ch, font, fill,
+                               blur_radius=blur_radius, shadow_alpha=shadow_alpha, stroke_w=stroke_w)
+        x += adv + tracking
+    return max(36, full_bb[3] - full_bb[1])
+
+
+def _draw_soft_glow(canvas: Image.Image, x0: int, y0: int, x1: int, y1: int, alpha: int = 95, radius: int = 36):
+    glow = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    ImageDraw.Draw(glow).ellipse([x0, y0, x1, y1], fill=(8, 10, 16, alpha))
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=radius))
+    canvas.alpha_composite(glow)
+
+
+def _draw_swoosh_arc(canvas: Image.Image, x0: int, y0: int, x1: int, y1: int, color=(255, 250, 238, 155)):
+    layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    d.arc([x0 - 22, y0 - 24, x0 + 180, y0 + 82], start=145, end=330, fill=color, width=2)
+    d.arc([x1 - 180, y1 - 82, x1 + 18, y1 + 22], start=325, end=135, fill=color, width=2)
+    _draw_sparkle(d, x0 + 6, y0 - 14, 11, (255, 252, 240, 235))
+    _draw_sparkle(d, x1 - 4, y1 + 6, 13, (255, 246, 215, 240))
+    _draw_sparkle(d, x1 + 14, y1 - 12, 6, (255, 255, 255, 200))
+    canvas.alpha_composite(layer)
+
+
+def _draw_speech_icon(draw: ImageDraw.ImageDraw, x: int, y: int, color=(255, 255, 255, 240)):
+    draw.rounded_rectangle([x + 12, y + 6, x + 31, y + 22], radius=5, fill=(255, 255, 255, 195))
+    draw.polygon([(x + 25, y + 21), (x + 30, y + 26), (x + 29, y + 20)], fill=(255, 255, 255, 195))
+    draw.rounded_rectangle([x, y, x + 22, y + 17], radius=5, fill=color)
+    draw.polygon([(x + 4, y + 16), (x + 2, y + 22), (x + 10, y + 16)], fill=color)
+    for dx in (6, 11, 16):
+        draw.ellipse([x + dx - 1, y + 7, x + dx + 1, y + 10], fill=(35, 38, 46, 220))
+
+
+def _render_cover_title_png(title: str, out_path: Path, account_name: str = "", style: str = "editorial") -> bool:
+    """Render one of 6 distinct designer cover-title overlays (lower-middle torso safe zone, zero face occlusion)."""
     clean = re.sub(r"\s+", " ", (title or "").strip())
     if not clean:
         return False
-    lines = _wrap_cjk(clean, 12 if len(clean) <= 22 else 14)[:2]
-    font_size = 44 if max(len(x) for x in lines) <= 12 else 38
-    font = _load_cjk_font(font_size)
+    style = style if style in ("editorial", "cinema", "magazine", "highlight", "gallery", "minimal") else "editorial"
+    lines = _wrap_cjk(clean, 11 if len(clean) <= 20 else 13)[:2]
     im = Image.new("RGBA", (FRAME_W, FRAME_H), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(im)
+    tmp = ImageDraw.Draw(im)
 
-    line_boxes = [draw.textbbox((0, 0), ln, font=font, stroke_width=3) for ln in lines]
-    line_ws = [b[2] - b[0] for b in line_boxes]
-    line_hs = [b[3] - b[1] for b in line_boxes]
-    gap = 12
-    pad_x, pad_y = 28, 20
-    box_w = min(FRAME_W - 64, max(line_ws) + pad_x * 2)
-    box_h = sum(line_hs) + gap * (len(lines) - 1) + pad_y * 2 + 6
-    x0 = (FRAME_W - box_w) // 2
-    y0 = 148  # Safe top zone below status bar & Douyin top tabs
+    if style == "cinema":
+        # Film title aesthetic: delicate top/bottom letterbox accent hairlines + tracked Serif typography
+        font = _load_cjk_font(48 if max(len(x) for x in lines) <= 10 else 42, style="serif")
+        sub_font = _load_cjk_font(20, style="sans")
+        tracking = 5 if max(len(x) for x in lines) <= 10 else 3
+        block_h = len(lines) * 56 + (len(lines) - 1) * 16
+        y0 = 775 - block_h // 2
+        _draw_soft_glow(im, 40, y0 - 70, FRAME_W - 40, y0 + block_h + 70, alpha=110, radius=38)
 
-    draw.rounded_rectangle([x0, y0, x0 + box_w, y0 + box_h], radius=18,
-                           fill=(14, 18, 26, 192), outline=(245, 186, 72, 230), width=3)
-    # Warm gold top accent bar
-    draw.rounded_rectangle([x0 + 24, y0 - 4, x0 + box_w - 24, y0 + 5], radius=4, fill=(245, 186, 72, 245))
+        # Delicate horizontal film rules framing top & bottom of the title
+        deco = Image.new("RGBA", (FRAME_W, FRAME_H), (0, 0, 0, 0))
+        dd = ImageDraw.Draw(deco)
+        dd.line([(160, y0 - 28), (FRAME_W - 160, y0 - 28)], fill=(255, 240, 200, 175), width=2)
+        dd.line([(230, y0 + block_h + 24), (FRAME_W - 230, y0 + block_h + 24)], fill=(255, 240, 200, 155), width=2)
+        dd.ellipse([FRAME_W // 2 - 3, y0 + block_h + 21, FRAME_W // 2 + 3, y0 + block_h + 27], fill=(248, 205, 115, 235))
+        im.alpha_composite(deco)
 
-    cy = y0 + pad_y + 4
-    for idx, (ln, lw, lh, bb) in enumerate(zip(lines, line_ws, line_hs, line_boxes)):
-        tx = (FRAME_W - lw) // 2 - bb[0]
-        ty = cy - bb[1]
-        color = (255, 224, 130, 255) if idx == 0 else (255, 255, 255, 255)
-        draw.text((tx, ty), ln, font=font, fill=color, stroke_width=3, stroke_fill=(10, 12, 16, 250))
-        cy += lh + gap
+        tag = (account_name or "VLOG NOTES")[:18]
+        tb = tmp.textbbox((0, 0), tag, font=sub_font)
+        _draw_soft_shadow_text(
+            im, ((FRAME_W - (tb[2] - tb[0])) // 2 - tb[0], y0 - 58 - tb[1]),
+            tag, sub_font, (255, 234, 185, 225), blur_radius=5, shadow_alpha=155,
+        )
+        cy = y0
+        for idx, ln in enumerate(lines):
+            col = (255, 254, 248, 255) if idx == 0 else (246, 236, 212, 248)
+            lh = _draw_tracked_text(im, FRAME_W // 2, cy, ln, font, col, tracking=tracking, blur_radius=10, shadow_alpha=190, stroke_w=1)
+            cy += lh + 18
+
+    elif style == "magazine":
+        # Asymmetric left-aligned high-contrast editorial typography + warm amber vertical accent bar
+        f1 = _load_cjk_font(54 if len(lines[0]) <= 10 else 46, style="sans")
+        f2 = _load_cjk_font(44 if len(lines) > 1 and len(lines[1]) <= 12 else 38, style="serif")
+        tag_font = _load_cjk_font(22, style="sans")
+        b1 = tmp.textbbox((0, 0), lines[0], font=f1)
+        h1 = b1[3] - b1[1]
+        h2 = (tmp.textbbox((0, 0), lines[1], font=f2)[3] - tmp.textbbox((0, 0), lines[1], font=f2)[1]) if len(lines) > 1 else 0
+        block_h = h1 + (18 + h2 if h2 else 0)
+        y0 = 780 - block_h // 2
+        left_x = 84
+
+        _draw_soft_glow(im, 20, y0 - 70, FRAME_W - 20, y0 + block_h + 70, alpha=115, radius=40)
+
+        deco = Image.new("RGBA", (FRAME_W, FRAME_H), (0, 0, 0, 0))
+        dd = ImageDraw.Draw(deco)
+        # Bold warm-amber vertical designer accent bar
+        dd.rounded_rectangle([left_x - 24, y0 - 4, left_x - 15, y0 + block_h + 6], radius=4, fill=(246, 174, 58, 245))
+        # Subtle pill eyebrow above
+        label = (account_name or "双城观察")[:14]
+        lb = tmp.textbbox((0, 0), label, font=tag_font)
+        lw, lh = lb[2] - lb[0], lb[3] - lb[1]
+        dd.rounded_rectangle([left_x, y0 - 48, left_x + lw + 26, y0 - 16], radius=16,
+                             fill=(246, 174, 58, 215))
+        dd.text((left_x + 13 - lb[0], y0 - 48 + (32 - lh) // 2 - lb[1]), label, font=tag_font, fill=(20, 18, 16, 250))
+        im.alpha_composite(deco)
+
+        _draw_soft_shadow_text(im, (left_x - b1[0], y0 - b1[1]), lines[0], f1, (255, 255, 255, 255), blur_radius=9, shadow_alpha=195, stroke_w=1)
+        if len(lines) > 1:
+            b2 = tmp.textbbox((0, 0), lines[1], font=f2)
+            _draw_soft_shadow_text(im, (left_x - b2[0], y0 + h1 + 18 - b2[1]), lines[1], f2, (255, 236, 188, 255), blur_radius=8, shadow_alpha=185, stroke_w=1)
+
+    elif style == "highlight":
+        # Viral clean bold Sans + slanted warm-gold highlighter brush stripe behind the punchline
+        font = _load_cjk_font(52 if max(len(x) for x in lines) <= 10 else 45, style="sans")
+        boxes = [tmp.textbbox((0, 0), ln, font=font) for ln in lines]
+        ws = [b[2] - b[0] for b in boxes]
+        hs = [b[3] - b[1] for b in boxes]
+        gap = 18
+        block_h = sum(hs) + gap * (len(lines) - 1)
+        y0 = 780 - block_h // 2
+
+        _draw_soft_glow(im, 40, y0 - 60, FRAME_W - 40, y0 + block_h + 60, alpha=105, radius=36)
+
+        # Draw angled warm-amber brush stripe behind the emphasis line (line 2 if 2 lines, else line 1)
+        emph_idx = len(lines) - 1
+        emph_y = y0 + sum(hs[:emph_idx]) + gap * emph_idx
+        ew, eh = ws[emph_idx], hs[emph_idx]
+        ex0 = (FRAME_W - ew) // 2 - 16
+        ex1 = ex0 + ew + 32
+        brush = Image.new("RGBA", (FRAME_W, FRAME_H), (0, 0, 0, 0))
+        bd = ImageDraw.Draw(brush)
+        bd.polygon([
+            (ex0 + 8, emph_y + int(eh * 0.48)),
+            (ex1, emph_y + int(eh * 0.36)),
+            (ex1 - 8, emph_y + eh + 8),
+            (ex0, emph_y + eh + 12),
+        ], fill=(242, 168, 42, 215))
+        im.alpha_composite(brush)
+
+        cy = y0
+        for ln, lw, lh, bb in zip(lines, ws, hs, boxes):
+            tx = (FRAME_W - lw) // 2 - bb[0]
+            _draw_soft_shadow_text(im, (tx, cy - bb[1]), ln, font, (255, 255, 255, 255), blur_radius=8, shadow_alpha=200, stroke_w=2)
+            cy += lh + gap
+
+    elif style == "gallery":
+        # Airy luxury gallery hairline frame (zero opaque fill!) + corner L-brackets + Serif title
+        font = _load_cjk_font(48 if max(len(x) for x in lines) <= 11 else 42, style="serif")
+        tag_font = _load_cjk_font(20, style="sans")
+        boxes = [tmp.textbbox((0, 0), ln, font=font) for ln in lines]
+        ws = [b[2] - b[0] for b in boxes]
+        hs = [b[3] - b[1] for b in boxes]
+        gap = 16
+        inner_w = min(FRAME_W - 120, max(ws) + 64)
+        inner_h = sum(hs) + gap * (len(lines) - 1) + 56
+        x0 = (FRAME_W - inner_w) // 2
+        y0 = 780 - inner_h // 2
+        x1, y1 = x0 + inner_w, y0 + inner_h
+
+        _draw_soft_glow(im, x0 - 45, y0 - 45, x1 + 45, y1 + 45, alpha=110, radius=34)
+
+        frame = Image.new("RGBA", (FRAME_W, FRAME_H), (0, 0, 0, 0))
+        fd = ImageDraw.Draw(frame)
+        # Subtle translucent glass wash + whisper-thin gallery border
+        fd.rectangle([x0, y0, x1, y1], fill=(12, 14, 20, 48), outline=(255, 250, 240, 155), width=1)
+        # Four crisp gold-white L-corner ticks
+        c_len = 16
+        ccol = (255, 232, 178, 240)
+        for (px, py, dx, dy) in ((x0, y0, 1, 1), (x1, y0, -1, 1), (x0, y1, 1, -1), (x1, y1, -1, -1)):
+            fd.line([(px, py), (px + dx * c_len, py)], fill=ccol, width=3)
+            fd.line([(px, py), (px, py + dy * c_len)], fill=ccol, width=3)
+        im.alpha_composite(frame)
+
+        if account_name:
+            tag = account_name[:16]
+            tb = tmp.textbbox((0, 0), tag, font=tag_font)
+            tw = tb[2] - tb[0]
+            _draw_soft_shadow_text(
+                im, ((FRAME_W - tw) // 2 - tb[0], y0 - 30 - tb[1]),
+                tag, tag_font, (255, 236, 192, 235), blur_radius=5, shadow_alpha=160,
+            )
+
+        cy = y0 + 28
+        for idx, (ln, lw, lh, bb) in enumerate(zip(lines, ws, hs, boxes)):
+            tx = (FRAME_W - lw) // 2 - bb[0]
+            col = (255, 253, 246, 255) if idx == 0 else (255, 238, 196, 255)
+            _draw_soft_shadow_text(im, (tx, cy - bb[1]), ln, font, col, blur_radius=8, shadow_alpha=180, stroke_w=1)
+            cy += lh + gap
+
+    elif style == "minimal":
+        # Pure minimalist film-grade Serif title — zero ornaments, maximum breathing space
+        font = _load_cjk_font(48 if max(len(x) for x in lines) <= 11 else 42, style="serif")
+        boxes = [tmp.textbbox((0, 0), ln, font=font) for ln in lines]
+        ws = [b[2] - b[0] for b in boxes]
+        hs = [b[3] - b[1] for b in boxes]
+        gap = 16
+        block_h = sum(hs) + gap * (len(lines) - 1)
+        y0 = 785 - block_h // 2
+        _draw_soft_glow(im, 50, y0 - 50, FRAME_W - 50, y0 + block_h + 50, alpha=88, radius=36)
+        cy = y0
+        for ln, lw, lh, bb in zip(lines, ws, hs, boxes):
+            tx = (FRAME_W - lw) // 2 - bb[0]
+            _draw_soft_shadow_text(im, (tx, cy - bb[1]), ln, font, (255, 255, 255, 252), blur_radius=10, shadow_alpha=185)
+            cy += lh + gap
+
+    else:
+        # "editorial": airy Serif + soft glow + delicate swoosh arcs & 4-point sparkles (inspired by Image 2)
+        font = _load_cjk_font(52 if max(len(x) for x in lines) <= 10 else 46, style="serif")
+        eyebrow_font = _load_cjk_font(22, style="sans")
+        boxes = [tmp.textbbox((0, 0), ln, font=font) for ln in lines]
+        ws = [b[2] - b[0] for b in boxes]
+        hs = [b[3] - b[1] for b in boxes]
+        gap = 16
+        block_w = min(FRAME_W - 88, max(ws))
+        block_h = sum(hs) + gap * (len(lines) - 1)
+        y0 = 775 - block_h // 2
+        x0 = (FRAME_W - block_w) // 2
+        x1, y1 = x0 + block_w, y0 + block_h
+
+        _draw_soft_glow(im, x0 - 80, y0 - 65, x1 + 80, y1 + 65, alpha=105, radius=36)
+        _draw_swoosh_arc(im, x0, y0, x1, y1)
+
+        if account_name:
+            tag = f"·  {account_name[:16]}  ·"
+            tb = tmp.textbbox((0, 0), tag, font=eyebrow_font)
+            tw = tb[2] - tb[0]
+            _draw_soft_shadow_text(
+                im, ((FRAME_W - tw) // 2 - tb[0], y0 - 44 - tb[1]),
+                tag, eyebrow_font, (255, 238, 198, 235), blur_radius=5, shadow_alpha=155,
+            )
+
+        cy = y0
+        for idx, (ln, lw, lh, bb) in enumerate(zip(lines, ws, hs, boxes)):
+            tx = (FRAME_W - lw) // 2 - bb[0]
+            col = (255, 253, 245, 255) if idx == 0 else (255, 240, 196, 255)
+            _draw_soft_shadow_text(im, (tx, cy - bb[1]), ln, font, col, blur_radius=9, shadow_alpha=185, stroke_w=1)
+            cy += lh + gap
 
     im.save(out_path, "PNG")
     return True
 
 
-def _render_subtitle_png(text: str, out_path: Path) -> bool:
-    """Render a crisp Douyin-style bottom-safe subtitle card (transparent 720x1280 RGBA PNG)."""
+def _extract_cta_question(spoken_lines: list[str], title: str = "") -> str:
+    last = (spoken_lines[-1] if spoken_lines else "").strip()
+    if last:
+        for part in reversed(re.split(r"[。！!；;]+", last)):
+            p = part.strip()
+            if "？" in p or "?" in p:
+                q = re.sub(r"(?:欢迎|记得|点击)?(?:在)?评论区(?:聊聊|告诉我|见).*$", "", p).strip(" ，,")
+                if len(q) >= 6:
+                    return q[:26]
+        clean = re.sub(r"(?:欢迎|记得|点个)?(?:点赞|收藏|关注|先存下来|评论区聊聊|评论区见|方便回看哦?)+[。！!，,]*$", "", last).strip(" ，,。")
+        clauses = [c.strip() for c in re.split(r"[，,。！!]+", clean) if len(c.strip()) >= 5]
+        if clauses and len(clauses[-1]) <= 18:
+            return f"关于{clauses[-1]}，你怎么看？"
+    t = re.sub(r"[？?！!。]+$", "", (title or "").strip())
+    if t:
+        short = re.split(r"[，,：:｜|]", t)[0][:14]
+        return f"关于{short}，你怎么看？"
+    return "你有什么想法？欢迎聊聊"
+
+
+def _render_ending_cta_png(question: str, out_path: Path, cta_label: str = "评论区聊聊", style: str = "editorial") -> bool:
+    """Render an ending interactive card matching the chosen video style."""
+    clean_q = re.sub(r"\s+", " ", (question or "").strip())
+    cta_label = (cta_label or "评论区聊聊").strip()[:16]
+    lines = _wrap_cjk(clean_q, 12)[:2] if clean_q else []
+    q_style = "sans" if style in ("magazine", "highlight") else "serif"
+    q_font = _load_cjk_font(44 if (not lines or max(len(x) for x in lines) <= 11) else 38, style=q_style)
+    btn_font = _load_cjk_font(28, style="sans")
+
+    im = Image.new("RGBA", (FRAME_W, FRAME_H), (0, 0, 0, 0))
+    tmp_draw = ImageDraw.Draw(im)
+
+    line_boxes = [tmp_draw.textbbox((0, 0), ln, font=q_font) for ln in lines]
+    line_ws = [b[2] - b[0] for b in line_boxes]
+    line_hs = [b[3] - b[1] for b in line_boxes]
+    gap = 14
+    q_w = min(FRAME_W - 96, max(line_ws)) if line_ws else 280
+    q_h = (sum(line_hs) + gap * (len(lines) - 1)) if line_hs else 0
+
+    bb = tmp_draw.textbbox((0, 0), cta_label, font=btn_font)
+    btn_tw, btn_th = bb[2] - bb[0], bb[3] - bb[1]
+    icon_w = 34
+    cap_w = icon_w + 12 + btn_tw + 52
+    cap_h = max(56, btn_th + 24)
+    total_h = q_h + (24 if q_h else 0) + cap_h
+
+    y0 = 875 - total_h // 2
+    x0 = (FRAME_W - max(q_w, cap_w)) // 2
+    x1 = x0 + max(q_w, cap_w)
+    y1 = y0 + total_h
+
+    _draw_soft_glow(im, x0 - 70, y0 - 55, x1 + 70, y1 + 55, alpha=105, radius=34)
+    if style in ("editorial", "gallery"):
+        _draw_swoosh_arc(im, x0, y0, x1, y1)
+
+    cy = y0
+    for ln, lw, lh, lbox in zip(lines, line_ws, line_hs, line_boxes):
+        tx = (FRAME_W - lw) // 2 - lbox[0]
+        ty = cy - lbox[1]
+        _draw_soft_shadow_text(im, (tx, ty), ln, q_font, (255, 253, 246, 255), blur_radius=8, shadow_alpha=180, stroke_w=1)
+        cy += lh + gap
+
+    cap_x0 = (FRAME_W - cap_w) // 2
+    cap_y0 = cy + (20 if q_h else 0)
+    cap_layer = Image.new("RGBA", (FRAME_W, FRAME_H), (0, 0, 0, 0))
+    cd = ImageDraw.Draw(cap_layer)
+    if style in ("magazine", "highlight"):
+        fill_c, outline_c = (242, 168, 42, 200), (255, 240, 200, 235)
+    elif style == "minimal":
+        fill_c, outline_c = (15, 18, 24, 72), (255, 255, 255, 175)
+    else:
+        fill_c, outline_c = (18, 22, 30, 105), (255, 255, 255, 215)
+    cd.rounded_rectangle([cap_x0, cap_y0, cap_x0 + cap_w, cap_y0 + cap_h], radius=cap_h // 2,
+                         fill=fill_c, outline=outline_c, width=2)
+    content_w = icon_w + 12 + btn_tw
+    content_x = cap_x0 + (cap_w - content_w) // 2
+    _draw_speech_icon(cd, content_x, cap_y0 + (cap_h - 24) // 2)
+    cd.text(
+        (content_x + icon_w + 12 - bb[0], cap_y0 + (cap_h - btn_th) // 2 - bb[1]),
+        cta_label, font=btn_font, fill=(255, 255, 255, 250),
+    )
+    im.alpha_composite(cap_layer)
+
+    im.save(out_path, "PNG")
+    return True
+
+
+def _render_subtitle_png(text: str, out_path: Path, style: str = "editorial") -> bool:
     clean = (text or "").strip()
     if not clean:
         return False
     lines = _wrap_cjk(clean, 13)[:2]
-    font_size = 38 if max(len(x) for x in lines) <= 12 else 34
-    font = _load_cjk_font(font_size)
+    font_size = 36 if max(len(x) for x in lines) <= 12 else 32
+    f_style = "serif" if style in ("cinema", "minimal") else "sans"
+    font = _load_cjk_font(font_size, style=f_style)
     im = Image.new("RGBA", (FRAME_W, FRAME_H), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(im)
+    tmp_draw = ImageDraw.Draw(im)
 
-    line_boxes = [draw.textbbox((0, 0), ln, font=font, stroke_width=4) for ln in lines]
+    line_boxes = [tmp_draw.textbbox((0, 0), ln, font=font) for ln in lines]
     line_ws = [b[2] - b[0] for b in line_boxes]
     line_hs = [b[3] - b[1] for b in line_boxes]
     gap = 10
-    pad_x, pad_y = 22, 12
-    box_w = min(FRAME_W - 110, max(line_ws) + pad_x * 2)  # Stay clear of Douyin right-side icons
-    box_h = sum(line_hs) + gap * (len(lines) - 1) + pad_y * 2
-    x0 = (FRAME_W - box_w) // 2 - 14  # Slight left shift keeps right-edge action icons clear
-    y0 = 965 - box_h // 2             # Safely above Douyin bottom caption/author zone
+    total_h = sum(line_hs) + gap * (len(lines) - 1)
+    y0 = 1070 - total_h // 2
+    x_shift = -14
 
-    draw.rounded_rectangle([x0, y0, x0 + box_w, y0 + box_h], radius=14, fill=(10, 12, 18, 150))
-    cy = y0 + pad_y
+    cy = y0
     for ln, lw, lh, bb in zip(lines, line_ws, line_hs, line_boxes):
-        tx = x0 + (box_w - lw) // 2 - bb[0]
+        tx = (FRAME_W - lw) // 2 + x_shift - bb[0]
         ty = cy - bb[1]
-        draw.text((tx, ty), ln, font=font, fill=(255, 255, 255, 255), stroke_width=4, stroke_fill=(8, 10, 14, 255))
+        _draw_soft_shadow_text(im, (tx, ty), ln, font, (255, 255, 255, 255), blur_radius=6, shadow_alpha=200, stroke_w=2)
         cy += lh + gap
 
     im.save(out_path, "PNG")
@@ -224,7 +568,6 @@ def _render_subtitle_png(text: str, out_path: Path) -> bool:
 
 
 def _insert_breathing_commas(spoken: str) -> str:
-    """Break overly long unpunctuated Chinese spans (> 9 chars) so video-model Mandarin stays crisp."""
     def _split_long(m):
         span = m.group(0)
         if len(span) <= 9:
@@ -235,7 +578,6 @@ def _insert_breathing_commas(spoken: str) -> str:
 
 
 def _visual_only(segment: str) -> str:
-    """Keep visual scene/wardrobe/action lines from a segment while removing the spoken line (passed separately)."""
     kept = []
     for raw in (segment or "").splitlines():
         s = raw.strip()
@@ -249,19 +591,280 @@ def _visual_only(segment: str) -> str:
     return "\n".join(kept).strip()
 
 
-def concat_mp4s(clips: list[bytes], *, title: str = "", spoken_lines: list[str] | None = None) -> bytes:
-    """Trim dead inter-clip silences, stitch portrait MP4 clips to 720x1280@30fps + 48kHz stereo,
-    and burn in Douyin-safe top title card + timed bottom subtitles in one clean ffmpeg pass."""
+def _gemini_qc_conn(store, secrets) -> dict | None:
+    if store is None or secrets is None:
+        return None
+    try:
+        from .. import providers as _pv
+        for pid in ("gemini", *[p["id"] for p in _pv.stored(store) if p.get("enabled") is not False and p.get("id") != "gemini"]):
+            c = _pv.conn(store, secrets, pid)
+            if c.get("key") and c.get("base_url") and _pv.is_gemini(c):
+                return c
+    except Exception:
+        return None
+    return None
+
+
+def _extract_mp3_bytes(raw_mp4: bytes) -> bytes:
+    with tempfile.TemporaryDirectory(prefix="social_qc_") as td:
+        tmp = Path(td)
+        src = tmp / "in.mp4"
+        dst = tmp / "out.mp3"
+        src.write_bytes(raw_mp4)
+        res = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", str(dst)],
+            capture_output=True, timeout=20,
+        )
+        if res.returncode == 0 and dst.is_file():
+            return dst.read_bytes()
+    return b""
+
+
+def _rms_envelope(path: Path, step_ms: int = 20) -> list[float]:
+    """Return mono 8kHz PCM RMS energy values per `step_ms` window."""
+    res = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", "8000", "-f", "s16le", "-"],
+        capture_output=True, timeout=20,
+    )
+    raw = res.stdout or b""
+    win = max(80, int(8 * step_ms))  # 8 samples/ms at 8kHz
+    if len(raw) < win * 4:
+        return []
+    samples = array.array("h")
+    samples.frombytes(raw[: len(raw) - (len(raw) % 2)])
+    rms = []
+    for i in range(0, len(samples) - win + 1, win):
+        chunk = samples[i : i + win]
+        rms.append(math.sqrt(sum(x * x for x in chunk) / win))
+    return rms
+
+
+def _snap_to_valley(rms: list[float], target_s: float, step_s: float = 0.02,
+                    back_s: float = 0.20, fwd_s: float = 0.35) -> float:
+    """Snap a cut timestamp to the quietest pause valley within [target-back_s, target+fwd_s].
+    Asymmetric window keeps start cuts from clipping the prior syllable and end cuts from clipping the next word."""
+    if not rms:
+        return max(0.0, target_s)
+    lo = max(0, int((target_s - back_s) / step_s))
+    hi = min(len(rms) - 1, int((target_s + fwd_s) / step_s))
+    if hi <= lo:
+        return max(0.0, target_s)
+    best_i = min(range(lo, hi + 1), key=lambda i: rms[i])
+    return round(best_i * step_s, 3)
+
+
+def splice_remove_ranges(raw_mp4: bytes, remove_ranges: list[dict | tuple[float, float]]) -> tuple[bytes, list[tuple[float, float]]]:
+    """Surgically cut out repeated-speech or rogue-voice time ranges from an MP4 clip,
+    snapping cuts to 20ms audio-energy valleys with 20ms micro-fades for click-free jump cuts.
+    Returns (spliced_mp4_bytes, applied_cuts)."""
+    if not remove_ranges:
+        return raw_mp4, []
+    with tempfile.TemporaryDirectory(prefix="social_splice_") as td:
+        tmp = Path(td)
+        src = tmp / "in.mp4"
+        src.write_bytes(raw_mp4)
+        dur = _clip_duration(src, 10.0)
+        has_aud = _has_audio(src)
+        rms = _rms_envelope(src, step_ms=20) if has_aud else []
+
+        norm: list[tuple[float, float]] = []
+        for item in remove_ranges:
+            if isinstance(item, dict):
+                s0, s1 = item.get("start_s"), item.get("end_s")
+            else:
+                s0, s1 = item[0], item[1]
+            if not isinstance(s0, (int, float)) or not isinstance(s1, (int, float)):
+                continue
+            a = max(0.0, min(dur, float(s0)))
+            b = max(0.0, min(dur, float(s1)))
+            if b - a < 0.25:
+                continue
+            if rms:
+                a = _snap_to_valley(rms, a, 0.02, back_s=0.14, fwd_s=0.36) if a > 0.15 else 0.0
+                b = _snap_to_valley(rms, b, 0.02, back_s=0.36, fwd_s=0.14) if b < dur - 0.15 else dur
+            if b - a >= 0.25:
+                norm.append((a, b))
+        if not norm:
+            return raw_mp4, []
+
+        # Sort & merge overlapping cut ranges
+        norm.sort()
+        merged_cuts: list[tuple[float, float]] = [norm[0]]
+        for a, b in norm[1:]:
+            pa, pb = merged_cuts[-1]
+            if a <= pb + 0.18:
+                merged_cuts[-1] = (pa, max(pb, b))
+            else:
+                merged_cuts.append((a, b))
+
+        # Compute complementary keep ranges
+        keep: list[tuple[float, float]] = []
+        cur = 0.0
+        for a, b in merged_cuts:
+            if a - cur >= 0.30:
+                keep.append((cur, a))
+            cur = max(cur, b)
+        if dur - cur >= 0.30:
+            keep.append((cur, dur))
+
+        kept_total = sum(b - a for a, b in keep)
+        if not keep or kept_total < 2.2 or kept_total >= dur - 0.20:
+            return raw_mp4, []
+
+        filters = []
+        concat_in = []
+        for i, (k0, k1) in enumerate(keep):
+            seg_len = max(0.1, k1 - k0)
+            fade_d = min(0.022, seg_len * 0.15)
+            filters.append(f"[0:v]trim=start={k0:.3f}:end={k1:.3f},setpts=PTS-STARTPTS[vk{i}]")
+            if has_aud:
+                fade_out_st = max(0.0, seg_len - fade_d)
+                filters.append(
+                    f"[0:a]atrim=start={k0:.3f}:end={k1:.3f},asetpts=PTS-STARTPTS,"
+                    f"afade=t=in:st=0:d={fade_d:.3f},afade=t=out:st={fade_out_st:.3f}:d={fade_d:.3f}[ak{i}]"
+                )
+            else:
+                filters.append(
+                    f"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration={seg_len:.3f}[ak{i}]"
+                )
+            concat_in.append(f"[vk{i}][ak{i}]")
+
+        n_k = len(keep)
+        if n_k > 1:
+            filters.append(f"{''.join(concat_in)}concat=n={n_k}:v=1:a=1[outv][outa]")
+            vmap, amap = "[outv]", "[outa]"
+        else:
+            vmap, amap = "[vk0]", "[ak0]"
+
+        out_path = tmp / "spliced.mp4"
+        cmd = [
+            "ffmpeg", "-y", "-v", "error", "-i", str(src),
+            "-filter_complex", ";".join(filters),
+            "-map", vmap, "-map", amap,
+            "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+            "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart",
+            str(out_path),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if res.returncode != 0 or not out_path.is_file():
+            log.warning("splice_remove_ranges ffmpeg failed: %s", (res.stderr or "")[-200:])
+            return raw_mp4, []
+        return out_path.read_bytes(), merged_cuts
+
+
+async def inspect_clip_audio(raw_mp4: bytes, expected_spoken: str, voice_profile: str,
+                             store=None, secrets=None) -> dict:
+    """Use Gemini audio understanding (gemini-3.5-flash-lite) to catch wrong gender / second voice-over,
+    repeated phrases with exact [start_s, end_s] removal ranges, or obvious Mandarin mispronunciations."""
+    conn = _gemini_qc_conn(store, secrets)
+    if not conn or not expected_spoken.strip():
+        return {"checked": False, "ok": True, "score": 0, "remove_ranges": []}
+    mp3 = await asyncio.to_thread(_extract_mp3_bytes, raw_mp4)
+    if len(mp3) < 500:
+        return {"checked": False, "ok": True, "score": 0, "remove_ranges": []}
+    prompt = (
+        "你是一位极其严格的中文短视频语音质检员。请仔细听这段 10–15 秒音频，独立判断每一句的真实说话人声线性别（男声/女声，切勿受预期影响）和精确起止时间（精确到 0.1 秒）。\n"
+        f"参考台词：「{expected_spoken}」\n"
+        "请只输出严格 JSON 对象，不要任何解释文字：\n"
+        '{"transcript":"实际听到的完整中文原话",'
+        '"segments":[{"start_s":0.0,"end_s":2.0,"text":"...","gender":"male|female"}],'
+        '"speaker_gender":"male|female|mixed|unknown","multi_speaker":false,'
+        '"repeated_phrase":false,"clipped_word":false,"mispronounced":[],'
+        '"remove_ranges":[{"start_s":4.8,"end_s":6.0,"kind":"repeat|wrong_gender","text":"多余重复的那一遍"}],'
+        '"speech_end_s":8.0,"defect_start_s":null,"reason":""}\n'
+        "判定标准：\n"
+        "1. 仔细听音高与声线：如果前半段是男声、后半段突然出现女声或换了一个人说话，必须将对应 segment 标为 female，且 speaker_gender 填 mixed、multi_speaker 填 true，并把该异性/第二人声段写入 remove_ranges（kind=\"wrong_gender\"）；\n"
+        "2. 如果任何词句被重复念了两遍（例如「真的很方便，真的很方便」或尾词回声重复），repeated_phrase 填 true，对比两遍的清晰度，保留更清晰完整的那一遍，把**多余或结巴的那一遍**精确 [start_s, end_s] 写入 remove_ranges（kind=\"repeat\"）；\n"
+        "3. 如果有字词被剪断/吞掉半截（例如「方便」只剩「方」或漏掉整句台词），clipped_word 填 true；\n"
+        "4. 如果有明显读错字音（如「收藏」读成「收仓」、「预约」读成「越狱」、「视野」读成「事业」），写入 mispronounced 数组。"
+    )
+    base = re.sub(r"/openai/?$", "", (conn["base_url"] or "https://generativelanguage.googleapis.com/v1beta").rstrip("/"))
+    body = {
+        "contents": [{
+            "parts": [
+                {"text": prompt},
+                {"inline_data": {"mime_type": "audio/mp3", "data": base64.b64encode(mp3).decode()}},
+            ],
+        }],
+        "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
+    }
+    kw: dict = {"timeout": httpx.Timeout(30, connect=10)}
+    if conn.get("proxy"):
+        kw["proxy"] = conn["proxy"]
+    obj = None
+    try:
+        async with httpx.AsyncClient(**kw) as c:
+            for model_name in ("gemini-3.5-flash-lite", "gemini-3-flash-preview", "gemini-3.1-flash-lite"):
+                r = await c.post(
+                    f"{base}/models/{model_name}:generateContent",
+                    params={"key": conn["key"]},
+                    json=body,
+                )
+                if not r.is_success:
+                    continue
+                parts = (((r.json().get("candidates") or [{}])[0].get("content") or {}).get("parts")) or []
+                txt = "".join(str(p.get("text") or "") for p in parts if not p.get("thought"))
+                if "{" in txt and "}" in txt:
+                    obj = json.loads(txt[txt.index("{"):txt.rindex("}") + 1])
+                    break
+    except Exception as e:
+        log.warning("douyin audio QC skipped: %s", type(e).__name__)
+        return {"checked": False, "ok": True, "score": 0, "remove_ranges": []}
+    if not isinstance(obj, dict):
+        return {"checked": False, "ok": True, "score": 0, "remove_ranges": []}
+
+    sg = str(obj.get("speaker_gender") or "unknown").lower()
+    segs = obj.get("segments") or []
+    seg_genders = {str(s.get("gender") or "").lower() for s in segs if isinstance(s, dict) and s.get("gender")}
+    multi = bool(obj.get("multi_speaker")) or len(seg_genders & {"male", "female"}) > 1
+    rep = bool(obj.get("repeated_phrase"))
+    clipped = bool(obj.get("clipped_word"))
+    mis = [str(x) for x in (obj.get("mispronounced") or []) if str(x).strip()]
+    want = "female" if voice_profile == "female" else "male"
+    wrong_gender = multi or (want == "male" and (sg in ("female", "mixed") or "female" in seg_genders)) or (
+        want == "female" and (sg in ("male", "mixed") or "male" in seg_genders)
+    )
+    remove_ranges = []
+    for rr in (obj.get("remove_ranges") or []):
+        if isinstance(rr, dict) and isinstance(rr.get("start_s"), (int, float)) and isinstance(rr.get("end_s"), (int, float)):
+            if float(rr["end_s"]) - float(rr["start_s"]) >= 0.25:
+                remove_ranges.append({
+                    "start_s": float(rr["start_s"]),
+                    "end_s": float(rr["end_s"]),
+                    "kind": str(rr.get("kind") or "repeat"),
+                    "text": str(rr.get("text") or ""),
+                })
+    score = (10 if wrong_gender else 0) + (6 if clipped else 0) + (5 if rep else 0) + (3 * len(mis))
+    return {
+        "checked": True,
+        "ok": score == 0,
+        "score": score,
+        "wrong_gender": wrong_gender,
+        "repeated": rep,
+        "clipped_word": clipped,
+        "mispronounced": mis,
+        "remove_ranges": remove_ranges,
+        "transcript": str(obj.get("transcript") or ""),
+        "speech_end_s": obj.get("speech_end_s"),
+        "defect_start_s": obj.get("defect_start_s"),
+        "reason": str(obj.get("reason") or ""),
+    }
+
+
+def stitch_raw_mp4s(clips: list[bytes], *, cut_ends: list[float | None] | None = None) -> tuple[bytes, dict]:
+    """Trim dead inter-clip silences (and optional Audio-QC trailing defect cuts), add a clean smiling outro hold
+    on the final clip so subtitles finish before the CTA card appears, and stitch to 720x1280@30fps + 48kHz stereo."""
     if not clips:
         raise ValueError("缺少视频片段")
-    spoken_lines = list(spoken_lines or [])
-    with tempfile.TemporaryDirectory(prefix="social_concat_") as td:
+    cut_ends = list(cut_ends or [])
+    with tempfile.TemporaryDirectory(prefix="social_raw_") as td:
         tmp = Path(td)
         cmd = ["ffmpeg", "-y", "-v", "error"]
         filters = []
         concat_inputs = []
-        subtitle_events: list[tuple[float, float, Path]] = []
-        timeline_offset = 0.0
+        segments_meta = []
+        offset = 0.0
         n = len(clips)
 
         for idx, raw in enumerate(clips):
@@ -271,69 +874,149 @@ def concat_mp4s(clips: list[bytes], *, title: str = "", spoken_lines: list[str] 
             has_aud = _has_audio(p)
             sp_start, sp_end = detect_speech_bounds(p, dur)
 
-            # Trim excessive leading/trailing pauses so segment transitions stay crisp
+            # Honor Audio-QC defect cut if a rogue voice-over/echo appeared at the tail
+            qc_cut = cut_ends[idx] if idx < len(cut_ends) else None
+            if isinstance(qc_cut, (int, float)) and 3.5 <= qc_cut < dur:
+                sp_end = min(sp_end, float(qc_cut))
+                dur_cap = float(qc_cut)
+            else:
+                dur_cap = dur
+
             is_first = idx == 0
             is_last = idx == n - 1
-            trim_start = max(0.0, sp_start - (0.20 if is_first else 0.12)) if sp_start > 0.28 else 0.0
-            tail_keep = 0.55 if is_last else 0.16
-            trim_end = min(dur, sp_end + tail_keep) if (dur - sp_end) > (tail_keep + 0.12) else dur
+            trim_start = max(0.0, sp_start - (0.20 if is_first else 0.10)) if sp_start > 0.25 else 0.0
+            tail_keep = 0.65 if is_last else 0.14
+            trim_end = min(dur_cap, sp_end + tail_keep) if (dur_cap - sp_end) > (tail_keep + 0.10) else dur_cap
             if trim_end - trim_start < 2.0:
-                trim_start, trim_end = 0.0, dur
+                trim_start, trim_end = 0.0, dur_cap
             trimmed_dur = trim_end - trim_start
+            rel_s = max(0.0, sp_start - trim_start)
+            rel_e = min(trimmed_dur, max(rel_s + 0.8, sp_end - trim_start + 0.10))
+
+            # Ensure final clip has ~2.1s of calm smiling outro after speech finishes so CTA never covers subtitles
+            outro_pad = 0.0
+            if is_last:
+                avail_tail = trimmed_dur - rel_e
+                if avail_tail < 2.1:
+                    outro_pad = round(2.1 - avail_tail, 3)
 
             cmd += ["-i", str(p)]
-            filters.append(
+            v_chain = (
                 f"[{idx}:v]trim=start={trim_start:.3f}:end={trim_end:.3f},setpts=PTS-STARTPTS,"
                 f"scale={FRAME_W}:{FRAME_H}:force_original_aspect_ratio=decrease,"
-                f"pad={FRAME_W}:{FRAME_H}:(ow-iw)/2:(oh-ih)/2:black,fps=30,format=yuv420p,setsar=1[v{idx}]"
+                f"pad={FRAME_W}:{FRAME_H}:(ow-iw)/2:(oh-ih)/2:black,fps=30,format=yuv420p,setsar=1"
             )
+            if outro_pad > 0.05:
+                v_chain += f",tpad=stop_mode=clone:stop_duration={outro_pad:.3f}"
+            filters.append(f"{v_chain}[v{idx}]")
+
             if has_aud:
-                filters.append(
+                a_chain = (
                     f"[{idx}:a]atrim=start={trim_start:.3f}:end={trim_end:.3f},asetpts=PTS-STARTPTS,"
-                    f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{idx}]"
+                    f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"
                 )
+                if outro_pad > 0.05:
+                    a_chain += f",apad=pad_dur={outro_pad:.3f}"
+                filters.append(f"{a_chain}[a{idx}]")
             else:
                 filters.append(
-                    f"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration={trimmed_dur:.3f}[a{idx}]"
+                    f"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration={trimmed_dur + outro_pad:.3f}[a{idx}]"
                 )
             concat_inputs.append(f"[v{idx}][a{idx}]")
 
-            # Compute synchronized subtitle timestamps inside this clip's actual spoken window
-            seg_spoken = spoken_lines[idx] if idx < len(spoken_lines) else ""
-            chunks = split_caption_chunks(seg_spoken, 12)
-            if chunks:
-                rel_s = max(0.0, sp_start - trim_start)
-                rel_e = min(trimmed_dur, max(rel_s + 0.8, sp_end - trim_start + 0.12))
-                span = max(0.6, rel_e - rel_s)
-                total_w = sum(max(1, len(c)) for c in chunks)
-                cursor = timeline_offset + rel_s
-                for ci, ch in enumerate(chunks):
-                    piece_dur = span * (max(1, len(ch)) / total_w)
-                    end_t = min(timeline_offset + trimmed_dur, cursor + piece_dur)
-                    sub_png = tmp / f"sub_{idx}_{ci}.png"
-                    if _render_subtitle_png(ch, sub_png):
-                        subtitle_events.append((cursor, max(cursor + 0.25, end_t), sub_png))
-                    cursor = end_t
-
-            timeline_offset += trimmed_dur
+            total_seg_dur = trimmed_dur + outro_pad
+            segments_meta.append({
+                "offset": round(offset, 3),
+                "dur": round(total_seg_dur, 3),
+                "sp_start": round(rel_s, 3),
+                "sp_end": round(rel_e, 3),
+            })
+            offset += total_seg_dur
 
         if n > 1:
-            filters.append(f"{''.join(concat_inputs)}concat=n={n}:v=1:a=1[basev][outa]")
-            cur_v = "basev"
+            filters.append(f"{''.join(concat_inputs)}concat=n={n}:v=1:a=1[outv][outa]")
+            vmap = "[outv]"
         else:
-            cur_v = "v0"
             filters.append("[a0]anull[outa]")
+            vmap = "[v0]"
 
-        next_in = n
-        # Overlay top title banner across the full video
+        out_path = tmp / "raw.mp4"
+        cmd += [
+            "-filter_complex", ";".join(filters),
+            "-map", vmap, "-map", "[outa]",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+            "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart",
+            str(out_path),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        if res.returncode != 0 or not out_path.is_file():
+            raise RuntimeError("视频裁剪拼接失败：" + (res.stderr or "ffmpeg error")[-240:])
+        return out_path.read_bytes(), {"total_dur": round(offset, 3), "segments": segments_meta}
+
+
+def apply_video_overlay(raw_mp4: bytes, meta: dict | None = None, *, title: str = "",
+                        spoken_lines: list[str] | None = None, style: str = "editorial",
+                        account_name: str = "", cta_question: str | None = None,
+                        cta_label: str = "评论区聊聊") -> bytes:
+    """Apply chosen cover title style (0..2.6s fade-out), full uninterrupted subtitles, and ending CTA card
+    after the speaker finishes talking."""
+    spoken_lines = list(spoken_lines or [])
+    with tempfile.TemporaryDirectory(prefix="social_overlay_") as td:
+        tmp = Path(td)
+        src = tmp / "raw.mp4"
+        src.write_bytes(raw_mp4)
+        total_dur = float((meta or {}).get("total_dur") or 0) or _clip_duration(src, 10.0)
+        segs = (meta or {}).get("segments") or [{"offset": 0.0, "dur": total_dur, "sp_start": 0.15, "sp_end": max(1.0, total_dur - 1.5)}]
+
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(src)]
+        filters = []
+        cur_v = "0:v"
+        next_in = 1
+
+        # 1. Opening editorial cover title: visible at t=0 for cover frame, fades out cleanly by 2.6s
+        title_dur = min(2.6, max(1.8, total_dur * 0.30))
+        title_fade_st = max(0.5, title_dur - 0.55)
         title_png = tmp / "title.png"
-        if title and _render_title_png(title, title_png):
-            cmd += ["-i", str(title_png)]
-            filters.append(f"[{cur_v}][{next_in}:v]overlay=0:0:shortest=0[vt]")
+        if title and _render_cover_title_png(title, title_png, account_name=account_name, style=style):
+            cmd += ["-loop", "1", "-t", f"{title_dur:.3f}", "-i", str(title_png)]
+            filters.append(
+                f"[{next_in}:v]format=rgba,fade=t=out:st={title_fade_st:.3f}:d=0.550:alpha=1[ovt];"
+                f"[{cur_v}][ovt]overlay=0:0:eof_action=pass[vt]"
+            )
             cur_v = "vt"
             next_in += 1
 
-        # Overlay synchronized bottom subtitles
+        # 2. Synchronized bottom subtitles across the full spoken timeline (never clipped by CTA!)
+        last_seg = segs[-1]
+        last_speech_end = float(last_seg["offset"]) + float(last_seg.get("sp_end", max(1.0, float(last_seg["dur"]) - 1.8)))
+        cta_start = min(max(title_dur + 0.5, last_speech_end + 0.08), max(title_dur + 0.5, total_dur - 1.6))
+        cta_dur = max(0.0, total_dur - cta_start) if total_dur >= 4.5 else 0.0
+        subtitle_events: list[tuple[float, float, Path]] = []
+
+        for idx, sm in enumerate(segs):
+            seg_spoken = spoken_lines[idx] if idx < len(spoken_lines) else ""
+            chunks = split_caption_chunks(seg_spoken, 12)
+            if not chunks:
+                continue
+            off = float(sm["offset"])
+            tdur = float(sm["dur"])
+            rel_s = float(sm.get("sp_start", 0.1))
+            rel_e = float(sm.get("sp_end", max(rel_s + 0.8, tdur - 0.15)))
+            span = max(0.6, rel_e - rel_s)
+            total_w = sum(max(1, len(c)) for c in chunks)
+            cursor = off + rel_s
+            for ci, ch in enumerate(chunks):
+                piece_dur = span * (max(1, len(ch)) / total_w)
+                end_t = min(off + tdur, cursor + piece_dur)
+                if cursor < cta_start:
+                    eff_t1 = min(max(cursor + 0.25, end_t), cta_start)
+                    if eff_t1 - cursor >= 0.2:
+                        sub_png = tmp / f"sub_{idx}_{ci}.png"
+                        if _render_subtitle_png(ch, sub_png, style=style):
+                            subtitle_events.append((cursor, eff_t1, sub_png))
+                cursor = end_t
+
         for si, (t0, t1, sub_png) in enumerate(subtitle_events):
             cmd += ["-i", str(sub_png)]
             nxt_v = f"vs{si}"
@@ -343,25 +1026,269 @@ def concat_mp4s(clips: list[bytes], *, title: str = "", spoken_lines: list[str] 
             cur_v = nxt_v
             next_in += 1
 
-        out_path = tmp / "merged.mp4"
+        # 3. Ending interactive CTA card (fades in smoothly AFTER the speaker finishes their last word)
+        final_q = cta_question if (cta_question is not None and cta_question.strip()) else _extract_cta_question(spoken_lines, title=title)
+        cta_png = tmp / "cta.png"
+        if cta_dur >= 0.8 and (final_q or cta_label) and _render_ending_cta_png(final_q, cta_png, cta_label=cta_label, style=style):
+            cmd += ["-loop", "1", "-t", f"{cta_dur + 0.2:.3f}", "-i", str(cta_png)]
+            filters.append(
+                f"[{next_in}:v]format=rgba,fade=t=in:st=0:d=0.400:alpha=1,setpts=PTS+{cta_start:.3f}/TB[ovc];"
+                f"[{cur_v}][ovc]overlay=0:0:enable='gte(t,{cta_start:.3f})':eof_action=pass[vcta]"
+            )
+            cur_v = "vcta"
+            next_in += 1
+
+        if not filters:
+            return raw_mp4
+
+        out_path = tmp / "styled.mp4"
         cmd += [
             "-filter_complex", ";".join(filters),
-            "-map", f"[{cur_v}]", "-map", "[outa]",
+            "-map", f"[{cur_v}]", "-map", "0:a?",
             "-c:v", "libx264", "-preset", "fast", "-crf", "22",
-            "-c:a", "aac", "-b:a", "128k",
+            "-c:a", "copy",
             "-movflags", "+faststart",
             str(out_path),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
         if res.returncode != 0 or not out_path.is_file():
-            raise RuntimeError("视频后期处理/拼接失败：" + (res.stderr or "ffmpeg error")[-240:])
+            raise RuntimeError("视频字幕/标题压制失败：" + (res.stderr or "ffmpeg error")[-240:])
         return out_path.read_bytes()
 
 
+def concat_mp4s(clips: list[bytes], *, title: str = "", spoken_lines: list[str] | None = None,
+                account_name: str = "", style: str = "editorial", cta_question: str | None = None,
+                cta_label: str = "评论区聊聊") -> bytes:
+    """Backwards-compatible one-shot helper: trim+stitch raw clips then apply styled overlays."""
+    raw_bytes, meta = stitch_raw_mp4s(clips)
+    return apply_video_overlay(
+        raw_bytes, meta, title=title, spoken_lines=spoken_lines, style=style,
+        account_name=account_name, cta_question=cta_question, cta_label=cta_label,
+    )
+
+
+def _wrap_px(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> list[str]:
+    lines: list[str] = []
+    cur = ""
+    for ch in (text or "").strip():
+        if ch == "\n":
+            if cur:
+                lines.append(cur)
+                cur = ""
+            continue
+        test = cur + ch
+        if cur and draw.textlength(test, font=font) > max_w:
+            lines.append(cur)
+            cur = ch
+        else:
+            cur = test
+    if cur:
+        lines.append(cur)
+    return lines or [""]
+
+
+def render_xhs_cover_image(bg_bytes: bytes, cover_title: str, subtitle: str = "",
+                           account_name: str = "", total_slides: int = 4) -> bytes:
+    """Render a crisp 1080x1440 (3:4) Xiaohongshu Kinfolk-style cover with typo-free Pillow CJK typography."""
+    W, H = 1080, 1440
+    if bg_bytes:
+        try:
+            src = Image.open(io.BytesIO(bg_bytes)).convert("RGB")
+            sw, sh = src.size
+            scale = max(W / max(1, sw), H / max(1, sh))
+            nw, nh = max(W, int(sw * scale)), max(H, int(sh * scale))
+            src = src.resize((nw, nh), Image.LANCZOS)
+            left, top = (nw - W) // 2, (nh - H) // 2
+            base = src.crop((left, top, left + W, top + H)).convert("RGBA")
+        except Exception:
+            base = None
+    else:
+        base = None
+
+    if base is None:
+        base = Image.new("RGBA", (W, H), (36, 48, 62, 255))
+        d0 = ImageDraw.Draw(base)
+        for y in range(H):
+            t = y / H
+            r = int(46 + (22 - 46) * t)
+            g = int(60 + (32 - 60) * t)
+            b = int(76 + (46 - 76) * t)
+            d0.line([(0, y), (W, y)], fill=(r, g, b, 255))
+
+    # Smooth atmospheric scrim for effortless text contrast
+    scrim = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(scrim)
+    for y in range(int(H * 0.42), H):
+        t = max(0.0, (y - H * 0.42) / (H * 0.58))
+        alpha = int(195 * (t ** 1.35))
+        sd.line([(0, y), (W, y)], fill=(14, 18, 24, alpha))
+    for y in range(0, 180):
+        t = 1.0 - y / 180.0
+        sd.line([(0, y), (W, y)], fill=(14, 18, 24, int(90 * t)))
+    base = Image.alpha_composite(base, scrim)
+    draw = ImageDraw.Draw(base)
+
+    # Subtle outer editorial frame
+    draw.rectangle([38, 38, W - 38, H - 38], outline=(245, 236, 220, 105), width=2)
+
+    f_eyebrow = _load_cjk_font(28, style="sans")
+    f_title = _load_cjk_font(76, style="serif")
+    f_sub = _load_cjk_font(34, style="sans")
+    f_foot = _load_cjk_font(26, style="sans")
+
+    # Top eyebrow bar
+    eyebrow = (account_name or "双城生活笔记").strip()
+    draw.text((78, 74), eyebrow, font=f_eyebrow, fill=(248, 240, 226, 230))
+    page_tag = f"01 / {total_slides:02d}"
+    pw = draw.textlength(page_tag, font=f_eyebrow)
+    draw.text((W - 78 - pw, 74), page_tag, font=f_eyebrow, fill=(242, 212, 162, 235))
+
+    # Lower editorial title block
+    tlines = _wrap_px(draw, cover_title.strip() or "双城生活笔记", f_title, W - 160)[:3]
+    slines = _wrap_px(draw, subtitle.strip(), f_sub, W - 160)[:2] if subtitle.strip() else []
+    block_h = len(tlines) * 102 + (26 + len(slines) * 50 if slines else 0)
+    y = H - 185 - block_h
+
+    # Warm gold accent rule above title
+    draw.rectangle([78, y - 28, 166, y - 22], fill=(232, 185, 114, 240))
+    for ln in tlines:
+        draw.text((80, y + 3), ln, font=f_title, fill=(0, 0, 0, 130))
+        draw.text((78, y), ln, font=f_title, fill=(252, 248, 240, 255))
+        y += 102
+
+    if slines:
+        y += 16
+        for ln in slines:
+            draw.text((78, y), ln, font=f_sub, fill=(236, 224, 204, 238))
+            y += 50
+
+    hint = "左滑看干货清单 →" if total_slides > 1 else "理性记录 · 长期主义"
+    hw = draw.textlength(hint, font=f_foot)
+    draw.text((W - 78 - hw, H - 96), hint, font=f_foot, fill=(238, 214, 174, 225))
+
+    out = io.BytesIO()
+    base.convert("RGB").save(out, format="JPEG", quality=92, optimize=True)
+    return out.getvalue()
+
+
+def render_xhs_info_card(slide_no: int, total_slides: int, heading: str, bullets: list[str],
+                         account_name: str = "") -> bytes:
+    """Render a clean 1080x1440 (3:4) Kinfolk/editorial checklist card for Xiaohongshu carousel slides 2..N.
+    Supports rich `关键词：具体实操细节` two-tier typography with adaptive spacing so detailed guides never clip."""
+    W, H = 1080, 1440
+    img = Image.new("RGB", (W, H), (247, 243, 236))
+    draw = ImageDraw.Draw(img)
+
+    # Fine editorial border
+    draw.rectangle([38, 38, W - 38, H - 38], outline=(222, 212, 196), width=2)
+
+    f_eyebrow = _load_cjk_font(26, style="sans")
+    f_head = _load_cjk_font(54, style="serif")
+    f_num = _load_cjk_font(28, style="sans")
+    f_foot = _load_cjk_font(25, style="sans")
+
+    # Header bar
+    draw.text((84, 76), f"PART {slide_no:02d}", font=f_eyebrow, fill=(184, 107, 25))
+    pg = f"{slide_no:02d} / {total_slides:02d}"
+    draw.text((W - 84 - draw.textlength(pg, font=f_eyebrow), 76), pg, font=f_eyebrow, fill=(138, 126, 110))
+    draw.line([(84, 122), (W - 84, 122)], fill=(228, 219, 205), width=2)
+
+    # Slide title
+    hlines = _wrap_px(draw, heading.strip() or f"重点清单 {slide_no - 1}", f_head, W - 168)[:2]
+    y = 154
+    for ln in hlines:
+        draw.text((84, y), ln, font=f_head, fill=(32, 30, 27))
+        y += 72
+    draw.rectangle([84, y + 8, 172, y + 14], fill=(196, 124, 38))
+    y += 42
+
+    # Bullet cards with adaptive font sizing so 3-4 dense practical tips fit cleanly above the footer
+    items = [b.strip() for b in (bullets or []) if b and b.strip()][:4]
+    if not items:
+        items = ["把复杂的事拆解成清晰的长期节奏，一步一步走稳。"]
+    avail_h = H - 144 - y
+    gap = 20
+    avg_len = sum(len(it) for it in items) / max(1, len(items))
+    body_sz = 28 if (len(items) >= 4 and avg_len > 55) else (30 if avg_len > 48 else 32)
+    label_sz = body_sz + 2
+    line_h = int(body_sz * 1.48)
+    f_label = _load_cjk_font(label_sz, style="serif")
+    f_body = _load_cjk_font(body_sz, style="sans")
+
+    # Pre-parse each bullet into optional bold lead label + detail body
+    parsed: list[tuple[str, list[str]]] = []
+    text_w = W - 278
+    for text in items:
+        m = re.match(r"^([^：:\n]{2,18})[：:]\s*(.+)$", text)
+        if m and len(m.group(2).strip()) >= 8:
+            lead = m.group(1).strip()
+            detail = m.group(2).strip()
+            dlines = _wrap_px(draw, detail, f_body, text_w)[:5]
+            parsed.append((lead, dlines))
+        else:
+            dlines = _wrap_px(draw, text, f_body, text_w)[:5]
+            parsed.append(("", dlines))
+
+    # Measure total desired height and scale smoothly if needed
+    def _card_height(lead: str, dlines: list[str]) -> int:
+        content_h = (int(label_sz * 1.45) + 6 if lead else 0) + len(dlines) * line_h
+        return max(118, 44 + content_h)
+
+    heights = [_card_height(ld, dl) for ld, dl in parsed]
+    total_need = sum(heights) + gap * max(0, len(items) - 1)
+    if total_need > avail_h and avail_h > 0:
+        # Gently trim excess lines from the longest cards so nothing ever clips the footer
+        while total_need > avail_h:
+            longest = max(range(len(parsed)), key=lambda i: len(parsed[i][1]))
+            if len(parsed[longest][1]) <= 2:
+                break
+            ld, dl = parsed[longest]
+            dl = dl[:-1]
+            dl[-1] = dl[-1].rstrip("，,、；; ") + "…"
+            parsed[longest] = (ld, dl)
+            heights = [_card_height(a, b) for a, b in parsed]
+            total_need = sum(heights) + gap * max(0, len(items) - 1)
+
+    for idx, ((lead, dlines), card_h) in enumerate(zip(parsed, heights), start=1):
+        x0, x1 = 84, W - 84
+        if y + card_h > H - 134:
+            card_h = max(96, H - 134 - y)
+        draw.rounded_rectangle([x0, y, x1, y + card_h], radius=20, fill=(255, 253, 249), outline=(230, 221, 207), width=2)
+        # Number pill
+        px0, py0 = x0 + 24, y + 24
+        draw.rounded_rectangle([px0, py0, px0 + 60, py0 + 44], radius=13, fill=(244, 232, 212))
+        num_s = f"{idx:02d}"
+        nw = draw.textlength(num_s, font=f_num)
+        draw.text((px0 + (60 - nw) / 2, py0 + 6), num_s, font=f_num, fill=(166, 94, 18))
+        ty = y + 22
+        if lead:
+            draw.text((x0 + 104, ty), lead, font=f_label, fill=(154, 84, 16))
+            ty += int(label_sz * 1.45) + 4
+        for ln in dlines:
+            if ty + body_sz > y + card_h - 10:
+                break
+            draw.text((x0 + 104, ty), ln, font=f_body, fill=(45, 42, 38))
+            ty += line_h
+        y += card_h + gap
+
+    # Footer
+    draw.line([(84, H - 122), (W - 84, H - 122)], fill=(228, 219, 205), width=2)
+    left_foot = (account_name or "Joe的琼港双城记").strip()
+    right_foot = "收藏备用 · 评论区聊聊" if slide_no >= total_slides else "向左滑看下一页 →"
+    draw.text((84, H - 96), left_foot, font=f_foot, fill=(128, 118, 104))
+    draw.text((W - 84 - draw.textlength(right_foot, font=f_foot), H - 96), right_foot, font=f_foot, fill=(166, 94, 18))
+
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=92, optimize=True)
+    return out.getvalue()
+
+
 class Library:
-    def __init__(self, root, studio):
+    def __init__(self, root, studio, store=None, secrets=None):
         self.root = Path(root) / "social"
         self.studio = studio
+        self.store = store
+        self.secrets = secrets
         self.sem = asyncio.Semaphore(2)
 
     def path(self, asset):
@@ -406,7 +1333,9 @@ class Library:
             Path(f.name).replace(dest)
         return key
 
-    async def render(self, platform, title, script, *, video_seconds=30, persona_photos=None):
+    async def render_with_meta(self, platform, title, script, *, video_seconds=30, persona_photos=None,
+                               account_name="", style="auto", voice_profile="male", topic="", recent_styles=None,
+                               cover_title="", cta_question=None, cta_label="评论区聊聊") -> tuple[str, dict]:
         from agent_runtime import image_edit, video_gen
         async with self.sem:
             if platform == "douyin":
@@ -421,29 +1350,45 @@ class Library:
                 clips, clip_sec, _ = video_plan(int(video_seconds or 30))
                 segments = split_video_segments(script, clips)
                 model = video_gen.model_for(cfg["model"], clip_sec, "portrait", len(refs))
+                chosen_style = pick_video_style(style, topic=topic, title=cover_title or title, recent_styles=recent_styles)
+
+                if voice_profile == "female":
+                    voice_lock = (
+                        "【唯一人声锁定】全片只有画面中这位成年女性主角本人面对镜头直接开口说话，"
+                        "使用温柔清晰的成熟女声原声，全片保持完全相同的女声音色；"
+                        "无任何男声、旁白、画外音或第二个人声，口型全程与语音严格同步。"
+                    )
+                else:
+                    voice_lock = (
+                        "【唯一人声锁定】全片只有画面中这位35岁左右的成年男性主角本人面对镜头直接开口说话，"
+                        "使用自然沉稳、温和略带磁性的成熟男声原声，全片保持完全相同的男声音色；"
+                        "无任何女声、童声、旁白、画外音或第二个人声，口型全程与语音严格同步。"
+                    )
+
                 if refs:
                     ref_span = "参考图1" if len(refs) == 1 else f"参考图1至参考图{len(refs)}"
                     face_rule = (
                         f"【出镜真人锁定】{ref_span}为同一位真人出镜主角。全片所有镜头必须严格保持该真人的五官、脸型、发型和整体神态完全一致不变，"
-                        "绝不换脸，不得生成第二张相似人脸；服装与配饰按本段分镜场景自然切换。"
+                        "服装与配饰按本段分镜场景自然切换。"
                     )
                 else:
                     face_rule = "9:16 竖屏高清实拍质感短视频，单主角自然面对镜头。"
 
                 common_rule = (
                     f"{face_rule}\n"
+                    f"{voice_lock}\n"
                     f"【语音与画面规范】9:16 竖屏实拍质感，时长 {clip_sec} 秒。"
-                    "必须使用标准普通话，吐字清晰饱满、字正腔圆、按逗号自然换气，严禁吞字、连读变音或抢拍；"
-                    "下列唯一台词只允许完整逐字念一遍，严禁重复念同一句话，严禁自行添词或即兴发挥；"
-                    "画面内严禁生成任何文字、花字或字幕（所有标题和字幕由后期统一压制）。"
+                    "主角以从容自然的聊天语速，用字正腔圆的标准普通话流畅地一次性说完下列完整台词，说完最后一个字后自然微笑闭口结束；"
+                    "画面内不生成任何文字、花字或字幕（标题与字幕由后期统一压制）。"
                 )
                 rendered = []
+                cut_ends: list[float | None] = []
                 spoken_list = []
+                qc_notes = []
                 seen_spoken: set[str] = set()
-                for i, seg in enumerate(segments):
+                for idx, seg in enumerate(segments):
                     spoken = extract_spoken_line(seg)
                     norm_sp = re.sub(r"[\W_]+", "", spoken)
-                    # Guard against duplicate narration across segments
                     if norm_sp and norm_sp in seen_spoken:
                         spoken = ""
                     elif norm_sp:
@@ -454,16 +1399,128 @@ class Library:
                     prompt = (
                         f"{common_rule}\n"
                         f"本段画面与服装：\n{visual or '主角自然面对镜头口播'}\n"
-                        f"本段唯一口播台词（仅说一遍，严禁重复）：「{clear_spoken}」"
+                        f"本段完整口播台词（由主角本人单次清晰说完）：「{clear_spoken}」"
                     )
-                    raw, _ = await video_gen.generate(
-                        cfg["base_url"], cfg["key"], model, prompt, refs, 900, cfg.get("proxy") or None
+
+                    best_raw = None
+                    best_qc: dict = {"score": 999}
+                    applied_note = ""
+                    for attempt in range(2):
+                        raw, _ = await video_gen.generate(
+                            cfg["base_url"], cfg["key"], model, prompt, refs, 900, cfg.get("proxy") or None
+                        )
+                        qc = await inspect_clip_audio(raw, spoken, voice_profile, self.store, self.secrets)
+                        if qc.get("checked"):
+                            log.info("douyin clip %d attempt %d QC: ok=%s score=%s wrong_gender=%s rep=%s mis=%s cuts=%s",
+                                     idx + 1, attempt + 1, qc["ok"], qc["score"], qc.get("wrong_gender"),
+                                     qc.get("repeated"), qc.get("mispronounced"), qc.get("remove_ranges"))
+
+                        # Surgical auto-edit: if repeated dialogue is detected with clear time ranges
+                        # (and no unrecoverable mispronunciation / whole-clip gender error), cut it out cleanly!
+                        rep_ranges = [r for r in (qc.get("remove_ranges") or []) if r.get("kind") == "repeat"]
+                        if (qc.get("checked") and qc.get("repeated") and rep_ranges
+                                and not qc.get("wrong_gender") and not qc.get("mispronounced")):
+                            spliced, cuts = await asyncio.to_thread(splice_remove_ranges, raw, rep_ranges)
+                            if cuts:
+                                qc2 = await inspect_clip_audio(spliced, spoken, voice_profile, self.store, self.secrets)
+                                log.info("douyin clip %d post-splice QC: cuts=%s ok=%s score=%s",
+                                         idx + 1, cuts, qc2.get("ok"), qc2.get("score"))
+                                if qc2.get("score", 999) < qc.get("score", 999):
+                                    raw, qc = spliced, qc2
+                                    cut_desc = ",".join(f"{a:.1f}-{b:.1f}s" for a, b in cuts)
+                                    applied_note = f"第{idx + 1}段:已自动剪除重复口播({cut_desc})"
+
+                        if best_raw is None or qc.get("score", 0) < best_qc.get("score", 999):
+                            best_raw, best_qc = raw, qc
+                        if qc.get("ok", True):
+                            break
+
+                    # Final safety cleanup on best attempt if localized repeat/wrong_gender ranges remain
+                    rem_ranges = best_qc.get("remove_ranges") or []
+                    if best_qc.get("checked") and not best_qc.get("ok", True) and rem_ranges:
+                        spliced, cuts = await asyncio.to_thread(splice_remove_ranges, best_raw, rem_ranges)
+                        if cuts:
+                            best_raw = spliced
+                            cut_desc = ",".join(f"{a:.1f}-{b:.1f}s" for a, b in cuts)
+                            applied_note = f"第{idx + 1}段:已剪除缺陷片段({cut_desc})"
+
+                    rendered.append(best_raw)
+                    ds = best_qc.get("defect_start_s")
+                    cut_ends.append(
+                        float(ds) - 0.08
+                        if (not rem_ranges and isinstance(ds, (int, float)) and ds >= 4.0 and not best_qc.get("ok", True))
+                        else None
                     )
-                    rendered.append(raw)
-                merged = await asyncio.to_thread(concat_mp4s, rendered, title=title, spoken_lines=spoken_list)
-                return await asyncio.to_thread(self.save, merged, True)
+                    if applied_note:
+                        qc_notes.append(applied_note)
+                    elif best_qc.get("checked") and not best_qc.get("ok", True):
+                        qc_notes.append(f"第{idx + 1}段:{best_qc.get('reason') or '已重试取优'}")
+
+                raw_mp4, meta = await asyncio.to_thread(stitch_raw_mp4s, rendered, cut_ends=cut_ends)
+                raw_key = await asyncio.to_thread(self.save, raw_mp4, True)
+                eff_title = (cover_title or title or "").strip()
+                eff_q = cta_question if (cta_question is not None and cta_question.strip()) else _extract_cta_question(spoken_list, title=eff_title)
+                styled_mp4 = await asyncio.to_thread(
+                    apply_video_overlay, raw_mp4, meta, title=eff_title, spoken_lines=spoken_list,
+                    style=chosen_style, account_name=account_name, cta_question=eff_q, cta_label=cta_label,
+                )
+                final_key = await asyncio.to_thread(self.save, styled_mp4, True)
+                return final_key, {
+                    "raw_asset": raw_key,
+                    "video_meta": meta,
+                    "video_style": chosen_style,
+                    "cover_title": eff_title,
+                    "cta_question": eff_q,
+                    "cta_label": cta_label,
+                    "spoken_lines": spoken_list,
+                    "qc_notes": qc_notes,
+                }
+            if platform == "xhs":
+                from .content import parse_xhs_slides
+                slides = parse_xhs_slides(script, title, script)
+                total = len(slides)
+                s0 = slides[0]
+                visual_desc = s0.get("visual") or f"温暖高级的静奢生活方式实景摄影，契合主题《{title}》"
+                bg_prompt = (
+                    f"创作一张 3:4 竖版无文字、无水印的 Kinfolk/Monocle 杂志风实景摄影背景图：{visual_desc}。"
+                    "画面构图简洁留白、自然光线通透高级，严禁出现任何文字、字母、水印、Logo 或拼贴。"
+                )
+                bg_bytes = b""
+                try:
+                    out, _ = await image_edit.generate_chain(self.studio.image_cfg({}), bg_prompt, "3:4", 1, 180, [])
+                    bg_bytes = await asyncio.to_thread(image_edit.to_png, out[0])
+                except Exception as e:
+                    log.warning("xhs cover photo gen failed, falling back to editorial gradient: %s", e)
+
+                eff_cover = (cover_title or s0.get("title") or title).strip()
+                slide_keys: list[str] = []
+                cov_png = await asyncio.to_thread(
+                    render_xhs_cover_image, bg_bytes, eff_cover, s0.get("subtitle") or "", account_name, total,
+                )
+                slide_keys.append(await asyncio.to_thread(self.save, cov_png))
+                for idx, sl in enumerate(slides[1:], start=2):
+                    card_png = await asyncio.to_thread(
+                        render_xhs_info_card, idx, total, sl.get("title") or f"重点 {idx - 1}",
+                        sl.get("bullets") or [], account_name,
+                    )
+                    slide_keys.append(await asyncio.to_thread(self.save, card_png))
+                return slide_keys[0], {
+                    "carousel_assets": slide_keys,
+                    "slide_count": len(slide_keys),
+                    "xhs_cover_title": eff_cover,
+                }
             out, _ = await image_edit.generate_chain(self.studio.image_cfg({}),
                 f"创作一张无水印的原创文章封面，主题《{title}》。{script[:700]}",
-                "3:4" if platform == "xhs" else "16:9", 1, 300, [])
+                "16:9", 1, 300, [])
             raw = await asyncio.to_thread(image_edit.to_png, out[0])
-            return await asyncio.to_thread(self.save, raw)
+            return await asyncio.to_thread(self.save, raw), {}
+
+    async def render(self, platform, title, script, *, video_seconds=30, persona_photos=None,
+                     account_name="", style="auto", voice_profile="male", topic="", recent_styles=None,
+                     cover_title="", cta_question=None, cta_label="评论区聊聊") -> str:
+        key, _ = await self.render_with_meta(
+            platform, title, script, video_seconds=video_seconds, persona_photos=persona_photos,
+            account_name=account_name, style=style, voice_profile=voice_profile, topic=topic,
+            recent_styles=recent_styles, cover_title=cover_title, cta_question=cta_question, cta_label=cta_label,
+        )
+        return key

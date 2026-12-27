@@ -68,6 +68,8 @@ const IC = {
   bolt: "M13 2 3 14h9l-1 8 10-12h-9z", brain: "M12 5a3 3 0 0 0-5.9.8A3 3 0 0 0 4 11a3 3 0 0 0 2 5.2A3 3 0 0 0 12 18zM12 5a3 3 0 0 1 5.9.8A3 3 0 0 1 20 11a3 3 0 0 1-2 5.2A3 3 0 0 1 12 18z",
   plug: "M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4", key: "M21 2l-2 2m-7.6 7.6a5.5 5.5 0 1 1-7.8 7.8 5.5 5.5 0 0 1 7.8-7.8zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3m-3.5 3.5L19 4",
   user: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z", speaker: "M11 5 6 9H2v6h4l5 4zM15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14",
+  engine: "M9 9h6v6H9zM5 8a3 3 0 0 1 3-3h8a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H8a3 3 0 0 1-3-3zM9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3",
+  ops: "M3 17l6-6 4 4 7-8M14 7h6v6",
 };
 const icon = (n, cls = "") => `<svg class="i ${cls}" viewBox="0 0 24 24"><path d="${IC[n] || ""}"/></svg>`;
 function paintIcons(root = document) { root.querySelectorAll("i[data-i]").forEach((el) => { el.outerHTML = icon(el.dataset.i); }); }
@@ -101,7 +103,7 @@ const chip = (st) => { const [t, c] = STATUS_CN[st] || [st, ""]; return `<span c
 const toolName = (t) => TOOL_CN[t] || (t && t.startsWith("mcp_") ? "MCP · " + t.slice(4) : t && t.startsWith("ext_") ? "接口 · " + t.slice(4) : t);
 
 /* ---------------------------------------------------------------- navigation */
-const TITLES = { chat: "对话", activity: "活动", tracking: "追踪", routines: "例程", computer: "Agent 电脑", settings: "设置" };
+const TITLES = { chat: "对话", social: "运营", activity: "活动", tracking: "追踪", routines: "例程", computer: "Agent 电脑", settings: "设置" };
 function go(view) {
   S.view = view;
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("on", v.id === "v-" + view));
@@ -110,6 +112,7 @@ function go(view) {
   $("viewTitle").textContent = view === "chat" ? (S.thread ? S.thread.title : "新对话") : TITLES[view];
   $("viewSub").textContent = "";
   closeOverlays();
+  if (view === "social" && typeof socialOpen === "function") socialOpen("", true);
   if (view === "activity") loadActivity();
   if (view === "tracking") loadWatches();
   if (view === "routines") loadRoutines();

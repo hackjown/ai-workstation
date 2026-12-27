@@ -40,8 +40,9 @@
     <button class="btn primary wide" onclick="newTaskMode()"><i data-i="plus"></i>新建任务</button>
     <div class="navs">
       <button data-view="home" onclick="go('home')"><i data-i="chat"></i>聊天<span class="badge" id="chatBadge"></span></button>
-      <button data-view="bots" onclick="go('bots')"><i data-i="monitor"></i>引擎</button>
+      <button data-view="bots" onclick="go('bots')"><i data-i="engine"></i>引擎</button>
       <button data-view="tasks" onclick="go('tasks')"><i data-i="bolt"></i>任务</button>
+      <button data-view="social" onclick="go('social')"><i data-i="ops"></i>运营<span class="badge" id="socialBadge"></span></button>
       <button data-view="activity" onclick="go('activity')"><i data-i="activity"></i>活动<span class="badge" id="needBadge"></span></button>
       <button data-view="tracking" onclick="go('tracking')"><i data-i="target"></i>追踪</button>
       <button data-view="routines" onclick="go('routines')"><i data-i="clock"></i>例程</button>
@@ -294,6 +295,11 @@
       <div class="page" id="lessonPage"></div>
     </div>
 
+    <!-- SOCIAL OPS (运营; social.js, embedded right pane) -->
+    <div class="view scroll" id="v-social">
+      <div class="page social-page" id="socialPage"></div>
+    </div>
+
     <!-- SETTINGS -->
     <div class="view scroll" id="v-settings">
       <div class="page" id="settingsPage"></div>
@@ -318,8 +324,8 @@
   <nav id="tabs">
     <button data-view="home" onclick="go('home')"><i data-i="chat"></i><span>聊天</span></button>
     <button data-view="tasks" onclick="go('tasks')"><i data-i="bolt"></i><span>任务</span></button>
-    <button data-view="bots" onclick="go('bots')"><i data-i="bolt"></i><span>引擎</span></button>
-    <button data-view="activity" onclick="go('activity')"><i data-i="activity"></i><span>活动</span></button>
+    <button data-view="bots" onclick="go('bots')"><i data-i="engine"></i><span>引擎</span></button>
+    <button data-view="social" onclick="go('social')"><i data-i="ops"></i><span>运营</span></button>
     <button data-view="computer" onclick="go('computer')"><i data-i="monitor"></i><span>电脑</span></button>
     <button data-view="settings" onclick="go('settings')"><i data-i="settings"></i><span>更多</span></button>
   </nav>

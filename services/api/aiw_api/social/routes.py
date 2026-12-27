@@ -1,5 +1,6 @@
 """Authenticated management routes. OAuth returns to a one-use public callback."""
 import asyncio
+import json
 import re
 import secrets
 import time
@@ -70,6 +71,31 @@ class Plan(Form):
     topic: str = Field(default="", max_length=250)
     source: str = Field(default="", max_length=4000)
     due: float = Field(default=0, ge=0, le=4102444800)
+    style: str = Field(default="", max_length=24)
+    cover_title: str = Field(default="", max_length=60)
+    cta_label: str = Field(default="评论区聊聊", max_length=20)
+
+
+class Restyle(Form):
+    style: Literal["auto", "editorial", "cinema", "magazine", "highlight", "gallery", "minimal"] = "auto"
+    cover_title: str = Field(default="", max_length=60)
+    cta_question: str = Field(default="", max_length=60)
+    cta_label: str = Field(default="评论区聊聊", max_length=20)
+
+
+class Hashtags(Form):
+    hashtags: str = Field(default="", max_length=240)
+    auto: bool = False
+
+
+class InlineEdit(Form):
+    title: str = Field(min_length=1, max_length=120)
+    text: str = Field(min_length=1, max_length=16000)
+    kind: Literal["", "post", "draft"] = ""
+
+
+class ScheduleBody(Form):
+    due: float = Field(gt=0, le=4102444800)
 
 
 class Resolve(Form):
@@ -108,9 +134,32 @@ def mount(app, auth, chat):
         aa = service.accounts()
         aid = account or (aa[0]["id"] if aa else "")
         a = service.account(aid) if aid else None
+        jobs = service.jobs(aid)
+        for j in jobs:
+            tid = (j.get("receipt") or {}).get("task") or ""
+            if tid:
+                trow = s.get("tasks", tid)
+                if trow:
+                    done, total = 0, 0
+                    try:
+                        pl = json.loads(trow.get("plan") or "{}")
+                        if isinstance(pl, dict):
+                            total = len(pl.get("steps") or [])
+                            done = len(pl.get("done") or [])
+                    except Exception:
+                        pass
+                    j["task_info"] = {
+                        "id": trow["id"],
+                        "status": trow.get("status") or "",
+                        "result": (trow.get("result") or "")[:200],
+                        "thread_id": trow.get("thread_id") or "",
+                        "done": done,
+                        "total": total,
+                        "updated_at": trow.get("updated_at") or 0,
+                    }
         return {"accounts": [service.public(x) for x in aa], "account": aid,
                 "machines": [{"id": m["id"], "name": m["name"], "provider": m.get("provider") or ""} for m in s.machines()],
-                "jobs": service.jobs(aid), "comments": service.comments(aid),
+                "jobs": jobs, "comments": service.comments(aid),
                 "events": s._x("SELECT * FROM social_events WHERE account=? ORDER BY created_at DESC LIMIT 60", (aid,)),
                 "runs": s._x("SELECT * FROM social_runs WHERE account=? ORDER BY created_at DESC LIMIT 30", (aid,)),
                 "watches": s._x("SELECT * FROM social_watches WHERE account=?", (aid,)),
@@ -149,7 +198,7 @@ def mount(app, auth, chat):
                 "state": st,
                 "owner": snap.get("owner") or "",
                 "owner_name": snap.get("owner_name") or "",
-                "matched": dyb.owner_matches(a["identity"], snap) if st == "ok" else False,
+                "matched": dyb.owner_matches(a["identity"], snap, a.get("name", "")) if st == "ok" else False,
                 "url": snap.get("url") or "",
                 "paused": bool(paused),
                 "pause_reason": (paused or {}).get("reason", ""),
@@ -159,20 +208,23 @@ def mount(app, auth, chat):
             from .. import xhs
             snap = await xhs.probe(computer)
             st = xhs.classify(snap)
+            paused = xhs.pause_state(s)
             return {
                 "state": st,
-                "owner": snap.get("owner") or "",
-                "owner_name": "",
-                "matched": (snap.get("owner") == a["identity"]) if st == "ok" else False,
+                "owner": snap.get("owner") or snap.get("owner_red_id") or "",
+                "owner_name": snap.get("owner_name") or "",
+                "matched": xhs.owner_matches(a["identity"], snap, a.get("name", "")) if st == "ok" else False,
                 "url": snap.get("url") or "",
-                "paused": bool(xhs.pause_state(s)),
-                "pause_reason": (xhs.pause_state(s) or {}).get("reason", ""),
+                "main_state": snap.get("main_state") or "no_tab",
+                "main_url": snap.get("main_url") or "",
+                "paused": bool(paused),
+                "pause_reason": (paused or {}).get("reason", ""),
                 "error": snap.get("error") or "",
             }
         raise ValueError("该平台无需检测浏览器登录态")
 
     @router.post("/accounts/{aid}/open-login")
-    async def open_login(aid: str):
+    async def open_login(aid: str, target: str = "creator"):
         a = service.account(aid)
         if not a.get("machine"):
             raise ValueError("请先在账号设置中绑定本地 VM 电脑")
@@ -183,7 +235,18 @@ def mount(app, auth, chat):
             if res.get("error"):
                 raise ValueError("无法打开本地 VM Chrome：" + str(res["error"])[:120])
             return {"ok": True, "url": res.get("url") or dyb.CREATOR_HOME}
-        raise ValueError("当前仅支持抖音个人号一键打开创作者中心")
+        if a["platform"] == "xhs":
+            from .. import xhs
+            if target == "main":
+                res = await xhs.open_main(computer)
+                if res.get("error"):
+                    raise ValueError("无法打开本地 VM Chrome：" + str(res["error"])[:120])
+                return {"ok": True, "url": res.get("url") or "https://www.xiaohongshu.com/explore"}
+            res = await xhs.open_creator(computer)
+            if res.get("error"):
+                raise ValueError("无法打开本地 VM Chrome：" + str(res["error"])[:120])
+            return {"ok": True, "url": res.get("url") or xhs.CREATOR_PUBLISH_IMAGE}
+        raise ValueError("当前仅支持抖音个人号和小红书一键打开创作者中心")
 
     @router.post("/accounts/{aid}/resume-guard")
     async def resume_guard(aid: str):
@@ -191,6 +254,10 @@ def mount(app, auth, chat):
         if a["platform"] == "douyin":
             from .. import douyin_browser as dyb
             dyb.resume(s)
+            return {"ok": True}
+        if a["platform"] == "xhs":
+            from .. import xhs
+            xhs.resume(s)
             return {"ok": True}
         raise ValueError("当前账号无须解除风控暂停")
 
@@ -263,13 +330,50 @@ def mount(app, auth, chat):
         results = []
         for a in accounts:
             try:
-                j = await service.generate(a, body.topic, body.source, body.due, campaign)
+                j = await service.generate(
+                    a, body.topic, body.source, body.due, campaign,
+                    style=body.style, cover_title=body.cover_title, cta_label=body.cta_label,
+                )
                 results.append({"account": a["name"], "id": j["id"], "note": j.get("note") or ""})
             except Exception as e:
                 _log.warning("social generate failed for %s: %s", a["name"], e, exc_info=True)
                 msg = str(e).strip()[:200] if str(e).strip() else type(e).__name__
                 results.append({"account": a["name"], "error": msg})
         return {"campaign": campaign, "results": results}
+
+    @router.post("/jobs/{jid}/restyle")
+    async def restyle_job(jid: str, body: Restyle):
+        return await service.restyle(
+            jid,
+            style=body.style,
+            cover_title=body.cover_title,
+            cta_question=body.cta_question,
+            cta_label=body.cta_label,
+        )
+
+    @router.post("/jobs/{jid}/hashtags")
+    async def update_hashtags(jid: str, body: Hashtags):
+        return await service.update_hashtags(jid, hashtags=body.hashtags, auto=body.auto)
+
+    @router.post("/jobs/{jid}/reopen")
+    async def reopen_job(jid: str):
+        return service.reopen(jid)
+
+    @router.put("/jobs/{jid}/inline")
+    async def inline_edit_job(jid: str, body: InlineEdit):
+        return service.inline_edit(jid, title=body.title, text=body.text, kind=body.kind)
+
+    @router.post("/jobs/{jid}/publish-now")
+    async def publish_now_job(jid: str):
+        return await service.publish_now(jid)
+
+    @router.post("/jobs/{jid}/schedule")
+    async def schedule_job(jid: str, body: ScheduleBody):
+        return service.schedule_job(jid, body.due)
+
+    @router.post("/jobs/{jid}/verify-resume")
+    async def verify_resume_job(jid: str):
+        return await service.verify_resume(jid)
 
     @router.get("/campaigns/{campaign}")
     async def compare(campaign: str):
@@ -295,7 +399,15 @@ def mount(app, auth, chat):
     @router.post("/jobs/{jid}/run")
     async def run(jid: str):
         if not await service.execute(jid):
-            raise ValueError("未到排期、额度不足或当前状态不允许执行")
+            cur = service.job(jid)
+            st = cur.get("status")
+            if st == "working":
+                raise ValueError("该任务已在后台自动执行中，请稍候 15–30 秒后刷新查看结果")
+            if st == "published":
+                raise ValueError("该作品已发布完成，无需重复执行")
+            if st == "scheduled" and (cur.get("due") or 0) > time.time():
+                raise ValueError("尚未到达设定的排期时间，可先点击「修改」清空排期时间后立即发布")
+            raise ValueError(f"当前状态（{st}）或今日额度暂不允许执行")
         return service.job(jid)
 
     @router.post("/jobs/{jid}/check")
@@ -315,6 +427,8 @@ def mount(app, auth, chat):
         if not service.finish(jid, j["status"], status, {"manual": True, "evidence": body.evidence},
                               note="人工核实", revision=body.revision):
             raise ValueError("内容已更新，请刷新")
+        if status == "published" and j["kind"] == "post":
+            service.schedule_experience_harvest(jid)
         if a["platform"] == "xhs":
             from . import ledger
             for d in s._x("SELECT id FROM xhs_drafts WHERE social_id=? AND status='uncertain'", (jid,)):

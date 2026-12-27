@@ -38,48 +38,30 @@ let XHS = null;
   document.head.appendChild(st);
 })();
 
-/* ---------- settings group (after the 设置 page renders) */
-const _xhsLoadSettings = loadSettings;
-loadSettings = async function () {
-  await _xhsLoadSettings.apply(this, arguments);
-  try { xhsSettingsGroup(await api("GET", "/api/xhs")); } catch (e) { /* older server */ }
-};
+/* ---------- embedded inside 运营 -> 小红书 -> 互动养号 (no longer injected into 设置) */
+let _xhsHostEl = null;
 
-function xhsSettingsGroup(o) {
-  const page = $("settingsPage"); if (!page || $("g-xhs")) return;
-  const host = page.querySelector(".set") || page;
-  const s = o.settings, c = o.counts, p = o.pause;
-  const sec = document.createElement("section");
-  sec.className = "grp"; sec.id = "g-xhs";
-  sec.innerHTML = `<div class="grp-h"><h2>小红书运营</h2>
-      ${p ? '<span class="chip bad">已暂停</span>' : s.enabled ? '<span class="chip ok">运行中</span>' : '<span class="chip">未开启</span>'}
-      ${o.pending.length ? `<span class="chip warn">${o.pending.length} 条待审核</span>` : ""}
-      <div class="act"><button type="button" class="btn sm primary" onclick="xhsOpen()">打开</button></div></div>
-    <div class="grp-d">在 AIW 电脑上已登录的浏览器里点赞、回复你笔记下的评论、给兴趣相近的笔记写评论、发布笔记。评论和笔记先给你审核。
-      今天：赞 ${c.like}/${s.caps.like} · 评论 ${c.comment}/${s.caps.comment} · 回复 ${c.reply}/${s.caps.reply} · 发布 ${c.post}/${s.caps.post}</div>`;
-  const before = host.querySelector("#g-notify") || host.querySelector("#g-me");
-  if (before) host.insertBefore(sec, before); else host.appendChild(sec);
-  const nav = page.querySelector(".set-index");
-  if (false && nav && !nav.querySelector('[href="#g-xhs"]')) {   // v3.9.95: 小红书不放导航条（不常用）
-    const a = document.createElement("a"); a.href = "#g-xhs"; a.textContent = "小红书";
-    a.onclick = (e) => { e.preventDefault(); xhsOpen(); };
-    const ref = nav.querySelector('[href="#g-v24"]') || nav.querySelector('[href="#g-upd"]') || nav.querySelector('[href="#g-about"]');
-    if (ref) nav.insertBefore(a, ref); else nav.appendChild(a);
+async function xhsOpen() {
+  if (typeof socialOpen === "function") {
+    await socialOpen("", false, "xhs", "studio");
+    return;
   }
 }
 
-/* ---------- the page */
-async function xhsOpen() {
-  let ov = $("xhsOv");
-  if (!ov) { ov = document.createElement("div"); ov.id = "xhsOv"; ov.className = "xhs-ov ops-overlay"; document.body.appendChild(ov); }
-  ov.innerHTML = `<div class="set"><div class="ops-top"><button class="btn sm" onclick="xhsClose()">‹ 返回</button><h2>小红书运营</h2></div><div class="xhs-note">加载中…</div></div>`;
+async function xhsMount(hostEl) {
+  _xhsHostEl = hostEl;
+  if (!hostEl) return;
+  hostEl.classList.add("xhs-ov");
+  hostEl.innerHTML = `<div class="xhs-note">正在加载小红书互动养号配置…</div>`;
   await xhsLoad();
 }
-function xhsClose() { const ov = $("xhsOv"); if (ov) ov.remove(); if (S.view === "settings") loadSettings(); }
 
 async function xhsLoad() {
-  const ov = $("xhsOv"); if (!ov) return;
-  try { XHS = await api("GET", "/api/xhs"); } catch (e) { toast(e.message); return; }
+  const ov = _xhsHostEl && _xhsHostEl.isConnected ? _xhsHostEl : document.getElementById("xhsInlineHost");
+  if (!ov) return;
+  _xhsHostEl = ov;
+  ov.classList.add("xhs-ov");
+  try { XHS = await api("GET", "/api/xhs"); } catch (e) { ov.innerHTML = `<div class="xhs-warn">${xhsQ(e.message)}</div>`; return; }
   const o = XHS, s = o.settings, c = o.counts, p = o.pause;
   const mopt = o.machines.map((m) => `<option value="${xhsQ(m.id)}" ${m.id === o.machine_id ? "selected" : ""}>${xhsQ(m.name)}${m.cloud ? "（云电脑 · 机房 IP）" : "（本地 · 家庭网络）"}</option>`).join("");
   const cloudPicked = (o.machines.find((m) => m.id === o.machine_id) || {}).cloud;
@@ -87,12 +69,13 @@ async function xhsLoad() {
   const cap = (k, max) => `<label>${XHS_KIND[k]} / 天<input type="number" min="0" max="${max}" name="cap_${k}" value="${s.caps[k]}"/></label>`;
   const next = (o.next_runs || []).map((t) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })).join("、");
   const chip = p ? '<span class="chip bad">已暂停</span>' : s.enabled ? '<span class="chip ok">运行中</span>' : '<span class="chip">未开启</span>';
-  ov.innerHTML = `<div class="set">
-    <div class="ops-top"><button class="btn sm" onclick="xhsClose()">‹ 返回</button><h2>小红书运营</h2>${chip}
-      <button class="btn sm" onclick="xhsRun()">现在跑一次</button></div>
+  ov.innerHTML = `<div class="xhs-inline-wrap">
+    <div class="soc-row" style="margin-bottom:10px"><strong>小红书互动养号（点赞 / 评论 / 浏览）</strong>${chip}
+      <span class="soc-push"></span>
+      <button type="button" class="btn sm primary" onclick="xhsRun()">现在跑一次</button></div>
     ${p ? `<div class="xhs-warn"><div><b>已暂停到 ${when(p.until)}</b>：${xhsQ(XHS_WARN[p.kind] || p.reason || "")}${p.detail ? " · " + xhsQ(p.detail) : ""}。
       页面出现验证码、验证、频繁提示或账号警告时会自动停下并暂停 24 小时；验证码不会自动处理，需要的话请在「电脑」页接管后自己处理。</div>
-      <button class="btn sm" onclick="xhsResume()">解除暂停</button></div>` : ""}
+      <button type="button" class="btn sm" onclick="xhsResume()">解除暂停</button></div>` : ""}
 
     <section class="grp"><div class="grp-h"><h2>今天</h2></div>
       <div class="grp-d">${o.managed ? "当前电脑已交给自媒体运营中心，原定时计划已停用。请在运营中心管理稿件和结果。" : s.enabled ? (next ? `今天还会在 ${next} 左右各跑一次（时间随机，每次长短不同）` : "今天的时段已过或额度已满") : "未开启：打开下面的「自动运营」后，在活跃时段内随机安排几次"}</div>

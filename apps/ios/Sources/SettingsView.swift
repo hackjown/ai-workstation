@@ -101,10 +101,6 @@ struct SettingsView: View {
                 Section(footer: Text("降价提醒，可自动下单到付款前，等你确认")) {
                     NavigationLink { ShopWatchView() } label: { Label("京东/淘宝价格监控", systemImage: "tag") }
                 }
-                Section(footer: Text("点赞、回复评论、给兴趣相近的笔记写评论、发笔记；评论和笔记先给你审核")) {
-                    NavigationLink { SocialView() } label: { Label("自媒体运营中心", systemImage: "calendar.badge.clock") }
-                    NavigationLink { XhsView() } label: { Label("小红书运营", systemImage: "heart.text.square") }
-                }
                 Section(header: Text("创作").textCase(nil), footer: Text("复刻视频的角色、场景生图，故事看板，一段一段生成 3–15 秒视频（v4.0.34）")) {
                     NavigationLink { StudioView() } label: { Label("视频工作台", systemImage: "film.stack") }
                 }
@@ -301,7 +297,12 @@ private struct DirectPushVoiceListView: View {
         ("aiw-richeng", "日程快开始了", "日历日程开始前提醒"),
         ("aiw-huigu", "每日回顾已生成", "每晚自动生成的回顾摘要"),
         ("aiw-jiankang", "今日健康小结", "每日健康数据汇总"),
-        ("aiw-xiaohongshu", "小红书需要你处理", "小红书运营需审核或登录"),
+        ("aiw-xiaohongshu", "小红书需要你处理", "小红书旧版告警或登录提醒"),
+        ("aiw-yunying-shenhe", "运营有新稿件待审核", "自媒体运营生成新稿待精修审核"),
+        ("aiw-yunying-pinglun", "运营有评论需要你审核", "小红书养号起草评论或新评论待授权"),
+        ("aiw-yunying-fabu", "作品已发布成功", "抖音 / 小红书 / 公众号作品核实发布"),
+        ("aiw-yunying-yanzheng", "运营触发验证，请处理", "发布遇到短信验证 / 滑块或风控暂停"),
+        ("aiw-yunying-fupan", "今日运营复盘已生成", "每日运营数据汇总与选题复盘"),
         ("aiw-denglu", "登录已过期，请重新授权", "Muse Cookie 或连接器失效"),
         ("aiw-tixing", "小秘提醒", "通用提醒与测试通知"),
     ]

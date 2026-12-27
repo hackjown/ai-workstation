@@ -16,7 +16,7 @@ import UniformTypeIdentifiers
 ///   amber / dark bubbles with a small 球球, thinking 球球 + 停止, "/" skill picker, "+" sheet with camera / video / library
 ///   (videos too) / files / 新建任务 / 链接 / 技能, uploads through POST /api/uploads/raw
 enum Route: Hashable {
-    case social(String)
+    case social(String, tab: String? = nil)
     case task(String, takeover: Bool)   // a task's thread
     case newTask                       // a blank task view (files shared from other apps land here)
     case callrec(String)               // a call recording detail page (aiw://callrec/<id>)
@@ -579,12 +579,13 @@ struct HomeChatView: View {
                 Menu {
                     Button { mode = "task"; focused = true } label: { Label("新建任务", systemImage: "square.and.pencil") }
                     Button { openSheet(.history) } label: { Label("任务", systemImage: "list.bullet.rectangle") }
+                    Button { path.append(.social("")) } label: { Label("运营", systemImage: "chart.line.uptrend.xyaxis") }
                     Button { openSheet(.archive) } label: { Label("归档", systemImage: "archivebox") }
                     Button { openSheet(.tracking) } label: { Label("追踪", systemImage: "scope") }
                     Button { openSheet(.routine) } label: { Label("例程", systemImage: "arrow.triangle.2.circlepath") }
                     Button { openSheet(.computer) } label: { Label("电脑", systemImage: "desktopcomputer") }
                     // v3.9.59: 引擎 (agy / Codex conversations, the web page's 引擎) right under 电脑
-                    Button { openSheet(.engine) } label: { Label("引擎", systemImage: "terminal") }
+                    Button { openSheet(.engine) } label: { Label("引擎", systemImage: "cpu") }
                 } label: { Image(systemName: "plus").font(.system(size: 19, weight: .medium)) }.accessibilityLabel("菜单")
             }
         }

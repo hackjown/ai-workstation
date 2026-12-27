@@ -18,8 +18,23 @@ private let socialPlatforms = ["wechat": "微信公众号", "douyin": "抖音", 
 struct SocialView: View {
     @EnvironmentObject var api: API
     private let initialAccount: String
-    init(account: String = "") { initialAccount = account }
+    private let initialTab: String
+    init(account: String = "", initialTab: String = "") {
+        initialAccount = account
+        self.initialTab = initialTab
+        let startPage: Int
+        switch initialTab.lowercased() {
+        case "inbox", "comments": startPage = 1
+        case "compose", "create": startPage = 2
+        case "report", "insights": startPage = 3
+        default: startPage = 0
+        }
+        _page = State(initialValue: startPage)
+    }
     @State private var data: JSON = [:]
+    @State private var xhsData: JSON = [:]
+    @State private var xhsEdits: [String: String] = [:]
+    @State private var pulseDot = false
     @State private var page = 0
     @State private var busy = false
     @State private var error = ""
@@ -35,6 +50,10 @@ struct SocialView: View {
     private var current: JSON { accounts.first { $0.id == aid }?.obj ?? [:] }
     private var jobs: [SocialRow] { data.a("jobs").map(SocialRow.init) }
     private var comments: [SocialRow] { data.a("comments").filter { $0.s("status") == "open" }.map(SocialRow.init) }
+    private var xhsPending: [SocialRow] {
+        current.s("platform") == "xhs" ? xhsData.a("pending").map(SocialRow.init) : []
+    }
+    private var totalInboxCount: Int { comments.count + xhsPending.count }
     private var report: JSON { data.o("report") }
 
     var body: some View {
@@ -45,7 +64,7 @@ struct SocialView: View {
                 header
                 Picker("运营", selection: $page) {
                     Text("审核").tag(0)
-                    Text("评论 \(comments.count)").tag(1)
+                    Text("评论 \(totalInboxCount)").tag(1)
                     Text("创作").tag(2)
                     Text("复盘").tag(3)
                 }.pickerStyle(.segmented)
@@ -99,10 +118,38 @@ struct SocialView: View {
                 metric("近 7 天", report.s("week") + "/" + report.s("target"))
                 metric("待审核", String(jobs.filter { $0.obj.s("status") == "pending" }.count))
                 metric("已排期", String(jobs.filter { $0.obj.s("status") == "scheduled" }.count))
-                metric("新评论", String(comments.count))
+                metric("待审评论", String(totalInboxCount))
+            }
+            if current.s("platform") == "xhs" {
+                let act = xhsData.o("active_task")
+                let cts = xhsData.o("counts")
+                let caps = xhsData.o("caps")
+                HStack(spacing: 8) {
+                    if !act.s("id").isEmpty {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 9, height: 9)
+                            .scaleEffect(pulseDot ? 1.25 : 0.8)
+                            .opacity(pulseDot ? 1.0 : 0.45)
+                            .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: pulseDot)
+                            .onAppear { pulseDot = true }
+                        let step = Int(act.d("step"))
+                        Text("养号运行中" + (step > 0 ? " · 第 \(step) 步" : ""))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                    } else {
+                        Text("互动养号")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text("赞 \(Int(cts.d("like")))/\(Int(caps.d("like"))) · 评 \(Int(cts.d("comment")))/\(Int(caps.d("comment")))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             Text(report.s("summary")).font(.footnote).foregroundStyle(.secondary)
-            if current.b("guard_paused") { Text("抖音风控暂停中：" + current.s("guard_reason")).foregroundStyle(.orange) }
+            if current.b("guard_paused") { Text("\(socialPlatforms[current.s("platform")] ?? "平台")风控暂停中：" + current.s("guard_reason")).foregroundStyle(.orange) }
             if !data.b("scheduler") { Text("后台调度已关闭").foregroundStyle(.orange) }
             Button(current.b("paused") ? "恢复运营" : "暂停此账号") { confirm = "pause" }
         }
@@ -174,7 +221,36 @@ struct SocialView: View {
     }
 
     @ViewBuilder private var inbox: some View {
-        if comments.isEmpty { Text("暂无待处理评论") }
+        if !xhsPending.isEmpty {
+            Section {
+                HStack {
+                    Text("小红书养号待审核（\(xhsPending.count) 条）").font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Button("全部通过") { decideXhsBatch("approve") }
+                        .buttonStyle(.borderedProminent).tint(amber).font(.footnote)
+                }
+            }
+            ForEach(xhsPending) { row in
+                let d = row.obj
+                let kindName = d.s("kind") == "reply" ? "回复评论" : "评论别人"
+                Section(kindName + (d.s("target_title").isEmpty ? "" : " · " + d.s("target_title"))) {
+                    if !d.s("target_excerpt").isEmpty {
+                        Text(d.s("target_excerpt")).font(.caption).foregroundStyle(.secondary)
+                    }
+                    TextField("评论内容", text: Binding(
+                        get: { xhsEdits[row.id] ?? d.s("text") },
+                        set: { xhsEdits[row.id] = $0 }
+                    ), axis: .vertical).lineLimit(2...6).textFieldStyle(.roundedBorder)
+                    HStack {
+                        Button("通过发出") { decideXhsOne(row.id, action: "approve") }
+                            .buttonStyle(.borderedProminent).tint(amber)
+                        Button("跳过", role: .destructive) { decideXhsOne(row.id, action: "skip") }
+                            .buttonStyle(.bordered)
+                    }.font(.footnote)
+                }
+            }
+        }
+        if comments.isEmpty && xhsPending.isEmpty { Text("暂无待处理评论") }
         ForEach(comments) { row in
             let c = row.obj
             Section(c.s("category") + " · " + c.s("author")) {
@@ -232,11 +308,57 @@ struct SocialView: View {
         busy = true
         defer { busy = false }
         do {
-            let result = try await api.obj("GET", "/api/social?account=" + id)
+            let queryId = (id.count == 32 && id.allSatisfy({ $0.isHexDigit })) ? id : ""
+            var result = try await api.obj("GET", "/api/social?account=" + queryId)
+            if queryId.isEmpty && ["xhs", "douyin", "wechat"].contains(id.lowercased()) {
+                if let match = result.a("accounts").first(where: { $0.s("platform") == id.lowercased() }) {
+                    let mid = match.s("id")
+                    if !mid.isEmpty && mid != result.s("account") {
+                        result = try await api.obj("GET", "/api/social?account=" + mid)
+                    }
+                }
+            }
             if result.s("account") != aid { replies.removeAll(); source = ""; topic = "" }
             selection.removeAll()
             data = result
+            let curPlat = result.a("accounts").first(where: { $0.s("id") == result.s("account") })?.s("platform") ?? ""
+            if curPlat == "xhs" {
+                xhsData = (try? await api.obj("GET", "/api/xhs")) ?? [:]
+            }
         } catch { self.error = error.localizedDescription }
+    }
+
+    private func decideXhsOne(_ id: String, action: String) {
+        Task { @MainActor in
+            busy = true
+            defer { busy = false }
+            do {
+                var body: JSON = ["action": action]
+                if let txt = xhsEdits[id] { body["text"] = txt }
+                _ = try await api.obj("POST", "/api/xhs/drafts/" + id, body)
+                xhsEdits[id] = nil
+                await load(aid)
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func decideXhsBatch(_ action: String) {
+        let ids = xhsPending.map(\.id)
+        guard !ids.isEmpty else { return }
+        Task { @MainActor in
+            busy = true
+            defer { busy = false }
+            do {
+                for id in ids {
+                    if let txt = xhsEdits[id] {
+                        _ = try? await api.obj("POST", "/api/xhs/drafts/" + id, ["action": "edit", "text": txt])
+                    }
+                }
+                _ = try await api.obj("POST", "/api/xhs/drafts/batch", ["ids": ids, "action": action])
+                xhsEdits.removeAll()
+                await load(aid)
+            } catch { self.error = error.localizedDescription }
+        }
     }
 
     private func decide(_ action: String) {

@@ -123,6 +123,19 @@ def _hm(s: str, dflt: str) -> str:
     return f"{min(int(m.group(1)), 23 if int(m.group(2)) else 24):02d}:{m.group(2)}"
 
 
+def _social_xhs_account(store) -> Optional[dict]:
+    """Return the first active Xiaohongshu account configured in the Social Ops Center, if any."""
+    try:
+        rows = store._x("SELECT id, config FROM social_accounts WHERE platform='xhs' ORDER BY created_at LIMIT 1")
+        if rows:
+            cfg = json.loads(rows[0]["config"] or "{}")
+            cfg["id"] = rows[0]["id"]
+            return cfg
+    except Exception:
+        pass
+    return None
+
+
 def settings(store) -> dict:
     raw = store.kv_get("xhs_settings", {}) or {}
     s = json.loads(json.dumps(DEFAULTS))
@@ -131,6 +144,24 @@ def settings(store) -> dict:
             s[k].update(v)
         else:
             s[k] = v
+    # Inherit machine / persona / default keywords from the unified Social Studio XHS account when unset
+    acc = _social_xhs_account(store)
+    if acc:
+        if acc.get("machine"):
+            s["machine_id"] = acc["machine"]
+        if not (s.get("persona") or "").strip() and acc.get("persona"):
+            s["persona"] = str(acc["persona"]).strip()[:600]
+        if not s.get("keywords") and acc.get("topics"):
+            kws: list[str] = []
+            for ln in str(acc["topics"]).splitlines():
+                head = re.split(r"[｜|\-—，,（(]", ln.strip())[0].strip()[:14]
+                if len(head) >= 2 and head not in kws:
+                    kws.append(head)
+                if len(kws) >= 6:
+                    break
+            s["keywords"] = kws
+        # Publishing is handled deterministically by Social Studio; nurture handles like/comment/reply only
+        s["actions"]["post"] = False
     return s
 
 
@@ -277,8 +308,14 @@ async def stop_live(sessions, except_task: Optional[str] = None) -> int:
 
 
 # ----------------------------------------------------------------------------- page state
+CREATOR_HOME = "https://creator.xiaohongshu.com/creator/home"
+CREATOR_PUBLISH_IMAGE = "https://creator.xiaohongshu.com/publish/publish?from=menu&target=image"
+CREATOR_PUBLISH_VIDEO = "https://creator.xiaohongshu.com/publish/publish?from=menu&target=video"
+CREATOR_MANAGE = "https://creator.xiaohongshu.com/new/note-manager"
+
+
 def classify(snap: dict) -> str:
-    """xhs_probe snapshot -> ok | login | captcha | verify | rate_limit | account_warning | no_browser | no_tab."""
+    """xhs_probe snapshot -> ok | unavailable | login | captcha | verify | rate_limit | account_warning | no_browser | no_tab."""
     if not snap or snap.get("error"):
         return "no_browser"
     if not snap.get("url"):
@@ -287,6 +324,11 @@ def classify(snap: dict) -> str:
     alerts = " ".join(snap.get("alerts") or [])
     head = f"{title} {alerts}"
     body = snap.get("text") or ""
+    if (re.search(r"/404(?:\b|\?)|error_code=300031", url, re.I)
+            or re.search(r"当前笔记暂时无法浏览|你访问的页面不见了|请打开小红书\s*App\s*扫码查看|该笔记已被删除|笔记不见了", f"{head} {body[:600]}", re.I)):
+        return "unavailable"
+    if re.search(r"接收短信|短信验证|手机验证|实名认证|身份验证|为确保是本人操作|请输入当前手机号", head):
+        return "verify"
     if CAPTCHA_URL.search(url) or CAPTCHA_TXT.search(head) or snap.get("captcha_frame"):
         return "captcha"
     if RATE_TXT.search(head):
@@ -302,19 +344,38 @@ def classify(snap: dict) -> str:
     return "ok"
 
 
-def probe_command(sub: str = "state") -> str:
+def owner_matches(expected: str, snap: dict, expected_name: str = "") -> bool:
+    """Match Xiaohongshu 24-char UID, custom red_id (小红书号), or nickname."""
+    def _n(v: str) -> str:
+        return (v or "").strip().lstrip("@").casefold()
+    wants = {w for w in (_n(expected), _n(expected_name)) if w}
+    if not wants:
+        return True
+    obs = {o for o in (_n(snap.get("owner") or ""), _n(snap.get("owner_red_id") or ""), _n(snap.get("owner_name") or "")) if o}
+    if not obs:
+        return True
+    return bool(wants & obs)
+
+
+def probe_command(sub: str = "state", extra: str = "") -> str:
+    import shlex
     src = PROBE_SRC.read_bytes()
     b64 = base64.b64encode(src).decode()
     digest = hashlib.sha1(src).hexdigest()
+    arg = f" {shlex.quote(extra)}" if extra else ""
     return (f'mkdir -p "$HOME/.config/aiw/xhs" && f="{REMOTE}" && '
             f'if [ "$(sha1sum "$f" 2>/dev/null | cut -d" " -f1)" != "{digest}" ]; then '
-            f"echo '{b64}' | base64 -d > \"$f.tmp\" && mv \"$f.tmp\" \"$f\"; fi && python3 \"$f\" {sub}")
+            f"echo '{b64}' | base64 -d > \"$f.tmp\" && mv \"$f.tmp\" \"$f\"; fi && python3 \"$f\" {shlex.quote(sub)}{arg}")
 
 
-async def probe(computer, timeout: float = 20) -> dict:
+async def probe(computer, sub: str = "state", extra: str = "", timeout: float = 20) -> dict:
+    # Backwards compatibility if called as probe(computer, 15)
+    if isinstance(sub, (int, float)):
+        timeout = float(sub)
+        sub = "state"
     try:
-        from . import browseros as _bos   # BrowserOS on: its DevTools port, where the user logged in
-        r = await computer.execute("shell.exec", {"command": _bos.probe_env(computer) + probe_command("state"),
+        # Always target the user's logged-in local Chrome DevTools port (9222), never a dead BrowserOS port
+        r = await computer.execute("shell.exec", {"command": probe_command(sub, extra),
                                                   "timeout": timeout}, timeout=timeout + 10)
     except Exception as e:  # noqa: BLE001
         return {"error": f"{type(e).__name__}: {e}"}
@@ -328,21 +389,97 @@ async def probe(computer, timeout: float = 20) -> dict:
     return {"error": str(res.get("stderr") or getattr(r, "error", None) or "no output")[-300:]}
 
 
-async def check_page(store, notifier, computer, sessions=None, task_id: Optional[str] = None) -> tuple[str, dict]:
-    """Look at the xiaohongshu tab. A warning pauses everything; a login wall notifies (once a day)."""
-    snap = await probe(computer)
+async def open_creator(computer, url: str = CREATOR_PUBLISH_IMAGE) -> dict:
+    return await probe(computer, "open", url, timeout=20)
+
+
+async def open_main(computer, url: str = "https://www.xiaohongshu.com/explore") -> dict:
+    return await probe(computer, "open", url, timeout=20)
+
+
+async def publish_workflow(computer, account: dict, job: dict, assets: list[str], on_step=None) -> dict:
+    """Run the 3-phase deterministic Xiaohongshu CDP publish/draft workflow with live checkpoints."""
+    from .social.content import extract_hashtags, strip_hashtags
+    raw_text = job.get("text") or ""
+    tags = extract_hashtags(raw_text)
+    body_plain = strip_hashtags(raw_text) if tags else raw_text
+    payload: dict[str, Any] = {
+        "kind": job.get("kind") or "post",
+        "title": (job.get("title") or "").strip()[:20],
+        "body": body_plain,
+        "hashtags": tags,
+        "files": ["~/workspace/uploads/social-" + k for k in (assets or [])],
+        "identity": account.get("identity") or "",
+        "account_name": account.get("name") or "",
+        "steps": [],
+    }
+
+    def _emit(stage: str, steps: list[str], extra: dict | None = None):
+        if on_step:
+            try:
+                on_step(stage, steps, extra or {})
+            except Exception:
+                pass
+
+    def _b64(d: dict) -> str:
+        return base64.b64encode(json.dumps(d, ensure_ascii=False).encode("utf-8")).decode("ascii")
+
+    _emit("uploading", ["preflight:start"])
+    r1 = await probe(computer, "wf_upload", _b64(payload), timeout=65)
+    if not r1.get("ok"):
+        return r1
+    payload["steps"] = list(r1.get("steps") or [])
+
+    _emit("filling", payload["steps"])
+    r2 = await probe(computer, "wf_fill", _b64(payload), timeout=120)
+    if not r2.get("ok"):
+        return r2
+    payload["steps"] = list(r2.get("steps") or [])
+    payload["tags_mounted"] = list(r2.get("tags_mounted") or [])
+
+    _emit("submitting", payload["steps"], {"tags_mounted": payload["tags_mounted"]})
+    return await probe(computer, "wf_submit", _b64(payload), timeout=75)
+
+
+async def check_page(store, notifier, computer, sessions=None, task_id: Optional[str] = None, *,
+                     sub: str = "state") -> tuple[str, dict]:
+    """Look at the xiaohongshu tab. A warning pauses everything; a login wall records quiet status (no takeover spam)."""
+    snap = await probe(computer, sub)
     st = classify(snap)
     if st in WARN_KINDS:
         await trigger_pause(store, notifier, st, " ".join(snap.get("alerts") or [])[:200] or snap.get("title", ""),
                             snap.get("url", ""), sessions=sessions, task_id=task_id)
     elif st == "login":
-        await notify_login(store, notifier, task_id)
+        store.kv_set("xhs_nurture_note", "本地 VM Chrome 尚未登录小红书主站（www.xiaohongshu.com），请在运营工作台点「打开主站扫码」登录一次")
     return st, snap
 
 
 def _bname(store, mid) -> str:
     from . import browseros as _bos
     return _bos.browser_name(store, mid)
+
+
+async def notify_pending_comments(store, notifier, count: int, sample_title: str = "", sample_text: str = "",
+                                  task_id: Optional[str] = None, *, force: bool = False) -> None:
+    """Push an iPhone/Web notification when Xiaohongshu nurture drafts comments for user approval,
+    deep-linking directly to the unified 运营 → 小红书 → 评论与互动 approval tab."""
+    if not notifier or count <= 0:
+        return
+    now = time.time()
+    last = float(store.kv_get("xhs_comment_notified_at") or 0)
+    if not force and now - last < 25:
+        return
+    store.kv_set("xhs_comment_notified_at", now)
+    acc = _social_xhs_account(store)
+    deep = f"social/{acc['id']}?tab=inbox" if acc and acc.get("id") else "social/xhs?tab=inbox"
+    title = f"小红书有 {count} 条评论待你审核授权"
+    preview = (sample_text or "").strip().replace("\n", " ")[:60]
+    where = f"《{sample_title[:24]}》" if sample_title else ""
+    body = f"{where}{'：' if where and preview else ''}{preview or '点击进入运营评论页审核通过或修改后发出'}"
+    try:
+        await notifier.notify("social_comment", title, body[:180], task_id=task_id, deep=deep, level="timeSensitive")
+    except Exception as e:  # noqa: BLE001
+        log.warning("xhs comment notify failed: %s", e)
 
 
 async def notify_login(store, notifier, task_id: Optional[str] = None) -> None:
@@ -562,7 +699,12 @@ def session_prompt(store, rng: Optional[random.Random] = None, slots_left: int =
     approved = [d for d in drafts(store, "approved", 50) if not d.get("social_id")]
     minutes = rng.choice((12, 15, 20, 25, 30, 40))
     steps = int(minutes * 3.2)
-    lines = [f"【技能：{SKILL_ID}】小红书运营例行会话（这次大约 {minutes} 分钟，到时就收尾，不要拖长）。",
+    lines = [f"【技能：{SKILL_ID}】小红书互动养号会话（这次大约 {minutes} 分钟，到时就收尾，不要拖长）。",
+             "重要规则：",
+             "1. 严禁使用 BrowserOS（禁止 bos_*），也不要用 browser_navigate 或在地址栏打字输网址（容易丢字符搜成 Google）！",
+             "2. 浏览列表必须用 xhs_browse(keyword)（直接返回笔记标题与链接），打开某篇笔记阅读正文必须用 xhs_open(url)，点赞直接调用 xhs_like(post_url, post_title)（它会自动用 9222 Chrome CDP 精准点亮红心并核验）；",
+             "3. 如果某篇笔记返回 404 /「当前笔记暂时无法浏览」/「请打开小红书App扫码查看」/ skipped=true，这只是单篇笔记仅限 App 查看或已失效，不是账号风控！绝对不要调用 xhs_warning，直接跳过这篇继续打开下一篇笔记；",
+             "4. 不要在 /notification 通知页反复点旧卡片死循环（如果点 1 次打不开就跳过）；如果未登录主站，直接 done 说明即可，绝不发起桌面接管。",
              "先调用 xhs_status 看设置、今日剩余额度、暂停状态和已批准待发送的草稿。"]
     if approved:
         lines.append(f"先处理 {len(approved)} 条已批准的草稿：对每条调用 xhs_begin，按返回的内容发出，然后 xhs_sent。")
@@ -580,6 +722,47 @@ def session_prompt(store, rng: Optional[random.Random] = None, slots_left: int =
     return "\n".join(lines), steps, minutes * 60 + 300
 
 
+def active_xhs_task(store, sessions=None) -> Optional[dict]:
+    """Return currently running/waiting/queued XHS nurture task metadata (id, status, thread_id, step, started_at)."""
+    if sessions is not None:
+        for s in list(getattr(sessions, "live", {}).values()):
+            if (s.task.source or "") == SOURCE and s.runner and not s.runner.done():
+                t = store.get("tasks", s.task.id) or {}
+                step = 0
+                if t.get("session_id"):
+                    r = store._x("SELECT MAX(step) AS st FROM agent_events WHERE session_id=?", (t["session_id"],))
+                    step = int((r[0]["st"] if r and r[0]["st"] is not None else 0))
+                return {
+                    "id": s.task.id,
+                    "status": t.get("status") or "running",
+                    "thread_id": t.get("thread_id") or "",
+                    "started_at": t.get("created_at") or 0,
+                    "updated_at": t.get("updated_at") or 0,
+                    "step": step,
+                }
+    rows = store._x(
+        "SELECT id, status, thread_id, session_id, created_at, updated_at FROM tasks "
+        "WHERE source=? AND status IN ('running','queued','waiting','waiting_input','waiting_confirm','takeover') "
+        "ORDER BY created_at DESC LIMIT 1",
+        (SOURCE,),
+    )
+    if not rows:
+        return None
+    t = rows[0]
+    step = 0
+    if t.get("session_id"):
+        r = store._x("SELECT MAX(step) AS st FROM agent_events WHERE session_id=?", (t["session_id"],))
+        step = int((r[0]["st"] if r and r[0]["st"] is not None else 0))
+    return {
+        "id": t["id"],
+        "status": t["status"],
+        "thread_id": t.get("thread_id") or "",
+        "started_at": t.get("created_at") or 0,
+        "updated_at": t.get("updated_at") or 0,
+        "step": step,
+    }
+
+
 def live_xhs_task(sessions) -> bool:
     for s in list(getattr(sessions, "live", {}).values()):
         if (s.task.source or "") == SOURCE and s.runner and not s.runner.done():
@@ -588,17 +771,36 @@ def live_xhs_task(sessions) -> bool:
     return bool(st._x("SELECT id FROM tasks WHERE source=? AND status='queued' LIMIT 1", (SOURCE,)))
 
 
-async def start_session(store, sessions, reason: str = "", slots_left: int = 1, title: str = "") -> dict:
+async def start_session(store, sessions, reason: str = "", slots_left: int = 1, title: str = "", *,
+                        require_login_check: bool = True) -> dict:
     mid = machine_of(store)
     if not mid:
         raise RuntimeError("没有可用的电脑")
+    if require_login_check:
+        try:
+            comp = sessions.computer(mid)
+            snap = await probe(comp, "state_main", timeout=18)
+            st = classify(snap)
+            if st in WARN_KINDS:
+                await trigger_pause(store, None, st, snap.get("title", ""), snap.get("url", ""), sessions=sessions)
+                raise RuntimeError(f"小红书主站触发{WARN_CN.get(st, st)}，已暂停 24 小时")
+            if st in ("login", "no_browser"):
+                msg = ("本地 VM Chrome 尚未登录小红书主站（www.xiaohongshu.com），请先在运营工作台点「打开主站扫码」登录一次"
+                       if st == "login" else "本地 VM Chrome 未运行或未开启 9222 调试端口")
+                store.kv_set("xhs_nurture_note", msg)
+                raise RuntimeError(msg)
+            store.kv_set("xhs_nurture_note", "")
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
     prompt, steps, secs = session_prompt(store, slots_left=slots_left)
     return await sessions.submit(prompt, mid, source=SOURCE, max_steps=steps, timeout_s=secs,
-                                 title=title or "📕 小红书运营")
+                                 title=title or "📕 小红书互动养号")
 
 
 async def tick(sched, now: Optional[float] = None) -> Optional[dict]:
-    """Called on every scheduler tick. Starts at most one session when one is due."""
+    """Called on every scheduler tick. Starts at most one nurture session when one is due."""
     store, sessions = sched.store, sched.sessions
     now = now or time.time()
     ensure_tables(store)
@@ -622,8 +824,6 @@ async def tick(sched, now: Optional[float] = None) -> Optional[dict]:
         store.kv_set("xhs_plan", plan)
         return None
     mid = machine_of(store)
-    if ledger.managed(store, mid):
-        return None
     if live_xhs_task(sessions) or (mid and sessions.busy_session(mid)):
         # the computer is busy: try again a little later, still inside the window
         plan["slots"] = [x for x in slots if x > now] + ([now + random.uniform(600, 1800)] if in_window(s, now + 1800) else [])
@@ -635,7 +835,7 @@ async def tick(sched, now: Optional[float] = None) -> Optional[dict]:
     try:
         return await start_session(store, sessions, slots_left=len(plan["slots"]) + 1)
     except Exception as e:  # noqa: BLE001
-        log.warning("xhs session not started: %s", e)
+        log.warning("xhs nurture session skipped: %s", e)
         return None
 
 
@@ -677,14 +877,16 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
         return deco
 
     async def page_ok() -> Optional[str]:
-        stt, snap = await check_page(store, notifier, computer, sessions, task.id)
+        stt, snap = await check_page(store, notifier, computer, sessions, task.id, sub="state_main")
         if stt in WARN_KINDS:
             st["stopped"] = True
             return (f"STOP: 页面出现{WARN_CN[stt]}。已暂停所有小红书操作 24 小时并通知用户。不要尝试处理验证码，"
                     "不要再点任何东西，立即调用 done 说明情况。")
         if stt == "login":
-            return (f"NEED_LOGIN: 这台电脑的 {_bname(store, getattr(computer, 'machine_id', None))} 没登录小红书。已通知用户。调用 request_takeover，请用户在接管桌面里用小红书 App "
-                    "扫二维码登录（只需一次），用户完成后再继续。")
+            st["stopped"] = True
+            store.kv_set("xhs_nurture_note", "小红书主站未登录，请先在运营工作台点「打开主站扫码」登录一次")
+            return ("NEED_LOGIN: 这台电脑的 Chrome 尚未登录小红书主站。不要调用 request_takeover 弹窗打扰用户，"
+                    "直接调用 done 说明「本地 VM Chrome 尚未登录小红书主站，请在运营工作台扫码登录后重试」即可。")
         return None
 
     @tool("xhs_status", "小红书运营: settings (persona, keywords, tone, which actions are on, auto_reply), today's counts and "
@@ -692,7 +894,7 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
           "or a warning. Call it first in every session.", {}, [], max_result=3000)
     async def xhs_status(a: dict) -> str:
         s = settings(store)
-        stt, snap = await check_page(store, notifier, computer, sessions, task.id)
+        stt, snap = await check_page(store, notifier, computer, sessions, task.id, sub="state_main")
         out = {"persona": s["persona"], "keywords": s["keywords"], "tone": s["tone"], "actions": s["actions"],
                "auto_reply": s["auto_reply"], "caps": s["caps"], "done_today": counts(store),
                "remaining": {k: remaining(store, k, include_reserved=k != "like") for k in KINDS},
@@ -705,15 +907,63 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
             st["stopped"] = True
             out["STOP"] = "页面出现警告/验证，已暂停 24 小时并通知用户，立即 done。"
         if stt == "login":
-            out["NEED_LOGIN"] = "调用 request_takeover 请用户扫码登录一次。"
+            st["stopped"] = True
+            out["NEED_LOGIN"] = "本地 VM Chrome 尚未登录小红书主站，不要调用 request_takeover，直接调用 done 提示用户在运营工作台点「打开主站扫码」即可。"
         return json.dumps(out, ensure_ascii=False)
 
-    @tool("xhs_like", "Ask permission to like ONE post you have actually opened and read. Counts toward today's like cap. "
-          "Only when it returns OK, click that post's like (heart) button once, then keep reading for a while.",
+    @tool("xhs_browse", "Open xiaohongshu.com search/explore feed directly via 9222 Chrome CDP (never types in address bar) "
+          "and return a clean JSON list of visible notes (title, author, likes, url). Pass keyword='' for explore feed.",
+          {"keyword": {"type": "string", "description": "搜索关键词，留空打开推荐发现页"}}, [], max_result=3200)
+    async def xhs_browse(a: dict) -> str:
+        kw = str(a.get("keyword") or "").strip()[:40]
+        res = await probe(computer, "feed", kw, timeout=25)
+        st_page = res.get("state") or classify(res)
+        if st_page in WARN_KINDS:
+            await trigger_pause(store, notifier, st_page, res.get("url", ""), res.get("url", ""), sessions=sessions, task_id=task.id)
+            st["stopped"] = True
+            return f"STOP: 页面出现{WARN_CN.get(st_page, st_page)}，已暂停 24 小时，立即 done。"
+        if st_page == "login":
+            st["stopped"] = True
+            store.kv_set("xhs_nurture_note", "小红书主站未登录，请在运营工作台点「打开主站扫码」登录一次")
+            return "NEED_LOGIN: 小红书主站未登录，不要发起接管，直接 done 提示用户扫码。"
+        return json.dumps({"url": res.get("url", ""), "items": res.get("items") or []}, ensure_ascii=False)
+
+    @tool("xhs_open", "Navigate 9222 Chrome directly to a xiaohongshu.com note URL via CDP and return its title, author, "
+          "full body description, and visible comments so you can truly read it before liking or commenting.",
+          {"url": {"type": "string"}}, ["url"], max_result=3200)
+    async def xhs_open(a: dict) -> str:
+        u = str(a.get("url") or "").strip()
+        if not u.startswith("http") or "xiaohongshu.com" not in u:
+            return "REFUSED: 请提供完整的 https://www.xiaohongshu.com/... 链接"
+        res = await probe(computer, "nav_main", u, timeout=25)
+        st_page = res.get("state") or classify(res)
+        if st_page == "unavailable" or res.get("skipped"):
+            return json.dumps({
+                "skipped": True,
+                "url": res.get("url", u),
+                "reason": "该笔记暂时无法在网页端浏览（404 / 仅限 App 查看），非账号风控！请直接跳过这篇，不要调用 xhs_warning，继续用 xhs_open 打开列表里的下一篇笔记。",
+            }, ensure_ascii=False)
+        if st_page in WARN_KINDS:
+            await trigger_pause(store, notifier, st_page, res.get("title", ""), res.get("url", ""), sessions=sessions, task_id=task.id)
+            st["stopped"] = True
+            return f"STOP: 页面出现{WARN_CN.get(st_page, st_page)}，已暂停 24 小时，立即 done。"
+        if st_page == "login":
+            st["stopped"] = True
+            store.kv_set("xhs_nurture_note", "小红书主站未登录，请在运营工作台点「打开主站扫码」登录一次")
+            return "NEED_LOGIN: 小红书主站未登录，不要发起接管，直接 done 提示用户扫码。"
+        return json.dumps({
+            "url": res.get("url", u),
+            "title": res.get("title", ""),
+            "author": res.get("author", ""),
+            "description": (res.get("description") or "")[:1200],
+            "comments": (res.get("comments") or [])[:8],
+            "visible_comments": (res.get("visible_comments") or [])[:8],
+        }, ensure_ascii=False)
+
+    @tool("xhs_like", "Like the currently opened xiaohongshu note via 9222 Chrome CDP (verifies heart icon in DOM) and "
+          "counts toward today's like cap. Always call xhs_open(post_url) first to read the note before liking.",
           {"post_url": {"type": "string"}, "post_title": {"type": "string"}}, ["post_url"])
     async def xhs_like(a: dict) -> str:
-        if ledger.managed(store, task.machine_id):
-            return "REFUSED: 已接管电脑仅执行运营中心授权的发布或回复"
         why = can_act(store, "like")
         if why:
             return f"REFUSED: {why}。不要点赞。"
@@ -723,8 +973,14 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
         url = str(a.get("post_url") or "")
         if store._x("SELECT id FROM xhs_actions WHERE kind='like' AND target_url=? LIMIT 1", (url[:500],)):
             return "REFUSED: 这篇笔记已经点过赞了。"
+        click_res = await probe(computer, "click_like", timeout=15)
+        if click_res.get("ok") is False:
+            return f"FAILED: 当前页面未找到可点击的点赞爱心按钮（{click_res.get('reason') or click_res.get('error') or '请先用 xhs_open 打开笔记详情页'}），本次未计入额度。"
         record(store, "like", target_url=url, task_id=task.id)
         st["like_tokens"].append(time.time())
+        if click_res.get("ok") is True and click_res.get("liked"):
+            note = "（本来就已赞过）" if click_res.get("already_liked") else "（已通过 CDP 真实点亮红心）"
+            return f"OK: 点赞成功{note}，今日剩余 {remaining(store, 'like')} 个，无需再手动点爱心，继续阅读下一篇即可。"
         return f"OK: 可以点赞这一篇（今日剩余 {remaining(store, 'like')} 个）。点一次爱心，然后继续正常浏览。"
 
     @tool("xhs_draft", "Save a draft for the user to approve. kind=comment (on someone else's post), reply (to a comment on "
@@ -737,10 +993,10 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
            "media": {"type": "array", "items": {"type": "string"}, "description": "post images/video paths on this computer"}},
           ["kind", "text"])
     async def xhs_draft(a: dict) -> str:
-        if ledger.managed(store, task.machine_id):
-            return "REFUSED: 此电脑已由运营中心管理，请从对应账号创建内容"
+        if a.get("kind") == "post" and ledger.managed(store, task.machine_id):
+            return "REFUSED: 笔记发布已合并到运营工作台，请从运营中心创建并发布；本会话仅用于点赞、评论和回复互动"
         parent = str(a.get("parent_id") or "")[:100]
-        snap = await probe(computer) if a.get("kind") == "reply" else {}
+        snap = await probe(computer, "state_main") if a.get("kind") == "reply" else {}
         owner = str(snap.get("owner") or "")
         question = next((r["content"] for r in snap.get("visible_comments", []) if r["comment_id"] == parent), "")
         verified = (classify(snap) == "ok" and question and not REVIEW.search(question)
@@ -754,6 +1010,8 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
         d = r["draft"]
         if d["status"] == "approved":
             return f"SAVED {d['id']} (auto-approved reply: call xhs_begin with this id to send it)"
+        pend_n = len(drafts(store, "pending", 100))
+        await notify_pending_comments(store, notifier, pend_n, d.get("target_title") or "", d.get("text") or "", task_id=task.id)
         return f"SAVED {d['id']} (pending; call xhs_review when you have drafted this session's batch)"
 
     @tool("xhs_review", "Send this session's pending drafts to the user for approval (L3 card + push; the user can edit, "
@@ -765,6 +1023,11 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
         mine = [d for d in drafts(store, "pending", 200) if d["task_id"] == task.id and (not ids or d["id"] in ids)]
         if not mine:
             return "没有待审核的草稿。"
+        await notify_pending_comments(
+            store, notifier, len(mine),
+            mine[0].get("target_title") or "", mine[0].get("text") or "",
+            task_id=task.id, force=True,
+        )
         payload = {"kind": "xhs_review", "confirm_timeout_s": REVIEW_TIMEOUT_S, "count": len(mine),
                    "drafts": [{"id": d["id"], "kind": d["kind"], "kind_cn": KIND_CN[d["kind"]], "target_title": d["target_title"],
                                "target_url": d["target_url"], "target_excerpt": d["target_excerpt"], "title": d["title"],
@@ -823,8 +1086,8 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
         bad = await page_ok()
         if bad:
             return bad
-        if not d.get("social_id") and ledger.managed(store, task.machine_id):
-            return "REFUSED: 此电脑已由运营中心管理，请从对应账号审核"
+        if d["kind"] == "post" and not d.get("social_id") and ledger.managed(store, task.machine_id):
+            return "REFUSED: 笔记发布已由运营中心管理，请在运营工作台发布"
         if not ledger.active(store, d, task.prompt):
             return "REFUSED: 运营中心任务已失效或账号已暂停"
         if st.get("armed") or (d["machine"] and d["machine"] != task.machine_id):
@@ -832,7 +1095,7 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
         if d["kind"] == "reply" and not (d["parent_id"] and d["owner_id"]):
             return "REFUSED: 缺少原评论或账号标识，请人工处理"
         if d["owner_id"]:
-            snap = await probe(computer)
+            snap = await probe(computer, "state_main" if d["kind"] != "post" else "state")
             if snap.get("owner") != d["owner_id"] or (d["kind"] == "reply" and not ledger.parent(
                     snap, d["target_url"], d["parent_id"], d["owner_id"])):
                 return "REFUSED: 请先打开正确账号和原评论，核对后再提交"
@@ -881,7 +1144,17 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
            "detail": {"type": "string"}}, ["kind"])
     async def xhs_warning(a: dict) -> str:
         k = str(a.get("kind") or "other")
-        await trigger_pause(store, notifier, k if k in WARN_CN else "other", str(a.get("detail") or ""),
+        detail = str(a.get("detail") or "")
+        # Never pause 24h for a single unavailable/404/App-only post!
+        if re.search(r"404|暂时无法浏览|扫码查看|300031|页面不见了|仅限\s*App", detail, re.I):
+            return "SKIP: 这只是单篇笔记无法在网页端浏览（404 / 仅限 App 查看），不是账号风控，无需暂停！请直接跳过这篇去浏览下一篇笔记。"
+        try:
+            snap = await probe(computer, "state_main", timeout=10)
+            if classify(snap) == "unavailable":
+                return "SKIP: 当前只是单篇笔记 404 / 无法在网页端浏览，不是账号风控，无需暂停！请直接跳过这篇去浏览下一篇笔记。"
+        except Exception:
+            pass
+        await trigger_pause(store, notifier, k if k in WARN_CN else "other", detail,
                             sessions=sessions, task_id=task.id)
         st["stopped"] = True
         st["armed"] = None
@@ -1106,13 +1379,15 @@ def guard(executor, store, state: dict, notifier=None, computer=None, sessions=N
 
 
 # ----------------------------------------------------------------------------- routes
-def overview(store) -> dict:
+def overview(store, sessions=None) -> dict:
     ensure_tables(store)
     s = settings(store)
     plan = store.kv_get("xhs_plan") or {}
     now = time.time()
     ms = store.machines()
     return {"settings": s, "managed": ledger.managed(store, machine_of(store)), "machine_id": machine_of(store), "default_machine": default_machine(store),
+            "nurture_note": store.kv_get("xhs_nurture_note") or "",
+            "active_task": active_xhs_task(store, sessions),
             "machines": [{"id": m["id"], "name": m.get("name") or m["id"], "cloud": (m.get("provider") or "") == "instabox"} for m in ms],
             "counts": counts(store), "caps": s["caps"], "pause": pause_state(store),
             "next_runs": [x for x in sorted(plan.get("slots") or []) if x > now][:6], "in_window": in_window(s),
@@ -1138,7 +1413,7 @@ def mount(app, store, sessions, notifier, auth) -> None:
 
     @app.get("/api/xhs", dependencies=dep)
     async def xhs_get():
-        return overview(store)
+        return overview(store, sessions)
 
     @app.put("/api/xhs/settings", dependencies=dep)
     async def xhs_put(body: dict):
@@ -1195,16 +1470,19 @@ def mount(app, store, sessions, notifier, auth) -> None:
 
     @app.post("/api/xhs/run", dependencies=dep)
     async def xhs_run():
-        if ledger.managed(store, machine_of(store)):
-            raise HTTPException(409, "已由自媒体运营中心管理，请在那里安排发布或回复")
         if pause_state(store):
             raise HTTPException(409, "已暂停（页面出现过警告），到期前不能运行；可以先点「解除暂停」")
         if live_xhs_task(sessions):
-            raise HTTPException(409, "已经有一个小红书会话在进行")
+            raise HTTPException(409, "已经有一个小红书互动养号会话在进行")
         try:
             return await start_session(store, sessions)
         except (RuntimeError, KeyError) as e:
             raise HTTPException(409, str(e))
+
+    @app.post("/api/xhs/stop", dependencies=dep)
+    async def xhs_stop():
+        n = await stop_live(sessions)
+        return {"ok": True, "stopped": n}
 
     @app.post("/api/xhs/pause", dependencies=dep)
     async def xhs_pause(body: dict):

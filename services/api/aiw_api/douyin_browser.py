@@ -174,6 +174,8 @@ def classify(snap: dict) -> str:
     alerts = " ".join(snap.get("alerts") or [])
     head = f"{title} {alerts}"
     body = snap.get("text") or ""
+    if re.search(r"接收短信|短信验证|手机验证|实名认证|身份验证|为确保是本人操作|请输入当前手机号", head):
+        return "verify"
     if CAPTCHA_URL.search(url) or CAPTCHA_TXT.search(head) or snap.get("captcha_frame"):
         return "captcha"
     if RATE_TXT.search(head):
@@ -190,17 +192,18 @@ def classify(snap: dict) -> str:
     return "ok"
 
 
-def owner_matches(expected: str, snap: dict) -> bool:
-    """Verify the logged-in Douyin account matches configured identity (抖音号 or nickname).
-    If the current subpage (e.g. upload view) doesn't display the sidebar ID, allow when no mismatch is observed."""
-    exp = (expected or "").strip().casefold()
-    if not exp:
+def owner_matches(expected: str, snap: dict, expected_name: str = "") -> bool:
+    """Verify the logged-in Douyin account matches configured identity (抖音号) or nickname.
+    Subpages like /content/post/video often display only @nickname without the numeric Douyin ID."""
+    def _n(v: str) -> str:
+        return (v or "").strip().lstrip("@").casefold()
+    wants = {w for w in (_n(expected), _n(expected_name)) if w}
+    if not wants:
         return True
-    obs_id = (snap.get("owner") or "").strip().casefold()
-    obs_name = (snap.get("owner_name") or "").strip().casefold()
-    if not obs_id and not obs_name:
+    obs = {o for o in (_n(snap.get("owner") or ""), _n(snap.get("owner_name") or "")) if o}
+    if not obs:
         return True
-    return exp in (obs_id, obs_name)
+    return bool(wants & obs)
 
 
 def probe_command(sub: str = "state", extra: str = "") -> str:
@@ -235,6 +238,54 @@ async def probe(computer, sub: str = "state", extra: str = "", timeout: float = 
 
 async def open_creator(computer, url: str = CREATOR_HOME) -> dict:
     return await probe(computer, "open", url, timeout=20)
+
+
+async def publish_workflow(computer, account: dict, job: dict, assets: list[str], on_step=None) -> dict:
+    """Run the 3-phase deterministic CDP publish/draft workflow on local VM Chrome with live progress checkpoints."""
+    from .social.content import extract_hashtags, strip_hashtags
+    raw_text = job.get("text") or ""
+    tags = extract_hashtags(raw_text)
+    body_plain = strip_hashtags(raw_text) if tags else raw_text
+    payload: dict[str, Any] = {
+        "kind": job.get("kind") or "post",
+        "title": (job.get("title") or "").strip()[:30],
+        "body": body_plain,
+        "hashtags": tags,
+        "files": _media_paths(assets),
+        "identity": account.get("identity") or "",
+        "account_name": account.get("name") or "",
+        "steps": [],
+    }
+
+    def _emit(stage: str, steps: list[str], extra: dict | None = None):
+        if on_step:
+            try:
+                on_step(stage, steps, extra or {})
+            except Exception:
+                pass
+
+    def _b64(d: dict) -> str:
+        return base64.b64encode(json.dumps(d, ensure_ascii=False).encode("utf-8")).decode("ascii")
+
+    # Phase 1: preflight + open upload page + inject media
+    _emit("uploading", ["preflight:start"])
+    r1 = await probe(computer, "wf_upload", _b64(payload), timeout=65)
+    if not r1.get("ok"):
+        return r1
+    payload["steps"] = list(r1.get("steps") or [])
+
+    # Phase 2: wait transcode + fill title/body + mount blue #hashtags
+    _emit("filling", payload["steps"])
+    r2 = await probe(computer, "wf_fill", _b64(payload), timeout=165)
+    if not r2.get("ok"):
+        return r2
+    payload["steps"] = list(r2.get("steps") or [])
+    payload["tags_mounted"] = list(r2.get("tags_mounted") or [])
+
+    # Phase 3: click publish ONCE + verify on content/manage
+    _emit("submitting", payload["steps"], {"tags_mounted": payload["tags_mounted"]})
+    r3 = await probe(computer, "wf_submit", _b64(payload), timeout=75)
+    return r3
 
 
 async def check_page(store, notifier, computer, sessions=None, task_id: Optional[str] = None) -> tuple[str, dict]:
@@ -272,10 +323,13 @@ def _text_matches(armed: dict, typed_text: str) -> bool:
     s = "".join((typed_text or "").split())
     if not s:
         return True
+    from .social.content import strip_hashtags
+    raw_text = armed.get("text") or ""
     allowed_parts = [
         "".join((armed.get("title") or "").split()),
-        "".join((armed.get("text") or "").split()),
-        "".join(((armed.get("title") or "") + (armed.get("text") or "")).split()),
+        "".join(raw_text.split()),
+        "".join(strip_hashtags(raw_text).split()),
+        "".join(((armed.get("title") or "") + raw_text).split()),
     ]
     return any(p and (s in p or p in s) for p in allowed_parts)
 
@@ -374,12 +428,15 @@ def task_tools(store, notifier, task, computer, confirm, sessions, social=None) 
             return f"REFUSED: 页面出现 {WARN_CN.get(state, state)}，已暂停 24 小时，请立即 done。"
         if state == "login":
             return "REFUSED: 未登录抖音创作者中心，请调用 request_takeover 让用户扫码登录。"
-        if state == "ok" and not owner_matches(acc["identity"], snap):
-            return f"REFUSED: 当前登录抖音号（{snap.get('owner') or snap.get('owner_name')}）与账号配置（{acc['identity']}）不一致，禁止串号操作。"
+        if state == "ok" and not owner_matches(acc["identity"], snap, acc.get("name", "")):
+            return f"REFUSED: 当前登录抖音号（{snap.get('owner') or snap.get('owner_name')}）与账号配置（{acc['name']} / {acc['identity']}）不一致，禁止串号操作。"
 
+        from .social.content import extract_hashtags, strip_hashtags
         paths = _media_paths(j["assets"])
         is_video = any(p.endswith(".mp4") for p in paths)
-        st.update(armed={**j, "media_paths": paths, "account_identity": acc["identity"]}, typed=False, submitted=False)
+        tags = extract_hashtags(j["text"]) if j["kind"] in ("post", "draft") else []
+        body_plain = strip_hashtags(j["text"]) if tags else j["text"]
+        st.update(armed={**j, "media_paths": paths, "account_identity": acc["identity"], "account_name": acc.get("name", "")}, typed=False, submitted=False)
         out: dict[str, Any] = {
             "id": j["id"],
             "kind": j["kind"],
@@ -391,11 +448,19 @@ def task_tools(store, notifier, task, computer, confirm, sessions, social=None) 
             target_url = CREATOR_UPLOAD_VIDEO if is_video else CREATOR_UPLOAD_IMAGE
             action_word = "存草稿" if j["kind"] == "draft" else "发布"
             out["upload_url"] = target_url
+            if tags:
+                out["body_without_tags"] = body_plain
+                out["hashtags"] = ["#" + t for t in tags]
+            tag_tip = (
+                f"填完正文（body_without_tags）后，逐个输入 hashtags（{' '.join('#' + t for t in tags)}），每输入一个 `#话题` 后等联想下拉出现并点选或按回车/空格使其变成蓝色话题标签；"
+                if tags else
+                "原样填入 title 和 text（简介/描述），不要擅自改写；"
+            )
             out["how"] = (
-                f"1. 打开 {target_url}；"
-                f"2. 上传 media 中的文件（{'1 个 MP4 视频' if is_video else '全部图片，按顺序'}）；"
-                f"3. 等待上传处理完成，原样填入 title 和 text（简介/描述），不要擅自改写；"
-                f"4. 停顿几秒核对预览，只点击一次「{action_word}」；"
+                f"1. 打开 {target_url}（等页面加载完成）；"
+                f"2. 直接调用 douyin_upload() 自动把 media 里的文件注入页面上传框（{'1 个 MP4 视频' if is_video else '全部图片'}），**严禁手动点击“上传视频”弹出系统文件选择框**；"
+                f"3. 等待上传处理完成，填入 title，{tag_tip}"
+                f"4. 停顿几秒核对预览与话题标签，只点击一次「{action_word}」；"
                 f"5. 完成后打开 {CREATOR_MANAGE} 核实作品已出现，再调用 douyin_done。"
             )
         else:
@@ -410,6 +475,25 @@ def task_tools(store, notifier, task, computer, confirm, sessions, social=None) 
                 f"4. 看到回复出现后调用 douyin_done。"
             )
         return json.dumps(out, ensure_ascii=False)
+
+    @_tool(
+        "douyin_upload",
+        "Directly attach the armed job's approved MP4/image files to the creator.douyin.com upload page via Chrome DevTools (no OS file picker dialog). Call after opening upload_url.",
+        {}, [],
+    )
+    async def douyin_upload(_a: dict) -> str:
+        if pause_state(store) or st.get("stopped"):
+            return "REFUSED: 抖音运营当前处于暂停状态。"
+        armed = st.get("armed")
+        if not armed:
+            return "REFUSED: 请先调用 douyin_begin 获取任务素材。"
+        paths = armed.get("media_paths") or []
+        if not paths:
+            return "REFUSED: 当前任务没有可上传的素材文件。"
+        res = await probe(computer, "upload", json.dumps(paths, ensure_ascii=False), timeout=25)
+        if res.get("uploaded"):
+            return json.dumps({"ok": True, **res, "next": "素材已自动注入上传，请等待页面转码/预览出现后填写标题、正文与 #话题。"}, ensure_ascii=False)
+        return json.dumps({"ok": False, **res}, ensure_ascii=False)
 
     @_tool(
         "douyin_done",
@@ -710,7 +794,7 @@ def guard(executor, store, st: dict, notifier=None, computer=None, sessions=None
                         return ToolOutcome(name, None, False, Decision(RiskLevel.L4, "任务状态异常"), error="无法核验运营任务状态")
                 if computer is not None:
                     state, snap = await check_page(store, notifier, computer, sessions, task_id)
-                    if state != "ok" or not owner_matches(armed.get("account_identity", ""), snap):
+                    if state != "ok" or not owner_matches(armed.get("account_identity", ""), snap, armed.get("account_name", "")):
                         return ToolOutcome(name, None, False, Decision(RiskLevel.L4, "账号或页面状态不匹配"), error="请核对登录账号或接管处理")
                 st["submitted"] = True
 

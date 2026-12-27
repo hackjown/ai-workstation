@@ -7,15 +7,23 @@ from collections import Counter
 
 from .assets import Library
 from .channels import Channels, Manual, Rejected, VIDEO_DATA, is_douyin_browser
-from .content import classify, compose, local, agenda
+from .content import (
+    classify,
+    compose,
+    extract_published_experience,
+    local,
+    agenda,
+    merge_experience_into_knowledge,
+)
 from .queue import Queue, allowed, pack, identity, job_view
+from .research import research_topic
 
 log = logging.getLogger("aiw.social")
 
 
 class Social(Queue):
     def __init__(self, store, box, sessions, root, studio, llm, notifier):
-        super().__init__(store, Library(root, studio))
+        super().__init__(store, Library(root, studio, store=store, secrets=box))
         self.channels = Channels(store, box, sessions, self.lib)
         self.llm, self.notifier = llm, notifier
         self.tasks = {}
@@ -23,12 +31,17 @@ class Social(Queue):
 
     def public(self, a):
         c = self.channels.credentials(a)
-        browser = is_douyin_browser(a)
-        scopes = sorted(self.channels.scopes(a)) if a["platform"] == "douyin" and not browser else []
+        dy_browser = is_douyin_browser(a)
+        xhs_browser = a["platform"] == "xhs" and bool(a.get("machine"))
+        browser = dy_browser or xhs_browser
+        scopes = sorted(self.channels.scopes(a)) if a["platform"] == "douyin" and not dy_browser else []
         guard_pause = None
-        if browser:
+        if dy_browser:
             from .. import douyin_browser as dyb
             guard_pause = dyb.pause_state(self.s)
+        elif xhs_browser:
+            from .. import xhs
+            guard_pause = xhs.pause_state(self.s)
         return {**a, "bound": bool(a["machine"]) if (a["platform"] == "xhs" or browser) else bool(c),
                 "scopes": ",".join(scopes), "expires": c.get("expires", 0),
                 "authorized": True if browser else bool(c.get("refresh") or c.get("token")),
@@ -36,10 +49,37 @@ class Social(Queue):
                 "guard_paused": bool(guard_pause),
                 "guard_reason": (guard_pause or {}).get("reason", "")}
 
-    async def notify(self, a, note):
+    async def notify(self, a, note, *, kind: str = "social", tab: str = "", title_hint: str = ""):
         if self.notifier:
             try:
-                await self.notifier.notify("social", "运营中心 · " + a["name"], note[:180], deep="social/" + a["id"])
+                text = str(note or "")
+                eff_kind = kind
+                eff_tab = tab
+                if not eff_tab:
+                    if any(w in text for w in ("评论", "收件箱", "回复")):
+                        eff_tab = "inbox"
+                    elif any(w in text for w in ("近 7 天", "复盘", "本周目标")):
+                        eff_tab = "report"
+                    else:
+                        eff_tab = "studio"
+                if eff_kind == "social" and eff_tab == "inbox":
+                    eff_kind = "social_comment"
+                suffix = title_hint
+                if not suffix:
+                    if any(w in text for w in ("自动提交发布", "作品已核实", "发布成功")):
+                        suffix = "作品已发布成功"
+                    elif any(w in text for w in ("验证", "风控", "暂停", "滑块", "扫码", "未完成", "结果未知")):
+                        suffix = "触发验证请处理"
+                    elif eff_tab == "inbox":
+                        suffix = "有新评论待审核"
+                    elif eff_tab == "report":
+                        suffix = "今日运营复盘"
+                    elif "待审核" in text:
+                        suffix = "新稿待审核"
+                title = f"运营 · {a['name']}" + (f" · {suffix}" if suffix else "")
+                deep = f"social/{a['id']}" + (f"?tab={eff_tab}" if eff_tab and eff_tab != "studio" else "")
+                level = "timeSensitive" if (eff_kind == "social_comment" or suffix in ("触发验证请处理", "新稿待审核")) else None
+                await self.notifier.notify(eff_kind, title, text[:180], deep=deep, level=level)
             except Exception:
                 log.warning("social notification unavailable")
 
@@ -80,6 +120,8 @@ class Social(Queue):
         except Exception as exc:
             status, note = "uncertain", "结果未知，请先核对平台，禁止重发 · " + type(exc).__name__
         if self.finish(jid, "working", status, result, note):
+            if status == "published" and j["kind"] == "post":
+                self.schedule_experience_harvest(jid)
             await self.notify(a, note or result.get("evidence") or "已提交，等待平台结果")
         return True
 
@@ -99,6 +141,8 @@ class Social(Queue):
             self.s._x("UPDATE social_jobs SET next_check=? WHERE id=?", (time.time()+120, jid))
         elif self.finish(jid, "reviewing", status, data):
             post = j["receipt"].get("post") or data.get("post") or (data.get("url", "").split("?")[0] if a["platform"] == "xhs" else "")
+            if status == "published" and j["kind"] == "post":
+                self.schedule_experience_harvest(jid)
             if status == "published" and post and a["read_comments"] and j["kind"] == "post":
                 self.watch(a["id"], post, 0)
             await self.notify(a, "作品已核实" if status == "published" else "请查看发布结果")
@@ -224,7 +268,8 @@ class Social(Queue):
         return {"day": str(today), "counts": counts, "week": len(week), "target": a["target"],
                 "metrics": metrics, "summary": tip, "ranking": ranking[:12], "trends": trends}
 
-    async def generate(self, a, topic, source, due, campaign=None, daily=False):
+    async def generate(self, a, topic, source, due, campaign=None, daily=False, *,
+                       style="", cover_title="", cta_question=None, cta_label="评论区聊聊"):
         if a["paused"] or a["mode"] == "observe":
             raise ValueError("请退出观察模式并解除暂停")
         report = self.report(a, time.time())
@@ -233,29 +278,322 @@ class Social(Queue):
             if not ranking or (daily and ranking[0]["score"] < 0):
                 raise ValueError("请补充未覆盖的选题")
             topic = ranking[0]["topic"]
-        d = await asyncio.wait_for(compose(self.llm, a, topic, source, report["summary"]), 120)
+        research: dict = {"summary": "", "queries": [], "sources": []}
+        try:
+            research = await asyncio.wait_for(
+                research_topic(self.llm, self.s, self.lib.secrets, topic, a["platform"], a.get("persona") or "", source),
+                30,
+            )
+        except Exception as e:
+            log.warning("social topic web research skipped (%s): %s", topic[:30], type(e).__name__)
+        d = await asyncio.wait_for(
+            compose(self.llm, a, topic, source, report["summary"], web_context=research.get("summary") or ""),
+            180,
+        )
         d["due"] = due
         if self.account(a["id"])["version"] != a["version"]:
             raise ValueError("账号策略已更新")
         render_err = ""
+        render_meta: dict = {}
+        if research.get("queries"):
+            render_meta["research_queries"] = research["queries"]
+        if research.get("sources"):
+            render_meta["research_sources"] = research["sources"][:8]
         if a["render"]:
+            recent_styles = [
+                j["receipt"].get("video_style")
+                for j in self.jobs(a["id"])[:6]
+                if j["receipt"].get("video_style")
+            ]
             try:
-                d["assets"] = [await self.lib.render(
+                asset_key, media_meta = await self.lib.render_with_meta(
                     a["platform"], d["title"], d["script"] or d["text"],
                     video_seconds=int(a.get("video_seconds") or 30),
                     persona_photos=a.get("persona_photos") or [],
-                )]
+                    account_name=a.get("name") or "",
+                    style=(style or a.get("video_style") or "auto"),
+                    voice_profile=a.get("voice_profile") or "male",
+                    topic=topic,
+                    recent_styles=recent_styles,
+                    cover_title=cover_title,
+                    cta_question=cta_question,
+                    cta_label=cta_label or "评论区聊聊",
+                )
+                render_meta.update(media_meta or {})
+                d["assets"] = render_meta.get("carousel_assets") or [asset_key]
             except Exception as e:
                 log.warning("social render failed for %s (%s): %s", a["name"], a["platform"], e)
                 render_err = str(e)[:180] or type(e).__name__
-                # Keep the generated copy & script as a pending draft so the user doesn't lose it
                 daily = False
         j = self.create(a, d, campaign=campaign, auto=daily)
+        if render_meta:
+            receipt = {**j["receipt"], **render_meta}
+            self.s.update("social_jobs", j["id"], receipt=pack(receipt))
+            j = self.job(j["id"])
         if render_err:
             self.s.update("social_jobs", j["id"], note=f"文案已生成，但自动生成素材失败（{render_err}），请手动上传素材或检查生视频服务")
             j = self.job(j["id"])
         await self.notify(a, "新稿已排期" if j["automatic"] else ("新稿待审核（素材生成失败）" if render_err else "新稿待审核"))
         return j
+
+    async def restyle(self, jid, *, style="auto", cover_title=None, cta_question=None, cta_label=None):
+        """Instantly re-render cover title, subtitle style, and ending CTA on an existing video without spending video credits."""
+        from .assets import apply_video_overlay
+        from .content import extract_spoken_line, pick_video_style, split_video_segments, video_plan
+        j = self.job(jid)
+        if j["status"] not in ("pending", "scheduled", "manual", "failed"):
+            raise ValueError("仅待审核或未发布的视频支持更换封面风格")
+        a = self.account(j["account"])
+        receipt = dict(j["receipt"])
+        raw_key = receipt.get("raw_asset")
+        if not raw_key:
+            mp4s = [k for k in j["assets"] if k.endswith(".mp4")]
+            if not mp4s:
+                raise ValueError("该稿件没有可重压制的 MP4 视频")
+            raw_key = mp4s[0]
+        raw_path = self.lib.path(raw_key)
+        if not raw_path.is_file():
+            raise ValueError("找不到原始视频底片")
+
+        eff_title = (cover_title if cover_title is not None and cover_title.strip() else (receipt.get("cover_title") or j["title"])).strip()
+        prev_style = receipt.get("video_style") or ""
+        chosen_style = pick_video_style(style or "auto", topic=j.get("topic") or "", title=eff_title,
+                                        recent_styles=[prev_style] if prev_style else [])
+        spoken_lines = receipt.get("spoken_lines")
+        if not spoken_lines:
+            clips, _, _ = video_plan(int(a.get("video_seconds") or 30))
+            spoken_lines = [extract_spoken_line(seg) for seg in split_video_segments(j.get("script") or "", clips)]
+        eff_q = cta_question.strip() if (cta_question is not None and cta_question.strip()) else receipt.get("cta_question")
+        eff_cta = (cta_label.strip() if cta_label is not None and cta_label.strip() else (receipt.get("cta_label") or "评论区聊聊"))[:16]
+
+        styled_bytes = await asyncio.to_thread(
+            apply_video_overlay,
+            raw_path.read_bytes(),
+            receipt.get("video_meta"),
+            title=eff_title,
+            spoken_lines=spoken_lines,
+            style=chosen_style,
+            account_name=a.get("name") or "",
+            cta_question=eff_q,
+            cta_label=eff_cta,
+        )
+        new_key = await asyncio.to_thread(self.lib.save, styled_bytes, True)
+        receipt.update(
+            raw_asset=raw_key,
+            video_style=chosen_style,
+            cover_title=eff_title,
+            cta_question=eff_q or "",
+            cta_label=eff_cta,
+            spoken_lines=spoken_lines,
+        )
+        fp = self.fingerprint(a["id"], j["kind"], {**j, "assets": [new_key]}, j["origin"])
+        with self.tx() as db:
+            db.execute(
+                "UPDATE social_jobs SET assets=?,receipt=?,fingerprint=?,status='pending',automatic=0,"
+                "revision=revision+1,updated=?,note='' WHERE id=?",
+                (pack([new_key]), pack(receipt), fp, time.time(), jid),
+            )
+            self.event(db, a["id"], jid, "更换风格", chosen_style)
+        return self.job(jid)
+
+    async def update_hashtags(self, jid, *, hashtags: str = "", auto: bool = False):
+        """Update or AI-generate #话题 tags on an existing post/draft without regenerating media."""
+        from .content import apply_hashtags, generate_hashtags, normalize_hashtags
+        j = self.job(jid)
+        if j["kind"] not in ("post", "draft"):
+            raise ValueError("仅作品或草稿支持设置话题")
+        if j["status"] not in ("pending", "scheduled", "manual", "failed"):
+            raise ValueError("当前状态不可修改话题")
+        a = self.account(j["account"])
+        if auto:
+            tags = await asyncio.wait_for(
+                generate_hashtags(self.llm, a, j["title"], j["text"], j.get("script") or ""),
+                45,
+            )
+        else:
+            tags = normalize_hashtags(hashtags)
+        new_text = apply_hashtags(j["text"], tags)
+        fp = self.fingerprint(a["id"], j["kind"], {**j, "text": new_text}, j["origin"])
+        tag_str = " ".join("#" + t for t in tags) or "已清空"
+        with self.tx() as db:
+            db.execute(
+                "UPDATE social_jobs SET text=?,fingerprint=?,status='pending',automatic=0,"
+                "revision=revision+1,updated=?,note='' WHERE id=?",
+                (new_text, fp, time.time(), jid),
+            )
+            self.event(db, a["id"], jid, "更新话题", tag_str)
+        return self.job(jid)
+
+    def reopen(self, jid):
+        """Return an unconfirmed / failed / manual / scheduled job back to pending so the user can edit, add tags, or restyle."""
+        j = self.job(jid)
+        if j["status"] not in ("uncertain", "failed", "manual", "reviewing", "scheduled"):
+            raise ValueError("当前状态不支持退回重新编辑")
+        tid = (j.get("receipt") or {}).get("task") or ""
+        if j["status"] == "reviewing" and tid:
+            trow = self.s.get("tasks", tid)
+            if trow and trow.get("status") in ("queued", "running", "waiting", "pending"):
+                raise ValueError("本地 VM 任务仍在运行中，请先查看或停止该任务后再退回编辑")
+        receipt = dict(j.get("receipt") or {})
+        receipt.pop("task", None)
+        receipt.pop("evidence", None)
+        with self.tx() as db:
+            db.execute(
+                "UPDATE social_jobs SET status='pending',automatic=0,receipt=?,revision=revision+1,updated=?,note='' WHERE id=?",
+                (pack(receipt), time.time(), jid),
+            )
+            self.event(db, j["account"], jid, "退回编辑", f"原状态 {j['status']}")
+        return self.job(jid)
+
+    def inline_edit(self, jid, *, title: str, text: str, kind: str = ""):
+        """Save title, body + #hashtags, and post/draft kind directly from the Studio workbench."""
+        from .content import LIMITS
+        j = self.job(jid)
+        if j["status"] not in ("pending", "scheduled", "manual", "failed"):
+            raise ValueError("当前状态不可修改文案")
+        a = self.account(j["account"])
+        new_kind = kind if kind in ("post", "draft") else j["kind"]
+        tlim, blim = LIMITS[a["platform"]]
+        title = (title or "").strip()
+        text = (text or "").strip()
+        if not title or len(title) > tlim or not text or len(text) > blim:
+            raise ValueError(f"标题限 1–{tlim} 字，正文（含话题）限 1–{blim} 字")
+        fp = self.fingerprint(a["id"], new_kind, {**j, "title": title, "text": text}, j["origin"])
+        with self.tx() as db:
+            db.execute(
+                "UPDATE social_jobs SET kind=?,title=?,text=?,fingerprint=?,status='pending',automatic=0,"
+                "revision=revision+1,updated=?,note='' WHERE id=?",
+                (new_kind, title, text, fp, time.time(), jid),
+            )
+            self.event(db, a["id"], jid, "精修保存", title[:30])
+        return self.job(jid)
+
+    async def publish_now(self, jid):
+        """One-click approve + immediately start the deterministic publish workflow in background."""
+        from .queue import allowed
+        j = self.job(jid)
+        a = self.account(j["account"])
+        if a["paused"]:
+            raise ValueError("该账号已暂停，请先恢复运营")
+        if j["status"] == "working":
+            return j
+        if j["status"] not in ("pending", "scheduled", "manual", "failed", "uncertain"):
+            raise ValueError(f"当前状态（{j['status']}）不可立即发布")
+        if not allowed(a, j["kind"], False):
+            raise ValueError("当前账号设置未开启发布权限")
+        if is_douyin_browser(a):
+            from .. import douyin_browser as dyb
+            p = dyb.pause_state(self.s)
+            if p:
+                raise ValueError(f"抖音风控暂停中（{p.get('reason') or '请先完成验证'}），请先点击「解除暂停」或完成验证")
+        elif a["platform"] == "xhs" and a.get("machine"):
+            from .. import xhs
+            p = xhs.pause_state(self.s)
+            if p:
+                raise ValueError(f"小红书风控暂停中（{p.get('reason') or '请先完成验证'}），请先点击「解除暂停」或完成验证")
+        now = time.time()
+        receipt = {k: v for k, v in (j.get("receipt") or {}).items() if k not in ("task", "evidence", "verify_detail")}
+        receipt.update(mode="workflow", wf_stage="starting", steps=[])
+        with self.tx() as db:
+            db.execute(
+                "UPDATE social_jobs SET status='scheduled',automatic=0,due=?,receipt=?,revision=revision+1,"
+                "updated=?,fence=?,note='' WHERE id=?",
+                (now, pack(receipt), now, a["version"], jid),
+            )
+            self.event(db, a["id"], jid, "立即发布", "已审核通过并启动发布工作流")
+        asyncio.create_task(self.execute(jid, now))
+        return self.job(jid)
+
+    def schedule_job(self, jid, due: float):
+        """Approve and schedule a job for an explicit future timestamp."""
+        from .queue import allowed
+        j = self.job(jid)
+        a = self.account(j["account"])
+        if j["status"] not in ("pending", "scheduled", "manual", "failed"):
+            raise ValueError("当前状态不可设置排期")
+        if not allowed(a, j["kind"], False):
+            raise ValueError("当前账号设置未开启发布权限")
+        if not due or due <= time.time() + 15:
+            raise ValueError("定时排期请选择未来的发布时间；如需马上发请点「立即发布」")
+        with self.tx() as db:
+            db.execute(
+                "UPDATE social_jobs SET status='scheduled',automatic=0,due=?,revision=revision+1,"
+                "updated=?,fence=?,note='' WHERE id=?",
+                (due, time.time(), a["version"], jid),
+            )
+            self.event(db, a["id"], jid, "定时排期", time.strftime("%m-%d %H:%M", time.localtime(due)))
+        return self.job(jid)
+
+    async def verify_resume(self, jid):
+        """User completed SMS/captcha verification on VM: clear pause, check creator.douyin.com manage list,
+        mark published if found, otherwise return cleanly to pending for 1-click retry."""
+        j = self.job(jid)
+        a = self.account(j["account"])
+        if is_douyin_browser(a):
+            from .. import douyin_browser as dyb
+            dyb.resume(self.s)
+            if a.get("machine"):
+                try:
+                    computer = self.channels.sessions.computer(a["machine"])
+                    snap = await dyb.probe(computer, "check_manage", timeout=25)
+                    if dyb.classify(snap) == "ok" and dyb.owner_matches(a["identity"], snap, a.get("name", "")):
+                        matched = dyb._match_work(j, snap.get("works") or [])
+                        if matched:
+                            ev = {
+                                **dict(j.get("receipt") or {}),
+                                "mode": "workflow",
+                                "task": "",
+                                "wf_stage": "done",
+                                "url": matched.get("url") or "",
+                                "item_id": matched.get("item_id") or "",
+                                "post": matched.get("item_id") or "",
+                                "evidence": "验证完成后已在创作者中心核实发布成功",
+                            }
+                            target_st = "stored" if (matched.get("status") == "draft" and j["kind"] == "draft") else "published"
+                            with self.tx() as db:
+                                db.execute(
+                                    "UPDATE social_jobs SET status=?,receipt=?,note='',revision=revision+1,updated=? WHERE id=?",
+                                    (target_st, pack(ev), time.time(), jid),
+                                )
+                                self.event(db, a["id"], jid, "核实发布", ev.get("url") or matched.get("title") or "")
+                            if target_st == "published" and j["kind"] == "post":
+                                self.schedule_experience_harvest(jid)
+                            return {"job": self.job(jid), "verified": True, "message": "已解除暂停，并在抖音创作者中心核实该作品已发布！"}
+                except Exception:
+                    pass
+        elif a["platform"] == "xhs" and a.get("machine"):
+            from .. import xhs
+            xhs.resume(self.s)
+            try:
+                computer = self.channels.sessions.computer(a["machine"])
+                snap = await xhs.probe(computer, "check_manage", timeout=25)
+                if xhs.classify(snap) == "ok" and xhs.owner_matches(a["identity"], snap, a.get("name", "")):
+                    norm_t = "".join((j.get("title") or "").split())
+                    matched = next((w for w in (snap.get("works") or [])
+                                    if norm_t and (norm_t in "".join((w.get("title") or "").split())
+                                                   or "".join((w.get("title") or "").split()) in norm_t)), None)
+                    if matched:
+                        ev = {
+                            **dict(j.get("receipt") or {}),
+                            "mode": "workflow", "task": "", "wf_stage": "done",
+                            "url": matched.get("url") or "", "item_id": matched.get("item_id") or "",
+                            "post": matched.get("item_id") or "",
+                            "evidence": "验证完成后已在小红书创作者中心核实发布成功",
+                        }
+                        target_st = "stored" if (matched.get("status") == "draft" and j["kind"] == "draft") else "published"
+                        with self.tx() as db:
+                            db.execute(
+                                "UPDATE social_jobs SET status=?,receipt=?,note='',revision=revision+1,updated=? WHERE id=?",
+                                (target_st, pack(ev), time.time(), jid),
+                            )
+                            self.event(db, a["id"], jid, "核实发布", ev.get("url") or matched.get("title") or "")
+                        if target_st == "published" and j["kind"] == "post":
+                            self.schedule_experience_harvest(jid)
+                        return {"job": self.job(jid), "verified": True, "message": "已解除暂停，并在小红书创作者中心核实该笔记已发布！"}
+            except Exception:
+                pass
+        reopened = self.reopen(jid)
+        return {"job": reopened, "verified": False, "message": "已解除风控暂停，未在作品列表检测到该作品，已退回「待精修」可直接点「立即发布」"}
 
     async def gather_metrics(self, a, now):
         if a["platform"] != "douyin":
@@ -328,6 +666,42 @@ class Social(Queue):
             result = str(e)[:140] if type(e) is ValueError else "生成失败，请检查素材与模型"
             await self.notify(a, result)
         self.s.update("social_runs", rid, result=result)
+
+    def schedule_experience_harvest(self, jid: str):
+        """Kick off background extraction of reusable real-world experience from a confirmed published post."""
+        try:
+            self.spawn("learn:" + jid, self.harvest_published_experience, jid)
+        except Exception:
+            pass
+
+    async def harvest_published_experience(self, jid: str) -> list[str]:
+        """Extract concrete reusable tips from a published post and merge into the account knowledge base
+        without bumping account version (so active scheduled jobs keep their fence intact)."""
+        j = self.job(jid)
+        if j.get("kind") != "post" or j.get("status") != "published":
+            return []
+        receipt = dict(j.get("receipt") or {})
+        if receipt.get("experience_learned"):
+            return []
+        a = self.account(j["account"])
+        items = await asyncio.wait_for(extract_published_experience(self.llm, a, j), 35)
+        old_k = a.get("knowledge") or ""
+        new_k = merge_experience_into_knowledge(old_k, items)
+        added = bool(new_k != old_k and items)
+        receipt["experience_learned"] = True
+        receipt["learned_count"] = len(items) if added else 0
+        with self.tx() as db:
+            if added:
+                row = db.execute("SELECT config FROM social_accounts WHERE id=?", (a["id"],)).fetchone()
+                if row:
+                    import json as _json
+                    cfg = _json.loads(row["config"])
+                    cfg["knowledge"] = merge_experience_into_knowledge(cfg.get("knowledge") or "", items)
+                    db.execute("UPDATE social_accounts SET config=? WHERE id=?", (pack(cfg), a["id"]))
+            db.execute("UPDATE social_jobs SET receipt=? WHERE id=?", (pack(receipt), jid))
+            if added:
+                self.event(db, a["id"], jid, "沉淀经验", f"已从已发布作品提取 {len(items)} 条实战经验写入知识库")
+        return items if added else []
 
     def spawn(self, key, func, *args):
         if key in self.tasks or len(self.tasks) >= 12:

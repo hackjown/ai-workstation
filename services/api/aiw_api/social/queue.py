@@ -77,7 +77,7 @@ class Queue:
         r = self.s.get("social_accounts", aid)
         if not r:
             raise ValueError("找不到账号")
-        cfg = {"video_seconds": 30, "persona_photos": []}
+        cfg = {"video_seconds": 30, "persona_photos": [], "video_style": "auto", "voice_profile": "male"}
         cfg.update(json.loads(r["config"]))
         return dict(cfg, id=aid, version=r["version"])
 
@@ -136,8 +136,8 @@ class Queue:
             title, body = LIMITS[a["platform"]]
             if not d["title"] or len(d["title"]) > title or len(d["text"]) > body:
                 raise ValueError(f"标题限 1–{title} 字，正文限 {body} 字")
-            if kind == "draft" and not (a["platform"] == "wechat" or (a["platform"] == "douyin" and a.get("machine"))):
-                raise ValueError("仅微信或抖音个人号（浏览器模式）支持远端草稿箱")
+            if kind == "draft" and not (a["platform"] == "wechat" or (a["platform"] in ("douyin", "xhs") and a.get("machine"))):
+                raise ValueError("仅微信、抖音个人号或小红书（浏览器模式）支持远端草稿箱")
 
     @staticmethod
     def fingerprint(aid, kind, d, origin):

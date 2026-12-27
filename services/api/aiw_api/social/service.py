@@ -240,7 +240,11 @@ class Social(Queue):
         render_err = ""
         if a["render"]:
             try:
-                d["assets"] = [await self.lib.render(a["platform"], d["title"], d["script"] or d["text"])]
+                d["assets"] = [await self.lib.render(
+                    a["platform"], d["title"], d["script"] or d["text"],
+                    video_seconds=int(a.get("video_seconds") or 30),
+                    persona_photos=a.get("persona_photos") or [],
+                )]
             except Exception as e:
                 log.warning("social render failed for %s (%s): %s", a["name"], a["platform"], e)
                 render_err = str(e)[:180] or type(e).__name__

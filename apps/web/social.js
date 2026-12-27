@@ -37,13 +37,14 @@ const socialOpen = (() => {
     return k.endsWith(".mp4") ? `<video controls preload="metadata" class="soc-asset" src="${src}"></video>` :
       `<a href="${src}" target="_blank" rel="noopener"><img class="soc-asset" src="${src}" alt="已绑定的图片"></a>`;
   }).join("");
-  const attach = (keys=[],label="素材") => line(label,
-    (keys.length?choices(files(keys)+tick("keep","保留以上素材",true)):"")+
-    `<input aria-label="${label}" name="files" type="file" accept="image/*,video/mp4" multiple>`,
-    "图片或 MP4；微信首图作封面，抖音个人号支持 1 条视频或 1–10 张图文");
-  async function upload(form,keys) {
-    const out=form.get("keep")?[...(keys||[])]:[];
-    for(const file of form.getAll("files").filter(f=>f.size)) {
+  const attach = (keys=[],label="素材",fileName="files",keepName="keep",accept="image/*,video/mp4",hint="图片或 MP4；微信首图作封面，抖音个人号支持 1 条视频或 1–10 张图文") => line(label,
+    (keys.length?choices(files(keys)+tick(keepName,"保留以上"+label,true)):"")+
+    `<input aria-label="${label}" name="${fileName}" type="file" accept="${accept}" multiple>`,
+    hint);
+  async function upload(form,keys,fileName="files",keepName="keep",limit=10) {
+    const out=form.get(keepName)?[...(keys||[])]:[];
+    for(const file of form.getAll(fileName).filter(f=>f.size)) {
+      if(out.length>=limit)throw Error("最多上传 "+limit+" 个文件");
       const r=await fetch(path+"/assets?video="+file.name.toLowerCase().endsWith(".mp4"),{
         method:"POST",headers:TOKEN?{Authorization:"Bearer "+TOKEN}:{},body:file});
       const x=await r.json();
@@ -91,6 +92,10 @@ const socialOpen = (() => {
         ${area("goal","长期目标与创作原则",x.goal)}
         ${area("topics","候选选题",x.topics,4,"每行一个")}
         ${area("knowledge","可信资料和知识库",x.knowledge,6,"免审问答每行写「问题 => 答案」。敏感问题保留人工审核。")}
+        <div id="socDouyinVideo" ${plat!=="douyin"?"hidden":""}>
+          ${line("抖音视频时长",`<select aria-label="抖音视频时长" name="video_seconds">${opt({"10":"10 秒（单段快节奏，≤26字口播）","15":"15 秒（单段精炼，≤42字口播）","30":"30 秒（3段×10秒自动拼接·推荐）","45":"45 秒（3段×15秒自动拼接·深度口播）"},String(x.video_seconds||30))}</select>`,"按时长严格控制每段口播字数并在结尾留气口，避免话没说完截断；30/45 秒自动分段生成并用 ffmpeg 无缝拼接。")}
+          ${attach(x.persona_photos||[],"真人出镜照片","persona_files","keep_persona","image/*","最多 3 张清晰真人正面/半身照。AI 生成视频时会严格锁定你的五官不变，服装可根据分镜场景自然切换。")}
+        </div>
         ${attach(x.assets,"默认素材")}
         <div class="savebar"><span class="note">修改策略需重新审核排期，已提交的请求无法撤回。</span>
           ${fresh&&a?btn("tab","放弃添加","account"):""}${submit(x.id?"保存策略":"添加账号")}</div>
@@ -247,12 +252,14 @@ const socialOpen = (() => {
       case "account":{
         const x=fresh?null:a;
         const assets=await upload(f,x?.assets);
-        delete v.keep;delete v.files;
+        const persona_photos=await upload(f,x?.persona_photos||[],"persona_files","keep_persona",3);
+        delete v.keep;delete v.files;delete v.keep_persona;delete v.persona_files;
         for(const k of ["paused","publish","reply","read_comments","generate","render"]) v[k]=f.has(k);
-        for(const k of ["target","post_cap","reply_cap"])v[k]=Number(v[k]);
+        for(const k of ["target","post_cap","reply_cap","video_seconds"])v[k]=Number(v[k]||0);
+        if(![10,15,30,45].includes(v.video_seconds))v.video_seconds=30;
         if((v.mode==="auto"||v.mode==="semi"||v.render)&&!confirm("确认启用所选自动操作和模型策略？自动回复、发布和付费生成将按勾选项执行。"))return;
         const saved=await req(x?"PUT":"POST","/accounts"+(x?"/"+x.id+"?version="+x.version:""),
-          {...v,platform:x?.platform||v.platform,weekdays:f.getAll("weekdays").map(Number),assets});
+          {...v,platform:x?.platform||v.platform,weekdays:f.getAll("weekdays").map(Number),assets,persona_photos});
         await reload(saved.id);notice("已保存账号");return;
       }
       case "mini":await req("POST","/accounts/"+a.id+"/mini-grant",v);break;
@@ -407,6 +414,8 @@ const socialOpen = (() => {
       if(ev.target.name==="platform"){
         q("#socMachine").hidden=ev.target.value==="wechat";
         if(q("#socMachine").hidden)q("[name=machine]").value="";
+        const dv=q("#socDouyinVideo");
+        if(dv)dv.hidden=ev.target.value!=="douyin";
       }
       if(ev.target.id==="socialStatus"){filter=ev.target.value;render()}
       if(ev.target.id==="socialAccount")task(()=>{tab="home";filter=day="";return reload(ev.target.value)});

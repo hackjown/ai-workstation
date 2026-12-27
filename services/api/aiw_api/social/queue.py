@@ -77,13 +77,18 @@ class Queue:
         r = self.s.get("social_accounts", aid)
         if not r:
             raise ValueError("找不到账号")
-        return dict(json.loads(r["config"]), id=aid, version=r["version"])
+        cfg = {"video_seconds": 30, "persona_photos": []}
+        cfg.update(json.loads(r["config"]))
+        return dict(cfg, id=aid, version=r["version"])
 
     def accounts(self):
         return [self.account(r["id"]) for r in self.s._x("SELECT id FROM social_accounts ORDER BY created_at")]
 
     def configure(self, data: Account, aid=None, version=None):
         self.lib.check(data.assets)
+        self.lib.check(data.persona_photos)
+        if any(not k.endswith(".jpg") for k in data.persona_photos):
+            raise ValueError("真人出镜照片仅支持图片格式")
         if not data.identity:
             raise ValueError("请填写平台账号标识")
         if data.platform in ("xhs", "douyin") and data.machine and not self.s.get("machines", data.machine):

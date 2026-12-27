@@ -156,7 +156,7 @@ struct SocialView: View {
                 ForEach(j["assets"] as? [String] ?? [], id: \.self) { key in
                     if let url = api.url("/api/social/assets/" + key, query: [URLQueryItem(name: "token", value: api.token)]) {
                         if key.hasSuffix(".mp4") { SocialClip(url: url) }
-                        else { AsyncImage(url: url) { $0.resizable().scaledToFit() } placeholder: { Text("正在加载预览") } }
+                        else { SocialPhoto(url: url) }
                     }
                 }
                 if !j.s("note").isEmpty { Text(j.s("note")).foregroundStyle(.orange) }
@@ -198,7 +198,16 @@ struct SocialView: View {
         Section("为当前账号生成待审稿") {
             TextField("选题，留空采用推荐", text: $topic)
             TextField("事实依据，留空采用知识库", text: $source, axis: .vertical)
-            Text(current.b("render") ? "已启用付费素材生成" : "使用已设置的默认素材").font(.caption)
+            if current.b("render") {
+                let sec = Int(current.d("video_seconds"))
+                let photos = (current["persona_photos"] as? [String] ?? []).count
+                let detail = current.s("platform") == "douyin"
+                    ? "已启用付费生视频（\(sec > 0 ? sec : 30) 秒\(photos > 0 ? " · 真人出镜 \(photos) 张" : "")）"
+                    : "已启用付费素材生成"
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("使用已设置的默认素材").font(.caption).foregroundStyle(.secondary)
+            }
             Button("生成待审稿") { post("/generate", ["topic": topic, "source": source, "accounts": [aid]]) }
         }
     }
@@ -269,11 +278,100 @@ struct SocialView: View {
     }
 }
 
+private struct FullScreenPlayerView: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let vc = AVPlayerViewController()
+        let player = AVPlayer(url: url)
+        vc.player = player
+        vc.videoGravity = .resizeAspect
+        vc.showsPlaybackControls = true
+        vc.allowsPictureInPicturePlayback = false
+        vc.view.backgroundColor = .black
+        player.play()
+        return vc
+    }
+    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {}
+    static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: ()) {
+        uiViewController.player?.pause()
+        uiViewController.player = nil
+    }
+}
+
 private struct SocialClip: View {
+    let url: URL
     @State private var player: AVPlayer
-    init(url: URL) { _player = State(initialValue: AVPlayer(url: url)) }
+    @State private var fullScreen = false
+
+    init(url: URL) {
+        self.url = url
+        _player = State(initialValue: AVPlayer(url: url))
+    }
+
     var body: some View {
-        VideoPlayer(player: player).frame(height: 240).onDisappear { player.pause() }
+        ZStack(alignment: .topTrailing) {
+            VideoPlayer(player: player)
+                .aspectRatio(9 / 16, contentMode: .fit)
+                .frame(maxWidth: .infinity, maxHeight: 360)
+                .background(Color.black)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .onDisappear { player.pause() }
+
+            Button {
+                player.pause()
+                fullScreen = true
+            } label: {
+                Label("竖屏全屏", systemImage: "arrow.up.left.and.arrow.down.right")
+                    .font(.caption.bold())
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .foregroundColor(.white)
+            }
+            .buttonStyle(.plain)
+            .padding(10)
+        }
+        .fullScreenCover(isPresented: $fullScreen) {
+            ZStack(alignment: .topTrailing) {
+                Color.black.ignoresSafeArea()
+                FullScreenPlayerView(url: url)
+                    .ignoresSafeArea()
+                Button { fullScreen = false } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 30))
+                        .foregroundStyle(.white.opacity(0.9), .black.opacity(0.55))
+                        .padding(16)
+                }
+                .accessibilityLabel("关闭全屏预览")
+            }
+            .statusBarHidden(true)
+        }
+    }
+}
+
+private struct SocialPhoto: View {
+    let url: URL
+    @State private var fullScreen = false
+    var body: some View {
+        AsyncImage(url: url) { img in
+            img.resizable().scaledToFit()
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .onTapGesture { fullScreen = true }
+        } placeholder: { Text("正在加载预览") }
+        .fullScreenCover(isPresented: $fullScreen) {
+            ZStack(alignment: .topTrailing) {
+                Color.black.ignoresSafeArea()
+                AsyncImage(url: url) { $0.resizable().scaledToFit() } placeholder: { ProgressView().tint(.white) }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Button { fullScreen = false } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 30))
+                        .foregroundStyle(.white.opacity(0.9), .black.opacity(0.55))
+                        .padding(16)
+                }
+            }
+            .onTapGesture { fullScreen = false }
+        }
     }
 }
 

@@ -275,7 +275,7 @@ async def test_generate_preserves_copy_when_render_fails(ctx):
         async def complete(self, system, prompt, limit):
             return '{"title":"琼港双城体验","text":"正文内容","script":"镜头1：海口出发"}'
 
-    async def broken_render(*args):
+    async def broken_render(*args, **kwargs):
         raise RuntimeError("flow2api 500: Failed to obtain reCAPTCHA token")
 
     s.llm = lambda role: Writer()
@@ -285,3 +285,73 @@ async def test_generate_preserves_copy_when_render_fails(ctx):
     assert "reCAPTCHA" in res["results"][0]["note"]
     j = s.job(res["results"][0]["id"])
     assert j["status"] == "pending" and j["title"] == "琼港双城体验" and "自动生成素材失败" in j["note"]
+
+
+async def test_douyin_multi_clip_stitching_and_persona_photos(ctx, monkeypatch):
+    from agent_runtime import video_gen
+    from aiw_api.social import assets as social_assets
+    from aiw_api.social.content import split_video_segments, video_plan
+
+    app, s, c = ctx
+    assert video_plan(10) == (1, 10, 26)
+    assert video_plan(15) == (1, 15, 42)
+    assert video_plan(30) == (3, 10, 26)
+    assert video_plan(45) == (3, 15, 40)
+
+    face = s.lib.save(jpg(), False)
+    clip_asset = s.lib.save(mp4(), True)
+
+    # Non-image persona photo must be rejected
+    with pytest.raises(ValueError, match="图片"):
+        s.configure(Account(
+            name="拒绝视频当真人照", platform="douyin", identity="bad_face",
+            machine="vm-local", persona_photos=[clip_asset],
+        ))
+
+    a = s.configure(Account(
+        name="真人出镜30秒",
+        platform="douyin",
+        identity="joe_real",
+        mode="assist",
+        machine="vm-local",
+        publish=True,
+        render=True,
+        video_seconds=30,
+        persona_photos=[face],
+        knowledge="常年往返海南和香港",
+    ))
+    assert a["video_seconds"] == 30 and a["persona_photos"] == [face]
+
+    script = (
+        "【第1段（10秒）】场景：海口早茶。服装：白色亚麻衬衫。口播：早上还在海口吹海风喝早茶。\n"
+        "【第2段（10秒）】场景：美兰机场。服装：浅灰夹克。口播：直飞一小时出头就到了香港。\n"
+        "【第3段（10秒）】场景：香港维港。服装：深蓝休闲西装。口播：双城互补，你更喜欢哪一边？"
+    )
+    segs = split_video_segments(script, 3)
+    assert len(segs) == 3 and "海口早茶" in segs[0] and "香港维港" in segs[2]
+
+    calls = []
+
+    async def fake_vgen(base_url, key, model, prompt, refs=None, timeout=900, proxy=None):
+        calls.append({"model": model, "prompt": prompt, "refs": list(refs or [])})
+        return mp4(), "mock"
+
+    stitched = []
+
+    def fake_concat(raw_list):
+        stitched.append(len(raw_list))
+        return mp4()
+
+    monkeypatch.setattr(video_gen, "generate", fake_vgen)
+    monkeypatch.setattr(social_assets, "concat_mp4s", fake_concat)
+    s.lib.studio = SimpleNamespace(cfg=lambda: {"video": {"model": "omni-1.2-flash", "base_url": "http://mock/v1", "key": "k"}})
+
+    out_key = await s.lib.render("douyin", "琼港双城记", script, video_seconds=30, persona_photos=[face])
+    assert out_key.endswith(".mp4")
+    assert len(calls) == 3
+    assert stitched == [3]
+    for call in calls:
+        assert call["model"] == "omni-1.2-flash-10s-portrait"
+        assert len(call["refs"]) == 1 and call["refs"][0].startswith(b"\xff\xd8")
+        assert "严格保持该真人的五官" in call["prompt"]
+        assert "服装与配饰可根据本段分镜场景自然切换" in call["prompt"]

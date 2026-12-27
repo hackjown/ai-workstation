@@ -1,0 +1,171 @@
+{
+ "root": "ff4ab94f69f96e3706741bef3628e7d16af938192716acafdbb7100782147143",
+ "recovery_key": "AWB1-75FL-ST3J-7FXD-OBTU-DPXT-MKHH-2FVP-SOAZ-E4LK-ZL63-W4IA-PAQU-OFB4-ARI",
+ "recovery_key_messy": " awb1 75fl st3j 7fxd obtu dpxt mkhh 2fvp soaz e4lk zl63 w4ia paqu ofb4 ari ",
+ "kcv": "2abd20767eef06fc",
+ "names": [
+  {
+   "path": "0123456789abcdef0123456789abcdef/DB/MM.sqlite",
+   "version": "20261228T010203",
+   "blob": "4b421d6eeffe1fc45f9b40b129bb20cefabf9fd4.awb"
+  },
+  {
+   "path": "0123456789abcdef0123456789abcdef/Img/ab/cd.pic",
+   "version": "12345:1766880000",
+   "blob": "d12331344ba9f4c94cd68574f86e67395faaeb81.awb"
+  },
+  {
+   "path": "微信/中文 路径/文件.txt",
+   "version": "1:2",
+   "blob": "3e0e04eff87f093315b85e989afce2c8673c4da6.awb"
+  }
+ ],
+ "files": [
+  {
+   "size": 0,
+   "salt": "2bc990059473448e6ebd442aa16bfaa0",
+   "prefix": "1e86160d12dad4b1",
+   "plain_sha1": "DA39A3EE5E6B4B0D3255BFEF95601890AFD80709",
+   "cipher_sha1": "C4EBE996BE99A96ECFEFAB47CB19CBBAC79AA0DD",
+   "preid": "C4EBE996BE99A96ECFEFAB47CB19CBBAC79AA0DD",
+   "cipher_size": 80,
+   "cipher_hex": "41574231010010002bc990059473448e6ebd442aa16bfaa01e86160d12dad4b100000000000000000000000000000000000000000000000000000000000000008f91252c9e1863f029bbc16b7b61401c"
+  },
+  {
+   "size": 1,
+   "salt": "dc90cf07de907ccc64636ceddb38e552",
+   "prefix": "47b90cc2773688f2",
+   "plain_sha1": "5D1BE7E9DDA1EE8896BE5B7E34A85EE16452A7B4",
+   "cipher_sha1": "6097F7E7AAFCCE130DA72377E2CAB45531D838BA",
+   "preid": "6097F7E7AAFCCE130DA72377E2CAB45531D838BA",
+   "cipher_size": 81,
+   "cipher_hex": "4157423101001000dc90cf07de907ccc64636ceddb38e55247b90cc2773688f20000000000000001000000000000000000000000000000000000000000000000a5e032491238efe5d942bfabfa6d1beebe"
+  },
+  {
+   "size": 1000,
+   "salt": "2c41d37e84e41b5a19dedfc5fb2570b4",
+   "prefix": "76abf7f822ba7042",
+   "plain_sha1": "414475341017EC91703435A6F290324818F983E9",
+   "cipher_sha1": "16278E23F7C9B0BAE3A7AD44502A7B5C822EA1C0",
+   "preid": "16278E23F7C9B0BAE3A7AD44502A7B5C822EA1C0",
+   "cipher_size": 1080,
+   "cipher_hex": "41574231010010002c41d37e84e41b5a19dedfc5fb2570b476abf7f822ba704200000000000003e8000000000000000000000000000000000000000000000000a1021252f86b7c5a2a273a467f68bcd8abb9588b18985711a0bf5f3d315d938689c9e66f78ee9949cf8e561400ecf30a3aa582d0cccbcb07c2e87e27b85900a0418174af686960169b358d9a306371227bc25fe01f2f11f7a49e45ed2d470d19d38a7a6304c18168cadebd638f762293d0204bdbf7b1800066e4534b790238966c391537bdad64f155efbb1c1eb04c0f2f08778e0d3852b6fe685150d20630570c232d738de68182cf77d685ec0b6b85fc814312b92e7f09ae0f852e395df1056b131275db53db6553e0d82d1ebb3bdf02a16d1cf6c6d60473da0e592d978f0e31ef7001fa95f70be2fc5e887fd39481bb76eb62f1268b98262bbb64fe96e05ce40f0006fbde3b9d1e86c72a0af998d3828664072b1491174352d20fceccd273867132daaeb6e2d6ee8b79d2b3843bce2c235d3b467510d54c1da803a8bbc384053c4a71a1df5964849f7cd93a6d747804344754856d076bd44d79c35570f014c750b4b95989eac02f2976b6b90cf71b0e9a044461a0d75794c1abfc7a3dda5f5518103b941f61762425a6a201e728ddf33a4c9c991c32f7f336f463d9672d218b570f515b380844b6b170556770bbefb69931dce016620fd8f47fb3da4a871f13620ddd434b8a9866a810115154ffcbe8233b1ecfd15fb01bd56399f9d81e0618bcdcdd5912f2bc97b69edee1d146ccfc939060e1653d5accea4352ebeb1fa990b66bf59c9a465976a0591d684a0216d218fc311834834669bed7794532a4b71d5af9dec9c455c1dab33df26588e2d3cdb1738ca5b2c48eb2d21bae438daa0d6a747994372b5b083771c092de2df659d9d1eaa31bbb40b8ebd9ab3de832d14cfe88c5d509f7318f38455e85564fbfd595b78e70ab930efd751a1dc4bb693345b80c13ec912e30bfcc8b33fa80706e72b63548cab4ae84512cc48b0623ae620ba918f5c2b8df2de356e6220731c9c3cbe6beea62446c27d276a745bfbb0a3796f91bfce61a60fe7a2bf8795fe89c53b7ca2a5caf31a17dfb506aed3b7afbc45aa775a036ee3f756f844be438775cb1eabe17d176f06f60ffbb6ec4301db865906130f45a779b61fab22f656adf20c09db698b99a7f3f8bc814a00066d9aecc50e4a24828f32d0463ad3dfcb043a1cdc7b7b4e1c4913dd05c18f56e85ad834f763ea9cd0ab65b51b8ca01ca6bc02aa661b2a4031c75834add03d83dc90eedd8264ba30712212b0958f9ab5c2b59190d92296a91441235ee012a9098fa4caff59414a8dca7478c05727e6224156a6984932d039f71942363410e6af43618e0b3443b53bd1e32230b2460a528f0007980d5fc9ee6f80d521e19c1ac8abd964dc38b5f3625104e52585d3383c10ee4b0d474bae393f3562e983236856b5568500c555e2209b0dd2789874fed31fa88c0814e2a580fc75798621b"
+  },
+  {
+   "size": 65535,
+   "salt": "5af1cc874392d5f64bb5d0330a5de14e",
+   "prefix": "2d89de08ef193a58",
+   "plain_sha1": "7A2D53F5D1B2F4F83C794A70783BB86E448F12D1",
+   "cipher_sha1": "22FE9320C3037BEFC6556CE0DFD50B0908A7E639",
+   "preid": "22FE9320C3037BEFC6556CE0DFD50B0908A7E639",
+   "cipher_size": 65615
+  },
+  {
+   "size": 65536,
+   "salt": "02b3a5dbf503570d4cc842f128f7c05e",
+   "prefix": "d9d61b58bf0ba936",
+   "plain_sha1": "5C8AC5C8B9E529B72D47D42878E0896F3018324B",
+   "cipher_sha1": "73448E377DD9BB33A0F6B41EFA0B0052FED17A9D",
+   "preid": "73448E377DD9BB33A0F6B41EFA0B0052FED17A9D",
+   "cipher_size": 65616
+  },
+  {
+   "size": 65537,
+   "salt": "88e3ed8c0db1c387ac3d383f3be9845b",
+   "prefix": "0b2c055cd3edf0b1",
+   "plain_sha1": "93A2E226FEB6F62CFD4161B0DCE5806729C542D6",
+   "cipher_sha1": "ACDD05918CC54C00AC865CC44FEB4817FCDB8C59",
+   "preid": "ACDD05918CC54C00AC865CC44FEB4817FCDB8C59",
+   "cipher_size": 65633
+  },
+  {
+   "size": 200000,
+   "salt": "a5bed5337874bdf44c477977dda8b6ea",
+   "prefix": "85fda1b0ed15d4b0",
+   "plain_sha1": "2539EA8492AD2861D2092320627298586796B5D8",
+   "cipher_sha1": "43623B8067EA0C92434A7AFB2BD64D0BCA6D1828",
+   "preid": "FF7575A8A1B4F9C4DE9D470EDF3F5168152AE315",
+   "cipher_size": 200128
+  }
+ ],
+ "oss": [
+  {
+   "verb": "POST",
+   "md5": "",
+   "ctype": "application/octet-stream",
+   "date": "Mon, 28 Dec 2026 01:02:03 GMT",
+   "headers": {
+    "x-oss-security-token": "STS.tok"
+   },
+   "bucket": "fhnfile",
+   "key": "a1/b2/0123456789abcdef.awb",
+   "query": {
+    "uploads": ""
+   },
+   "id": "STS.id",
+   "secret": "s3cr3t/+=",
+   "sts": "POST\n\napplication/octet-stream\nMon, 28 Dec 2026 01:02:03 GMT\nx-oss-security-token:STS.tok\n/fhnfile/a1/b2/0123456789abcdef.awb?uploads",
+   "auth": "OSS STS.id:FZe2PgZuiH8X0VIDzAyI4djTlRA="
+  },
+  {
+   "verb": "PUT",
+   "md5": "",
+   "ctype": "application/octet-stream",
+   "date": "Mon, 28 Dec 2026 01:02:03 GMT",
+   "headers": {
+    "x-oss-security-token": "STS.tok"
+   },
+   "bucket": "fhnfile",
+   "key": "a1/b2/0123456789abcdef.awb",
+   "query": {
+    "partNumber": "3",
+    "uploadId": "ABCDEF0123"
+   },
+   "id": "STS.id",
+   "secret": "s3cr3t/+=",
+   "sts": "PUT\n\napplication/octet-stream\nMon, 28 Dec 2026 01:02:03 GMT\nx-oss-security-token:STS.tok\n/fhnfile/a1/b2/0123456789abcdef.awb?partNumber=3&uploadId=ABCDEF0123",
+   "auth": "OSS STS.id:mJvuNcGbXSO/kTEwqoY1DHbWoOQ="
+  },
+  {
+   "verb": "GET",
+   "md5": "",
+   "ctype": "",
+   "date": "Mon, 28 Dec 2026 01:02:03 GMT",
+   "headers": {
+    "x-oss-security-token": "STS.tok"
+   },
+   "bucket": "fhnfile",
+   "key": "a1/b2/0123456789abcdef.awb",
+   "query": {
+    "uploadId": "ABCDEF0123",
+    "max-parts": "1000",
+    "part-number-marker": "2"
+   },
+   "id": "STS.id",
+   "secret": "s3cr3t/+=",
+   "sts": "GET\n\n\nMon, 28 Dec 2026 01:02:03 GMT\nx-oss-security-token:STS.tok\n/fhnfile/a1/b2/0123456789abcdef.awb?uploadId=ABCDEF0123",
+   "auth": "OSS STS.id:sknqA/NkWNhJPsERURMQGwIQIGs="
+  },
+  {
+   "verb": "POST",
+   "md5": "",
+   "ctype": "application/xml",
+   "date": "Mon, 28 Dec 2026 01:02:03 GMT",
+   "headers": {
+    "x-oss-security-token": "STS.tok",
+    "x-oss-callback": "eyJjYWxsYmFja1VybCI6IjEifQ==",
+    "x-oss-callback-var": "eyJ4OmEiOiJiIn0="
+   },
+   "bucket": "fhnfile",
+   "key": "a1/b2/0123456789abcdef.awb",
+   "query": {
+    "uploadId": "ABCDEF0123"
+   },
+   "id": "STS.id",
+   "secret": "s3cr3t/+=",
+   "sts": "POST\n\napplication/xml\nMon, 28 Dec 2026 01:02:03 GMT\nx-oss-callback:eyJjYWxsYmFja1VybCI6IjEifQ==\nx-oss-callback-var:eyJ4OmEiOiJiIn0=\nx-oss-security-token:STS.tok\n/fhnfile/a1/b2/0123456789abcdef.awb?uploadId=ABCDEF0123",
+   "auth": "OSS STS.id:uuwgzMtw5tDzSPJ/bH8D0Ok3ZCM="
+  }
+ ],
+ "manifest_json": "{\"v\":1,\"created\":\"2026-12-28T01:02:03Z\",\"root\":\"Documents\",\"kcv\":\"2abd20767eef06fc\",\"entries\":[{\"p\":\"0123456789abcdef0123456789abcdef/DB/MM.sqlite\",\"t\":\"db\",\"b\":\"4b421d6eeffe1fc45f9b40b129bb20cefabf9fd4.awb\",\"v\":\"20261228T010203\",\"s\":4096,\"h\":\"11F6AD8EC52A2984ABAAFD7C3B516503785C2072\"}]}"
+}

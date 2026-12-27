@@ -31,6 +31,7 @@ struct AiwApp: App {
                 let bgRelaunch = UIApplication.shared.applicationState == .background && KeepAlive.shared.wanted
                 if !bgRelaunch {
                     if api.configured { hub.start(); DeviceBridge.shared.start() }
+                    WxBackup.shared.boot()        // v4.0.94 微信备份: power / Wi‑Fi events only while it is on
                     CallRecorder.shared.boot()   // v4.0.24 通话录音转文字 (off unless turned on in 设置 › 📱 手机自动化 / 例程)
                 }
                 _ = SiriWake.shared            // v4.0.28: also purges the removed offline voice wake's settings
@@ -65,6 +66,8 @@ struct AiwApp: App {
                 }
                 HighRefresh.shared.update(enabled: force120, foreground: p == .active)   // invalidated in the background
                 if p != .inactive { ExitDiagnosis.snapshot(p == .active ? "回到前台" : "退到后台") }   // v4.0.40
+                // v4.0.94 微信备份 rides on this existing transition (no wake of its own): runs only when charging + Wi‑Fi
+                if p == .background { WxBackup.shared.opportunity("退到后台") }
             }
         }
     }

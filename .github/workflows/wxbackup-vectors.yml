@@ -1,0 +1,31 @@
+name: wxbackup-vectors
+# v4.0.94 微信加密备份: the iPhone's Swift crypto / OSS signing (WxBackupCrypto.swift, WxBackupOSS.swift) must match the
+# Python reference used by the restore tool, byte for byte, in both directions.
+on:
+  push:
+    paths: ["apps/ios/Sources/WxBackupCrypto.swift", "apps/ios/Sources/WxBackupOSS.swift", "tools/wxbackup/**",
+            "tests/data/wxbackup_vectors.json", ".github/workflows/wxbackup-vectors.yml"]
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "runner label"
+        default: macos-15
+permissions:
+  contents: read
+jobs:
+  vectors:
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Python reference
+        run: |
+          python3 -m pip install --quiet --break-system-packages cryptography || python3 -m pip install --quiet cryptography
+          python3 tools/wxbackup/make_vectors.py --check
+      - name: Build the app's Swift files with the check program
+        run: |
+          swift --version
+          swiftc -O apps/ios/Sources/WxBackupCrypto.swift apps/ios/Sources/WxBackupOSS.swift tools/wxbackup/swift-check/main.swift -o /tmp/wxcheck
+      - name: Swift checks Python's vectors
+        run: /tmp/wxcheck tests/data/wxbackup_vectors.json /tmp/wxb-swift
+      - name: Python decrypts Swift's output
+        run: python3 tools/wxbackup/verify_swift_output.py tests/data/wxbackup_vectors.json /tmp/wxb-swift

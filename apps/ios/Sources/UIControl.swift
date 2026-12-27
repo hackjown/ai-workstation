@@ -2846,6 +2846,9 @@ final class KeepAlive {
         self.touchHeartbeatIfNeeded()
         self.ensureHelperAlive()
         ExitDiagnosis.snapshot()   // v4.0.40: the last alive moment, for the next launch's 退出原因
+        // v4.0.94 微信备份: piggybacks on this existing 60 s heartbeat (adds no wake, no timer); returns at once unless
+        // it is on, charging + Wi‑Fi (+ locked when 仅锁屏时) and a run is due
+        WxBackup.shared.opportunity("保活心跳")
     }
 
     private func startHeartbeatTimer() {

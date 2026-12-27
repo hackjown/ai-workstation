@@ -92,6 +92,8 @@ PROVIDERS: dict[str, dict] = {
 
 # connector id -> how it connects. Kept in step with CONNECTORS in apps/web/ui.js (tests check it).
 CATALOG: dict[str, dict] = {
+    # v4.0.94 115 网盘: 115 App scans a QR code, the cookie stays (encrypted) on the aiw server; used by 微信加密备份
+    "pan115": {"name": "115 网盘", "method": "qr_cookie"},
     "gmail": {"name": "Gmail", "method": "native", "provider": "google", "services": ["gmail"]},
     "gcal": {"name": "Google 日历", "method": "native", "provider": "google", "services": ["gcal"]},
     "gdrive": {"name": "Google 云端硬盘", "method": "native", "provider": "google", "services": ["gdrive"]},
@@ -252,7 +254,8 @@ RELAY_HOST_RE = r"(zapier\.com|composio\.dev|pipedream\.net)"
 
 METHOD_LABEL = {"mcp_oauth": "官方 MCP + OAuth", "native": "原生 OAuth（自带客户端）", "rest_oauth": "官方 REST + OAuth",
                 "token": "官方 MCP + API Key", "rest_token": "官方 REST + API Key", "mcp_url": "官方开放平台 MCP 地址",
-                "mcp": "自定义 MCP 服务器", "openapi": "OpenAPI 导入"}
+                "mcp": "自定义 MCP 服务器", "openapi": "OpenAPI 导入",
+                "qr_cookie": "扫码登录（cookie 只存服务器）"}
 
 
 def scopes_for(provider: str, services: list[str], send: bool = False) -> list[str]:

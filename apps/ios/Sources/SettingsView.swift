@@ -109,6 +109,10 @@ struct SettingsView: View {
                 }
                 CallRecorderEntrySection()   // v4.0.43: back with the iPhone group (quick entries cover fast access)
                 DirectPushSection()
+                // v4.0.94 进阶: 微信加密备份到 115 网盘 (WxBackupView.swift)
+                Section(header: Text("进阶").textCase(nil), footer: Text("微信聊天记录和媒体在手机上加密后，充电 + Wi‑Fi 时直传 115 网盘，支持断点续传")) {
+                    NavigationLink { WxBackupView() } label: { Label("微信备份", systemImage: "externaldrive.badge.icloud") }
+                }
                 Section(header: Text("显示 · 外观").textCase(nil), footer: Text("跟随系统时，白天浅色、晚上深色，随 iPhone 的设置自动切换")) {
                     Picker("外观", selection: $appearance) {
                         Text("跟随系统").tag("system"); Text("浅色").tag("light"); Text("深色").tag("dark")

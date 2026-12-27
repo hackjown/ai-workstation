@@ -332,6 +332,8 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
     except Exception as e:  # noqa: BLE001
         log.warning("relay migration: %s", e)
     _oauth_routes.mount(app, store, secrets, notifier, auth)
+    from . import wxbackup as _wxb   # v4.0.94 微信加密备份 + 连接器「115 网盘」(扫码登录): /api/wxbackup/*
+    _wxb.mount(app, store, secrets, notifier, auth, conns=app.state.connections)
     from . import device_bridge as _devb
     app.state.devices = _devb.hub_for(store, notifier)
     _devb.mount(app, app.state.devices, auth, lambda ws: _ok(ws_token(ws)))

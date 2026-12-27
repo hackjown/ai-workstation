@@ -419,5 +419,5 @@ def test_ui_connectors_match_catalog():
     ids = re.findall(r'\{ id: "([a-z0-9]+)"', block)
     assert len(ids) >= 25 and set(ids) == set(CATALOG)
     for cid in ids:
-        assert CATALOG[cid]["method"] in ("mcp_oauth", "native", "rest_oauth", "token", "rest_token", "mcp_url")
+        assert CATALOG[cid]["method"] in ("mcp_oauth", "native", "rest_oauth", "token", "rest_token", "mcp_url", "qr_cookie")
     assert "/api/oauth/settings" in js and "/api/connections" in js and "redirect_uri" in js

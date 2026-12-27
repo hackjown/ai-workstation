@@ -349,6 +349,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                     ("设备桥", { DeviceBridge.shared.start()
                                if UIApplication.shared.applicationState == .background { DeviceBridge.shared.enterBackground() } }),
                     ("录音", { _ = ExternalAudioGuard.shared; CallRecorder.shared.boot() }),
+                    ("微信备份", { WxBackup.shared.boot() }),   // v4.0.94: only watches power / Wi‑Fi events when on
                 ]
                 for (i, step) in steps.enumerated() {
                     DispatchQueue.main.asyncAfter(deadline: .now() + Double(15 * (i + 1))) {
@@ -360,6 +361,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             } else {
                 _ = ExternalAudioGuard.shared
                 CallRecorder.shared.boot()
+                WxBackup.shared.boot()   // v4.0.94 微信备份 (off unless turned on in 设置 › 进阶)
                 Hub.shared.ensureConnected()
                 DeviceBridge.shared.start()
             }

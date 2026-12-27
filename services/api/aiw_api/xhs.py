@@ -32,6 +32,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
+from .social import ledger
+from .social.content import REVIEW
+
 log = logging.getLogger("aiw.xhs")
 
 SOURCE = "xhs"
@@ -91,6 +94,7 @@ def ensure_tables(store) -> None:
              "sent_at REAL, sent_url TEXT)")
     store._x("CREATE TABLE IF NOT EXISTS xhs_actions (id TEXT PRIMARY KEY, day TEXT, kind TEXT, draft_id TEXT, "
              "target_url TEXT, task_id TEXT, created_at REAL)")
+    ledger.migrate(store)
     store._x("CREATE INDEX IF NOT EXISTS ix_xhs_actions_day ON xhs_actions(day, kind)")
     store._x("CREATE INDEX IF NOT EXISTS ix_xhs_drafts_status ON xhs_drafts(status, created_at)")
 
@@ -199,6 +203,8 @@ def reserved(store, kind: str) -> int:
 def remaining(store, kind: str, include_reserved: bool = False) -> int:
     cap = int(settings(store)["caps"].get(kind, 0))
     used = counts(store).get(kind, 0) + (reserved(store, kind) if include_reserved else 0)
+    used += store._x("SELECT count(*) n FROM xhs_drafts WHERE status IN ('sending','uncertain') "
+                     "AND kind=? AND claim_day=?", (kind, day_key()))[0]["n"]
     return max(0, cap - used)
 
 
@@ -373,7 +379,7 @@ def check_text(store, kind: str, text: str, title: str = "") -> Optional[str]:
     if kind != "post" and len(n) < 4:
         return "评论太短，像机器人；根据笔记内容写一句具体的话"
     ensure_tables(store)
-    for r in store._x("SELECT text FROM xhs_drafts WHERE kind=? ORDER BY created_at DESC LIMIT 300", (kind,)):
+    for r in store._x("SELECT text FROM xhs_drafts WHERE kind=? AND status NOT IN ('failed','skipped') ORDER BY created_at DESC LIMIT 300", (kind,)):
         o = _norm(r["text"])
         if o and (o == n or difflib.SequenceMatcher(None, o, n).ratio() > 0.8):
             return "和以前写过的一条几乎一样；每条都要根据这篇笔记的内容重新写，不要套模板"
@@ -391,7 +397,8 @@ def draft_view(d: dict) -> dict:
 
 def create_draft(store, kind: str, text: str, target_url: str = "", target_title: str = "", target_excerpt: str = "",
                  target_author: str = "", title: str = "", media: Optional[list] = None, task_id: Optional[str] = None,
-                 source: str = "agent", approved: bool = False) -> dict:
+                 source: str = "agent", approved: bool = False, *, parent_id="", owner_id="", machine="", social_id="",
+                 verified_parent=False) -> dict:
     """-> {"draft": row} or {"error": reason}. Replies are auto-approved when auto_reply is on."""
     if kind not in ("comment", "reply", "post"):
         return {"error": f"unknown kind {kind}"}
@@ -403,12 +410,17 @@ def create_draft(store, kind: str, text: str, target_url: str = "", target_title
         return {"error": why}
     if kind != "post" and not (target_url or "").strip():
         return {"error": "评论/回复要给出目标笔记的链接 target_url"}
-    auto = kind == "reply" and settings(store).get("auto_reply")
+    auto = bool(kind == "reply" and verified_parent and parent_id and owner_id and settings(store).get("auto_reply")
+                and not REVIEW.search(text + " " + (target_excerpt or "")))
+    if parent_id and store._x("SELECT id FROM xhs_drafts WHERE owner_id=? AND parent_id=? AND status NOT IN ('failed','skipped')",
+                              (owner_id, parent_id)):
+        return {"error": "该评论已有回复或待处理草稿"}
     status = "approved" if (auto or approved) else "pending"
     row = store.insert("xhs_drafts", {
         "kind": kind, "status": status, "target_url": (target_url or "")[:500], "target_title": (target_title or "")[:120],
         "target_excerpt": (target_excerpt or "")[:300], "target_author": (target_author or "")[:60], "title": (title or "")[:40],
         "text": text.strip(), "original_text": text.strip(), "media": json.dumps(media or [], ensure_ascii=False),
+        "parent_id": parent_id, "owner_id": owner_id, "machine": machine, "social_id": social_id,
         "task_id": task_id, "auto": 1 if auto else 0, "source": source,
         "decided_at": time.time() if status == "approved" else None})
     return {"draft": draft_view(row)}
@@ -435,7 +447,16 @@ def decide(store, did: str, action: str, text: Optional[str] = None, title: Opti
         fields.update(status="skipped", decided_at=time.time())
     elif action != "edit":
         return {"error": f"unknown action {action}"}
-    store.update("xhs_drafts", did, **fields)
+    if action == "edit":
+        fields.update(status="pending", decided_at=None, auto=0)
+    if d.get("social_id"):
+        return {"error": "运营中心的排期不可在此改动"}
+    with store.lock, store.db:
+        changed = store.db.execute("UPDATE xhs_drafts SET " + ",".join(f"{k}=?" for k in fields)
+                                   + " WHERE id=? AND status IN ('pending','approved') AND text=? AND title=?",
+                                   (*fields.values(), did, d["text"], d["title"])).rowcount
+    if not changed:
+        return {"error": "草稿状态已变化，请刷新"}
     _wake(d.get("task_id"))
     if action == "approve":
         add_soon_slot(store)
@@ -538,7 +559,7 @@ def session_prompt(store, rng: Optional[random.Random] = None, slots_left: int =
     for k in ("like", "comment", "reply"):
         r = remaining(store, k, include_reserved=k != "like") if s["actions"].get(k) else 0
         targets[k] = 0 if r <= 0 else max(1, min(r, round(r / left * rng.uniform(0.6, 1.5))))
-    approved = drafts(store, "approved", 50)
+    approved = [d for d in drafts(store, "approved", 50) if not d.get("social_id")]
     minutes = rng.choice((12, 15, 20, 25, 30, 40))
     steps = int(minutes * 3.2)
     lines = [f"【技能：{SKILL_ID}】小红书运营例行会话（这次大约 {minutes} 分钟，到时就收尾，不要拖长）。",
@@ -580,6 +601,11 @@ async def tick(sched, now: Optional[float] = None) -> Optional[dict]:
     """Called on every scheduler tick. Starts at most one session when one is due."""
     store, sessions = sched.store, sched.sessions
     now = now or time.time()
+    ensure_tables(store)
+    store._x("UPDATE xhs_drafts SET status='failed',note='浏览器未领取，已失效' "
+             "WHERE status='approved' AND social_id!='' AND created_at<?", (now-1800,))
+    store._x("UPDATE xhs_drafts SET status='uncertain',claim='',note='执行中断，需人工核实' "
+             "WHERE status='sending' AND decided_at<?", (now-3600,))
     s = settings(store)
     if not s.get("enabled") or pause_state(store, now):
         return None
@@ -596,6 +622,8 @@ async def tick(sched, now: Optional[float] = None) -> Optional[dict]:
         store.kv_set("xhs_plan", plan)
         return None
     mid = machine_of(store)
+    if ledger.managed(store, mid):
+        return None
     if live_xhs_task(sessions) or (mid and sessions.busy_session(mid)):
         # the computer is busy: try again a little later, still inside the window
         plan["slots"] = [x for x in slots if x > now] + ([now + random.uniform(600, 1800)] if in_window(s, now + 1800) else [])
@@ -669,8 +697,9 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
                "auto_reply": s["auto_reply"], "caps": s["caps"], "done_today": counts(store),
                "remaining": {k: remaining(store, k, include_reserved=k != "like") for k in KINDS},
                "paused": pause_state(store), "page": stt, "page_url": snap.get("url"),
+               "visible_comments": snap.get("visible_comments", [])[:10] if snap.get("owner") and snap.get("author") == snap.get("owner") else [],
                "approved_to_send": [{"id": d["id"], "kind": d["kind"], "target_url": d["target_url"],
-                                     "target_title": d["target_title"]} for d in drafts(store, "approved", 30)],
+                                     "target_title": d["target_title"]} for d in drafts(store, "approved", 30) if ledger.active(store, d, task.prompt)],
                "pending_review": len(drafts(store, "pending", 100))}
         if stt in WARN_KINDS:
             st["stopped"] = True
@@ -683,6 +712,8 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
           "Only when it returns OK, click that post's like (heart) button once, then keep reading for a while.",
           {"post_url": {"type": "string"}, "post_title": {"type": "string"}}, ["post_url"])
     async def xhs_like(a: dict) -> str:
+        if ledger.managed(store, task.machine_id):
+            return "REFUSED: 已接管电脑仅执行运营中心授权的发布或回复"
         why = can_act(store, "like")
         if why:
             return f"REFUSED: {why}。不要点赞。"
@@ -702,13 +733,22 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
           "target_excerpt = 1-2 sentences you read in the post (or the comment you reply to). Nothing is sent by this tool.",
           {"kind": {"type": "string", "enum": ["comment", "reply", "post"]}, "text": {"type": "string"},
            "target_url": {"type": "string"}, "target_title": {"type": "string"}, "target_excerpt": {"type": "string"},
-           "target_author": {"type": "string"}, "title": {"type": "string", "description": "post title, ≤20 chars"},
+           "target_author": {"type": "string"}, "parent_id": {"type":"string","description":"原评论 ID，须与当前自有笔记下的评论一致"}, "title": {"type": "string", "description": "post title, ≤20 chars"},
            "media": {"type": "array", "items": {"type": "string"}, "description": "post images/video paths on this computer"}},
           ["kind", "text"])
     async def xhs_draft(a: dict) -> str:
+        if ledger.managed(store, task.machine_id):
+            return "REFUSED: 此电脑已由运营中心管理，请从对应账号创建内容"
+        parent = str(a.get("parent_id") or "")[:100]
+        snap = await probe(computer) if a.get("kind") == "reply" else {}
+        owner = str(snap.get("owner") or "")
+        question = next((r["content"] for r in snap.get("visible_comments", []) if r["comment_id"] == parent), "")
+        verified = (classify(snap) == "ok" and question and not REVIEW.search(question)
+                    and ledger.parent(snap, a.get("target_url") or "", parent, owner))
         r = create_draft(store, str(a.get("kind") or ""), str(a.get("text") or ""), a.get("target_url") or "",
                          a.get("target_title") or "", a.get("target_excerpt") or "", a.get("target_author") or "",
-                         a.get("title") or "", [str(m) for m in (a.get("media") or [])], task_id=task.id)
+                         a.get("title") or "", [str(m) for m in (a.get("media") or [])], task_id=task.id,
+                         parent_id=parent, owner_id=owner, verified_parent=verified, machine=task.machine_id)
         if r.get("error"):
             return f"REFUSED: {r['error']}"
         d = r["draft"]
@@ -783,14 +823,29 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
         bad = await page_ok()
         if bad:
             return bad
-        st["armed"] = draft_view(d)
+        if not d.get("social_id") and ledger.managed(store, task.machine_id):
+            return "REFUSED: 此电脑已由运营中心管理，请从对应账号审核"
+        if not ledger.active(store, d, task.prompt):
+            return "REFUSED: 运营中心任务已失效或账号已暂停"
+        if st.get("armed") or (d["machine"] and d["machine"] != task.machine_id):
+            return "REFUSED: 已有执行中的草稿或不是指定电脑"
+        if d["kind"] == "reply" and not (d["parent_id"] and d["owner_id"]):
+            return "REFUSED: 缺少原评论或账号标识，请人工处理"
+        if d["owner_id"]:
+            snap = await probe(computer)
+            if snap.get("owner") != d["owner_id"] or (d["kind"] == "reply" and not ledger.parent(
+                    snap, d["target_url"], d["parent_id"], d["owner_id"])):
+                return "REFUSED: 请先打开正确账号和原评论，核对后再提交"
+        if not ledger.claim(store, d, task.id):
+            return "REFUSED: 草稿已被领取、已更改或超过额度"
+        st.update(armed=draft_view(d), typed=False, submitted=False, prompt=task.prompt)
         out = {"id": d["id"], "kind": d["kind"], "text": d["text"]}
         if d["kind"] == "post":
             out.update(title=d["title"], media=draft_view(d)["media"],
                        how="打开 https://creator.xiaohongshu.com/publish/publish ，上传图文（或视频），用文件对话框选上面的 media 文件"
                            "（ctrl+L 输入路径），填标题和正文，检查预览后点发布。")
         else:
-            out.update(target_url=d["target_url"],
+            out.update(target_url=d["target_url"], parent_id=d["parent_id"], target_excerpt=d["target_excerpt"],
                        how=("打开 target_url，先滚动读一会儿，点评论框" + ("里那条评论的「回复」" if d["kind"] == "reply" else "") +
                             "，用 type 输入上面的 text（原样，一字不改），停顿几秒再点发送。"))
         return json.dumps(out, ensure_ascii=False)
@@ -802,22 +857,22 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
         did = str(a.get("id") or "")
         if not arm or arm["id"] != did:
             return "REFUSED: 这条草稿没有用 xhs_begin 打开。"
-        store.update("xhs_drafts", did, status="sent", sent_at=time.time(), sent_url=str(a.get("url") or "")[:500])
-        record(store, arm["kind"], draft_id=did, target_url=arm.get("target_url") or "", task_id=task.id)
         st["armed"] = None
-        st["typed"] = False
-        bad = await page_ok()
-        return bad or f"OK: 已记录（今日剩余 {KIND_CN[arm['kind']]} {remaining(store, arm['kind'])}）。停一会儿、继续浏览，再做下一条。"
+        state, snap = await check_page(store, notifier, computer, sessions, task.id)
+        verified = state == "ok" and st.get("typed") and st.get("submitted") and ledger.verified(arm, snap)
+        status = "sent" if verified else "uncertain"
+        if not ledger.settle(store, did, task.id, status, snap.get("url", "") if verified else "", "" if verified else "未核实，禁止自动重发"):
+            return "REFUSED: 该任务已结束"
+        return "OK: 已回读并核实" if verified else "待核实：请人工核对，不得重发。"
 
     @tool("xhs_failed", "The armed draft could not be sent (post deleted, comments closed, …). It is not counted.",
           {"id": {"type": "string"}, "reason": {"type": "string"}}, ["id"])
     async def xhs_failed(a: dict) -> str:
         did = str(a.get("id") or "")
-        if st.get("armed") and st["armed"]["id"] == did:
-            st["armed"] = None
-            st["typed"] = False
-        if store.get("xhs_drafts", did):
-            store.update("xhs_drafts", did, status="failed", note=str(a.get("reason") or "")[:300])
+        if not st.get("armed") or st["armed"]["id"] != did:
+            return "REFUSED: 未领取这条草稿"
+        st["armed"] = None
+        ledger.settle(store, did, task.id, "uncertain" if st.get("submitted") else "failed", note=str(a.get("reason") or ""))
         return "OK"
 
     @tool("xhs_warning", "Call IMMEDIATELY when the page shows a captcha/slider, a verification, a 'too frequent' message or any "
@@ -868,7 +923,7 @@ def gate(store, state: dict, name: str, args: dict) -> Optional[str]:
     armed = state.get("armed")
     allowed = ""
     if armed:
-        allowed = (armed.get("title") or "") + "\n" + (armed.get("text") or "") + "\n" + "\n".join(armed.get("media") or [])
+        allowed = [armed.get("title"), armed.get("text"), *(armed.get("media") or [])]
     if name == "shell":
         cmd = str(args.get("command") or "")
         if (SHELL_INPUT_RE.search(cmd) and "aiw/xhs/probe.py" not in cmd) or BOS_SHELL_RE.search(cmd):
@@ -879,7 +934,7 @@ def gate(store, state: dict, name: str, args: dict) -> Optional[str]:
         if _is_path(text):
             return None
         if armed and text.strip() and text.strip() in allowed:
-            state["typed"] = True
+            state["typed"] = state.get("typed") or text.strip() == armed.get("text")
             return None
         if not armed:
             return "没有已批准并用 xhs_begin 打开的草稿时不能输入文字（评论/回复/笔记必须先经用户批准）。搜索请用 browser_navigate 打开搜索结果链接。"
@@ -889,7 +944,7 @@ def gate(store, state: dict, name: str, args: dict) -> Optional[str]:
         if _is_path(text):
             return None
         if armed and text.strip() and text.strip() in allowed:
-            state["typed"] = True
+            state["typed"] = state.get("typed") or text.strip() == armed.get("text")
             return None
         return "browser_fill 只能填入 xhs_begin 返回的已批准内容。搜索请用 browser_navigate 打开 https://www.xiaohongshu.com/search_result?keyword=…"
     if name == "keypress":
@@ -1016,6 +1071,22 @@ def guard(executor, store, state: dict, notifier=None, computer=None, sessions=N
             why = gate(store, state, name, args)
         if why:
             return ToolOutcome(name, None, False, Decision(RiskLevel.L4, why), error=f"forbidden by policy: {why}")
+        arm = state.get("armed")
+        if arm and arm.get("kind") and not name.startswith("xhs_"):
+            if arm.get("social_id") and not ledger.active(store, arm, state.get("prompt", "")):
+                return ToolOutcome(name, None, False, Decision(RiskLevel.L4, "运营授权失效"), error="账号已暂停或策略已更改")
+            label = (args.get("_labels") or {}).get(str(args.get("ref") or ""), "") if name == "bos_act" else (
+                args.get("text") or args.get("target") or "") if name in ("browser_click", "click_element") else ""
+            submit = bool(re.search(r"发送|发布|提交|发表|send|publish|post\b", label, re.I) or
+                          (state.get("typed") and ENTER_KEYS.search(str(args.get("keys") or args.get("key") or ""))))
+            if submit:
+                snap = await probe(computer)
+                row = store.get("xhs_drafts", arm["id"])
+                if (state.get("submitted") or not state.get("typed") or not row or row["status"] != "sending"
+                        or not ledger.active(store, row, state.get("prompt", ""))
+                        or row["claim"] != task_id or classify(snap) != "ok" or not ledger.target(arm, snap)):
+                    return ToolOutcome(name, None, False, Decision(RiskLevel.L4, "目标或状态不匹配"), error="请核对目标或接管")
+                state["submitted"] = True
         out = await orig(name, args, intent)
         if page_step and computer is not None:
             counter["n"] += 1
@@ -1041,11 +1112,13 @@ def overview(store) -> dict:
     plan = store.kv_get("xhs_plan") or {}
     now = time.time()
     ms = store.machines()
-    return {"settings": s, "machine_id": machine_of(store), "default_machine": default_machine(store),
+    return {"settings": s, "managed": ledger.managed(store, machine_of(store)), "machine_id": machine_of(store), "default_machine": default_machine(store),
             "machines": [{"id": m["id"], "name": m.get("name") or m["id"], "cloud": (m.get("provider") or "") == "instabox"} for m in ms],
             "counts": counts(store), "caps": s["caps"], "pause": pause_state(store),
             "next_runs": [x for x in sorted(plan.get("slots") or []) if x > now][:6], "in_window": in_window(s),
-            "pending": drafts(store, "pending", 100), "approved": drafts(store, "approved", 50),
+            "uncertain": [x for x in drafts(store, "uncertain") if not x["social_id"]],
+            "pending": drafts(store, "pending", 100),
+            "approved": [x for x in drafts(store, "approved", 50) if not x["social_id"]],
             "recent": [d for d in drafts(store, None, 40) if d["status"] in ("sent", "skipped", "failed")][:20]}
 
 
@@ -1111,8 +1184,19 @@ def mount(app, store, sessions, notifier, auth) -> None:
         add_soon_slot(store)
         return r["draft"]
 
+    @app.post("/api/xhs/resolve/{did}", dependencies=dep)
+    async def resolve(did: str, body: dict):
+        status = body.get("status")
+        if (store.get("xhs_drafts", did) or {}).get("social_id"):
+            raise HTTPException(409, "请在运营中心核实结果")
+        if status not in ("sent", "failed") or not ledger.settle(store, did, "", status, note="人工核实"):
+            raise HTTPException(409, "仅可核实未决草稿")
+        return {"ok": True}
+
     @app.post("/api/xhs/run", dependencies=dep)
     async def xhs_run():
+        if ledger.managed(store, machine_of(store)):
+            raise HTTPException(409, "已由自媒体运营中心管理，请在那里安排发布或回复")
         if pause_state(store):
             raise HTTPException(409, "已暂停（页面出现过警告），到期前不能运行；可以先点「解除暂停」")
         if live_xhs_task(sessions):

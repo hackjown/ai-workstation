@@ -99,6 +99,7 @@ class WS:
 
 STATE_JS = r"""
 (() => {
+  if (!document.hasFocus()) return JSON.stringify({error:"inactive tab"});
   const vis = el => { if (!el || !el.getBoundingClientRect) return false; const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return false; const s = getComputedStyle(el);
     return s.visibility !== 'hidden' && s.display !== 'none' && parseFloat(s.opacity || '1') > 0.05; };
@@ -113,7 +114,25 @@ STATE_JS = r"""
   const frames = [...document.querySelectorAll('iframe')].filter(vis).map(f => f.src || '');
   const captcha = frames.some(s => /captcha|verify|sec\./i.test(s)) || !!document.querySelector('[class*="captcha"] canvas, [class*="slider-verify"], #red-captcha');
   const qr = [...document.querySelectorAll('[class*="qrcode"], [class*="qr-code"], img[class*="qr"]')].some(vis);
-  return JSON.stringify({url: location.href, title: document.title.slice(0, 120), alerts,
+  const uid = el => (el?.href || '').split('/user/profile/')[1]?.split('?')[0] || '';
+  const owner = uid(document.querySelector('a[href*="/user/profile/"].active-user, .user-avatar a[href*="/user/profile/"], .user.side-bar-component a[href*="/user/profile/"], .user-info .avatar-parent[href*="/user/profile/"]'));
+  const author = uid(document.querySelector('#noteContainer .author a[href*="/user/profile/"], .author-wrapper a[href*="/user/profile/"]'));
+  const description = T(document.querySelector('#detail-desc, .note-content .desc') || {});
+  const id = el => el?.id?.replace(/^comment-/, '') || '';
+  const rows = [...document.querySelectorAll('.comment-item[id]')].filter(vis).slice(0,100);
+  const comments = rows.map(id), mine = [], answered = [];
+  for (const el of rows) {
+    if (!owner || uid(el.querySelector('a[href*="/user/profile/"]')) !== owner) continue;
+    const parent = id(el.closest('.parent-comment')?.querySelector('.comment-item[id]'));
+    if (parent && parent !== id(el)) answered.push(parent);
+    mine.push({text:T(el.querySelector('.content') || {}), parent});
+  }
+  const replying = id(document.activeElement?.closest('.comment-item[id]')) ||
+    document.activeElement?.closest('[data-reply-id]')?.getAttribute('data-reply-id') || '';
+  const visible_comments = rows.filter(el => uid(el.querySelector('a[href*="/user/profile/"]')) !== owner)
+    .map(el => ({comment_id:id(el),content:T(el.querySelector('.content') || {}).slice(0,400),
+      author:T(el.querySelector('.name') || {}).slice(0,60),answered:answered.includes(id(el))}));
+  return JSON.stringify({owner, author, description, comments, mine, answered, replying, visible_comments, url: location.href, title: document.title.slice(0, 120), alerts,
     text: (document.body ? document.body.innerText : '').slice(0, 3000), captcha_frame: captcha, qr_login: qr});
 })()
 """
@@ -129,10 +148,25 @@ def main():
     except Exception as e:  # noqa: BLE001
         print(json.dumps({"error": f"devtools not reachable: {e}"}))
         sys.exit(3)
-    tabs = [t for t in tabs if t.get("type") == "page" and any(h in (t.get("url") or "") for h in HOSTS)]
+    tabs = [t for t in tabs if t.get("type") == "page" and any(
+        (urlparse(t.get("url") or "").hostname or "").endswith("." + h)
+        or urlparse(t.get("url") or "").hostname == h for h in HOSTS)]
     if not tabs:
         print(json.dumps({"url": "", "tabs": 0}))
         return
+    # Never use a background account as the source of a receipt.
+    if len(tabs) > 1:
+        focused = []
+        for tab in tabs:
+            try:
+                if WS(tab["webSocketDebuggerUrl"]).eval("document.hasFocus()"):
+                    focused.append(tab)
+            except Exception:
+                pass
+        if len(focused) != 1:
+            print(json.dumps({"error": "ambiguous xhs tab"}))
+            return
+        tabs = focused
     t = tabs[0]   # /json/list lists the most recently used tab first
     try:
         ws = WS(t["webSocketDebuggerUrl"])

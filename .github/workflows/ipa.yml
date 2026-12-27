@@ -7,19 +7,26 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "runner label (macos-15-intel when arm64 macOS runners are short)"
-        default: macos-15
+        description: "runner label (macos-15-intel or macos-15)"
+        default: macos-15-intel
 permissions:
   contents: write
   issues: write
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@v4
       - name: Tools (ldid + Pillow)
         run: |
-          brew install ldid >/dev/null
+          mkdir -p "$HOME/.local/bin"
+          ARCH=$(uname -m)
+          if curl -fsSL "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_${ARCH}" -o "$HOME/.local/bin/ldid"; then
+            chmod +x "$HOME/.local/bin/ldid"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          else
+            brew install ldid >/dev/null
+          fi
           python3 -m pip install --quiet --break-system-packages pillow || python3 -m pip install --quiet pillow
           xcrun --sdk iphoneos --show-sdk-version; swift --version
       - name: Build native SwiftUI app (fakesigned, for TrollStore)

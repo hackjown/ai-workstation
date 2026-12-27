@@ -102,6 +102,7 @@ struct SettingsView: View {
                     NavigationLink { ShopWatchView() } label: { Label("京东/淘宝价格监控", systemImage: "tag") }
                 }
                 Section(footer: Text("点赞、回复评论、给兴趣相近的笔记写评论、发笔记；评论和笔记先给你审核")) {
+                    NavigationLink { SocialView() } label: { Label("自媒体运营中心", systemImage: "calendar.badge.clock") }
                     NavigationLink { XhsView() } label: { Label("小红书运营", systemImage: "heart.text.square") }
                 }
                 Section(header: Text("创作").textCase(nil), footer: Text("复刻视频的角色、场景生图，故事看板，一段一段生成 3–15 秒视频（v4.0.34）")) {

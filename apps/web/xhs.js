@@ -10,15 +10,6 @@ let XHS = null;
 (function xhsStyle() {   // v3.9.95: 页面用设置页同一套样式（.set/.grp/.rows/.rw），这里只补少量布局
   const st = document.createElement("style");
   st.textContent = `
-  .xhs-ov{position:fixed;inset:0;z-index:60;background:var(--bg);overflow:auto;-webkit-overflow-scrolling:touch}
-  .xhs-ov .set{padding:18px 16px 80px}
-  .xhs-ov .xhs-top{display:flex;align-items:center;gap:10px;position:sticky;top:0;z-index:2;background:var(--bg);padding:6px 0 12px;border-bottom:1px solid var(--line)}
-  .xhs-ov .xhs-top h2{flex:1;margin:0;font-size:18px;font-weight:700}
-  .xhs-ov .meter{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--line)}
-  .xhs-ov .meter > div{background:var(--panel);padding:12px 16px;display:flex;flex-direction:column;gap:2px}
-  .xhs-ov .meter small{font-size:12px;color:var(--mute)}
-  .xhs-ov .meter b{font:600 18px var(--mono);color:var(--text)}
-  .xhs-ov .meter b span{font-size:13px;color:var(--dim);font-weight:500}
   .xhs-ov .rw .v textarea{min-height:64px}
   .xhs-ov .caps{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;max-width:520px}
   .xhs-ov .caps label,.xhs-ov .win label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--mute)}
@@ -40,8 +31,6 @@ let XHS = null;
   .xhs-note{font-size:12px;line-height:18px;color:var(--mute)}
   .xhs-ov .rows > .xhs-note{padding:12px 16px}
   @media (max-width:760px){
-    .xhs-ov .set{padding:12px 14px 80px}
-    .xhs-ov .meter{grid-template-columns:repeat(2,minmax(0,1fr))}
     .xhs-ov .caps{grid-template-columns:repeat(2,minmax(0,1fr))}
     .xhs-d{padding:12px 14px}
   }
@@ -82,8 +71,8 @@ function xhsSettingsGroup(o) {
 /* ---------- the page */
 async function xhsOpen() {
   let ov = $("xhsOv");
-  if (!ov) { ov = document.createElement("div"); ov.id = "xhsOv"; ov.className = "xhs-ov"; document.body.appendChild(ov); }
-  ov.innerHTML = `<div class="set"><div class="xhs-top"><button class="btn sm" onclick="xhsClose()">‹ 返回</button><h2>小红书运营</h2></div><div class="xhs-note">加载中…</div></div>`;
+  if (!ov) { ov = document.createElement("div"); ov.id = "xhsOv"; ov.className = "xhs-ov ops-overlay"; document.body.appendChild(ov); }
+  ov.innerHTML = `<div class="set"><div class="ops-top"><button class="btn sm" onclick="xhsClose()">‹ 返回</button><h2>小红书运营</h2></div><div class="xhs-note">加载中…</div></div>`;
   await xhsLoad();
 }
 function xhsClose() { const ov = $("xhsOv"); if (ov) ov.remove(); if (S.view === "settings") loadSettings(); }
@@ -99,16 +88,19 @@ async function xhsLoad() {
   const next = (o.next_runs || []).map((t) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })).join("、");
   const chip = p ? '<span class="chip bad">已暂停</span>' : s.enabled ? '<span class="chip ok">运行中</span>' : '<span class="chip">未开启</span>';
   ov.innerHTML = `<div class="set">
-    <div class="xhs-top"><button class="btn sm" onclick="xhsClose()">‹ 返回</button><h2>小红书运营</h2>${chip}
+    <div class="ops-top"><button class="btn sm" onclick="xhsClose()">‹ 返回</button><h2>小红书运营</h2>${chip}
       <button class="btn sm" onclick="xhsRun()">现在跑一次</button></div>
     ${p ? `<div class="xhs-warn"><div><b>已暂停到 ${when(p.until)}</b>：${xhsQ(XHS_WARN[p.kind] || p.reason || "")}${p.detail ? " · " + xhsQ(p.detail) : ""}。
       页面出现验证码、验证、频繁提示或账号警告时会自动停下并暂停 24 小时；验证码不会自动处理，需要的话请在「电脑」页接管后自己处理。</div>
       <button class="btn sm" onclick="xhsResume()">解除暂停</button></div>` : ""}
 
     <section class="grp"><div class="grp-h"><h2>今天</h2></div>
-      <div class="grp-d">${s.enabled ? (next ? `今天还会在 ${next} 左右各跑一次（时间随机，每次长短不同）` : "今天的时段已过或额度已满") : "未开启：打开下面的「自动运营」后，在活跃时段内随机安排几次"}</div>
-      <div class="rows"><div class="meter">${["like", "comment", "reply", "post"].map((k) => `<div><small>${XHS_KIND[k]}</small><b>${c[k]}<span> / ${s.caps[k]}</span></b></div>`).join("")}</div></div></section>
+      <div class="grp-d">${o.managed ? "当前电脑已交给自媒体运营中心，原定时计划已停用。请在运营中心管理稿件和结果。" : s.enabled ? (next ? `今天还会在 ${next} 左右各跑一次（时间随机，每次长短不同）` : "今天的时段已过或额度已满") : "未开启：打开下面的「自动运营」后，在活跃时段内随机安排几次"}</div>
+      <div class="rows"><div class="ops-meter">${["like", "comment", "reply", "post"].map((k) => `<div><small>${XHS_KIND[k]}</small><b>${c[k]}<span> / ${s.caps[k]}</span></b></div>`).join("")}</div></div></section>
 
+    ${(o.uncertain || []).map(d => `<section class="grp"><div class="grp-h"><h2>待核实 · ${xhsQ(d.title || d.target_title)}</h2></div>
+      <div class="grp-d">${xhsQ(d.text)}<br>请先查看平台实际结果，避免重发。</div>
+      <div class="bar"><button class="btn" onclick="xhsResolve('${d.id}','sent')">已核实发出</button><button class="btn" onclick="xhsResolve('${d.id}','failed')">确认未发</button></div></section>`).join("")}
     <section class="grp"><div class="grp-h"><h2>待审核</h2>${o.pending.length ? `<span class="chip warn">${o.pending.length} 条</span>` : ""}
       ${o.pending.length ? `<div class="act"><button class="btn sm" onclick="xhsBatch('skip')">跳过所选</button><button class="btn sm primary" onclick="xhsBatch('approve')">通过所选</button></div>` : ""}</div>
       <div class="rows">
@@ -238,3 +230,9 @@ renderChat = function () {
     }
   } catch (e) { /* never break the chat */ }
 };
+
+async function xhsResolve(id,status) {
+  if (!confirm("已在平台核对该条记录？")) return;
+  try { await api("POST","/api/xhs/resolve/"+id,{status}); await xhsLoad(); }
+  catch(e) { toast(e.message); }
+}

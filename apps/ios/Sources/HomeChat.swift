@@ -16,6 +16,7 @@ import UniformTypeIdentifiers
 ///   amber / dark bubbles with a small 球球, thinking 球球 + 停止, "/" skill picker, "+" sheet with camera / video / library
 ///   (videos too) / files / 新建任务 / 链接 / 技能, uploads through POST /api/uploads/raw
 enum Route: Hashable {
+    case social(String)
     case task(String, takeover: Bool)   // a task's thread
     case newTask                       // a blank task view (files shared from other apps land here)
     case callrec(String)               // a call recording detail page (aiw://callrec/<id>)

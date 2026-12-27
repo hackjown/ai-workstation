@@ -1,0 +1,57 @@
+/* Shared full-screen operations pages. Forms and navigation use the settings components in ui.css. */
+.ops-overlay{position:fixed;inset:0;z-index:60;background:var(--bg);overflow:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
+.ops-overlay .set{padding:calc(18px + env(safe-area-inset-top)) 16px calc(80px + env(safe-area-inset-bottom))}
+.ops-overlay .ops-top{display:flex;align-items:center;gap:10px;position:sticky;top:0;z-index:6;background:var(--bg);padding:calc(6px + env(safe-area-inset-top)) 0 12px;margin-top:calc(0px - env(safe-area-inset-top));border-bottom:1px solid var(--line)}
+.ops-overlay .ops-top h2{flex:1;margin:0;font-size:18px;font-weight:700;line-height:1.35}
+.ops-overlay .ops-meter{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--line)}
+.ops-overlay .ops-meter>div{background:var(--panel);padding:12px 16px;display:flex;flex-direction:column;gap:2px}
+.ops-overlay .ops-meter small{font-size:12px;color:var(--mute)}
+.ops-overlay .ops-meter b{font:600 18px var(--mono);color:var(--text)}
+.ops-overlay .ops-meter b span{font-size:13px;color:var(--dim);font-weight:500}
+#socialCenter .set-index{position:static;margin:0;padding:0 0 10px}
+#socialCenter :is(p,h3){margin:0}
+#socialCenter h3,#socialCenter article h2{margin:0;font-size:15px;font-weight:600}
+#socialCenter .grp-h h2{white-space:normal}
+#socialCenter .grp,#socialCenter .rw,#socialCenter .soc-item{min-width:0;overflow-wrap:anywhere}
+#socialCenter .grp>.grp-h:not(:first-child){margin-top:18px}
+#socialCenter .soc-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
+#socialCenter .soc-row>*{min-width:0;max-width:100%}
+#socialCenter .soc-row label{font-size:14px;cursor:pointer}
+#socialCenter .soc-row>select{width:auto}
+#socialCenter .soc-push{margin-left:auto}
+#socialCenter .soc-sub,#socialCenter small:not(.k small,.ops-meter small){font-size:13px;color:var(--mute)}
+#socialCenter .soc-warn{padding:10px 14px;border:1px solid var(--badLine);color:var(--bad);border-radius:var(--r-lg);background:var(--badBg);font-size:13px}
+#socialCenter .soc-cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(245px,100%),1fr));gap:12px;align-items:start}
+#socialCenter .soc-empty{padding:12px 16px;color:var(--mute);font-size:13px}
+#socialCenter .soc-copy{white-space:pre-wrap;overflow-wrap:anywhere;max-height:360px;overflow:auto;font-size:14px;line-height:1.7}
+#socialCenter .soc-asset{width:135px;max-width:100%;max-height:195px;object-fit:contain;background:var(--panel2);border-radius:var(--r-md)}
+#socialCenter .soc-item{padding:12px 16px;font-size:14px}
+#socialCenter .soc-item:not(.soc-row){display:flex;flex-direction:column;align-items:stretch;gap:8px}
+#socialCenter .soc-item+.soc-item:not(article),#socialCenter #socMachine{border-top:1px solid var(--line)}
+#socialCenter .savebar{flex-wrap:wrap}
+#socialCenter .savebar .note{flex:1 1 200px}
+#socialCenter .soc-item>.rw{padding:0;border:none}
+#socialCenter .soc-item>.btn{align-self:start}
+#socialCenter summary{font-size:13px;color:var(--mute);cursor:pointer}
+#socialCenter details.rows>summary{padding:12px 16px}
+#socialCenter [role=status]:empty,#socialCenter .soc-row:empty,#socialCenter .rows:empty,#socialTrends:empty{display:none}
+#socialCenter [role=status]:not(:empty){position:sticky;top:calc(54px + env(safe-area-inset-top));z-index:4;padding:10px 14px;background:var(--text);color:var(--panel);border-radius:var(--r-md);overflow-wrap:anywhere;font-size:14px}
+#socialCenter[aria-busy=true] button{cursor:progress}
+#socialCenter :focus-visible{outline:2px solid var(--acc);outline-offset:-2px}
+#socialCenter .soc-week{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:1px;background:var(--line)}
+#socialCenter .soc-week button{padding:9px 0;min-width:0;color:var(--mute);background:var(--panel);font:500 12px var(--mono);border:0;border-radius:0;cursor:pointer}
+#socialCenter .soc-week button:hover{background:var(--panel2)}
+#socialCenter .soc-week b{display:block;margin-top:3px;color:var(--text);font-size:17px}
+#socialCenter .soc-week button[aria-pressed=true]{background:var(--panel3);box-shadow:inset 0 -2px var(--acc);color:var(--acc)}
+#socialCenter #socialTrends{display:grid;gap:6px}
+#socialCenter #socialTrends .btn{text-align:left;white-space:normal}
+@media(max-width:760px){
+  .ops-overlay .set{padding:calc(12px + env(safe-area-inset-top)) max(14px,env(safe-area-inset-right)) calc(80px + env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left))}
+  .ops-overlay .ops-meter{grid-template-columns:repeat(2,minmax(0,1fr))}
+  #socialCenter .soc-empty,#socialCenter .soc-item{padding:12px 14px}
+  #socialCenter .set-index a{padding:8px 9px}
+  #socialCenter .soc-row{gap:8px}
+  #socialCenter :is(input:not([type=checkbox]),textarea,select){min-width:0;max-width:100%;font-size:16px}
+  #socialCenter .soc-week button{font-size:11px}
+  #socialCenter .soc-row>.btn{max-width:100%;white-space:normal}
+}

@@ -158,7 +158,10 @@ async def test_review_card_then_send_only_approved_text(store):
     assert xhs.gate(store, st, "type", {"text": "随便写点别的"})            # not the approved text
     assert xhs.gate(store, st, "type", {"text": armed["text"]}) is None
     assert xhs.gate(store, st, "browser_click", {"text": "发送"}) is None
-    assert (await tl["xhs_sent"]({"id": did})).startswith("OK")
+    assert "待核实" in await tl["xhs_sent"]({"id": did})
+    assert xhs.counts(store)["comment"] == 0
+    assert xhs.ledger.settle(store, did, "", "sent", note="人工核实")
+    assert not xhs.ledger.settle(store, did, "", "sent")
     assert xhs.counts(store)["comment"] == 1
     assert xhs.gate(store, st, "browser_click", {"text": "发送"})          # disarmed again
 
@@ -204,6 +207,13 @@ async def test_replies_need_approval_unless_auto_reply(store):
     xhs.save_settings(store, {"auto_reply": True})
     r = await tl["xhs_draft"]({"kind": "reply", "text": "是在莫干山那边，开车两小时左右",
                                "target_url": "https://www.xiaohongshu.com/explore/mine1"})
+    assert "pending" in r
+    snap = {"url": "https://www.xiaohongshu.com/explore/mine1", "owner": "me", "author": "me", "comments": ["c1"],
+            "visible_comments": [{"comment_id": "c1", "content": "带了几套雨具？"}]}
+    t, tl, _ = tools_for(store, Computer(snap))
+    st = xhs.task_state(t.id)
+    r = await tl["xhs_draft"]({"kind": "reply", "text": "我们那天带了两套雨具",
+                               "parent_id": "c1", "target_url": snap["url"]})
     assert "auto-approved" in r
     armed = json.loads(await tl["xhs_begin"]({"id": r.split()[1]}))
     assert xhs.gate(store, st, "type", {"text": armed["text"]}) is None
@@ -230,6 +240,8 @@ def test_user_post_is_approved_and_typed_with_media(store):
     assert xhs.gate(store, st, "type", {"text": "湖边露营初体验"}) is None
     assert xhs.gate(store, st, "type", {"text": "~/workspace/uploads/a.jpg"}) is None
     assert xhs.gate(store, st, "type", {"text": "另外加一段没批准的话"})
+    assert xhs.gate(store, st, "browser_click", {"text": "发布"})
+    assert xhs.gate(store, st, "type", {"text": r["draft"]["text"]}) is None
     assert xhs.gate(store, st, "browser_click", {"text": "发布"}) is None
 
 

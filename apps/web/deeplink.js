@@ -32,6 +32,9 @@
         if (q.get("g")) { BT.cid = null; BT.gid = null; localStorage.setItem("aiw_bot_conv", "g:" + q.get("g")); }   // v3.9.61 群聊
         go("bots"); return;
       }
+      if (kind === "social" && /^[a-f0-9]{32}$/.test(parts[1])) {
+        await socialOpen(parts[1]); return;
+      }
       if (kind === "monitor") {
         go("tracking");
         const id = parts[1];

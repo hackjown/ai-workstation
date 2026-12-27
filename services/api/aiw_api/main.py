@@ -293,6 +293,7 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
         if skill_auto:
             skill_auto.cancel()
         await scheduler.stop()
+        await app.state.social.close()
         try:
             await app.state.v3924.on_stop()
         except Exception as e:  # noqa: BLE001
@@ -349,6 +350,8 @@ def build_app(settings: Optional[Settings] = None, llm_factory=None, computer_fa
     from . import chat as _chat   # the persistent 小秘 chat (/api/chat*): routing, task cards, escalations in the chat
     chat = _chat.Chat(store, sessions, notifier, settings, secrets)
     app.state.chat = chat
+    from .social import routes as social_routes
+    social_routes.mount(app, auth, chat)
     _chat.mount(app, chat, auth)
     from . import machine_fallback as _mfb   # v4.0.21: the default computer (kv default_machine, else the first)
     from . import bots as _bots   # v3.9.57 引擎对话: agy (then Codex) sessions the user or AIW 管家 talks to

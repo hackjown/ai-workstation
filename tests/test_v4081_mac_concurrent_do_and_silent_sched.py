@@ -285,11 +285,11 @@ def test_ios_wechat_touch_monitor_and_non_canvas_drag_fixes():
     hent = (ROOT / "apps/ios/Helper/entitlements.plist").read_text(encoding="utf-8")
     gp = (ROOT / "apps/mac/Sources/GuidePanel.swift").read_text(encoding="utf-8")
 
-    # 1. Post-UIKit deferred type=1 Monitor client + root touch-daemon hardware sender monitor + v2 bootTag purge
+    # 1. Post-UIKit deferred type=1 Monitor client + clean single-client root touch-daemon + v3 bootTag purge
     assert 'IOHIDEventSystemClientCreateWithType' in ui
-    assert 'IOHIDEventSystemClientCreateWithType' in hm
-    assert 'com.apple.private.hid.client.event-monitor' in hent
-    assert '"v2-\\(bt.tv_sec / 60)"' in ui
+    assert 'IOHIDEventServiceFastPathUserClient' in hent
+    assert '"v3-\\(bt.tv_sec / 60)"' in ui
+    assert "isPrimaryMultitouchSender" in ui
     assert "recordObservedSender(sender)" not in ui.split("func rememberWorkingPref")[1].split("func invalidatePref")[0]
 
     # 2. discoverServices strictly filters for Digitizer usage page 0x0D (eliminating 0x100000918 display/ALS sensors)

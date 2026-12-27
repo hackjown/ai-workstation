@@ -12,9 +12,17 @@
   <key>com.apple.private.memorystatus</key><true/>
   <!-- v4.0.58: scheduled wakes for the keep-alive watcher (IOPMSchedulePowerEvent; root also suffices) -->
   <key>com.apple.iokit.wakerequest</key><true/>
-  <!-- v4.0.61 / v4.0.81: inject touches & monitor hardware touch sender ID from root (TrollVNC route) -->
+  <!-- v4.0.61 / v4.0.82: inject touches from root cleanly (single dispatch client + IOKit/mach-lookup allowlist) -->
   <key>com.apple.private.hid.client.event-dispatch</key><true/>
-  <key>com.apple.private.hid.client.event-monitor</key><true/>
   <key>com.apple.private.hid.client.service-protected</key><true/>
-  <key>com.apple.private.hid.manager.client</key><true/>
+  <key>com.apple.security.iokit-user-client-class</key><array>
+    <string>IOHIDEventServiceFastPathUserClient</string>
+    <string>IOHIDLibUserClient</string>
+  </array>
+  <key>com.apple.security.exception.mach-lookup.global-name</key><array>
+    <string>com.apple.iohideventsystem</string>
+    <string>com.apple.backboard.hid.services</string>
+    <string>com.apple.springboard.services</string>
+    <string>com.apple.frontboard.systemappservices</string>
+  </array>
 </dict></plist>

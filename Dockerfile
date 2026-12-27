@@ -3,8 +3,8 @@ FROM python:3.11-slim
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 TZ=Asia/Shanghai
 COPY requirements.txt .
-# v4.0.24 ffmpeg: 通话录音转文字 cuts long recordings into ASR segments (callrec.py); v4.0.79 tzdata for local timezone
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg tzdata && rm -rf /var/lib/apt/lists/*
+# v4.0.24 ffmpeg: 通话录音转文字 cuts long recordings into ASR segments (callrec.py); v4.0.79 tzdata; v4.0.82 fonts-wqy-zenhei for CJK annotation rendering
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg tzdata fonts-wqy-zenhei && rm -rf /var/lib/apt/lists/*
 RUN pip install -r requirements.txt
 COPY . .
 ARG AIW_VERSION=dev

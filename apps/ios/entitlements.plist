@@ -20,6 +20,8 @@
   <key>com.apple.private.hid.manager.client</key><true/>
   <!-- v4.0.9: watch real touches for the touch screen's sender id (UIControl.startTouchMonitor) -->
   <key>com.apple.private.hid.client.event-monitor</key><true/>
+  <!-- v4.0.82: allow UIPasteboard write while AIW is in background controlling another foreground app -->
+  <key>com.apple.Pasteboard.background-access</key><true/>
   <!-- whole-screen capture incl. other apps (CARenderServerRenderDisplay) -->
   <key>com.apple.QuartzCore.global-capture</key><true/>
   <key>com.apple.QuartzCore.secure-capture</key><true/>
@@ -90,5 +92,6 @@
     <string>com.apple.telephonyutilities.callservicesdaemon.callhistorymanager</string>
     <string>com.apple.incoming-call-filter-server</string>
     <string>com.apple.CommCenter.coretelephony.xpc</string>
-    <string>com.apple.CallHistorySyncHelper</string></array>
+    <string>com.apple.CallHistorySyncHelper</string>
+    <string>com.apple.UIKit.pasteboardd</string></array>
 </dict></plist>

@@ -123,7 +123,7 @@ SCREEN_TOOL_SPECS = [
         "description": "（优先用于多步操作、跨页面查找、画画、Word/文档做题填括号与旁注、或无控件列表 App）把用户的完整操作意图一次交给视觉执行引擎在 iPhone 或 Mac 上静默做完并看画面核实，最后只返回一条核实后的事实结果。"
                        "例如：打开某 App 搜索并点进结果、在 Word/Pages/Excel 里看题解答并填入括号或标注计算过程、在画布/白板里画图、填写表单。screen_do 执行期间若用户补充新要求，再次调用 screen_do(goal=\"补充要求：...\") 会自动静默并入当前任务，严禁在 screen_do 运行期间穿插调用 screen_tap / screen_type。遇到发送/提交/付款会暂停返回待确认，用户口头同意后带 confirmed=true 继续。",
         "parameters": {"type": "object", "properties": {
-            "goal": {"type": "string", "description": "要完成的具体操作目标（写清 App、内容和完成标准）"},
+            "goal": {"type": "string", "description": "要完成的具体操作目标（只写题号/位置和动作要求，如“解答第一大题第8题并在旁边标注解题过程”；严禁把你在低清画面里猜的算式或符号抄进 goal 里以免误导高清视觉引擎）"},
             "device": _DEV,
             "max_steps": {"type": "integer", "description": "最多执行几步，默认 10"},
             "confirmed": {"type": "boolean", "description": "用户已口头同意高风险步骤（发送/提交/删除等）"}},
@@ -255,7 +255,7 @@ NOTE = ("\n通话中控制屏幕（已开启）：用户让你在手机或 Mac �
         "用户说「向下滑 / 往上滑 / 继续滑」等单次滑动指令时，调用一次 screen_scroll 返回「已完成滚动」即代表已滑动成功，**严禁在同一轮紧接着又补调一次 screen_drag**。\n"
         "- **严禁在同一轮同时并发调用 screen_tap 和 screen_type**（点歪或点击未生效时会导致在错误光标处乱输字）：要点击输入框再输入，直接用一次 screen_type(index=...) 或 screen_type(nx=..., ny=..., text=...) 完成。\n"
         "- **screen_do 执行期间严禁穿插单步工具，也严禁抢先汇报完成**：一旦调用了 screen_do，在收到它的最终 functionResponse 前，严禁并发调用 screen_tap / screen_type / screen_scroll / screen_drag；如果用户在 screen_do 运行中途又说了补充的话（如「来写解题过程」「把过程标注在旁边」），**此时任务还没做完，绝对禁止抢先对用户说「已经填好了 / 批注已成功插入」**！系统会自动把补充话语并入当前 screen_do（你也可再调一次 `screen_do(goal=\"补充要求：...\")` 静默合并），等最终结果返回后再开口汇报。\n"
-        "- **Skydive 全屏任意位置标注 vs 文档填字**：只要用户说「标注 / 批注 / 圈出来 / 在图片或 PDF 上写答案或解题过程 / 在旁边标出计算步骤」，无论当前是 **Word、PDF、图片、网页还是任意软件**，一律交给 `screen_do`（或 `screen_annotate`）用**屏幕透明浮层**直接在题目旁边弹出带箭头的解题批注卡、画框画圈或原位写红字答案，不要去翻找软件菜单栏里的“插入批注”，更严禁语音模型自己用 `screen_type(nx, ny)` 盲输算式。\n"
+        "- **Skydive 全屏任意位置标注 vs 文档填字**：只要用户说「标注 / 批注 / 圈出来 / 在图片或 PDF 上写答案或解题过程 / 在旁边标出计算步骤」，无论当前是 **Word、PDF、图片、网页还是任意软件**，一律交给 `screen_do`（或 `screen_annotate`）用**屏幕透明浮层**直接在题目旁边弹出带箭头的解题批注卡、画框画圈或原位写红字答案，不要去翻找软件菜单栏里的“插入批注”，更严禁语音模型自己用 `screen_type(nx, ny)` 盲输算式。调用 `screen_do` 时 `goal` **只写题号和要求**（如「做第一大题填一填第8题并在旁边标注解题过程」），**严禁把你自己猜的算式（如 △-△=...）写进 `goal`**，由 `screen_do` 的高清视觉引擎自己看原图符号解答。\n"
         "- 改出发地/目的地这类城市：先点城市，进入选城页后用 screen_type(index=选城页搜索框序号, text=城市名)，再点搜索结果里的那个城市，不要回车乱搜。\n"
         "- 用户自己切了 App 或问「看到这个程序了吗」时，先 screen_look 读当前前台 App 再回答，别按旧的控件列表说话；"
         "用户说「在输入框/对话框里输入 XX」或「我已经点到输入框了」，就直接 screen_type(text=XX) 不给 index（输入到光标所在处），不要反问。\n"
@@ -985,20 +985,27 @@ class ScreenControl:
             task.cancel()
         self._reads.clear()
 
-    async def capture(self, kind, *, reuse=False):
+    async def capture(self, kind, *, reuse=False, high_res=False):
         """Share in-flight reads and short-lived observations, without crossing an action boundary."""
         if self._disconnected():
             return {"ok": False, "offline": True}
+        cache_key = "screenshot_hi" if (kind == "screenshot" and high_res) else kind
         ttl = 0.30 if kind == "screenshot" else 0.65
-        if reuse and kind in self._latest:
-            at, res = self._latest[kind]
+        if reuse and cache_key in self._latest:
+            at, res = self._latest[cache_key]
             if time.monotonic() - at < ttl:
                 self.stats["reused"] = self.stats.get("reused", 0) + 1
                 return res
         rev, did = self._revision, self.device_id
         tool = ("mac_" if self.device == "mac" else "ui_") + kind
-        args = ({"max_side": self.frame_side or (1440 if self.device == "mac" else 844),
-                 "quality": 0.65 if reuse else 0.5} if kind == "screenshot" else {"max_nodes": 150})
+        if kind == "screenshot":
+            if high_res:
+                args = {"max_side": 2200 if self.device == "mac" else 1280, "quality": 0.85}
+            else:
+                args = {"max_side": self.frame_side or (1440 if self.device == "mac" else 844),
+                        "quality": 0.65 if reuse else 0.5}
+        else:
+            args = {"max_nodes": 150}
 
         async def read():
             at = time.monotonic()
@@ -1007,20 +1014,20 @@ class ScreenControl:
                 if rev == self._revision and did == self.device_id:
                     self.stats[kind + "_ms"] = round(1000 * (time.monotonic() - at))
                     if result.get("ok"):
-                        self._latest[kind] = (at, result)
+                        self._latest[cache_key] = (at, result)
                     else:
-                        self._latest.pop(kind, None)
+                        self._latest.pop(cache_key, None)
                 return result
             finally:
-                if self._reads.get(kind) is asyncio.current_task():
-                    del self._reads[kind]
+                if self._reads.get(cache_key) is asyncio.current_task():
+                    del self._reads[cache_key]
 
-        if kind not in self._reads:
-            self._reads[kind] = asyncio.create_task(read())
+        if cache_key not in self._reads:
+            self._reads[cache_key] = asyncio.create_task(read())
         else:
             self.stats["shared"] = self.stats.get("shared", 0) + 1
         try:
-            result = await asyncio.shield(self._reads[kind])
+            result = await asyncio.shield(self._reads[cache_key])
         except asyncio.CancelledError:
             if self._revision == rev:
                 raise

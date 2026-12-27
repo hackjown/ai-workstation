@@ -29,16 +29,16 @@ final class UIControl {
     private static let RTLD_DEFAULT_ = UnsafeMutableRawPointer(bitPattern: -2)
     private static let bootSendersKey = "uictl_boot_senders"
 
-    /// v4.0.80 / v4.0.81: kernel boot timestamp tag (v2 prefix purges v4.0.80 non-digitizer 0x100000918 cache) —
+    /// v4.0.80 / v4.0.82: kernel boot timestamp tag (v3 prefix purges older non-multitouch 0x100000918 ordering) —
     /// stays constant across app restarts/IPA upgrades on the same phone boot, and resets whenever iOS reboots.
     static let bootTag: String = {
         var bt = timeval(tv_sec: 0, tv_usec: 0)
         var sz = MemoryLayout<timeval>.size
         if sysctlbyname("kern.boottime", &bt, &sz, nil, 0) == 0, bt.tv_sec > 0 {
-            return "v2-\(bt.tv_sec / 60)"
+            return "v3-\(bt.tv_sec / 60)"
         }
         let approx = Int(Date().timeIntervalSince1970 - ProcessInfo.processInfo.systemUptime) / 120
-        return "v2-up\(approx)"
+        return "v3-up\(approx)"
     }()
 
     // ------------------------------------------------------------------ environment
@@ -57,13 +57,9 @@ final class UIControl {
         hasCaptureEntitlement = Self.entitlement("com.apple.QuartzCore.global-capture")
         loadBootSenders()
         if isTrollStore || hasHIDEntitlement {
-            // v4.0.81: attach HID Monitor client AFTER UIApplication / UIEventFetcher finishes initializing on main run loop,
-            // and pre-warm root touch-daemon so tapping "开始通话" captures the real hardware touch sender immediately.
+            // v4.0.81 / v4.0.82: attach HID Monitor client AFTER UIApplication / UIEventFetcher finishes initializing on main run loop
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                 self?.startTouchMonitor()
-            }
-            q.asyncAfter(deadline: .now() + 0.45) { [weak self] in
-                self?.warmTouchDaemon()
             }
         }
     }
@@ -223,7 +219,7 @@ final class UIControl {
                 let origSender = lastSender
                 var won = false
                 var tried = ["\(lastRoute)/\(Self.hex(lastSender))"]
-                for (rt, sid) in retryCandidates(excluding: (lastRoute, lastSender)).prefix(6) {
+                for (rt, sid) in retryCandidates(excluding: (lastRoute, lastSender)).prefix(8) {
                     try checkScreenAction()
                     activePref = (rt, sid)
                     let retryRes: [String: Any]
@@ -1206,11 +1202,21 @@ final class UIControl {
     }
     /// the app's focused element, for ui_type without an index (must run on main thread inside safeObjC)
     private func focusedObject() -> NSObject? {
-        guard let cls = NSClassFromString("AXElement") as AnyObject? else { return nil }
-        let ps = NSSelectorFromString("primaryApp")
-        guard cls.responds(to: ps), let app = cls.perform(ps)?.takeUnretainedValue() as? NSObject else { return nil }
-        for k in ["firstResponder", "focusedElement", "nativeFocusElement"] {
-            if let o = kv(app, k) as? NSObject { return o }
+        if let cls = NSClassFromString("AXElement") as AnyObject? {
+            let ps = NSSelectorFromString("primaryApp")
+            if cls.responds(to: ps), let app = cls.perform(ps)?.takeUnretainedValue() as? NSObject {
+                for k in ["firstResponder", "focusedElement", "nativeFocusElement"] {
+                    if let o = kv(app, k) as? NSObject { return o }
+                }
+            }
+        }
+        // v4.0.82 fallback: query C AXUIElement app focused attribute (3005 / 2093) and wrap into AXElement
+        let (app, _) = appElement()
+        if let app = app {
+            defer { Unmanaged<AnyObject>.fromOpaque(app).release() }
+            for attrId in [3005, 2093] {
+                if let ref = copy(app, attrId), let obj = axObject(ref) { return obj }
+            }
         }
         return nil
     }
@@ -1410,19 +1416,39 @@ final class UIControl {
         let hexes = list.prefix(4).map { String($0, radix: 16) }.joined(separator: ",")
         UserDefaults.standard.set("\(Self.bootTag)|\(hexes)", forKey: Self.bootSendersKey)
     }
+    private static func isPrimaryMultitouchSender(_ s: UInt64) -> Bool {
+        // 48-bit BkHID hardware multitouch sender IDs (e.g. 0x00065BCCAEA00000 / 0x00065FAFE7400001) have high32 > 1,
+        // whereas secondary IORegistry service IDs (0x0000000100000918) have high32 == 1.
+        let hi = s >> 32
+        return hi > 1 && (s >> 48) == 0 && !knownSenders.contains(s)
+    }
     private func recordObservedSender(_ s: UInt64) {
         guard s != 0, !Self.knownSenders.contains(s) else { return }
         senderLock.lock()
-        let alreadyFirst = (observedSenders.first == s)
+        let prevFirst = observedSenders.first
         observedSenders.removeAll { $0 == s }
-        observedSenders.insert(s, at: 0)
-        if observedSenders.count > 4 { observedSenders.removeLast() }
-        if lastWorkingPref == nil || Self.knownSenders.contains(lastWorkingPref?.1 ?? 0) {
-            lastWorkingPref = (Self.helperPath != nil ? "helper" : "app", s)
+        if Self.isPrimaryMultitouchSender(s) {
+            observedSenders.insert(s, at: 0)
+            // Also include page-aligned base sender (e.g. 0x00065FAFE7400000 alongside ...0001) right behind it
+            let base = s & ~UInt64(0xFFF)
+            if base != 0 && base != s {
+                observedSenders.removeAll { $0 == base }
+                let pos = min(1, observedSenders.count)
+                observedSenders.insert(base, at: pos)
+            }
+        } else {
+            // Never let a trailing 0x100000918 callback push a real 48-bit multitouch sender out of slot 0
+            let firstNonPrimary = observedSenders.firstIndex(where: { !Self.isPrimaryMultitouchSender($0) }) ?? observedSenders.count
+            observedSenders.insert(s, at: firstNonPrimary)
         }
+        if observedSenders.count > 5 { observedSenders = Array(observedSenders.prefix(5)) }
+        if lastWorkingPref == nil || Self.knownSenders.contains(lastWorkingPref?.1 ?? 0) {
+            lastWorkingPref = (touchRoute, observedSenders[0])
+        }
+        let changedOrder = (observedSenders.first != prevFirst)
         let snap = observedSenders
         senderLock.unlock()
-        if !alreadyFirst {
+        if changedOrder {
             saveBootSenders(snap)
         }
     }
@@ -1595,12 +1621,15 @@ final class UIControl {
         let obs = observedSenders.first ?? 0
         if !bundle.isEmpty, let p = sessionAppPrefs[bundle], p.1 != 0 {
             if obs != 0 && Self.knownSenders.contains(p.1) {
-                return (Self.helperPath != nil ? "helper" : p.0, obs)
+                return (p.0, obs)
             }
             return p
         }
+        if let w = lastWorkingPref, w.1 != 0, !Self.knownSenders.contains(w.1) {
+            return w
+        }
         if obs != 0 {
-            return (Self.helperPath != nil ? "helper" : (lastWorkingPref?.0 ?? touchRoute), obs)
+            return (lastWorkingPref?.0 ?? touchRoute, obs)
         }
         return lastWorkingPref
     }
@@ -1627,20 +1656,31 @@ final class UIControl {
         var candidates: [UInt64] = []
         senderLock.lock()
         let w = lastWorkingPref?.1
-        let observedSenders = self.observedSenders
+        let obsList = self.observedSenders
         senderLock.unlock()
-        candidates.append(contentsOf: observedSenders)
+        candidates.append(contentsOf: obsList)
+        for s in obsList where Self.isPrimaryMultitouchSender(s) && (s & 0xFFF) != 0 {
+            candidates.append(s & ~UInt64(0xFFF))
+        }
         if let w = w { candidates.append(w) }
         candidates.append(contentsOf: services)
         candidates.append(touchSender)
         candidates.append(contentsOf: Self.knownSenders)
         for v in candidates where v != 0 && !senders.contains(v) { senders.append(v) }
+        // v4.0.82: interleave helper and app routes on top senders so neither route can starve the other out of retries
         var out: [(String, UInt64)] = []
-        if Self.helperPath != nil {
-            for v in senders where !("helper" == excluding.0 && v == excluding.1) { out.append(("helper", v)) }
+        let routes: [String] = Self.helperPath != nil ? ["helper", "app"] : ["app"]
+        for v in senders.prefix(4) {
+            for rt in routes where !(rt == excluding.0 && v == excluding.1) {
+                out.append((rt, v))
+            }
         }
-        for v in senders.prefix(2) where !("app" == excluding.0 && v == excluding.1) { out.append(("app", v)) }
-        return Array(out.prefix(6))
+        if Self.helperPath != nil {
+            for v in senders.dropFirst(4) where !("helper" == excluding.0 && v == excluding.1) {
+                out.append(("helper", v))
+            }
+        }
+        return Array(out.prefix(8))
     }
     enum Step { case down(CGPoint), move(CGPoint), up(CGPoint), wait(Double) }
     /// v4.0.69: top safe-area inset (47-59 pt on notched / Dynamic Island iPhones). Taps inside the status bar are
@@ -1680,9 +1720,9 @@ final class UIControl {
     private func helperSocketGesture(_ payload: String, path: String) -> Bool {
         if !touchDaemonRefreshed {
             touchDaemonRefreshed = true
-            // v4.0.79: ensure an upgraded IPA replaces any still-warm touch-daemon from an older build
+            // v4.0.79 / v4.0.82: replace any older touch-daemon cleanly and wait for the new socket bind
             _ = AIWSpawnHelperDetached(path, ["touch-daemon"])
-            Thread.sleep(forTimeInterval: 0.06)
+            Thread.sleep(forTimeInterval: 0.14)
         }
         var fd = connectTouchSock()
         if fd < 0 {
@@ -1713,31 +1753,7 @@ final class UIControl {
         let n = Darwin.read(fd, &buf, buf.count - 1)
         guard n > 0 else { return false }
         let reply = String(decoding: buf.prefix(n), as: UTF8.self)
-        parseDaemonSenders(reply)
         return reply.contains("\"ok\":true")
-    }
-    private func warmTouchDaemon() {
-        guard let path = Self.helperPath else { return }
-        _ = helperSocketGesture("ping", path: path)
-    }
-    private func parseDaemonSenders(_ reply: String) {
-        if let r = reply.range(of: "\"real_sender\":\"") {
-            let sub = reply[r.upperBound...]
-            if let end = sub.firstIndex(of: "\""),
-               let rs = UInt64(String(sub[..<end]).replacingOccurrences(of: "0x", with: ""), radix: 16),
-               rs != 0, !Self.knownSenders.contains(rs) {
-                recordObservedSender(rs)
-                lastSender = rs
-            }
-        }
-        if let r = reply.range(of: "\"used_sender\":\"") {
-            let sub = reply[r.upperBound...]
-            if let end = sub.firstIndex(of: "\""),
-               let us = UInt64(String(sub[..<end]).replacingOccurrences(of: "0x", with: ""), radix: 16),
-               us != 0 {
-                lastSender = us
-            }
-        }
     }
     /// one gesture through the root helper (warm Unix-socket daemon first, one-shot posix_spawn fallback)
     private func helperGesture(_ steps: [Step], sender: UInt64? = nil, coords: String? = nil) -> Bool {
@@ -1957,6 +1973,8 @@ final class UIControl {
             Thread.sleep(forTimeInterval: 0.4)
         }
         try checkScreenAction()
+        // v4.0.82: re-enable AX automation if idle-suspended so focusedObject() / axInsert() works in WeChat without touching pasteboard
+        if !automationOn { prepareNow() }
         lastTypeTarget = nil
         if let m = axInsert(text, n) {
             var out: [String: Any] = ["typed": text.count, "enter": enter, "method": m]
@@ -1965,9 +1983,15 @@ final class UIControl {
         }
         try needHID()
         let old: String? = DispatchQueue.main.sync { UIPasteboard.general.string }
-        DispatchQueue.main.sync { UIPasteboard.general.string = text }
+        let wroteClip: Bool = DispatchQueue.main.sync {
+            UIPasteboard.general.string = text
+            return UIPasteboard.general.string == text
+        }
+        guard wroteClip else {
+            throw Fail(msg: "当前输入框不支持无障碍写入且后台剪贴板写入受限（已阻止粘贴旧剪贴板内容）")
+        }
         defer {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                 if UIPasteboard.general.string == text { UIPasteboard.general.string = old }
             }
         }

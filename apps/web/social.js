@@ -52,11 +52,11 @@ const socialOpen = (() => {
     }
     return out;
   }
-  function notice(s) {
+  function notice(s, ms=7500) {
     clearTimeout(timer);
     const n=q("[role=status]"); if(!n)return;
     n.textContent=s;
-    timer=setTimeout(()=>n.textContent="",7500);
+    if(ms>0) timer=setTimeout(()=>n.textContent="",ms);
   }
   function account() {
     const x=fresh?{}:a||{};
@@ -259,14 +259,31 @@ const socialOpen = (() => {
       case "bind":await req("POST","/accounts/"+a.id+"/bind",v);break;
       case "generate":{
         const targets=f.getAll("targets");if(!targets.length)throw Error("请选择账号");
-        notice("正在创作，请等待模型返回…");
-        const r=await req("POST","/generate",{topic:v.topic,source:v.source,accounts:targets,due});
+        const btnEl=form.querySelector("button[type=submit]");
+        const oldLabel=btnEl?btnEl.textContent:"";
+        let sec=0;
+        const tickMsg=()=>{
+          sec+=1;
+          notice("正在创作文案与素材（已等待 "+sec+" 秒，请勿重复点击）…",0);
+          if(btnEl){btnEl.disabled=true;btnEl.textContent="生成中（"+sec+"s）…";}
+        };
+        notice("正在创作文案与素材，请等待模型返回…",0);
+        if(btnEl){btnEl.disabled=true;btnEl.textContent="生成中…";}
+        const iv=setInterval(tickMsg,1000);
+        let r;
+        try{
+          r=await req("POST","/generate",{topic:v.topic,source:v.source,accounts:targets,due});
+        }finally{
+          clearInterval(iv);
+          if(btnEl){btnEl.disabled=false;btnEl.textContent=oldLabel;}
+        }
         const fail=r.results.filter(x=>x.error).map(x=>x.account+" · "+x.error);
         if(fail.length===r.results.length)throw Error(fail.join("，"));
+        const notes=r.results.filter(x=>x.note).map(x=>x.note);
         tab="queue";day=filter="";
         await reload(targets[r.results.findIndex(x=>x.id)]);
         if(r.results.filter(x=>x.id).length>1)await compare(r.campaign);
-        notice("已生成 "+(r.results.length-fail.length)+" 份待审稿。"+fail.join("，"));return;
+        notice("已生成 "+(r.results.length-fail.length)+" 份待审稿。"+[...notes,...fail].join("；"), notes.length||fail.length?20000:7500);return;
       }
       case "write":{
         const j=job(edit);
@@ -375,7 +392,7 @@ const socialOpen = (() => {
   async function task(fn){
     if(busy)return;
     busy=true;root.setAttribute("aria-busy","true");
-    try{await fn()}catch(err){notice(err.message||String(err))}
+    try{await fn()}catch(err){notice(err.message||String(err),20000)}
     finally{busy=false;root.removeAttribute("aria-busy")}
   }
   return async(accountID="")=>{

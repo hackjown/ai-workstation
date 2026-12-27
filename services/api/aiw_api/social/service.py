@@ -237,10 +237,20 @@ class Social(Queue):
         d["due"] = due
         if self.account(a["id"])["version"] != a["version"]:
             raise ValueError("账号策略已更新")
+        render_err = ""
         if a["render"]:
-            d["assets"] = [await self.lib.render(a["platform"], d["title"], d["script"] or d["text"])]
+            try:
+                d["assets"] = [await self.lib.render(a["platform"], d["title"], d["script"] or d["text"])]
+            except Exception as e:
+                log.warning("social render failed for %s (%s): %s", a["name"], a["platform"], e)
+                render_err = str(e)[:180] or type(e).__name__
+                # Keep the generated copy & script as a pending draft so the user doesn't lose it
+                daily = False
         j = self.create(a, d, campaign=campaign, auto=daily)
-        await self.notify(a, "新稿已排期" if j["automatic"] else "新稿待审核")
+        if render_err:
+            self.s.update("social_jobs", j["id"], note=f"文案已生成，但自动生成素材失败（{render_err}），请手动上传素材或检查生视频服务")
+            j = self.job(j["id"])
+        await self.notify(a, "新稿已排期" if j["automatic"] else ("新稿待审核（素材生成失败）" if render_err else "新稿待审核"))
         return j
 
     async def gather_metrics(self, a, now):

@@ -124,7 +124,11 @@ STATE_JS = r"""
 
   const frames = [...document.querySelectorAll('iframe')].filter(vis).map(f => f.src || '');
   const captcha = frames.some(s => /captcha|verify|secsdk|baxia|rmc\.bytedance/i.test(s)) ||
-    !!document.querySelector('#captcha_container, [id*="captcha"], [class*="captcha-verify"], [class*="secsdk-captcha"], [class*="slider-verify"]');
+    [...document.querySelectorAll('#captcha_container, [id*="captcha"], [class*="captcha-verify"], [class*="secsdk-captcha"], [class*="slider-verify"]')].some(el => {
+      if (!vis(el)) return false;
+      const r = el.getBoundingClientRect();
+      return r.width >= 80 && r.height >= 80;
+    });
 
   const qr = [...document.querySelectorAll('[class*="qrcode"], [class*="qr-code"], [class*="scan-login"], img[alt*="二维码"], canvas[class*="qr"]')].some(vis) ||
     /扫码登录|抖音扫码|打开抖音\s*扫一扫/.test(bodyText.slice(0, 1200));

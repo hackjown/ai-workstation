@@ -256,15 +256,19 @@ def mount(app, auth, chat):
 
     @router.post("/generate")
     async def generate(body: Plan):
+        import logging
+        _log = logging.getLogger("aiw.social")
         accounts = [service.account(k) for k in dict.fromkeys(body.accounts)]
         campaign = identity()
         results = []
         for a in accounts:
             try:
                 j = await service.generate(a, body.topic, body.source, body.due, campaign)
-                results.append({"account": a["name"], "id": j["id"]})
+                results.append({"account": a["name"], "id": j["id"], "note": j.get("note") or ""})
             except Exception as e:
-                results.append({"account": a["name"], "error": str(e)[:160] if type(e) is ValueError else "请核对模型与素材配置"})
+                _log.warning("social generate failed for %s: %s", a["name"], e, exc_info=True)
+                msg = str(e).strip()[:200] if str(e).strip() else type(e).__name__
+                results.append({"account": a["name"], "error": msg})
         return {"campaign": campaign, "results": results}
 
     @router.get("/campaigns/{campaign}")

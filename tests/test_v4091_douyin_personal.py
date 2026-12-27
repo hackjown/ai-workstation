@@ -256,3 +256,32 @@ async def test_personal_douyin_comments_metrics_and_captcha_pause(ctx, monkeypat
     (await c.post(f"accounts/{a['id']}/resume-guard")).raise_for_status()
     assert dyb.pause_state(s.s) is None
     assert s.public(a)["guard_paused"] is False
+
+
+async def test_generate_preserves_copy_when_render_fails(ctx):
+    app, s, c = ctx
+    a = s.configure(Account(
+        name="个人抖音C",
+        platform="douyin",
+        identity="tuo_c",
+        mode="assist",
+        machine="vm-local",
+        publish=True,
+        render=True,
+        knowledge="测试背景资料",
+    ))
+
+    class Writer:
+        async def complete(self, system, prompt, limit):
+            return '{"title":"琼港双城体验","text":"正文内容","script":"镜头1：海口出发"}'
+
+    async def broken_render(*args):
+        raise RuntimeError("flow2api 500: Failed to obtain reCAPTCHA token")
+
+    s.llm = lambda role: Writer()
+    s.lib.render = broken_render
+    res = (await c.post("generate", json={"accounts": [a["id"]], "topic": "琼港双城"})).raise_for_status().json()
+    assert len(res["results"]) == 1 and "id" in res["results"][0]
+    assert "reCAPTCHA" in res["results"][0]["note"]
+    j = s.job(res["results"][0]["id"])
+    assert j["status"] == "pending" and j["title"] == "琼港双城体验" and "自动生成素材失败" in j["note"]

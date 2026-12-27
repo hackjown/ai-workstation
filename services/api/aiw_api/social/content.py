@@ -130,17 +130,43 @@ def local(a, ts):
 
 
 def video_plan(seconds: int) -> tuple[int, int, int]:
-    """Return (num_clips, clip_seconds, max_spoken_chars_per_clip) so speech never gets cut off."""
+    """Return (num_clips, clip_seconds, max_spoken_chars_per_clip) matched to clear Mandarin pacing."""
     return {
-        10: (1, 10, 26),
-        15: (1, 15, 42),
-        30: (3, 10, 26),
-        45: (3, 15, 40),
-    }.get(int(seconds or 30), (3, 10, 26))
+        10: (1, 10, 30),
+        15: (1, 15, 45),
+        30: (3, 10, 30),
+        45: (3, 15, 45),
+    }.get(int(seconds or 30), (3, 10, 30))
+
+
+def extract_spoken_line(segment: str) -> str:
+    """Extract the spoken Mandarin narration line from a script segment, stripping stage directions."""
+    lines = []
+    for raw in (segment or "").splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        m = re.match(r"^(?:口播|台词|旁白)\s*[:：]\s*(.+)$", s)
+        if m:
+            lines.append(m.group(1).strip())
+    text = " ".join(lines).strip()
+    if not text:
+        # Fallback: strip obvious header/visual labels
+        cleaned = []
+        for raw in (segment or "").splitlines():
+            s = raw.strip()
+            if not s or re.match(r"^(?:【?\s*(?:第\s*\d+\s*段|片段\s*\d+)|(?:场景|服装|画面|镜头|配乐|字幕)\s*[:：])", s):
+                continue
+            cleaned.append(s)
+        text = " ".join(cleaned).strip()
+    # Remove parenthetical stage notes like （留1.5秒气口） or (微笑收尾)
+    text = re.sub(r"[（(][^（）()]{0,30}(?:气口|停顿|收尾|微笑|互动|秒|镜头)[^（）()]{0,20}[）)]", "", text)
+    text = re.sub(r"\s+", " ", text).strip(" 「」\"'")
+    return text
 
 
 def split_video_segments(script: str, expected_clips: int) -> list[str]:
-    """Split a multi-segment Douyin script into `expected_clips` clip prompts."""
+    """Split a multi-segment Douyin script into `expected_clips` distinct clip prompts without duplicate narration."""
     text = (script or "").strip()
     if expected_clips <= 1 or not text:
         return [text] if text else [""]
@@ -170,27 +196,34 @@ async def compose(llm, a, topic, source, feedback=""):
     titles, chars = LIMITS[p]
     if p == "douyin":
         clips, clip_sec, max_chars = video_plan(int(a.get("video_seconds") or 30))
+        min_chars = max(18, max_chars - 6)
         total_sec = clips * clip_sec
         has_face = bool(a.get("persona_photos"))
         wardrobe = (
-            "主角由用户真人照片出镜，每段请写明适合该场景的服装搭配（如休闲衬衫、机场外套、商务休闲西装等），画面聚焦主角自然口播与场景切换。"
+            "主角由用户真人照片出镜，每段必须写明贴合该场景的服装搭配（如休闲衬衫、机场外套、商务休闲西装等），画面聚焦主角自然口播。"
             if has_face else
             "写明每段的真实感画面、镜头景别与自然口播。"
         )
+        speech_rules = (
+            "【口播硬性规则】"
+            "1）全用顺口的大白话短句，每 5–8 个字必须用逗号断句，严禁把 8 字以上书面词连在一起（例如把「备好证明预约网点」拆成「提前约好网点，带齐证件」），避开易读错的多音词和绕口词；"
+            "2）严禁在口播行里写任何括号舞台提示（不要写「留气口」「停顿」等）；"
+            "3）各段内容严格递进（第1段开场抛点 → 第2段核心体验或干货 → 第3段总结互动），严禁跨段重复相同意思或相同句子！"
+        )
         if clips == 1:
             dy_rule = (
-                f"竖屏短视频（总时长严格 {total_sec} 秒，单段成片）。"
-                f"script 写【第1段（{clip_sec}秒）】包含场景、服装、画面与口播。"
-                f"口播总字数必须严格控制在 {max_chars} 字以内，确保在 {clip_sec - 1.5:.1f} 秒内从容说完、结尾留 1.5 秒自然微笑收尾停顿，绝不截断。{wardrobe}"
+                f"竖屏短视频（总时长 {total_sec} 秒，单段成片）。"
+                f"script 写【第1段（{clip_sec}秒）】，分 4 行写清「场景：」「服装：」「画面：」「口播：」。"
+                f"口播字数控制在 {min_chars}–{max_chars} 字，结尾自然收句不抢拍。{speech_rules}{wardrobe}"
             )
         else:
             dy_rule = (
-                f"竖屏短视频（总时长严格 {total_sec} 秒，分为恰好 {clips} 段，每段 {clip_sec} 秒，后期无缝拼接）。"
+                f"竖屏短视频（总时长 {total_sec} 秒，严格分为 {clips} 段，每段 {clip_sec} 秒，后期无缝拼接）。"
                 f"script 必须严格按【第1段（{clip_sec}秒）】、【第2段（{clip_sec}秒）】…【第{clips}段（{clip_sec}秒）】分段，"
-                f"每段包含「场景、服装、画面、口播」。每段口播必须严格控制在 {max_chars - 6}–{max_chars} 字以内，"
-                f"每段独立收句并留 1.5 秒气口，第 {clips} 段完整收尾互动，确保绝不出现话说一半被截断。{wardrobe}"
+                f"每段只写 4 行：「场景：」「服装：」「画面：」「口播：」。"
+                f"每段口播严格控制在 {min_chars}–{max_chars} 字，中间段说完即止不留空白，仅最后一段完整收尾互动。{speech_rules}{wardrobe}"
             )
-        style = f"视频标题、发布简介和{dy_rule}"
+        style = f"视频标题（简洁有力、适合压在视频顶部，建议 10–18 字）、发布简介和{dy_rule}"
     else:
         style = {"wechat": "公众号深度文章，导语、分段小标题和结尾，小标题行用 ## 。",
                  "xhs": "小红书图文，具体步骤、分段要点、自然标题，script 给出配图和封面建议。"}[p]

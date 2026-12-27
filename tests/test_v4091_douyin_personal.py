@@ -293,10 +293,10 @@ async def test_douyin_multi_clip_stitching_and_persona_photos(ctx, monkeypatch):
     from aiw_api.social.content import split_video_segments, video_plan
 
     app, s, c = ctx
-    assert video_plan(10) == (1, 10, 26)
-    assert video_plan(15) == (1, 15, 42)
-    assert video_plan(30) == (3, 10, 26)
-    assert video_plan(45) == (3, 15, 40)
+    assert video_plan(10) == (1, 10, 30)
+    assert video_plan(15) == (1, 15, 45)
+    assert video_plan(30) == (3, 10, 30)
+    assert video_plan(45) == (3, 15, 45)
 
     face = s.lib.save(jpg(), False)
     clip_asset = s.lib.save(mp4(), True)
@@ -323,9 +323,9 @@ async def test_douyin_multi_clip_stitching_and_persona_photos(ctx, monkeypatch):
     assert a["video_seconds"] == 30 and a["persona_photos"] == [face]
 
     script = (
-        "【第1段（10秒）】场景：海口早茶。服装：白色亚麻衬衫。口播：早上还在海口吹海风喝早茶。\n"
-        "【第2段（10秒）】场景：美兰机场。服装：浅灰夹克。口播：直飞一小时出头就到了香港。\n"
-        "【第3段（10秒）】场景：香港维港。服装：深蓝休闲西装。口播：双城互补，你更喜欢哪一边？"
+        "【第1段（10秒）】\n场景：海口早茶。\n服装：白色亚麻衬衫。\n口播：早上还在海口吹海风喝早茶。\n"
+        "【第2段（10秒）】\n场景：美兰机场。\n服装：浅灰夹克。\n口播：直飞一小时出头，很快就能到香港。\n"
+        "【第3段（10秒）】\n场景：香港维港。\n服装：深蓝休闲西装。\n口播：双城互补，你更喜欢哪一边？"
     )
     segs = split_video_segments(script, 3)
     assert len(segs) == 3 and "海口早茶" in segs[0] and "香港维港" in segs[2]
@@ -338,8 +338,8 @@ async def test_douyin_multi_clip_stitching_and_persona_photos(ctx, monkeypatch):
 
     stitched = []
 
-    def fake_concat(raw_list):
-        stitched.append(len(raw_list))
+    def fake_concat(raw_list, *, title="", spoken_lines=None):
+        stitched.append((len(raw_list), title, list(spoken_lines or [])))
         return mp4()
 
     monkeypatch.setattr(video_gen, "generate", fake_vgen)
@@ -349,9 +349,53 @@ async def test_douyin_multi_clip_stitching_and_persona_photos(ctx, monkeypatch):
     out_key = await s.lib.render("douyin", "琼港双城记", script, video_seconds=30, persona_photos=[face])
     assert out_key.endswith(".mp4")
     assert len(calls) == 3
-    assert stitched == [3]
+    assert len(stitched) == 1 and stitched[0][0] == 3 and stitched[0][1] == "琼港双城记"
+    assert stitched[0][2] == [
+        "早上还在海口吹海风喝早茶。",
+        "直飞一小时出头，很快就能到香港。",
+        "双城互补，你更喜欢哪一边？",
+    ]
     for call in calls:
         assert call["model"] == "omni-1.2-flash-10s-portrait"
         assert len(call["refs"]) == 1 and call["refs"][0].startswith(b"\xff\xd8")
         assert "严格保持该真人的五官" in call["prompt"]
-        assert "服装与配饰可根据本段分镜场景自然切换" in call["prompt"]
+        assert "仅说一遍，严禁重复" in call["prompt"]
+        assert "画面内严禁生成任何文字" in call["prompt"]
+        # Title must NOT be dumped into video model prompt (prevents reading title aloud / repetition)
+        assert "琼港双城记" not in call["prompt"]
+
+
+async def test_real_ffmpeg_silence_trim_title_and_subtitles():
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+    from aiw_api.social.assets import concat_mp4s, _clip_duration
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("ffmpeg not installed locally")
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        clips = []
+        # Create two 5s clips: 0.6s silence + 2.2s tone (speech) + 2.2s dead silence tail (10.0s total)
+        for i in range(2):
+            p = tmp / f"in_{i}.mp4"
+            subprocess.run([
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "lavfi", "-i", f"color=c={'navy' if i == 0 else 'darkgreen'}:s=720x1280:d=5:r=30",
+                "-f", "lavfi", "-i", "aevalsrc='if(between(t,0.6,2.8),0.3*sin(2*PI*440*t),0)':s=48000:d=5",
+                "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest", str(p),
+            ], check=True)
+            clips.append(p.read_bytes())
+
+        merged = concat_mp4s(
+            clips,
+            title="海口飞香港只要1小时？双城生活实测",
+            spoken_lines=["早上还在海口吹海风，喝着早茶。", "中午已经站在维港，节奏瞬间拉满。"],
+        )
+        out = tmp / "out.mp4"
+        out.write_bytes(merged)
+        dur = _clip_duration(out, 0.0)
+        # Original 10.0s had 5.6s of dead silence; trimmed result should be ~5.4s (both clips trimmed!)
+        assert 4.8 <= dur <= 6.2, f"expected trimmed duration ~5.4s, got {dur}s"

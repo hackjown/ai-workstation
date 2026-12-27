@@ -5,7 +5,7 @@ const socialOpen = (() => {
   const modes = {observe:"观察",assist:"辅助",semi:"半自动",auto:"自主"};
   const states = {pending:"待审核",scheduled:"已排期",working:"执行中",reviewing:"待平台核实",published:"已核实",stored:"已存草稿箱",manual:"需人工",failed:"未成功",uncertain:"结果未知",cancelled:"已取消"};
   const tabs = {home:"概览",create:"创作",queue:"发布日历",inbox:"评论",report:"复盘",account:"账号设置"};
-  const kinds = {post:"发布作品",draft:"存入微信草稿箱",reply:"回复评论"};
+  const kinds = {post:"发布作品",draft:"存入草稿箱",reply:"回复评论"};
   const labels = {views:"浏览",likes:"点赞",favorites:"收藏",comments:"评论"};
   const e = esc, req = (method,p="",body) => api(method,path+p,body);
   const date = ts => new Date(ts*1000).toLocaleString("zh-CN",{hour12:false});
@@ -19,8 +19,8 @@ const socialOpen = (() => {
   const btn = (action,label,id="",main=false) => `<button type="button" data-op="${action}" data-id="${e(id)}" class="btn sm${main?" primary":""}">${e(label)}</button>`;
   const empty = s => `<div class="soc-empty">${e(s)}</div>`;
   const tag = s => {
-    const tone=["已核实","已同步","已绑定应用","已存草稿箱"].includes(s)?"ok":
-      ["暂停中","未成功","结果未知","需人工"].includes(s)?"bad":
+    const tone=["已核实","已同步","已绑定应用","已绑定本地 VM","已存草稿箱"].includes(s)?"ok":
+      ["暂停中","风控暂停中","未成功","结果未知","需人工"].includes(s)?"bad":
       ["待审核","待平台核实"].includes(s)?"warn":"";
     return `<span class="chip soc-badge ${tone}">${e(s)}</span>`;
   };
@@ -40,7 +40,7 @@ const socialOpen = (() => {
   const attach = (keys=[],label="素材") => line(label,
     (keys.length?choices(files(keys)+tick("keep","保留以上素材",true)):"")+
     `<input aria-label="${label}" name="files" type="file" accept="image/*,video/mp4" multiple>`,
-    "图片或 MP4，微信首图作封面，抖音仅一条视频");
+    "图片或 MP4；微信首图作封面，抖音个人号支持 1 条视频或 1–10 张图文");
   async function upload(form,keys) {
     const out=form.get("keep")?[...(keys||[])]:[];
     for(const file of form.getAll("files").filter(f=>f.size)) {
@@ -60,16 +60,18 @@ const socialOpen = (() => {
   }
   function account() {
     const x=fresh?{}:a||{};
-    const machines=Object.fromEntries(data.machines.map(m=>[m.id,m.name||m.id]));
+    const machines=Object.fromEntries(data.machines.map(m=>[m.id,(m.name||m.id)+(m.provider==="local"?"（本地 VM）":"")]));
+    const plat=x.platform||"xhs";
+    const dyBrowser=x.id&&x.platform==="douyin"&&!!x.machine;
     return `<form class="grp" data-form="account">
       ${heading(x.id?"账号策略":"添加运营账号")}
       <div class="rows">
         ${line("平台",`<select aria-label="平台" name="platform" ${x.id?"disabled":""}>${opt(platform,x.platform)}</select>`)}
         ${field("name","账号名称",x.name,"text","required maxlength=60")}
-        ${field("identity","账号标识",x.identity,"text",x.id?"readonly":"required","小红书用户 ID、抖音 open_id 或微信 AppID")}
-        ${line("运营模式",`<select aria-label="运营模式" name="mode">${opt(modes,x.mode)}</select>`,"辅助模式逐稿审核，半自动可回复知识库问答，自主模式可按计划发布。")}
-        <div id="socMachine" ${x.platform&&x.platform!=="xhs"?"hidden":""}>
-          ${line("小红书登录电脑",`<select aria-label="小红书登录电脑" name="machine"><option value="">暂不关联</option>${opt(machines,x.machine)}</select>`,"绑定后旧定时计划停用，原操作开关和上限仍生效。")}
+        ${field("identity","账号标识",x.identity,"text",x.id?"readonly":"required","小红书用户 ID、抖音号（个人号）/ open_id（企业 API）或微信 AppID")}
+        ${line("运营模式",`<select aria-label="运营模式" name="mode">${opt(modes,x.mode)}</select>`,"辅助模式逐稿审核，半自动可回复知识库问答，自主模式可按计划自动创作并发布。")}
+        <div id="socMachine" ${plat==="wechat"?"hidden":""}>
+          ${line("绑定登录电脑",`<select aria-label="绑定登录电脑" name="machine"><option value="">不绑定电脑（仅抖音企业 API / 暂不关联）</option>${opt(machines,x.machine)}</select>`,"个人抖音号与小红书均建议选本地 VM 电脑，在本地 VM 的 Chrome 登录创作者中心即可全自主运营，无需企业开放平台。")}
         </div>
         ${line("账号权限",choices(tick("publish","允许发布",x.publish)+tick("read_comments","同步评论",x.read_comments)+tick("reply","允许回复",x.reply)+tick("paused","暂停账号",x.paused)))}
         ${line("内容生成",choices(tick("generate","按计划生成日稿",x.generate)+tick("render","付费生成封面或视频",x.render)))}
@@ -93,13 +95,21 @@ const socialOpen = (() => {
         <div class="savebar"><span class="note">修改策略需重新审核排期，已提交的请求无法撤回。</span>
           ${fresh&&a?btn("tab","放弃添加","account"):""}${submit(x.id?"保存策略":"添加账号")}</div>
       </div></form>
-      ${x.id&&x.platform!=="xhs"?`<form class="grp" data-form="bind">
+      ${dyBrowser?`<section class="grp">
+        <div class="grp-h"><h2>抖音个人号 · 本地 VM Chrome 连接</h2>${tag(x.guard_paused?"风控暂停中":"已绑定本地 VM")}</div>
+        <div class="grp-d">当前使用已绑定的本地 VM 电脑 Chrome（<code>https://creator.douyin.com</code>）自主运营，无需抖音开放平台应用或小程序权限。${x.guard_paused?" 当前因「"+e(x.guard_reason||"平台风控")+"」暂停中，请先在 VM 桌面处理后再解除暂停。":""}</div>
+        <div class="rows"><div class="soc-row">
+          ${btn("probe","检测 Chrome 登录态","",true)}
+          ${btn("open_login","在 VM 打开创作者中心扫码")}
+          ${x.guard_paused?btn("resume_guard","解除风控暂停"):""}
+        </div></div></section>`:""}
+      ${x.id&&x.platform!=="xhs"&&!dyBrowser?`<form class="grp" data-form="bind">
         <div class="grp-h"><h2>开放平台连接</h2>${tag(x.bound?"已绑定应用":"未连接")}</div>
         <div class="rows">${field("client",x.platform==="wechat"?"AppID":"Client Key",x.platform==="wechat"?x.identity:"","text","required")}
         ${field("secret","应用密钥","","password","autocomplete=new-password required")}
         <div class="savebar">${x.platform==="douyin"&&x.bound?btn("oauth","授权发布视频"):""}${submit("保存应用凭据")}</div></div>
-        ${x.platform==="douyin"?`<div class="soc-sub">回调地址 ${e(location.origin)}${path}/oauth/callback<br>当前授权 ${e(x.scopes||"尚未授权")}。不同应用类型的身份和权限需分别核对。</div>`:""}</form>`:""}
-      ${x.bound&&x.platform==="douyin"?`<form class="grp" data-form="mini">${heading("小程序独立授权")}
+        ${x.platform==="douyin"?`<div class="soc-sub">回调地址 ${e(location.origin)}${path}/oauth/callback<br>当前授权 ${e(x.scopes||"尚未授权")}。个人号只需在上方绑定本地 VM 电脑即可，无需填写此处。</div>`:""}</form>`:""}
+      ${x.bound&&x.platform==="douyin"&&!dyBrowser?`<form class="grp" data-form="mini">${heading("小程序独立授权")}
       <div class="grp-d">仅适用于已获批的小程序。请使用所绑定应用的 tt.showDouyinOpenAuth 返回的临时授权码，open_id 必须匹配。每次只授予一项能力。</div>
       <div class="rows">${line("授权范围",'<select aria-label="授权范围" name="scope"><option value="ma.item.comment">视频评论</option><option value="ma.video.bind">公开视频数据和回查</option></select>')}
       ${field("code","临时授权码","","password","autocomplete=off required")}<div class="savebar">${submit("验证并保存授权")}</div></div></form>`:"" }`;
@@ -126,7 +136,7 @@ const socialOpen = (() => {
       <div class="savebar"><span class="note">使用各账号的模型与素材策略</span>${submit("生成各平台待审稿")}</div></div></form>`:""}
       <form class="grp" data-form="write">${heading((j.id?"编辑后重新送审":"手写成稿")+" · "+e(a.name))}
       <div class="rows">
-      ${!j.id&&a.platform==="wechat"?line("发布方式",'<select aria-label="发布方式" name="kind"><option value="post">正式发布文章</option><option value="draft">仅存入微信草稿箱</option></select>'):""}
+      ${!j.id&&(a.platform==="wechat"||a.browser_mode)?line("发布方式",'<select aria-label="发布方式" name="kind"><option value="post">正式发布作品</option><option value="draft">仅存入草稿箱</option></select>'):""}
       ${reply?"":field("title","标题",j.title,"text","required")}
       ${area("text",reply?"回复":"正文 / 视频简介",j.text,reply?4:9)}
       ${reply?"":area("script","分镜、口播与配图说明",j.script,3,"不随正文发布")+attach(j.assets)}
@@ -147,7 +157,7 @@ const socialOpen = (() => {
       ${can?btn("approve","审核通过",id,true):""}
       ${can||s==="scheduled"?btn("edit","修改",id)+btn("cancel","取消任务",id):""}
       ${s==="scheduled"?btn("run","到期执行",id):""}
-      ${s==="reviewing"&&(a.platform!=="douyin"||a.scopes.includes("ma.video.bind"))?btn("check","回查结果",id):""}
+      ${s==="reviewing"&&(a.platform!=="douyin"||a.browser_mode||a.scopes.includes("ma.video.bind"))?btn("check","回查结果",id):""}
       ${["manual","reviewing","uncertain"].includes(s)?btn("yes","已核实成功",id)+btn("no","已核实失败",id):""}
       ${s==="published"&&j.kind==="post"?btn("metrics","录入数据",id):""}
       ${(j.campaign&&j.campaign!==id?btn("compare","跨账号预览",j.campaign):"")+btn("copy","复制文案",id)}</div></div>`;
@@ -186,7 +196,7 @@ const socialOpen = (() => {
   }
 
   function inbox() {
-    const hint={xhs:"笔记链接（去掉 ? 后的参数）",douyin:"item_id",wechat:"msg_data_id"}[a.platform];
+    const hint={xhs:"笔记链接（去掉 ? 后的参数）",douyin:a.browser_mode?"填 all 同步全部评论，或填作品链接 / item_id":"item_id",wechat:"msg_data_id"}[a.platform];
     return `<form data-form="watch" class="grp">${heading("跟踪作品")}
       <div class="rows">${field("post",hint,"","text","required")}${a.platform==="wechat"?field("index","文章序号，从 0 开始",0,"number","min=0"):""}</div>
       <details class="rows"><summary>无读取权限时可导入评论</summary>${area("rows","评论 JSON 数组","",3,"每项包含 comment_id、content、author。导入评论仅供人工处理。")}</details>
@@ -229,7 +239,7 @@ const socialOpen = (() => {
     a=data.accounts.find(x=>x.id===data.account);
     fresh=false; edit="";versions=[];render();
   }
-  const config=({id,version,bound,scopes,expires,authorized,...x})=>x;
+  const config=({id,version,bound,scopes,expires,authorized,browser_mode,guard_paused,guard_reason,...x})=>x;
   async function send(form) {
     const f=new FormData(form), v=Object.fromEntries(f), due=v.due?Date.parse(v.due)/1000:0;
     let msg="已保存";
@@ -298,6 +308,24 @@ const socialOpen = (() => {
         const r=await req("POST","/accounts/"+a.id+"/authorize");
         location.assign(r.url);return;
       }
+      case "probe":{
+        notice("正在检测本地 VM 的 Chrome 登录态…");
+        const r=await req("POST","/accounts/"+a.id+"/probe");
+        const labels={ok:"已登录",login:"未登录（需要扫码）",no_tab:"Chrome 已运行，未打开抖音创作者中心",no_browser:"Chrome 未就绪或未开调试端口",captcha:"出现验证码",verify:"需要安全验证",rate_limit:"触发频繁限制",account_warning:"账号异常提示"};
+        const who=[r.owner_name,r.owner].filter(Boolean).join(" / ");
+        const match=r.state==="ok"?(r.matched?"，账号一致":"，⚠ 与已填账号标识不一致"):"";
+        notice((labels[r.state]||r.state)+(who?"（"+who+"）":"")+match+(r.error?" · "+r.error:""));
+        return;
+      }
+      case "open_login":{
+        const r=await req("POST","/accounts/"+a.id+"/open-login");
+        notice("已在本地 VM Chrome 打开创作者中心（"+(r.url||"creator.douyin.com")+"），请接管桌面扫码登录");
+        return;
+      }
+      case "resume_guard":{
+        await req("POST","/accounts/"+a.id+"/resume-guard");
+        await reload();notice("已解除抖音浏览器风控暂停");return;
+      }
       case "ideas":
         ideas=(await req("POST","/trends")).items;
         q("#socialTrends").innerHTML=ideas.map((x,i)=>btn("idea",x.title,i)).join("")||empty("暂无资讯");
@@ -360,7 +388,7 @@ const socialOpen = (() => {
     root.onsubmit=ev=>{ev.preventDefault();task(()=>send(ev.target))};
     root.onchange=ev=>{
       if(ev.target.name==="platform"){
-        q("#socMachine").hidden=ev.target.value!=="xhs";
+        q("#socMachine").hidden=ev.target.value==="wechat";
         if(q("#socMachine").hidden)q("[name=machine]").value="";
       }
       if(ev.target.id==="socialStatus"){filter=ev.target.value;render()}

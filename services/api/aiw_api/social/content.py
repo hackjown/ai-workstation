@@ -23,7 +23,7 @@ class Form(BaseModel):
 class Account(Form):
     name: str = Field(min_length=1, max_length=60)
     platform: Literal["wechat", "douyin", "xhs"]
-    identity: str = Field(default="", max_length=150, pattern=r"^[a-zA-Z0-9_.@-]*$")
+    identity: str = Field(default="", max_length=150, pattern=r"^[\w.\-@]*$")
     mode: Literal["observe", "assist", "semi", "auto"] = "observe"
     paused: bool = False
     publish: bool = False

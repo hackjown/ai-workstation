@@ -6,7 +6,7 @@ import time
 from collections import Counter
 
 from .assets import Library
-from .channels import Channels, Manual, Rejected, VIDEO_DATA
+from .channels import Channels, Manual, Rejected, VIDEO_DATA, is_douyin_browser
 from .content import classify, compose, local, agenda
 from .queue import Queue, allowed, pack, identity, job_view
 
@@ -23,10 +23,18 @@ class Social(Queue):
 
     def public(self, a):
         c = self.channels.credentials(a)
-        scopes = sorted(self.channels.scopes(a)) if a["platform"] == "douyin" else []
-        return {**a, "bound": bool(c) if a["platform"] != "xhs" else bool(a["machine"]),
+        browser = is_douyin_browser(a)
+        scopes = sorted(self.channels.scopes(a)) if a["platform"] == "douyin" and not browser else []
+        guard_pause = None
+        if browser:
+            from .. import douyin_browser as dyb
+            guard_pause = dyb.pause_state(self.s)
+        return {**a, "bound": bool(a["machine"]) if (a["platform"] == "xhs" or browser) else bool(c),
                 "scopes": ",".join(scopes), "expires": c.get("expires", 0),
-                "authorized": bool(c.get("refresh") or c.get("token"))}
+                "authorized": True if browser else bool(c.get("refresh") or c.get("token")),
+                "browser_mode": browser,
+                "guard_paused": bool(guard_pause),
+                "guard_reason": (guard_pause or {}).get("reason", "")}
 
     async def notify(self, a, note):
         if self.notifier:
@@ -236,7 +244,28 @@ class Social(Queue):
         return j
 
     async def gather_metrics(self, a, now):
-        if a["platform"] != "douyin" or VIDEO_DATA not in self.channels.scopes(a):
+        if a["platform"] != "douyin":
+            return
+        if is_douyin_browser(a):
+            try:
+                works = await self.channels.douyin_browser_metrics(a)
+                if works:
+                    from .. import douyin_browser as dyb
+                    rows = self.s._x("SELECT * FROM social_jobs WHERE account=? AND kind='post' AND status='published' AND updated>=?",
+                                     (a["id"], now - 7 * 86400))
+                    for row in rows:
+                        j = job_view(row)
+                        m = dyb._match_work(j, works)
+                        if not m:
+                            continue
+                        for k in ("views", "likes", "comments", "favorites"):
+                            if isinstance(m.get(k), int) and m[k] >= 0:
+                                self.s._x("UPDATE social_jobs SET metrics=json_set(metrics,?,?) WHERE id=?",
+                                          ("$." + k, m[k], j["id"]))
+            except Exception:
+                return "浏览器视频数据同步失败，保留已有记录。"
+            return ""
+        if VIDEO_DATA not in self.channels.scopes(a):
             return
         rows = self.s._x("SELECT * FROM social_jobs WHERE account=? AND kind='post' AND status='published' AND updated>=?",
                          (a["id"], now-7*86400))
@@ -320,7 +349,7 @@ class Social(Queue):
                                  (aid, now))
                 if rows:
                     self.spawn("sync:"+aid, self.sync, rows[0]["id"])
-            if a["platform"] != "douyin" or VIDEO_DATA in self.channels.scopes(a):
+            if a["platform"] != "douyin" or is_douyin_browser(a) or VIDEO_DATA in self.channels.scopes(a):
                 rows = self.s._x("SELECT id FROM social_jobs WHERE account=? AND status='reviewing' AND next_check<=? LIMIT 1", (aid, now))
                 if rows:
                     self.spawn("check:"+aid, self.check, rows[0]["id"])

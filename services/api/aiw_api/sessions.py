@@ -1277,6 +1277,15 @@ class SessionManager:
                         extra.update(xhs.task_tools(self.store, self.notifier, task, computer, confirm, self))
                 except Exception as e:  # noqa: BLE001
                     log.warning("xhs tools unavailable: %s", e)
+                douyin_task = False
+                try:  # 抖音个人号本地 VM Chrome 自主运营
+                    from . import douyin_browser
+                    douyin_task = douyin_browser.is_douyin_task(task) and not phone
+                    if douyin_task:
+                        extra.update(douyin_browser.task_tools(
+                            self.store, self.notifier, task, computer, confirm, self, getattr(self, "social", None)))
+                except Exception as e:  # noqa: BLE001
+                    log.warning("douyin tools unavailable: %s", e)
                 v24 = getattr(self, "v3924", None)
                 if v24 is not None and not phone:   # v3.9.24: apps (code / mcp), write_app, checkin_save_recipe
                     try:
@@ -1421,7 +1430,7 @@ class SessionManager:
                             loop.tools.bos_key = task.id
                             loop.tools.bos_title = (task.prompt or "")[:200]
                             src = getattr(task, "source", None) or ""
-                            loop.tools.bos_category = {"watch_order": "shopping", "xhs": "social-media"}.get(src, "other")
+                            loop.tools.bos_category = {"watch_order": "shopping", "xhs": "social-media", "douyin": "social-media"}.get(src, "other")
                     except Exception as e:  # noqa: BLE001
                         log.warning("browseros unavailable: %s", e)
                     from . import shopwatch
@@ -1430,6 +1439,10 @@ class SessionManager:
                     if xhs_task:   # nothing goes out on 小红书 unless the user approved it
                         from . import xhs
                         xhs.guard(loop.tools, self.store, xhs.task_state(task.id), self.notifier, computer, self, task.id)
+                    if douyin_task:   # personal Douyin browser ops on local VM Chrome
+                        from . import douyin_browser
+                        douyin_browser.guard(loop.tools, self.store, douyin_browser.task_state(task.id),
+                                             self.notifier, computer, self, task.id, getattr(self, "social", None))
                     if can_dispatch:
                         async def _dispatcher(items, timeout_s, _live=live, _emit=emit):
                             return await self.dispatch(_live, items, timeout_s, _emit)

@@ -86,7 +86,7 @@ class Queue:
         self.lib.check(data.assets)
         if not data.identity:
             raise ValueError("请填写平台账号标识")
-        if data.platform == "xhs" and data.machine and not self.s.get("machines", data.machine):
+        if data.platform in ("xhs", "douyin") and data.machine and not self.s.get("machines", data.machine):
             raise ValueError("请选择已登记的电脑")
         with self.tx() as db:
             cfg = pack(data.model_dump())
@@ -107,6 +107,10 @@ class Queue:
                                (aid, data.platform, data.identity, cfg, time.time()))
                 except sqlite3.IntegrityError:
                     raise ValueError("此账号已经绑定")
+            if data.platform == "douyin" and data.machine and data.read_comments:
+                if not db.execute("SELECT 1 FROM social_watches WHERE account=? LIMIT 1", (aid,)).fetchone():
+                    db.execute("INSERT OR IGNORE INTO social_watches(id,account,post,idx,created_at) VALUES(?,?,?,?,?)",
+                               (identity(), aid, "all", 0, time.time()))
             self.event(db, aid, "", "配置更新", data.mode)
         return self.account(aid)
 
@@ -127,8 +131,8 @@ class Queue:
             title, body = LIMITS[a["platform"]]
             if not d["title"] or len(d["title"]) > title or len(d["text"]) > body:
                 raise ValueError(f"标题限 1–{title} 字，正文限 {body} 字")
-            if kind == "draft" and a["platform"] != "wechat":
-                raise ValueError("仅微信支持远端草稿箱")
+            if kind == "draft" and not (a["platform"] == "wechat" or (a["platform"] == "douyin" and a.get("machine"))):
+                raise ValueError("仅微信或抖音个人号（浏览器模式）支持远端草稿箱")
 
     @staticmethod
     def fingerprint(aid, kind, d, origin):

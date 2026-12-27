@@ -102,6 +102,7 @@ struct SocialView: View {
                 metric("新评论", String(comments.count))
             }
             Text(report.s("summary")).font(.footnote).foregroundStyle(.secondary)
+            if current.b("guard_paused") { Text("抖音风控暂停中：" + current.s("guard_reason")).foregroundStyle(.orange) }
             if !data.b("scheduler") { Text("后台调度已关闭").foregroundStyle(.orange) }
             Button(current.b("paused") ? "恢复运营" : "暂停此账号") { confirm = "pause" }
         }
@@ -148,7 +149,7 @@ struct SocialView: View {
                     let original = data.a("comments").first { $0.s("id") == j.o("origin").s("local") }
                     Text("回复 · " + (original?.s("text") ?? j.o("origin").s("comment"))).font(.headline)
                 } else {
-                    Text((j.s("kind") == "draft" ? "存入微信草稿箱 · " : "发布 · ") + j.s("title")).font(.headline)
+                    Text((j.s("kind") == "draft" ? "存入草稿箱 · " : "发布 · ") + j.s("title")).font(.headline)
                 }
                 Text(j.s("text")).textSelection(.enabled)
                 if !j.s("script").isEmpty { DisclosureGroup("分镜") { Text(j.s("script")) } }
@@ -162,7 +163,7 @@ struct SocialView: View {
                 if ["pending", "failed", "manual", "scheduled"].contains(status) {
                     Button("改稿或调整时间") { editor = row }.buttonStyle(.bordered).font(.footnote)
                 }
-                if status == "reviewing" && (current.s("platform") != "douyin" || current.s("scopes").contains("ma.video.bind")) {
+                if status == "reviewing" && (current.s("platform") != "douyin" || current.b("browser_mode") || current.s("scopes").contains("ma.video.bind")) {
                     Button("回查发布结果") { post("/jobs/" + row.id + "/check") }
                 }
                 if ["reviewing", "manual", "uncertain"].contains(status) {
@@ -238,7 +239,7 @@ struct SocialView: View {
 
     private func pause() {
         var body = current
-        for key in ["id", "version", "bound", "authorized", "scopes", "expires"] { body.removeValue(forKey: key) }
+        for key in ["id", "version", "bound", "authorized", "scopes", "expires", "browser_mode", "guard_paused", "guard_reason"] { body.removeValue(forKey: key) }
         body["paused"] = !current.b("paused")
         post("/accounts/" + aid + "?version=" + current.s("version"), body, method: "PUT")
     }

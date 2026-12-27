@@ -286,6 +286,22 @@ CATALOG: list[dict] = [
               "file dialog, ctrl+L for the path, title <= 20 chars), only after approval, same xhs_begin/xhs_sent steps. "
               "If ANY captcha, slider, verification, 操作频繁 or account warning appears: call xhs_warning at once, do not "
               "touch it, and finish with done. Never solve a captcha. Respect the caps the tools report.")},
+    {"id": "douyin", "title": "抖音个人号运营", "icon": "spark",
+     "desc": "在本地 VM 已登录的 Chrome（抖音创作者服务平台 creator.douyin.com）自主发布视频/图文、存草稿、同步与回复评论及回查作品数据",
+     "path": "", "setup": "",
+     "auto": r"抖音\s*(运营|创作者|发布|发视频|发图文|回评论|评论管理)",
+     "note": ("Work in the visible Chrome of THIS local VM, which keeps the user's https://creator.douyin.com login. "
+              "Always start with douyin_status. If not logged in (QR login page), call request_takeover asking the user to "
+              "scan the QR code once with the 抖音 app, then continue once logged in. If no Douyin tab is open, navigate to "
+              "https://creator.douyin.com/creator-micro/home first. Behave naturally with 2-10 s pauses between actions. "
+              "For publish/draft/reply jobs from the Social Center: call douyin_begin(job_id) first -> follow the returned "
+              "upload_url / target_url -> upload ONLY the exact returned media files -> enter the exact title and text "
+              "without rewriting -> click 发布 / 存草稿 / 发送 ONCE -> verify on "
+              "https://creator.douyin.com/creator-micro/content/manage (or the comment list) -> call douyin_done(job_id, ...). "
+              "For comment sync or metrics sync tasks: open https://creator.douyin.com/creator-micro/interactive/comment or "
+              "https://creator.douyin.com/creator-micro/content/manage, read visible items, and call douyin_sync_comments / "
+              "douyin_report_metrics. If ANY captcha, slider, SMS verification, 操作频繁 or account warning appears: call "
+              "douyin_warning immediately, never touch or solve a captcha, and finish with done.")},
 ]
 
 

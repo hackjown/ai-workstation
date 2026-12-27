@@ -99,6 +99,7 @@ def mount(app, auth, chat):
     service = Social(s, state.secrets, state.sessions, state.settings.artifacts_dir,
                      state.studio, chat.llm, state.notifier)
     state.social = service
+    state.sessions.social = service
     state.scheduler.extra_ticks.append(service.tick)
     router = APIRouter(prefix="/api/social", dependencies=[Depends(auth)], route_class=Guarded)
 
@@ -108,7 +109,7 @@ def mount(app, auth, chat):
         aid = account or (aa[0]["id"] if aa else "")
         a = service.account(aid) if aid else None
         return {"accounts": [service.public(x) for x in aa], "account": aid,
-                "machines": [{"id": m["id"], "name": m["name"]} for m in s.machines()],
+                "machines": [{"id": m["id"], "name": m["name"], "provider": m.get("provider") or ""} for m in s.machines()],
                 "jobs": service.jobs(aid), "comments": service.comments(aid),
                 "events": s._x("SELECT * FROM social_events WHERE account=? ORDER BY created_at DESC LIMIT 60", (aid,)),
                 "runs": s._x("SELECT * FROM social_runs WHERE account=? ORDER BY created_at DESC LIMIT 30", (aid,)),
@@ -132,6 +133,66 @@ def mount(app, auth, chat):
         s.kv_set("social_oauth:"+aid, None)
         service.channels.connect(a, body.client, body.secret.get_secret_value())
         return {"ok": True}
+
+    @router.post("/accounts/{aid}/probe")
+    async def probe_account(aid: str):
+        a = service.account(aid)
+        if not a.get("machine"):
+            raise ValueError("该账号未绑定电脑")
+        computer = state.sessions.computer(a["machine"])
+        if a["platform"] == "douyin":
+            from .. import douyin_browser as dyb
+            snap = await dyb.probe(computer)
+            st = dyb.classify(snap)
+            paused = dyb.pause_state(s)
+            return {
+                "state": st,
+                "owner": snap.get("owner") or "",
+                "owner_name": snap.get("owner_name") or "",
+                "matched": dyb.owner_matches(a["identity"], snap) if st == "ok" else False,
+                "url": snap.get("url") or "",
+                "paused": bool(paused),
+                "pause_reason": (paused or {}).get("reason", ""),
+                "error": snap.get("error") or "",
+            }
+        if a["platform"] == "xhs":
+            from .. import xhs
+            snap = await xhs.probe(computer)
+            st = xhs.classify(snap)
+            return {
+                "state": st,
+                "owner": snap.get("owner") or "",
+                "owner_name": "",
+                "matched": (snap.get("owner") == a["identity"]) if st == "ok" else False,
+                "url": snap.get("url") or "",
+                "paused": bool(xhs.pause_state(s)),
+                "pause_reason": (xhs.pause_state(s) or {}).get("reason", ""),
+                "error": snap.get("error") or "",
+            }
+        raise ValueError("该平台无需检测浏览器登录态")
+
+    @router.post("/accounts/{aid}/open-login")
+    async def open_login(aid: str):
+        a = service.account(aid)
+        if not a.get("machine"):
+            raise ValueError("请先在账号设置中绑定本地 VM 电脑")
+        computer = state.sessions.computer(a["machine"])
+        if a["platform"] == "douyin":
+            from .. import douyin_browser as dyb
+            res = await dyb.open_creator(computer)
+            if res.get("error"):
+                raise ValueError("无法打开本地 VM Chrome：" + str(res["error"])[:120])
+            return {"ok": True, "url": res.get("url") or dyb.CREATOR_HOME}
+        raise ValueError("当前仅支持抖音个人号一键打开创作者中心")
+
+    @router.post("/accounts/{aid}/resume-guard")
+    async def resume_guard(aid: str):
+        a = service.account(aid)
+        if a["platform"] == "douyin":
+            from .. import douyin_browser as dyb
+            dyb.resume(s)
+            return {"ok": True}
+        raise ValueError("当前账号无须解除风控暂停")
 
     @router.post("/accounts/{aid}/mini-grant")
     async def mini_grant(aid: str, body: MiniGrant):

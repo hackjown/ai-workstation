@@ -13,6 +13,10 @@ COMMENTS = "ma.item.comment"
 VIDEO_DATA = "ma.video.bind"
 
 
+def is_douyin_browser(a):
+    return a.get("platform") == "douyin" and bool(a.get("machine"))
+
+
 class Manual(Exception):
     """No outbound submission took place."""
 
@@ -154,6 +158,8 @@ class Channels:
             raise Manual("导入的评论仅供人工回复")
         if p == "xhs":
             return await self.xhs(a, job, live)
+        if is_douyin_browser(a):
+            return await self.douyin_browser(a, job, live)
         token = await self.token(a, COMMENTS if kind == "reply" else "")
         if kind == "reply":
             link = job["origin"]
@@ -225,6 +231,8 @@ class Channels:
             status = {"sent": "published", "uncertain": "uncertain", "failed": "failed", "skipped": "cancelled"}
             return status.get(row["status"], "reviewing"), {"url": row["sent_url"] or "", "evidence": row["note"] or row["status"]}
         if a["platform"] == "douyin":
+            if is_douyin_browser(a):
+                return await self.check_douyin_browser(a, job)
             row = await self.video_data(a, receipt["item_id"])
             if not row:
                 return "reviewing", {}
@@ -250,6 +258,8 @@ class Channels:
     async def comments(self, a, post, index, cursor):
         if a["platform"] == "xhs":
             raise Manual("小红书请使用已绑定的浏览器导入可见评论")
+        if is_douyin_browser(a):
+            return await self.douyin_browser_comments(a, post)
         token = await self.token(a, COMMENTS)
         if a["platform"] == "wechat":
             data = await self.wx(token, "comment/list", json={"msg_data_id": int(post), "index": index,
@@ -295,4 +305,162 @@ class Channels:
         task = await self.sessions.submit(
             prompt, a["machine"], source="xhs", max_steps=80, timeout_s=1200, title="小红书 · " + job["title"][:30])
         return "reviewing", {"draft": did, "task": task.get("task", {}).get("id")}
+
+    async def douyin_browser(self, a, job, live):
+        from .. import douyin_browser as dyb, uploads
+        if not a.get("machine"):
+            raise Manual("请先绑定登录了抖音创作者中心的本地 VM 电脑")
+        if dyb.pause_state(self.store) or self.sessions.busy_session(a["machine"]):
+            raise Manual("抖音个人号风控暂停中或本地 VM 电脑正忙")
+
+        assets = job.get("assets") or []
+        if job["kind"] in ("post", "draft"):
+            has_video = any(k.endswith(".mp4") for k in assets)
+            has_image = any(k.endswith(".jpg") for k in assets)
+            if not assets or (has_video and has_image) or (has_video and len(assets) != 1):
+                raise Manual("抖音个人号需要 1 条 MP4 视频，或 1–10 张图片（图文发布）")
+
+        computer = self.sessions.computer(a["machine"])
+        snap = await dyb.probe(computer)
+        st = dyb.classify(snap)
+        if st in dyb.WARN_KINDS:
+            await dyb.trigger_pause(
+                self.store, None, st,
+                " ".join(snap.get("alerts") or [])[:200] or snap.get("title", ""),
+                snap.get("url", ""), sessions=self.sessions,
+            )
+            raise Manual(f"抖音触发{dyb.WARN_CN.get(st, st)}，已暂停 24 小时，请在本地 VM 接管处理")
+        if st == "no_browser":
+            raise Manual("本地 VM 的 Chrome 未就绪，请确认 Chrome 已启动")
+        if st == "login":
+            raise Manual("请在本地 VM 的 Chrome 打开 https://creator.douyin.com 扫码登录个人抖音号")
+        if st == "ok" and not dyb.owner_matches(a["identity"], snap):
+            raise Manual(f"本地 VM Chrome 登录的抖音号与账号 {a['identity']} 不一致，请切换账号")
+
+        for key in assets:
+            live()
+            await uploads.push_to_vm(computer, str(self.lib.path(key)), "uploads/social-" + key)
+        live()
+
+        jid = job["id"]
+        if job["kind"] in ("post", "draft"):
+            mode_label = "存入抖音草稿箱" if job["kind"] == "draft" else "发布抖音作品"
+            is_video = any(k.endswith(".mp4") for k in assets)
+            target_url = dyb.CREATOR_UPLOAD_VIDEO if is_video else dyb.CREATOR_UPLOAD_IMAGE
+            prompt = (
+                f"【技能：douyin】执行运营中心任务 {jid}（{mode_label}，账号 {a['name']} / {a['identity']}）。\n"
+                f"1. 先调用 douyin_status 检查本地 VM Chrome 登录态；若未打开创作者中心，先打开 {target_url}。\n"
+                f"2. 调用 douyin_begin(job_id='{jid}') 获取核准的标题、正文与本地素材路径。\n"
+                f"3. 严格按返回步骤上传素材、原样填入标题和简介，只点击一次「{'存草稿' if job['kind'] == 'draft' else '发布'}」。\n"
+                f"4. 完成后打开 {dyb.CREATOR_MANAGE} 核实作品已出现，再调用 douyin_done(job_id='{jid}', ...) 登记结果。"
+                "严禁重复提交；若遇验证码或风控弹窗立刻调用 douyin_warning 并结束。"
+            )
+            title = ("抖音草稿 · " if job["kind"] == "draft" else "抖音发布 · ") + (job["title"] or a["name"])[:26]
+        else:
+            origin = job.get("origin") or {}
+            prompt = (
+                f"【技能：douyin】执行运营中心评论回复任务 {jid}（账号 {a['name']} / {a['identity']}）。\n"
+                f"1. 先调用 douyin_status 检查登录态，再打开 {dyb.CREATOR_COMMENTS}。\n"
+                f"2. 调用 douyin_begin(job_id='{jid}') 获取核准的回复原文。\n"
+                f"3. 找到原评论（标识 {origin.get('comment', '')} / 作品 {origin.get('post', 'all')}），原样输入回复并只发送一次。\n"
+                f"4. 确认回复发出后调用 douyin_done(job_id='{jid}')；遇风控立即 douyin_warning 并结束。"
+            )
+            title = "抖音回复 · " + a["name"][:26]
+
+        task = await self.sessions.submit(
+            prompt, a["machine"], source=dyb.SOURCE, max_steps=80, timeout_s=1200, title=title)
+        return "reviewing", {"mode": "browser", "task": (task.get("task") or {}).get("id", ""),
+                             "evidence": "已派发本地 VM Chrome 执行"}
+
+    async def check_douyin_browser(self, a, job):
+        from .. import douyin_browser as dyb
+        receipt = job.get("receipt") or {}
+        tid = receipt.get("task") or ""
+        if tid:
+            trow = self.store.get("tasks", tid)
+            if trow and trow.get("status") in ("queued", "running", "waiting", "pending"):
+                return "reviewing", {}
+        if a.get("machine"):
+            try:
+                snap = await dyb.probe(self.sessions.computer(a["machine"]))
+                if dyb.classify(snap) == "ok" and dyb.owner_matches(a["identity"], snap):
+                    matched = dyb._match_work(job, snap.get("works") or [])
+                    if matched:
+                        ev = {"url": matched.get("url") or receipt.get("url", ""),
+                              "evidence": "已在创作者中心作品列表核实"}
+                        if matched.get("item_id"):
+                            ev["item_id"] = matched["item_id"]
+                            ev["post"] = matched["item_id"]
+                        for k in ("views", "likes", "comments", "favorites"):
+                            if isinstance(matched.get(k), int) and matched[k] >= 0:
+                                self.store._x("UPDATE social_jobs SET metrics=json_set(metrics,?,?) WHERE id=?",
+                                              ("$." + k, matched[k], job["id"]))
+                        if matched.get("status") == "draft" and job["kind"] == "draft":
+                            return "stored", ev
+                        if matched.get("status") == "published":
+                            return "published", ev
+                        return "reviewing", ev
+            except Exception:
+                pass
+        return "uncertain", {"evidence": "本地 VM 任务已结束但未自动核实回执，请人工核对创作者中心，禁止自动重发"}
+
+    async def douyin_browser_comments(self, a, post):
+        from .. import douyin_browser as dyb
+        if dyb.pause_state(self.store):
+            raise Manual("抖音个人号风控暂停中")
+        computer = self.sessions.computer(a["machine"])
+        snap = await dyb.probe(computer)
+        st = dyb.classify(snap)
+        if st in dyb.WARN_KINDS:
+            await dyb.trigger_pause(self.store, None, st, snap.get("title", ""), snap.get("url", ""), sessions=self.sessions)
+            raise Manual(f"抖音触发{dyb.WARN_CN.get(st, st)}，已暂停 24 小时")
+        if st == "login":
+            raise Manual("请在本地 VM 的 Chrome 扫码登录 https://creator.douyin.com")
+        if st == "no_browser":
+            raise Manual("本地 VM Chrome 未运行或未开启调试端口")
+        if st == "ok" and not dyb.owner_matches(a["identity"], snap):
+            raise Manual(f"本地 VM Chrome 登录账号与 {a['identity']} 不一致")
+
+        rows = snap.get("visible_comments") or []
+        if rows:
+            if post and post != "all":
+                filtered = [r for r in rows if post in str(r.get("post") or "")]
+                if filtered:
+                    rows = filtered
+            return rows, 0
+
+        # Autonomous fallback: if the VM isn't busy, dispatch a lightweight browser read task to scrape comments
+        if not self.sessions.busy_session(a["machine"]):
+            prompt = (
+                f"【技能：douyin】只读同步抖音个人号评论（账号 {a['name']} / {a['identity']}，account_id={a['id']}）。\n"
+                f"1. 调用 douyin_status 检查登录态；\n"
+                f"2. 打开 {dyb.CREATOR_COMMENTS}，浏览当前可见的最新评论（不要点击回复或发送）；\n"
+                f"3. 将读到的评论整理成列表，调用 douyin_sync_comments(account_id='{a['id']}', items=[...]) 导入，然后 done。"
+            )
+            await self.sessions.submit(
+                prompt, a["machine"], source=dyb.SOURCE, max_steps=30, timeout_s=300,
+                title="抖音同步评论 · " + a["name"][:24])
+            return [], 0
+        raise Manual("请在本地 VM 的 Chrome 打开抖音创作者中心评论管理页，或稍后再同步")
+
+    async def douyin_browser_metrics(self, a):
+        from .. import douyin_browser as dyb
+        if dyb.pause_state(self.store):
+            return []
+        computer = self.sessions.computer(a["machine"])
+        snap = await dyb.probe(computer)
+        st = dyb.classify(snap)
+        if st == "ok" and dyb.owner_matches(a["identity"], snap) and snap.get("works"):
+            return snap["works"]
+        if st in ("ok", "no_tab") and not self.sessions.busy_session(a["machine"]):
+            prompt = (
+                f"【技能：douyin】只读回查抖音个人号近期作品数据（账号 {a['name']} / {a['identity']}，account_id={a['id']}）。\n"
+                f"1. 调用 douyin_status 检查登录态；\n"
+                f"2. 打开 {dyb.CREATOR_MANAGE} 查看近 7 天作品的播放、点赞、评论、收藏数据；\n"
+                f"3. 调用 douyin_report_metrics(account_id='{a['id']}', works=[...]) 回填，然后 done。"
+            )
+            await self.sessions.submit(
+                prompt, a["machine"], source=dyb.SOURCE, max_steps=30, timeout_s=300,
+                title="抖音数据复盘 · " + a["name"][:24])
+        return []
 

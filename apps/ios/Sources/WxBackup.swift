@@ -445,6 +445,11 @@ final class WxBackup: ObservableObject {
         let csize = job["cipher_size"] as? Int64 ?? 0
         let csha = job["cipher_sha1"] as? String ?? ""
         await ui { self.phase = "上传" }
+        // 清理旧版本创建的非 sequential 分片任务，避免续传时再次触发 115 code 10002 校验失败
+        if job["upload_id"] != nil && (job["seq"] as? Bool) != true {
+            job["upload_id"] = nil; job["target"] = nil; job["parts"] = nil
+            store.setInflight(job)
+        }
         var resp: JSON
         var restarts = 0
         while true {
@@ -467,13 +472,27 @@ final class WxBackup: ObservableObject {
                 }
                 let target = OSSTarget(endpoint: resp.s("endpoint"), bucket: resp.s("bucket"), object: resp.s("object"),
                                        callback: resp.s("callback"), callbackVar: resp.s("callback_var"))
+                let pickCode = resp.s("pick_code")
+                // 小文件（≤ 5 MiB）：单次 PUT 直传 + 回调（OSS 原生算 ${sha1}，对几十万小文件提速 ~3x）
+                if csize <= WxBackup.partMin {
+                    do {
+                        try await uploadSingle(job, tmp: tmp, size: csize, target: target, creds: creds, pickCode: pickCode)
+                        return
+                    } catch OSSError.callbackFailed(let m) {
+                        restarts += 1
+                        AiwDiag.log("微信备份", "小文件 115 回调失败，重新初始化：\(m)")
+                        if restarts > 2 { throw OSSError.callbackFailed(m) }
+                        continue
+                    }
+                }
                 let cli = OSSClient(target: target, creds: creds, session: session)
                 let uid = try await cli.initiate()
                 job["target"] = ["endpoint": target.endpoint, "bucket": target.bucket, "object": target.object,
                                  "callback": target.callback, "callback_var": target.callbackVar]
                 job["upload_id"] = uid
+                job["seq"] = true
                 job["parts"] = [String: String]()
-                job["pick_code"] = resp.s("pick_code")
+                job["pick_code"] = pickCode
                 job["creds"] = ["access_key_id": creds.id, "access_key_secret": creds.secret,
                                 "security_token": creds.token, "expiration": creds.expiration]
                 store.setInflight(job)
@@ -494,6 +513,44 @@ final class WxBackup: ObservableObject {
                 store.setInflight(job)
             }
         }
+    }
+
+    private func uploadSingle(_ job: [String: Any], tmp: URL, size: Int64, target: OSSTarget, creds credsIn: OSSCreds,
+                              pickCode: String) async throws {
+        var creds = credsIn
+        let data = try Data(contentsOf: tmp)
+        guard Int64(data.count) == size else { throw WxCrypto.Failure(message: "临时密文读不全") }
+        await ui { self.current = (job["path"] as? String).map { WxBackup.short($0) } ?? "" }
+        func refreshToken() async throws {
+            let r = try await API.shared.obj("POST", "/api/wxbackup/115/token", [:], timeout: 60)
+            guard let c = OSSCreds(json: r.o("token")) else { throw OSSError.tokenExpired("换不到新凭证") }
+            creds = c
+        }
+        var tries = 0
+        var cbData = Data()
+        while true {
+            try checkStop()
+            if creds.nearlyExpired { try await refreshToken() }
+            let cli = OSSClient(target: target, creds: creds, session: session)
+            do {
+                cbData = try await cli.putObject(data: data)
+                break
+            } catch OSSError.tokenExpired(_) {
+                try await refreshToken()
+            } catch let e as OSSError {
+                throw e
+            } catch {
+                tries += 1
+                if tries >= 4 { throw error }
+                try await Task.sleep(nanoseconds: UInt64(tries) * 2_000_000_000)
+            }
+        }
+        await progressed(size)
+        let cb = (try? JSONSerialization.jsonObject(with: cbData)) as? JSON ?? [:]
+        let body: JSON = ["name": job["blob"] as? String ?? "", "size": size, "sha1": job["cipher_sha1"] as? String ?? "",
+                          "folder": folder, "callback": cb, "pick_code": pickCode]
+        let done = try await API.shared.obj("POST", "/api/wxbackup/115/complete", body, timeout: 60)
+        try finishBlob(job, pick: done.s("pick_code"), fileId: done.s("file_id"), tmp: tmp)
     }
 
     private func uploadParts(_ jobIn: [String: Any], tmp: URL, size: Int64) async throws {

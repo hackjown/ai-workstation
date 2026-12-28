@@ -20,7 +20,7 @@ SUBRESOURCES = {"acl", "uploads", "location", "cors", "logging", "website", "ref
                 "response-content-type", "response-content-language", "response-expires", "response-cache-control",
                 "response-content-disposition", "response-content-encoding", "udf", "udfName", "udfImage", "udfId",
                 "udfImageDesc", "udfApplication", "udfApplicationLog", "restore", "callback", "callback-var",
-                "policy", "stat", "encryption", "versions", "versioning", "versionId"}
+                "policy", "stat", "encryption", "versions", "versioning", "versionId", "sequential"}
 
 
 def canonical_resource(bucket: str, key: str, query: dict) -> str:

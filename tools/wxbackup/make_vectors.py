@@ -48,6 +48,9 @@ def build() -> dict:
     oss = []
     cases = [
         ("POST", "", "application/octet-stream", {"x-oss-security-token": "STS.tok"}, {"uploads": ""}),
+        ("POST", "", "application/octet-stream", {"x-oss-security-token": "STS.tok"}, {"uploads": "", "sequential": ""}),
+        ("PUT", "", "application/octet-stream", {"x-oss-security-token": "STS.tok", "x-oss-callback": "eyJjYWxsYmFja1VybCI6IjEifQ==",
+                                                "x-oss-callback-var": "eyJ4OmEiOiJiIn0="}, {}),
         ("PUT", "", "application/octet-stream", {"x-oss-security-token": "STS.tok"}, {"partNumber": "3", "uploadId": "ABCDEF0123"}),
         ("GET", "", "", {"x-oss-security-token": "STS.tok"}, {"uploadId": "ABCDEF0123", "max-parts": "1000",
                                                               "part-number-marker": "2"}),

@@ -53,7 +53,7 @@ enum OSSSign {
         "status", "vod", "startTime", "endTime", "symlink", "x-oss-process", "response-content-type", "response-content-language",
         "response-expires", "response-cache-control", "response-content-disposition", "response-content-encoding", "udf",
         "udfName", "udfImage", "udfId", "udfImageDesc", "udfApplication", "udfApplicationLog", "restore", "callback",
-        "callback-var", "policy", "stat", "encryption", "versions", "versioning", "versionId"]
+        "callback-var", "policy", "stat", "encryption", "versions", "versioning", "versionId", "sequential"]
 
     static func canonicalResource(bucket: String, key: String, query: [String: String]) -> String {
         var res = "/\(bucket)/\(key)"
@@ -164,12 +164,24 @@ final class OSSClient {
         return (h.statusCode, data, h)
     }
 
+    /// 顺序分片上传：阿里云 OSS 只有带 ?sequential&uploads 时才会在合并后实时计算整文件 ${sha1}，
+    /// 供 115 的 completeupload.php 回调校验（否则 115 必报 code 10002「校验文件失败，请重新上传」）。
     func initiate() async throws -> String {
-        let (_, data, _) = try await request("POST", query: ["uploads": ""], contentType: "application/octet-stream")
+        let (_, data, _) = try await request("POST", query: ["uploads": "", "sequential": ""], contentType: "application/octet-stream")
         guard let id = OSSSign.xmlValues("UploadId", in: String(data: data, encoding: .utf8) ?? "").first, !id.isEmpty else {
             throw OSSError.http(200, "NoUploadId", "")
         }
         return id
+    }
+
+    /// 小文件（≤ 5 MiB）单次 PUT 直传并附带 115 回调：OSS 原生计算 ${sha1}，且省掉 initiate + complete 两次请求。
+    func putObject(data: Data) async throws -> Data {
+        let extra = ["x-oss-callback": Data(target.callback.utf8).base64EncodedString(),
+                     "x-oss-callback-var": Data(target.callbackVar.utf8).base64EncodedString()]
+        let (code, resp, _) = try await request("PUT", query: [:], body: data,
+                                                contentType: "application/octet-stream", extra: extra)
+        if code == 203 { throw OSSError.callbackFailed(String(data: resp, encoding: .utf8)?.prefix(200).description ?? "") }
+        return resp
     }
 
     func uploadPart(uploadId: String, number: Int, data: Data) async throws -> String {

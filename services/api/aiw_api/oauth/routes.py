@@ -95,6 +95,8 @@ def mount(app, store, secrets, notifier, auth) -> None:
         cat = CATALOG.get(connector)
         if not cat:
             raise HTTPException(404, "未知连接器")
+        if cat["method"] == "qr_cookie":   # v4.0.94 115 网盘: /api/wxbackup/115/login (QR code), not this route
+            raise HTTPException(400, f"{cat['name']} 用扫码登录：点连接器里的「扫码登录」")
         if cat["method"] == "rest_token":
             if not body.get("token"):
                 raise HTTPException(400, "先填 API Key / Token")

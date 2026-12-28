@@ -93,6 +93,18 @@ VM_AGENT_TOKEN=... python tools-cli.py ws://<VM_IP>:8765 click 500 300
 
 **升级（VM 102）**：`cd ~/docker/aiw && docker-compose pull && docker-compose up -d --force-recreate`。数据库自动迁移，旧任务保留在"活动"里。
 
+## v4.0.94 微信加密备份到 115 网盘
+
+iPhone 设置 › 进阶 › 微信备份：把微信 `Documents/` 下所有账号的数据（全部 `*.sqlite` 数据库，以及图片、语音、视频、文件等媒体）在手机上用 AES‑256‑GCM 加密后，直接分片传到 115 网盘（阿里云 OSS），支持断点续传。
+
+- **115 网盘连接器**：网页设置 › 连接器，或 iPhone 微信备份页里扫码登录，不需要 115 开放平台 AppID。登录占用「支付宝小程序端」等你平时不用的端，不会把你的 115 App 或网页挤下线。cookie 加密保存在服务器，失效时连接器标红。
+- **服务器硬盘不落数据**：服务器只代调 115 的上传初始化（秒传 / 二次校验 / OSS 凭证）并记一份小清单，文件字节从手机直接到 OSS。
+- **断点**：文件级是本地清单，已传且未变化的跳过，数据库按日期出快照，媒体只传新增。分片级记 uploadId 和已传分片，被杀、断网后先 ListParts 再续传，STS 过期会自动更换。
+- **省电**：只在充电并连着 Wi‑Fi 时运行（可选「仅锁屏时」）。只搭现有的保活心跳和前后台切换等时机，不新增唤醒；也有「立即备份」按钮。
+- **恢复**：用 `python3 tools/wxbackup/restore.py --src <下载的备份目录> --out <输出目录>`，输入恢复密钥后还原成原始目录结构。
+
+协议、加密格式、设备类型的选择和已知限制见 [docs/v4.0.94.md](docs/v4.0.94.md)。
+
 ## iPhone 界面控制（巨魔版，分支 ios-ui-control，原型）
 
 新设备能力 `ui.control`「控制 iPhone 界面（巨魔）」：Agent 读取其他 App（如微信）的无障碍控件树、模拟点击/输入/滑动/系统键、按 bundle id 打开 App、截全屏。不走 XCTest/WDA、不需要电脑激活，靠巨魔（TrollStore，iOS 14–17.0）保留 ldid 伪签名里的私有 entitlements。

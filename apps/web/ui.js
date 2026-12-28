@@ -111,7 +111,7 @@ MODEL_ROLES.forEach((r) => { if (HINTS[r.key]) r.hint = HINTS[r.key]; });
 loadThreads();
 
 /* ---------- settings: grouped page (模型 / 电脑 / 集成 / 通知 / 你 / 关于), same handlers */
-const SECTIONS = [["g-model", "模型"], ["g-web", "联网"], ["g-home", "智能家居"], ["g-pc", "电脑"], ["g-conn", "连接器"], ["g-int", "集成"], ["g-skill", "技能"], ["g-travel", "出行"], ["g-notify", "通知"], ["g-me", "你和记忆"], ["g-upd", "更新"], ["g-about", "关于"]];
+const SECTIONS = [["g-model", "模型"], ["g-web", "联网"], ["g-home", "智能家居"], ["g-pc", "电脑"], ["g-conn", "连接器"], ["g-wxb", "微信备份"], ["g-int", "集成"], ["g-skill", "技能"], ["g-travel", "出行"], ["g-notify", "通知"], ["g-me", "你和记忆"], ["g-upd", "更新"], ["g-about", "关于"]];
 // v3.9.95: 不常用的分组不放导航条（页面里照样在，往下滑能找到；编号只数导航条上的）
 const NAV_HIDE = new Set(["g-travel", "g-me"]);
 const NAV_SECTIONS = SECTIONS.filter(([id]) => !NAV_HIDE.has(id));
@@ -231,6 +231,7 @@ loadSettings = async function () {
   const [connsR, oauthCfg] = await Promise.all([api("GET", "/api/connections").catch(() => ({ connections: [] })),
     api("GET", "/api/oauth/settings").catch(() => ({ providers: {} }))]);
   S.conns = connsR.connections || []; S.oauthCfg = oauthCfg; S.connCatalog = connsR.catalog || {};
+  S.wxb = await api("GET", "/api/wxbackup/status").catch(() => null);   // v4.0.94 微信备份 + 115 网盘
   const roles = MODEL_ROLES.filter((r) => ["model", "vision_model", "video_model", "image_model", "omni_model"].includes(r.key));
   const omniSt = await api("GET", "/api/omni/status").catch(() => ({ voices: [] }));
   S.omniProbes = S.omniProbes || {}; if (omniSt.probe) S.omniProbes[omniSt.model || ""] = omniSt.probe;
@@ -369,6 +370,8 @@ loadSettings = async function () {
   </section>
 
   ${connSection(mcp)}
+
+  ${wxbSection()}
 
   <section class="grp" id="g-int"><span id="sInteg" hidden></span>
     <div class="grp-h"><h2>${secNo("g-int")}集成</h2>${mcp.length ? `<span class="chip ok">${mcp.length} 个 MCP 已连接</span>` : '<span class="chip">未配置</span>'}
@@ -736,6 +739,7 @@ const CONNECTORS = [
   { id: "supabase", name: "Supabase", cat: "开发", logo: "supabase", kind: "token", url: "https://mcp.supabase.com/mcp", header: "Bearer", keyName: "Personal Access Token（sbp_…）", keyUrl: "https://supabase.com/dashboard/account/tokens", desc: "数据库查询、表结构、项目" },
   { id: "stripe", name: "Stripe", cat: "开发", logo: "stripe", kind: "oauth", alt: { url: "https://mcp.stripe.com", header: "Bearer", keyName: "Restricted Key（rk_… 推荐只读）", keyUrl: "https://dashboard.stripe.com/apikeys" }, desc: "订单、客户、退款查询（官方 MCP）" },
   { id: "firecrawl", name: "Firecrawl", cat: "开发", logo: "", letter: "F", color: "#ff6a00", kind: "token", url: "https://mcp.firecrawl.dev/{{secret:conn_firecrawl}}/v2/mcp", keyName: "Firecrawl API Key（fc-…）", keyUrl: "https://www.firecrawl.dev/app/api-keys", desc: "整站抓取、网页转 Markdown" },
+  { id: "pan115", name: "115 网盘", cat: "文件", logo: "", letter: "115", color: "#2777f8", kind: "qr115", desc: "微信加密备份的目标网盘：用 115 App 扫码登录（不用开放平台 AppID），登录信息只加密存在 aiw 服务器；文件从手机直传，不经过服务器" },
   { id: "tavily", name: "Tavily", cat: "开发", logo: "", letter: "T", color: "#3b5bdb", kind: "token", url: "https://mcp.tavily.com/mcp/?tavilyApiKey={{secret:conn_tavily}}", keyName: "Tavily API Key（tvly-…）", keyUrl: "https://app.tavily.com", desc: "面向 AI 的联网搜索" },
 ];
 const CONN_CATS = ["全部", "已连接", "办公", "文件", "沟通", "项目", "设计", "开发", "安全"];
@@ -765,7 +769,8 @@ function connSection(mcp) {
   const rows = CONNECTORS.map((c) => {
     const s = states[c.id]; const connected = s.st === "ok";
     let form = "";
-    if (c.kind === "token") form = keyForm(c, c);
+    if (c.kind === "qr115") form = pan115Form(s.rec);
+    else if (c.kind === "token") form = keyForm(c, c);
     else if (c.kind === "mcp_url") form = `<div class="inl"><input type="password" autocomplete="off" placeholder="https://…（开放平台生成的 MCP 地址）" id="ck_${c.id}" /><button type="button" class="btn sm primary" onclick="connSave('${c.id}')">测试并连接</button></div>
          <span class="small">在 ${esc(c.name)} 开放平台创建应用并开通官方 MCP 服务，把生成的地址粘到这里（地址里含你的凭证，加密保存）。</span>`;
     else if (c.kind === "rest_token") form = `${c.baseName ? `<input autocomplete="off" placeholder="${esc(c.baseName)}" id="cb_${c.id}" />` : ""}${c.key2Name ? `<input type="password" autocomplete="off" placeholder="${esc(c.key2Name)}" id="ck2_${c.id}" />` : ""}
@@ -779,13 +784,15 @@ function connSection(mcp) {
          ${c.alt ? `<details class="more"><summary>${icon("chev")}或者用 API Key</summary>${keyForm(c, c.alt)}</details>` : ""}${c.preset ? connPresetForm(c, s.rec) : ""}`;
     }
     const chip = s.st && s.st !== "ok" ? `<span class="chip ${CONN_ST[s.st] ? CONN_ST[s.st][0] : ""}">${esc(s.msg && s.st === "needs_reauth" ? s.msg : (CONN_ST[s.st] || ["", s.st])[1])}</span>` : connected ? '<span class="chip ok">已连接</span>' : "";
-    const act = connected ? `<button type="button" class="btn sm" onclick="connTest('${c.id}')">测试</button><button type="button" class="btn sm ghost" style="color:var(--bad)" onclick="connRemove('${c.id}')">断开</button>`
+    const act = c.kind === "qr115" ? (s.rec ? `<button type="button" class="btn sm" onclick="pan115Refresh()">刷新</button>${connected ? "" : `<button type="button" class="btn sm primary" onclick="this.closest('.conn').classList.add('open');pan115Login()">重新扫码</button>`}<button type="button" class="btn sm ghost" style="color:var(--bad)" onclick="pan115Disconnect()">断开</button>`
+        : `<button type="button" class="link" onclick="this.closest('.conn').classList.toggle('open')">连接</button>`)
+      : connected ? `<button type="button" class="btn sm" onclick="connTest('${c.id}')">测试</button><button type="button" class="btn sm ghost" style="color:var(--bad)" onclick="connRemove('${c.id}')">断开</button>`
       : s.st === "needs_reauth" ? `<button type="button" class="btn sm primary" onclick="connOAuth('${c.id}')">重新授权</button><button type="button" class="btn sm ghost" style="color:var(--bad)" onclick="connRemove('${c.id}')">删除</button>`
       : `<button type="button" class="link" onclick="this.closest('.conn').classList.toggle('open');const i=document.getElementById('ck_${c.id}');i&&i.focus()">连接</button>`;
     return `<div class="conn ${connected ? "is-on" : ""}" data-cat="${c.cat}" data-name="${esc(c.name.toLowerCase())}" id="cn_${c.id}">${connLogo(c)}
       <div class="nm">${esc(c.name)}${chip}</div>
       <div class="t">${act}</div>
-      <div class="ds" id="cs_${c.id}">${esc(c.desc)}</div>
+      <div class="ds" id="cs_${c.id}">${esc(c.kind === "qr115" && s.rec ? pan115Line(s.rec) : c.desc)}</div>
       <div class="form">${form}</div></div>`; }).join("");
   const custom = (S.conns || []).filter((r) => r.connector === "mcp");
   const cfg = S.oauthCfg || { providers: {} };
@@ -973,6 +980,70 @@ async function connRemove(id) {
   const r = connRec(c);
   if (r) await api("DELETE", `/api/connections/${r.id}${c.kind === "native" ? "?service=" + id : ""}`).catch(() => {});
   toast(`已断开 ${c.name}`); loadSettings();
+}
+/* ======================================================= 连接器 › 115 网盘（v4.0.94，扫码登录） */
+const fmtBytes = (n) => { n = Number(n) || 0; const u = ["B", "KB", "MB", "GB", "TB", "PB"]; let i = 0; while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; } return `${n.toFixed(n >= 100 || i === 0 ? 0 : 1)} ${u[i]}`; };
+function pan115Line(r) {
+  const a = r.account || {};
+  return [a.user_name || "115 账号", a.is_vip ? "VIP" : "", r.space_total ? `剩余 ${fmtBytes(r.space_remain)} / ${fmtBytes(r.space_total)}` : "",
+    r.login_app_label ? `登录为「${r.login_app_label}」` : ""].filter(Boolean).join(" · ");
+}
+function pan115Form(rec) {
+  const w = S.wxb || {}; const apps = w.login_apps || [{ id: "alipaymini", label: "115生活 · 支付宝小程序端" }];
+  const cur = (rec && rec.login_app) || w.default_login_app || "alipaymini";
+  return `<div class="inl"><select id="p115app">${apps.map((a) => `<option value="${esc(a.id)}" ${a.id === cur ? "selected" : ""}>${esc(a.label)}</option>`).join("")}</select>
+      <button type="button" class="btn sm primary" onclick="pan115Login()">扫码登录</button></div>
+    <span class="small">115 同一类设备只能有一个在线：aiw 用上面这个端登录，不会把你的 115 App（iOS/安卓）和网页挤下线。用 115 App「扫一扫」扫码后在 App 里确认。</span>
+    <div id="p115qr" class="small"></div>`;
+}
+async function pan115Login() {
+  const box = $("p115qr"); if (!box) return;
+  clearTimeout(pan115Login._t); pan115Login._gen = (pan115Login._gen || 0) + 1; const gen = pan115Login._gen;
+  box.textContent = "正在向 115 要二维码…";
+  let r; try { r = await api("POST", "/api/wxbackup/115/login", { app: ($("p115app") || {}).value || "" }); } catch (e) { box.textContent = "失败：" + e.message; return; }
+  box.innerHTML = `<img src="${esc(r.qrcode_png)}" alt="115 登录二维码" style="width:180px;height:180px;image-rendering:pixelated;display:block;margin:8px 0" /><span id="p115st">用 115 App 扫一扫，然后在 App 里确认登录（登录为「${esc(r.app_label)}」）</span>`;
+  const poll = async () => {
+    if (gen !== pan115Login._gen || !$("p115st")) return;
+    let st; try { st = await api("GET", `/api/wxbackup/115/login/${encodeURIComponent(r.uid)}`); } catch (e) { st = { status: "waiting" }; }
+    if (gen !== pan115Login._gen || !$("p115st")) return;
+    if (st.message) $("p115st").textContent = st.message;
+    if (st.status === "ok") { toast("115 网盘已连接"); loadSettings(); return; }
+    if (["expired", "canceled", "error"].includes(st.status)) { $("p115st").innerHTML = esc(st.message || "二维码失效") + ` <button type="button" class="link" onclick="pan115Login()">重新获取</button>`; return; }
+    pan115Login._t = setTimeout(poll, 800);
+  };
+  poll();
+}
+async function pan115Refresh() {
+  try { await api("GET", "/api/wxbackup/115/account?refresh=1"); toast("已刷新"); } catch (e) { toast(e.message); }
+  loadSettings();
+}
+async function pan115Disconnect() {
+  if (!confirm("断开 115 网盘？会删除服务器上保存的 115 登录信息，微信备份随之暂停；115 上已传的文件不受影响。")) return;
+  await api("DELETE", "/api/wxbackup/115").catch((e) => toast(e.message)); toast("已断开 115 网盘"); loadSettings();
+}
+/* ======================================================= settings › 微信备份（只读；在 iPhone 设置 › 进阶 › 微信备份 里操作） */
+function wxbSection() {
+  const w = S.wxb || {}; const c = w.connector; const d = w.device || null; const f = w.files || {};
+  const st = { running: ["live", "正在备份"], waiting: ["", "等待时机"], error: ["bad", "出错了"], done: ["ok", "已完成"], idle: ["", "空闲"] };
+  const s = d ? (st[d.state] || ["", d.state || "未知"]) : ["", "手机还没上报"];
+  const p = (d && d.progress) || {};
+  const pct = p.total_bytes ? Math.min(100, Math.round(100 * p.done_bytes / p.total_bytes)) : 0;
+  const when = (t) => t ? new Date(t * 1000).toLocaleString() : "还没有";
+  const cond = (d && d.conditions) || {};
+  return `<section class="grp" id="g-wxb">
+    <div class="grp-h"><h2>${secNo("g-wxb")}微信备份</h2><span class="chip ${s[0]}">${esc(s[1])}</span>${c ? (c.status === "ok" ? '<span class="chip ok">115 已连接</span>' : '<span class="chip bad">115 需要重新扫码</span>') : '<span class="chip">115 未连接</span>'}</div>
+    <div class="grp-d">iPhone 上把微信聊天记录（全部账号的数据库）和图片、语音、视频、文件加密后，在「充电 + Wi‑Fi」时直传 115 网盘，支持断点续传。这里只读；开关、目录、恢复密钥在 iPhone「设置 › 进阶 › 微信备份」。服务器不保存任何微信数据，只保存 115 登录信息和已传文件的清单。</div>
+    <div class="rows">
+      ${row("115 网盘", "在上面「连接器 › 115 网盘」扫码", esc(c ? pan115Line(c) : "未连接"))}
+      ${d ? row("状态", d.next_reason ? esc(d.next_reason) : "", `${esc(s[1])}${d.phase ? " · " + esc(d.phase) : ""}${d.enabled === false ? "（未开启）" : ""}${d.paused ? "（已暂停）" : ""}`) : ""}
+      ${d && d.state === "running" ? row("进度", `${p.done_files || 0}/${p.total_files || 0} 个文件`, `<div class="mrow"><progress max="100" value="${pct}" style="width:180px"></progress> ${fmtBytes(p.done_bytes)} / ${fmtBytes(p.total_bytes)}${d.speed_bps ? ` · ${fmtBytes(d.speed_bps)}/s` : ""}</div>`) : ""}
+      ${d ? row("条件", "只在充电 + Wi‑Fi 时自动跑", `${cond.charging ? "充电中" : "未充电"} · ${cond.wifi ? "Wi‑Fi" : "无 Wi‑Fi"}${d.lock_only ? ` · ${cond.locked ? "已锁屏" : "未锁屏"}（仅锁屏时）` : ""}`) : ""}
+      ${row("上次成功", "", esc(when(d && d.last_success)))}
+      ${d && d.last_error ? row("失败原因", "", `<span style="color:var(--bad)">${esc(d.last_error)}</span>`) : ""}
+      ${row("已备份", d && d.folder ? `115 目录「${esc(d.folder)}」` : "", `${f.count || 0} 个加密文件 · ${fmtBytes(f.bytes)}${f.last ? ` · 最近 ${esc(when(f.last))}` : ""}`)}
+      ${d && d.kcv ? row("密钥指纹", "恢复时用 tools/wxbackup/restore.py + 恢复密钥", `<span class="mono">${esc(String(d.kcv).slice(0, 8))}</span>`) : ""}
+      ${d ? row("手机", "", `${esc(d.device || "")}${d.received_at ? ` · ${esc(when(d.received_at))} 上报` : ""}`) : ""}
+    </div></section>`;
 }
 // recommended MCP presets that are now connectors don't show twice
 for (let i = MCP_PRESETS.length - 1; i >= 0; i--) if (CONNECTORS.some((c) => c.id === MCP_PRESETS[i].name)) MCP_PRESETS.splice(i, 1);

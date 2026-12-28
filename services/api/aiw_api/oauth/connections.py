@@ -166,6 +166,8 @@ class Connections:
         cat = CATALOG.get(connector) or {}
         if connector and not cat:
             raise core.OAuthError(f"未知连接器 {connector}")
+        if cat.get("method") == "qr_cookie":   # v4.0.94 115 网盘: QR login in 设置 › 连接器 (wxbackup.py), no OAuth
+            return {"id": connector, "status": "error", "message": f"{cat['name']} 用扫码登录：在连接器里点「扫码登录」"}
         if cat.get("preset") in MCP_PRESETS:
             return await self._start_preset(connector, cat, redirect, options or {}, client_id, client_secret)
         method = cat.get("method") or ("mcp_oauth" if mcp_url else "")
@@ -414,8 +416,8 @@ class Connections:
                 await core.revoke(ep["revoke"], client, tok, proxy=core.proxy_for(self.store, rec))
             except Exception as e:  # noqa: BLE001
                 log.warning("revoke %s: %s", cid, e)
-        for n in (f"oauth_tok_{cid}", f"oauth_client_{cid}", f"oauth_dcr_{cid}"):
-            self.secrets.delete(n)
+        for n in (f"oauth_tok_{cid}", f"oauth_client_{cid}", f"oauth_dcr_{cid}", *(rec.get("secret_names") or [])):
+            self.secrets.delete(n)   # v4.0.94: secret_names = a QR-login connector's own secrets (115 cookie)
         self.store.kv_set(KEY, [c for c in self.all() if c["id"] != cid])
         return True
 

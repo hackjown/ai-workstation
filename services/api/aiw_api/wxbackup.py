@@ -28,11 +28,13 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import logging
 import re
 import time
 from typing import Any, Optional
 
+import httpx
 from fastapi import Body, Depends, HTTPException
 
 from . import pan115 as P
@@ -82,8 +84,40 @@ class WxBackup:
         self.store, self.secrets, self.conns, self.notifier = store, secrets, conns, notifier
         self.qr: dict[str, dict] = {}
         self._upinfo: dict[str, dict] = {}
+        self._oss_tok: dict[str, tuple[dict, float]] = {}   # uid -> (token_dict, expires_at_epoch)
+        self._oss_ep: dict[str, tuple[str, float]] = {}     # uid -> (endpoint, expires_at_epoch)
         self._dir_lock = asyncio.Lock()
+        self._tok_lock = asyncio.Lock()
+        self._http: Optional[httpx.AsyncClient] = None
         ensure_table(store)
+
+    def _shared_http(self) -> Optional[httpx.AsyncClient]:
+        if P.TRANSPORT is not None:
+            return None
+        if self._http is None or self._http.is_closed:
+            self._http = httpx.AsyncClient(
+                timeout=30,
+                follow_redirects=True,
+                limits=httpx.Limits(max_connections=24, max_keepalive_connections=16, keepalive_expiry=60),
+            )
+        return self._http
+
+    @staticmethod
+    def _parse_exp(exp_str: str) -> float:
+        s = (exp_str or "").strip()
+        if s:
+            try:
+                if s.endswith("Z"):
+                    s = s[:-1] + "+00:00"
+                return datetime.fromisoformat(s).timestamp()
+            except ValueError:
+                pass
+        return time.time() + 1800.0
+
+    def _clear_caches(self) -> None:
+        self._upinfo.clear()
+        self._oss_tok.clear()
+        self._oss_ep.clear()
 
     # -------------------------------------------------------------- connector record
     def record(self) -> Optional[dict]:
@@ -96,7 +130,7 @@ class WxBackup:
         ck = self.cookie()
         if not ck.get("UID"):
             raise HTTPException(409, "还没连接 115 网盘：设置 › 连接器 › 115 网盘 › 扫码登录")
-        cli = P.Pan115({k: ck.get(k, "") for k in ("UID", "CID", "SEID", "KID")})
+        cli = P.Pan115({k: ck.get(k, "") for k in ("UID", "CID", "SEID", "KID")}, http_client=self._shared_http())
         cli._upinfo = self._upinfo.get(ck["UID"])
         return cli
 
@@ -108,7 +142,7 @@ class WxBackup:
         rec = self.record()
         if rec:
             self.conns.set_status(CID, "needs_reauth", msg[:120] or "115 登录已失效，请重新扫码")
-        self._upinfo.clear()
+        self._clear_caches()
 
     def public(self) -> Optional[dict]:
         rec = self.record()
@@ -188,7 +222,7 @@ class WxBackup:
             return {"status": "error", "message": str(e)}
         self.qr.pop(uid, None)
         self.secrets.put_json(SECRET, {**got["cookie"], "login_app": s["app"], "at": time.time()})
-        self._upinfo.clear()
+        self._clear_caches()
         rec = self.record() or {"id": CID, "connector": CID, "name": "115 网盘", "method": "qr_cookie",
                                 "created_at": time.time()}
         rec.update(status="ok", status_msg="", method="qr_cookie", secret_names=[SECRET], login_app=s["app"],
@@ -218,18 +252,43 @@ class WxBackup:
 
     async def disconnect(self) -> bool:
         self.secrets.delete(SECRET)
-        self._upinfo.clear()
+        self._clear_caches()
         return await self.conns.disconnect(CID)
 
     # -------------------------------------------------------------- dirs
     async def _cid(self, cli: P.Pan115, path: str, fresh: bool = False) -> int:
         async with self._dir_lock:
             cache = dict(self.store.kv_get(DIRS_KEY, {}) or {})
+            before = dict(cache)
             if fresh:
                 cache = {k: v for k, v in cache.items() if not path.startswith(k) and not k.startswith(path)}
             cid = await cli.ensure_dirs(path, cache)
-            self.store.kv_set(DIRS_KEY, cache)
+            if cache != before:
+                self.store.kv_set(DIRS_KEY, cache)
             return cid
+
+    async def _oss_creds(self, cli: P.Pan115, *, force: bool = False) -> tuple[dict, str]:
+        uid = cli.cookie.get("UID") or "_"
+        now = time.time()
+        tok_entry = self._oss_tok.get(uid)
+        ep_entry = self._oss_ep.get(uid)
+        if not force and tok_entry and tok_entry[1] - now > 300 and ep_entry and ep_entry[1] > now:
+            return tok_entry[0], ep_entry[0]
+        async with self._tok_lock:
+            now = time.time()
+            tok_entry = self._oss_tok.get(uid)
+            ep_entry = self._oss_ep.get(uid)
+            if not force and tok_entry and tok_entry[1] - now > 300:
+                tok = tok_entry[0]
+            else:
+                tok = await cli.oss_token()
+                self._oss_tok[uid] = (tok, self._parse_exp(tok.get("expiration", "")))
+            if not force and ep_entry and ep_entry[1] > now:
+                ep = ep_entry[0]
+            else:
+                ep = await cli.oss_endpoint()
+                self._oss_ep[uid] = (ep, now + 3600.0)
+            return tok, ep
 
     # -------------------------------------------------------------- upload
     async def init(self, body: dict) -> dict:
@@ -261,8 +320,9 @@ class WxBackup:
                                           sign_val=sign_val)
             r["cid"] = str(cid)
             if r["status"] == "upload":
-                r["token"] = await cli.oss_token()
-                r["endpoint"] = await cli.oss_endpoint()
+                tok, ep = await self._oss_creds(cli, force=False)
+                r["token"] = tok
+                r["endpoint"] = ep
             return r
 
         r = await self._call(run)
@@ -273,7 +333,8 @@ class WxBackup:
 
     async def token(self) -> dict:
         async def run(cli):
-            return {"token": await cli.oss_token(), "endpoint": await cli.oss_endpoint()}
+            tok, ep = await self._oss_creds(cli, force=True)
+            return {"token": tok, "endpoint": ep}
         return await self._call(run)
 
     def _record(self, name, kind, size, sha1, pick_code, file_id, cid, folder):

@@ -29,6 +29,10 @@ final class WxBackup: ObservableObject {
     static let dbEvery: TimeInterval = 6 * 3600           // 同一个数据库两次快照的最小间隔（「立即备份」不受限）
     static let settleSeconds: TimeInterval = 60           // 刚改过的媒体文件等它写完再传
     static let partMin: Int64 = 8 << 20
+    static let smallFileLimit: Int64 = 5 << 20            // ≤ 5 MiB 媒体走多路并发单次 PUT
+    static let smallConcurrency = 6                       // 小文件并发数
+    static let manifestEveryFiles = 500                   // 每传 500 个文件刷一次阶段清单
+    static let manifestEverySecs: TimeInterval = 15 * 60  // 或每 15 分钟刷一次阶段清单
 
     // -------------------------------------------------------------- settings
     @Published var enabled: Bool { didSet { ud.set(enabled, forKey: "wxb.enabled"); monitor(enabled); if enabled { opportunity("开启") } } }
@@ -72,7 +76,7 @@ final class WxBackup: ObservableObject {
         c.allowsConstrainedNetworkAccess = false
         c.timeoutIntervalForRequest = 120
         c.timeoutIntervalForResource = 600
-        c.httpMaximumConnectionsPerHost = 2
+        c.httpMaximumConnectionsPerHost = 8
         return URLSession(configuration: c)
     }()
     lazy var dir: URL = {
@@ -98,6 +102,12 @@ final class WxBackup: ObservableObject {
         lastSuccess = ud.double(forKey: "wxb.lastSuccess")
         lastError = ud.string(forKey: "wxb.lastError") ?? ""
         hasKey = WxKeychain.load() != nil
+        if store.ok {
+            uploadedTotal = store.count("SELECT COALESCE(SUM(cipher_size), 0) FROM blobs WHERE deleted=0 AND kind != 'manifest'")
+            let snap = readProgressFromStore()
+            doneFiles = snap.doneFiles; doneBytes = snap.doneBytes
+            totalFiles = snap.totalFiles; totalBytes = snap.totalBytes
+        }
     }
 
     /// App 启动时调用一次（AiwApp）：开着才开始看电源 / Wi‑Fi（系统通知，不轮询）
@@ -235,6 +245,35 @@ final class WxBackup: ObservableObject {
         }
     }
 
+    private func readProgressFromStore() -> (doneFiles: Int, doneBytes: Int64, totalFiles: Int, totalBytes: Int64) {
+        let base = store.rows("""
+            SELECT COUNT(*) AS n, COALESCE(SUM(size + wal_size), 0) AS b
+            FROM files WHERE NOT EXISTS (SELECT 1 FROM pending p WHERE p.path = files.path)
+            """).first ?? [:]
+        let pend = store.rows("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS b FROM pending").first ?? [:]
+        let dn = Int((base["n"] as? Int64) ?? 0)
+        let db = (base["b"] as? Int64) ?? 0
+        let pn = Int((pend["n"] as? Int64) ?? 0)
+        let pb = (pend["b"] as? Int64) ?? 0
+        return (dn, db, dn + pn, db + pb)
+    }
+
+    private func refreshProgressFromStore() async {
+        let snap = readProgressFromStore()
+        await ui {
+            self.doneFiles = snap.doneFiles; self.doneBytes = snap.doneBytes
+            self.totalFiles = snap.totalFiles; self.totalBytes = snap.totalBytes
+        }
+    }
+
+    private func cleanupOrphanTmp() {
+        let keep = store.inflight()?["temp"] as? String
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: tmpDir.path) else { return }
+        for fn in names where fn != keep {
+            try? FileManager.default.removeItem(at: tmpDir.appendingPathComponent(fn))
+        }
+    }
+
     // ============================================================== the run
     private func runOnce(force: Bool) async throws {
         guard store.ok else { throw WxCrypto.Failure(message: "本地清单数据库打不开") }
@@ -249,28 +288,120 @@ final class WxBackup: ObservableObject {
         }
         guard let docs = WxBackup.wechatDocuments() else { throw WxCrypto.Failure(message: "没找到微信的数据目录（没装微信，或不是巨魔安装）") }
 
-        // 1. 先把上次没传完的那个文件传完（分片级断点）
+        cleanupOrphanTmp()
+
+        // 1. 先把上次没传完的那个大文件传完（分片级断点）
         if store.inflight() != nil { try await finishInflight(root: root) }
 
-        // 2. 扫描（readdir + lstat，内存平稳）→ pending
-        await ui { self.phase = "扫描"; self.current = "" }
-        try scan(docs: docs, force: force)
-        try checkStop()
-
-        let totals = store.rows("SELECT COUNT(*) AS n, COALESCE(SUM(size),0) AS b FROM pending").first ?? [:]
-        await ui {
-            self.totalFiles = Int((totals["n"] as? Int64) ?? 0); self.totalBytes = (totals["b"] as? Int64) ?? 0
-            self.doneFiles = 0; self.doneBytes = 0
+        // 2. 断点优先：pending 里还有上次未传完的队列且范围未变时，直接跳过全盘 47 万文件扫描、立即续传
+        let existingPending = store.count("SELECT COUNT(*) FROM pending")
+        let lastScope = store.meta("scan_scope") ?? ""
+        let scopeChanged = !lastScope.isEmpty && lastScope != scope
+        if scopeChanged { store.run("DELETE FROM pending") }
+        if existingPending == 0 || scopeChanged {
+            await ui { self.phase = "扫描"; self.current = "" }
+            try scan(docs: docs, force: force)
+            store.setMeta("scan_scope", scope)
+            try checkStop()
         }
+
+        // 展示累计总进度（已备份 + 剩余待传），拔电续传时进度条不再清零
+        await refreshProgressFromStore()
         await report(force: true)
 
-        // 3. 逐个处理：数据库优先，然后媒体从小到大
-        var uploadedThisRun = 0
+        var uploadedSinceManifest = 0
+        var lastManifestAt = Date()
+
+        func maybeCheckpointManifest(forceNow: Bool) async throws {
+            let needInitial = (store.meta("manifest_last") ?? "").isEmpty
+                && store.count("SELECT COUNT(*) FROM blobs WHERE deleted=0 AND kind != 'manifest'") > 0
+            let due = forceNow
+                || needInitial
+                || uploadedSinceManifest >= WxBackup.manifestEveryFiles
+                || (uploadedSinceManifest > 0 && Date().timeIntervalSince(lastManifestAt) >= WxBackup.manifestEverySecs)
+            guard due else { return }
+            try checkStop()
+            try await uploadManifest(root: root)
+            uploadedSinceManifest = 0
+            lastManifestAt = Date()
+            await report(force: true)
+        }
+
+        // 3a. 优先把数据库（prio=0）传完，然后立刻出一份阶段清单，保证聊天文字库随时可预览/恢复
+        while let p = store.rows("SELECT * FROM pending WHERE prio = 0 ORDER BY size LIMIT 1").first {
+            try checkStop()
+            let path = p["path"] as? String ?? ""
+            do {
+                if try await processOne(p, docs: docs, root: root, nkey: nkey) { uploadedSinceManifest += 1 }
+            } catch let e as Stop { throw e }
+            catch let e as OSSError { throw e }
+            catch let e as APIError where e.message.contains("115") || e.message.contains("登录") { throw e }
+            catch {
+                AiwDiag.log("微信备份", "跳过 \(WxBackup.short(path))：\(error.localizedDescription)")
+                await ui { self.lastError = "\(WxBackup.short(path))：\(error.localizedDescription)" }
+            }
+            store.run("DELETE FROM pending WHERE path=?", [path])
+            let sz = p["size"] as? Int64 ?? 0
+            await ui { self.doneFiles += 1; self.doneBytes += sz }
+            await report(force: false)
+        }
+        // 数据库阶段结束：立刻上传一份阶段清单（或补传首份清单）
+        try await maybeCheckpointManifest(forceNow: uploadedSinceManifest > 0)
+
+        // 3b. 小媒体文件（≤ 5 MiB）：6 路并发单次 PUT 上传，大幅提速几十万零碎文件
+        while true {
+            try checkStop()
+            let batch = store.rows("SELECT path, size FROM pending WHERE prio > 0 AND size <= ? ORDER BY size LIMIT 60",
+                                   [WxBackup.smallFileLimit])
+            if batch.isEmpty { break }
+            let items: [(String, Int64)] = batch.map { ($0["path"] as? String ?? "", $0["size"] as? Int64 ?? 0) }
+            try await withThrowingTaskGroup(of: (Bool, Int64, String).self) { group in
+                var idx = 0
+                func submitNext(_ g: inout ThrowingTaskGroup<(Bool, Int64, String), Error>) {
+                    guard idx < items.count, !self.stopRequested else { return }
+                    let (rel, sz) = items[idx]
+                    idx += 1
+                    g.addTask {
+                        do {
+                            let up = try await self.uploadSmallMedia(rel: rel, docs: docs, root: root, nkey: nkey)
+                            self.store.run("DELETE FROM pending WHERE path=?", [rel])
+                            return (up, sz, "")
+                        } catch let e as Stop { throw e }
+                        catch let e as OSSError { throw e }
+                        catch let e as APIError where e.message.contains("115") || e.message.contains("登录") { throw e }
+                        catch {
+                            AiwDiag.log("微信备份", "跳过 \(WxBackup.short(rel))：\(error.localizedDescription)")
+                            self.store.run("DELETE FROM pending WHERE path=?", [rel])
+                            return (false, sz, "\(WxBackup.short(rel))：\(error.localizedDescription)")
+                        }
+                    }
+                }
+                for _ in 0..<min(WxBackup.smallConcurrency, items.count) { submitNext(&group) }
+                do {
+                    while let (uploaded, sz, skipErr) = try await group.next() {
+                        if uploaded { uploadedSinceManifest += 1 }
+                        await ui {
+                            self.doneFiles += 1
+                            self.doneBytes += sz
+                            if !skipErr.isEmpty { self.lastError = skipErr }
+                        }
+                        await report(force: false)
+                        submitNext(&group)
+                    }
+                } catch {
+                    group.cancelAll()
+                    throw error
+                }
+            }
+            try await maybeCheckpointManifest(forceNow: false)
+        }
+
+        // 3c. 其余大媒体文件（> 5 MiB）：逐个分片上传，支持分片级断点续传
         while let p = store.rows("SELECT * FROM pending ORDER BY prio, size LIMIT 1").first {
             try checkStop()
             let path = p["path"] as? String ?? ""
             do {
-                if try await processOne(p, docs: docs, root: root, nkey: nkey) { uploadedThisRun += 1 }
+                if try await processOne(p, docs: docs, root: root, nkey: nkey) { uploadedSinceManifest += 1 }
             } catch let e as Stop { throw e }
             catch let e as OSSError {
                 throw e   // 网络/OSS 问题：留着 pending，下次接着来
@@ -285,10 +416,11 @@ final class WxBackup: ObservableObject {
             let sz = p["size"] as? Int64 ?? 0
             await ui { self.doneFiles += 1; self.doneBytes += sz }
             await report(force: false)
+            try await maybeCheckpointManifest(forceNow: false)
         }
 
-        // 4. 旧快照按保留份数删掉，然后传新清单
-        if uploadedThisRun > 0 || store.meta("manifest_dirty") == "1" {
+        // 4. 旧快照按保留份数删掉，然后传最终清单
+        if uploadedSinceManifest > 0 || store.meta("manifest_dirty") == "1" {
             try await prune()
             try await uploadManifest(root: root)
         }
@@ -400,6 +532,64 @@ final class WxBackup: ObservableObject {
         store.run("INSERT OR REPLACE INTO files (path, kind, size, mtime, wal_size, wal_mtime, blob, version, uploaded_at) VALUES (?,?,?,?,0,0,?,?,?)",
                   [rel, "media", size, mtime, WxCrypto.blobName(nameKey: nkey, path: rel, version: version), version,
                    Date().timeIntervalSince1970])
+        return true
+    }
+
+    /// 并发路径：加密并上传单个小媒体文件（≤ 5 MiB），不写单行 inflight 表，失败自动清理临时密文
+    private func uploadSmallMedia(rel: String, docs: String, root: Data, nkey: SymmetricKey) async throws -> Bool {
+        try checkStop()
+        let src = docs + "/" + rel
+        var sb = stat()
+        guard lstat(src, &sb) == 0 else { store.run("DELETE FROM files WHERE path=?", [rel]); return false }
+        let size = Int64(sb.st_size)
+        let mtime = Double(sb.st_mtimespec.tv_sec) + Double(sb.st_mtimespec.tv_nsec) / 1e9
+        let version = WxCrypto.mediaVersion(size: size, mtime: mtime)
+        let blob = WxCrypto.blobName(nameKey: nkey, path: rel, version: version)
+        if store.rows("SELECT 1 FROM blobs WHERE blob=? AND deleted=0", [blob]).first == nil {
+            try ensureSpace(WxCrypto.cipherSize(size) + (64 << 20))
+            let tmp = tmpDir.appendingPathComponent(blob)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let res = try WxCrypto.encryptFile(URL(fileURLWithPath: src), to: tmp, root: root, size: size,
+                                               cancelled: { [weak self] in self?.stopRequested ?? true })
+            let job: [String: Any] = ["blob": blob, "path": rel, "kind": "media", "version": version, "size": size,
+                                      "mtime": mtime, "method": "file", "temp": tmp.lastPathComponent,
+                                      "plain_sha1": res.plainSHA1, "cipher_sha1": res.cipherSHA1,
+                                      "preid": res.preid, "cipher_size": res.cipherSize]
+            await ui { self.phase = "并发上传"; self.current = WxBackup.short(rel) }
+            var restarts = 0
+            while true {
+                try checkStop()
+                var body: JSON = ["name": blob, "size": res.cipherSize, "sha1": res.cipherSHA1,
+                                  "preid": res.preid, "folder": folder]
+                var resp = try await API.shared.obj("POST", "/api/wxbackup/115/init", body, timeout: 60)
+                if resp.s("status") == "sign_check" {
+                    body["sign_key"] = resp.s("sign_key")
+                    body["sign_val"] = try WxCrypto.rangeSHA1(tmp, range: resp.s("sign_check"))
+                    resp = try await API.shared.obj("POST", "/api/wxbackup/115/init", body, timeout: 60)
+                }
+                if resp.s("status") == "done" {
+                    try finishBlob(job, pick: resp.s("pick_code"), fileId: resp.s("file_id"), tmp: tmp, clearInflight: false)
+                    break
+                }
+                guard resp.s("status") == "upload", let creds = OSSCreds(json: resp.o("token")) else {
+                    throw WxCrypto.Failure(message: "115 初始化返回 \(resp.s("status"))")
+                }
+                let target = OSSTarget(endpoint: resp.s("endpoint"), bucket: resp.s("bucket"), object: resp.s("object"),
+                                       callback: resp.s("callback"), callbackVar: resp.s("callback_var"))
+                do {
+                    try await uploadSingle(job, tmp: tmp, size: res.cipherSize, target: target, creds: creds,
+                                           pickCode: resp.s("pick_code"), clearInflight: false)
+                    break
+                } catch OSSError.callbackFailed(let m) {
+                    restarts += 1
+                    AiwDiag.log("微信备份", "小文件 115 回调失败，重新初始化：\(m)")
+                    if restarts > 2 { throw OSSError.callbackFailed(m) }
+                    continue
+                }
+            }
+        }
+        store.run("INSERT OR REPLACE INTO files (path, kind, size, mtime, wal_size, wal_mtime, blob, version, uploaded_at) VALUES (?,?,?,?,0,0,?,?,?)",
+                  [rel, "media", size, mtime, blob, version, Date().timeIntervalSince1970])
         return true
     }
 
@@ -516,7 +706,7 @@ final class WxBackup: ObservableObject {
     }
 
     private func uploadSingle(_ job: [String: Any], tmp: URL, size: Int64, target: OSSTarget, creds credsIn: OSSCreds,
-                              pickCode: String) async throws {
+                              pickCode: String, clearInflight: Bool = true) async throws {
         var creds = credsIn
         let data = try Data(contentsOf: tmp)
         guard Int64(data.count) == size else { throw WxCrypto.Failure(message: "临时密文读不全") }
@@ -550,7 +740,7 @@ final class WxBackup: ObservableObject {
         let body: JSON = ["name": job["blob"] as? String ?? "", "size": size, "sha1": job["cipher_sha1"] as? String ?? "",
                           "folder": folder, "callback": cb, "pick_code": pickCode]
         let done = try await API.shared.obj("POST", "/api/wxbackup/115/complete", body, timeout: 60)
-        try finishBlob(job, pick: done.s("pick_code"), fileId: done.s("file_id"), tmp: tmp)
+        try finishBlob(job, pick: done.s("pick_code"), fileId: done.s("file_id"), tmp: tmp, clearInflight: clearInflight)
     }
 
     private func uploadParts(_ jobIn: [String: Any], tmp: URL, size: Int64) async throws {
@@ -638,7 +828,7 @@ final class WxBackup: ObservableObject {
         try finishBlob(job, pick: done.s("pick_code"), fileId: done.s("file_id"), tmp: tmp)
     }
 
-    private func finishBlob(_ job: [String: Any], pick: String, fileId: String, tmp: URL) throws {
+    private func finishBlob(_ job: [String: Any], pick: String, fileId: String, tmp: URL, clearInflight: Bool = true) throws {
         store.run("""
             INSERT OR REPLACE INTO blobs (blob, path, kind, version, size, mtime, plain_sha1, cipher_sha1, cipher_size, pick_code,
               file_id, method, uploaded_at, deleted) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0)
@@ -647,7 +837,7 @@ final class WxBackup: ObservableObject {
                   job["cipher_sha1"] as? String ?? "", job["cipher_size"] as? Int64 ?? 0, pick, fileId,
                   job["method"] as? String ?? "", Date().timeIntervalSince1970])
         store.setMeta("manifest_dirty", "1")
-        store.setInflight(nil)
+        if clearInflight { store.setInflight(nil) }
         try? FileManager.default.removeItem(at: tmp)
         let c = job["cipher_size"] as? Int64 ?? 0
         DispatchQueue.main.async { self.uploadedTotal += c }
@@ -707,18 +897,24 @@ final class WxBackup: ObservableObject {
 
     // -------------------------------------------------------------- progress / report
     private func progressed(_ n: Int64) async {
-        let now = Date()
-        speedWindow.append((now, n))
-        speedWindow.removeAll { now.timeIntervalSince($0.0) > 20 }
-        let bytes = speedWindow.reduce(Int64(0)) { $0 + $1.1 }
-        let span = max(1, now.timeIntervalSince(speedWindow.first?.0 ?? now))
-        await ui { self.speed = Double(bytes) / span }
+        await ui {
+            let now = Date()
+            self.speedWindow.append((now, n))
+            self.speedWindow.removeAll { now.timeIntervalSince($0.0) > 20 }
+            let bytes = self.speedWindow.reduce(Int64(0)) { $0 + $1.1 }
+            let span = max(1, now.timeIntervalSince(self.speedWindow.first?.0 ?? now))
+            self.speed = Double(bytes) / span
+        }
         await report(force: false)
     }
 
     func report(force: Bool) async {
-        guard force || Date().timeIntervalSince(lastReport) > 15 else { return }
-        lastReport = Date()
+        let shouldSend: Bool = await onMain {
+            guard force || Date().timeIntervalSince(self.lastReport) > 15 else { return false }
+            self.lastReport = Date()
+            return true
+        }
+        guard shouldSend else { return }
         let rep: JSON = await onMain { [self] () -> JSON in
             let progress: JSON = ["done_bytes": doneBytes, "total_bytes": totalBytes, "done_files": doneFiles, "total_files": totalFiles]
             let cond: JSON = ["charging": charging, "wifi": wifi, "locked": locked]

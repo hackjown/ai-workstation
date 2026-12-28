@@ -127,12 +127,12 @@ struct WxBackupView: View {
                 Spacer()
                 Text(stateText).font(.caption).foregroundColor(wx.state == "error" ? .red : .secondary)
             }
-            if wx.state == "running" {
+            if wx.state == "running" || (wx.totalFiles > 0 && wx.doneFiles < wx.totalFiles) {
                 ProgressView(value: wx.totalBytes > 0 ? min(1, Double(wx.doneBytes) / Double(wx.totalBytes)) : 0)
                     .tint(amber)
-                LabeledContent("已传 / 总量", value: "\(bytes(Double(wx.doneBytes))) / \(bytes(Double(wx.totalBytes)))（\(wx.doneFiles)/\(wx.totalFiles) 个）")
-                if !wx.current.isEmpty { LabeledContent(wx.phase.isEmpty ? "当前" : wx.phase, value: wx.current).lineLimit(1) }
-                if wx.speed > 0 { LabeledContent("速度", value: "\(bytes(wx.speed))/s") }
+                LabeledContent("累计进度", value: "\(bytes(Double(wx.doneBytes))) / \(bytes(Double(wx.totalBytes)))（\(wx.doneFiles)/\(wx.totalFiles) 个）")
+                if wx.state == "running" && !wx.current.isEmpty { LabeledContent(wx.phase.isEmpty ? "当前" : wx.phase, value: wx.current).lineLimit(1) }
+                if wx.state == "running" && wx.speed > 0 { LabeledContent("速度", value: "\(bytes(wx.speed))/s") }
             }
             LabeledContent("上次成功", value: wx.lastSuccess > 0 ? fmtTime(wx.lastSuccess) : "还没有")
             if !wx.lastError.isEmpty { Text("失败原因：\(wx.lastError)").font(.caption).foregroundColor(.red) }

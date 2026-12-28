@@ -749,6 +749,14 @@ def test_custom_folder_and_dir_cache(env):
     n_getid = sum(1 for x in fake.calls if x.endswith("/files/getid"))
     c.post("/api/wxbackup/115/init", json={"name": _blob("c1"), "size": 5, "sha1": "C" * 40, "folder": "备份/微信"})
     assert sum(1 for x in fake.calls if x.endswith("/files/getid")) == n_getid   # cached
+    # v4.0.96: STS token & OSS endpoint cached across init calls; explicit /token forces refresh
+    n_tok = sum(1 for x in fake.calls if x.endswith("/3.0/gettoken.php"))
+    n_ep = sum(1 for x in fake.calls if x.endswith("/3.0/getuploadinfo.php"))
+    c.post("/api/wxbackup/115/init", json={"name": _blob("c2"), "size": 5, "sha1": "D" * 40, "folder": "备份/微信"})
+    assert sum(1 for x in fake.calls if x.endswith("/3.0/gettoken.php")) == n_tok
+    assert sum(1 for x in fake.calls if x.endswith("/3.0/getuploadinfo.php")) == n_ep
+    assert c.post("/api/wxbackup/115/token", json={}).status_code == 200
+    assert sum(1 for x in fake.calls if x.endswith("/3.0/gettoken.php")) == n_tok + 1
 
 
 def test_report_and_status_and_disconnect(env):

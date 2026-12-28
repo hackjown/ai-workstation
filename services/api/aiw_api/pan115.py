@@ -241,11 +241,13 @@ def _size(v: Any) -> int:
 class Pan115:
     """一个 cookie 的 115 客户端（async）。cookie = {UID, CID, SEID, KID}。"""
 
-    def __init__(self, cookie: Optional[dict] = None, proxy: str = "", timeout: float = 30):
+    def __init__(self, cookie: Optional[dict] = None, proxy: str = "", timeout: float = 30,
+                 http_client: Optional[httpx.AsyncClient] = None):
         self.cookie = dict(cookie or {})
         self.proxy = proxy or None
         self.timeout = timeout
         self._upinfo: Optional[dict] = None
+        self._shared_client = http_client
 
     def _client(self, timeout: Optional[float] = None) -> httpx.AsyncClient:
         kw: dict = {"timeout": timeout or self.timeout, "follow_redirects": True}
@@ -254,6 +256,12 @@ class Pan115:
         elif self.proxy:
             kw["proxy"] = self.proxy
         return httpx.AsyncClient(**kw)
+
+    async def _request(self, method: str, url: str, *, timeout: Optional[float] = None, **kw) -> httpx.Response:
+        if TRANSPORT is None and self._shared_client is not None and not self.proxy:
+            return await self._shared_client.request(method, url, timeout=timeout or self.timeout, **kw)
+        async with self._client(timeout) as c:
+            return await c.request(method, url, **kw)
 
     def _headers(self, ua: str = WEB_UA) -> dict:
         h = {"User-Agent": ua, "Accept": "application/json, text/plain, */*"}
@@ -264,9 +272,8 @@ class Pan115:
 
     async def _json(self, method: str, url: str, *, params=None, data=None, auth=True, ua=WEB_UA,
                     timeout: Optional[float] = None) -> dict:
-        async with self._client(timeout) as c:
-            r = await c.request(method, url, params=params, data=data, headers=self._headers(ua) if auth else
-                                {"User-Agent": ua})
+        r = await self._request(method, url, timeout=timeout, params=params, data=data,
+                                headers=self._headers(ua) if auth else {"User-Agent": ua})
         try:
             j = r.json()
         except ValueError:
@@ -423,9 +430,8 @@ class Pan115:
             form["sign_key"], form["sign_val"] = sign_key, sign_val.upper()
         ec_ = cipher or EcdhCipher()
         body = ec_.encrypt(urlencode(sorted(form.items())).encode("utf-8"))
-        async with self._client() as c:
-            r = await c.post(f"{UPLB}/4.0/initupload.php", params={"k_ec": ec_.token(t)}, content=body,
-                             headers={**self._headers(UA), "Content-Type": "application/x-www-form-urlencoded"})
+        r = await self._request("POST", f"{UPLB}/4.0/initupload.php", params={"k_ec": ec_.token(t)}, content=body,
+                                headers={**self._headers(UA), "Content-Type": "application/x-www-form-urlencoded"})
         if r.status_code in (401, 403):
             raise Pan115AuthError("115 拒绝了上传请求（登录可能失效），请重新扫码")
         if r.status_code >= 400:

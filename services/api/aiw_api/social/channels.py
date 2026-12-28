@@ -556,3 +556,15 @@ class Channels:
             return snap.get("works") or []
         return []
 
+    async def xhs_browser_metrics(self, a):
+        """Pure 9222 Google Chrome CDP Xiaohongshu note-manager metrics sync."""
+        from .. import xhs
+        if not a.get("machine") or xhs.pause_state(self.store) or self.sessions.busy_session(a["machine"]):
+            return []
+        computer = self.sessions.computer(a["machine"])
+        snap = await xhs.probe(computer, "check_manage", timeout=25)
+        st = xhs.classify(snap)
+        if st == "ok" and xhs.owner_matches(a["identity"], snap, a.get("name", "")):
+            return snap.get("works") or []
+        return []
+

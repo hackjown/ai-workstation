@@ -51,20 +51,33 @@ REMOTE = "$HOME/.config/aiw/xhs/probe.py"
 
 DEFAULTS: dict = {
     "enabled": False, "machine_id": None, "persona": "", "keywords": [], "tone": "真诚、口语化、简短，像普通用户聊天",
+    "nurture_focus": "",
     "caps": dict(DEFAULT_CAPS), "window": {"start": "09:30", "end": "22:30"},
+    "schedule": {"sessions_min": 4, "sessions_max": 7, "float_min": 55, "float_max": 90},
     "actions": {"like": True, "comment": True, "reply": True, "post": True}, "auto_reply": False,
 }
 
 LINK_RE = re.compile(r"https?://|www\.|\b[a-z0-9-]+\.(com|cn|net|top|xyz|cc|io|me)\b|xhslink", re.I)
 AD_RE = re.compile(r"加\s*(我|v|V|微|薇|威)|vx|v信|wx|微信|薇信|qq|QQ群|私信我|私我|私聊|滴滴我|主页有|看我主页|进群|拉群|代购|返现|优惠券|领券|"
                    r"低价|包邮|下单|链接|二维码|扫码|淘宝|拼多多|闲鱼|抖音号|互关|互粉|互赞|回关|关注我", re.I)
+OFF_TOPIC_KW_RE = re.compile(
+    r"ai\s*编程|vibecoding|vibe\s*coding|claude\s*code|cursor|copilot|程序员|写代码|代码|docker|python|javascript|"
+    r"前端|后端|运维|算法刷题|游戏攻略|原神|王者|穿搭|美妆|口红|明星八卦|二次元",
+    re.I,
+)
+HK_INS_CTX_RE = re.compile(r"港险|香港保险|香港储蓄|储蓄险|分红险|多币种|美元保单|保诚|友邦|宏利|安盛|万通|富通", re.I)
+NEG_INS_RE = re.compile(
+    r"后悔了|都是坑|真正的坑|千万别买|别买|劝退|踩大坑|割韭菜|骗局|智商税|前五年.{0,8}动不了|根本动不了|被坑了|坑死",
+    re.I,
+)
+NOTE_ID_RE = re.compile(r"/(?:explore|search_result|discovery/item)/([a-f0-9]{16,32})", re.I)
 WARN_KINDS = ("captcha", "verify", "rate_limit", "account_warning")
 WARN_CN = {"captcha": "验证码/滑块", "verify": "安全验证", "rate_limit": "操作频繁限制", "account_warning": "账号警告/限制",
            "other": "异常提示"}
 # url / document title / dialog + toast text -> what the page shows. Body text is not used for the softer words:
 # a post about 违规停车 must not pause the account.
 CAPTCHA_URL = re.compile(r"captcha|/website-login/verify|/verify|security-check|sec\.xiaohongshu|/risk", re.I)
-CAPTCHA_TXT = re.compile(r"滑块|拖动.{0,6}(滑块|完成|拼图)|请完成(安全)?验证|安全验证|人机验证|验证码|向右滑动|点击.{0,6}验证|captcha", re.I)
+CAPTCHA_TXT = re.compile(r"滑块|拖动.{0,6}(滑块|完成|拼图)|请完成(安全)?验证|安全验证|人机验证|(?:输入|填写|图形|安全)验证码|向右滑动|点击.{0,6}验证|captcha", re.I)
 VERIFY_TXT = re.compile(r"身份验证|验证身份|手机号验证|短信验证|二次验证|请先验证")
 RATE_TXT = re.compile(r"操作(过于)?频繁|访问(过于)?频繁|请求(过于)?频繁|太频繁|稍后再试|休息一下|请求太快|操作太快|评论(过于)?频繁|"
                       r"今日.{0,6}(已达|上限)|次数(已达)?上限|too many|rate limit", re.I)
@@ -72,7 +85,7 @@ ACCOUNT_TXT = re.compile(r"账号(异常|存在(安全)?风险|已被(封|限|�
                          r"社区规范|违规(内容|行为|提醒)|功能(已被)?限制|暂时无法(评论|点赞|发布)|账号.{0,4}冻结|申诉")
 BODY_STRONG = re.compile(r"请通过(安全)?验证|请完成(安全)?验证|账号已被(封禁|限制)|操作过于频繁")
 LOGIN_URL = re.compile(r"/login|website-login(?!/(captcha|verify))|passport", re.I)
-LOGIN_TXT = re.compile(r"扫码登录|登录后(推荐|查看|即可)|手机号登录|小红书.{0,4}APP.{0,4}扫码|使用小红书.{0,6}扫码|请先登录|立即登录")
+LOGIN_TXT = re.compile(r"扫码登录|登录后(推荐|查看|即可)|手机号登录|小红书.{0,4}APP.{0,4}扫码|使用小红书.{0,6}扫码|可用.{0,8}小红书.{0,8}扫码|请先登录|立即登录")
 
 # what the gate looks for
 SEND_RE = re.compile(r"^\s*(发送|发布|发表|提交|评论|回复|send|post|publish)\s*$", re.I)
@@ -154,8 +167,9 @@ def settings(store) -> dict:
         if not s.get("keywords") and acc.get("topics"):
             kws: list[str] = []
             for ln in str(acc["topics"]).splitlines():
-                head = re.split(r"[｜|\-—，,（(]", ln.strip())[0].strip()[:14]
-                if len(head) >= 2 and head not in kws:
+                head = re.split(r"[｜|\-—，,（(：:？?]", ln.strip())[0].strip()
+                # Skip long article titles; only keep concise 2-10 char search terms
+                if 2 <= len(head) <= 10 and head not in kws:
                     kws.append(head)
                 if len(kws) >= 6:
                     break
@@ -170,7 +184,7 @@ def save_settings(store, body: dict) -> dict:
     for k in ("enabled", "auto_reply"):
         if k in body:
             s[k] = bool(body[k])
-    for k in ("persona", "tone"):
+    for k in ("persona", "tone", "nurture_focus"):
         if k in body:
             s[k] = str(body[k] or "").strip()[:600]
     if "machine_id" in body:
@@ -194,8 +208,22 @@ def save_settings(store, body: dict) -> dict:
     if isinstance(body.get("window"), dict):
         s["window"] = {"start": _hm(body["window"].get("start"), s["window"]["start"]),
                        "end": _hm(body["window"].get("end"), s["window"]["end"])}
+    if isinstance(body.get("schedule"), dict):
+        sc = body["schedule"]
+        cur = s.get("schedule") or dict(DEFAULTS["schedule"])
+        def _clamp(v, lo, hi, dflt):
+            try:
+                return max(lo, min(hi, int(v)))
+            except (TypeError, ValueError):
+                return dflt
+        smin = _clamp(sc.get("sessions_min", cur.get("sessions_min", 4)), 1, 10, 4)
+        smax = _clamp(sc.get("sessions_max", cur.get("sessions_max", 7)), smin, 12, max(smin, 7))
+        fmin = _clamp(sc.get("float_min", cur.get("float_min", 55)), 20, 100, 55)
+        fmax = _clamp(sc.get("float_max", cur.get("float_max", 90)), fmin, 100, max(fmin, 90))
+        s["schedule"] = {"sessions_min": smin, "sessions_max": smax, "float_min": fmin, "float_max": fmax}
     store.kv_set("xhs_settings", s)
-    store.kv_set("xhs_plan", {})      # re-plan today's sessions with the new window/caps
+    store.kv_set("xhs_plan", {})          # re-plan today's random sessions with the new window/caps/schedule
+    store.kv_set("xhs_daily_budget", {})  # re-roll today's floating targets with the new caps/float range
     return s
 
 
@@ -229,6 +257,50 @@ def reserved(store, kind: str) -> int:
     r = store._x("SELECT COUNT(*) AS n FROM xhs_drafts WHERE kind=? AND status IN ('pending','approved') AND created_at>=?",
                  (kind, start))
     return int(r[0]["n"]) if r else 0
+
+
+def daily_budget(store, now: Optional[float] = None, rng: Optional[random.Random] = None) -> dict:
+    """Today's randomized anti-AI target budget (floating between float_min% and float_max% of each cap),
+    persisted per local day so daily volume varies naturally and doesn't hit the exact ceiling every day."""
+    now = now or time.time()
+    today = day_key(now)
+    s = settings(store)
+    caps = {k: int((s.get("caps") or {}).get(k, 0)) for k in KINDS}
+    sc = s.get("schedule") or DEFAULTS["schedule"]
+    fmin = max(20, min(100, int(sc.get("float_min", 55))))
+    fmax = max(fmin, min(100, int(sc.get("float_max", 90))))
+    sig = f"{caps['like']}:{caps['comment']}:{caps['reply']}:{caps['post']}:{fmin}:{fmax}"
+    saved = store.kv_get("xhs_daily_budget") or {}
+    if saved.get("day") == today and saved.get("sig") == sig and isinstance(saved.get("targets"), dict):
+        return {k: min(caps[k], int(saved["targets"].get(k, caps[k]))) for k in KINDS}
+    rng = rng or random.Random()
+    targets: dict[str, int] = {}
+    for k in KINDS:
+        cap = caps[k]
+        if cap <= 0:
+            targets[k] = 0
+        elif k == "post" or cap <= 2:
+            targets[k] = cap
+        else:
+            lo = max(1, int(round(cap * fmin / 100.0)))
+            hi = max(lo, min(cap, int(round(cap * fmax / 100.0))))
+            # Avoid always hitting the exact ceiling when cap >= 4 and fmax < 100
+            if hi >= cap and fmax < 100 and cap >= 4:
+                hi = cap - 1
+            targets[k] = rng.randint(lo, max(lo, hi))
+    store.kv_set("xhs_daily_budget", {"day": today, "sig": sig, "targets": targets})
+    return targets
+
+
+def budget_remaining(store, kind: str, include_reserved: bool = False, now: Optional[float] = None) -> int:
+    """Remaining allowance against today's randomized daily target (always <= remaining() hard cap)."""
+    target = int(daily_budget(store, now).get(kind, 0))
+    cap = int(settings(store)["caps"].get(kind, 0))
+    lim = min(cap, target)
+    used = counts(store, day_key(now)).get(kind, 0) + (reserved(store, kind) if include_reserved else 0)
+    used += store._x("SELECT count(*) n FROM xhs_drafts WHERE status IN ('sending','uncertain') "
+                     "AND kind=? AND claim_day=?", (kind, day_key(now)))[0]["n"]
+    return max(0, lim - used)
 
 
 def remaining(store, kind: str, include_reserved: bool = False) -> int:
@@ -327,6 +399,8 @@ def classify(snap: dict) -> str:
     if (re.search(r"/404(?:\b|\?)|error_code=300031", url, re.I)
             or re.search(r"当前笔记暂时无法浏览|你访问的页面不见了|请打开小红书\s*App\s*扫码查看|该笔记已被删除|笔记不见了", f"{head} {body[:600]}", re.I)):
         return "unavailable"
+    if LOGIN_URL.search(url) or LOGIN_TXT.search(head) or snap.get("qr_login"):
+        return "login"
     if re.search(r"接收短信|短信验证|手机验证|实名认证|身份验证|为确保是本人操作|请输入当前手机号", head):
         return "verify"
     if CAPTCHA_URL.search(url) or CAPTCHA_TXT.search(head) or snap.get("captcha_frame"):
@@ -339,8 +413,6 @@ def classify(snap: dict) -> str:
         return "verify"
     if BODY_STRONG.search(body):
         return "rate_limit" if "频繁" in BODY_STRONG.search(body).group(0) else "captcha"
-    if LOGIN_URL.search(url) or LOGIN_TXT.search(head) or snap.get("qr_login"):
-        return "login"
     return "ok"
 
 
@@ -499,7 +571,7 @@ def _norm(t: str) -> str:
     return re.sub(r"[\s\W_]+", "", (t or "").lower())
 
 
-def check_text(store, kind: str, text: str, title: str = "") -> Optional[str]:
+def check_text(store, kind: str, text: str, title: str = "", target_title: str = "", target_excerpt: str = "") -> Optional[str]:
     t = (text or "").strip()
     if not t:
         return "草稿是空的"
@@ -507,6 +579,10 @@ def check_text(store, kind: str, text: str, title: str = "") -> Optional[str]:
         return "草稿里不能有链接或网址"
     if AD_RE.search(t) or AD_RE.search(title or ""):
         return "草稿像广告或引流（微信/私信/互关/购买链接之类），不允许"
+    if kind in ("comment", "reply"):
+        ctx = f"{target_title} {target_excerpt} {t}"
+        if HK_INS_CTX_RE.search(ctx) and NEG_INS_RE.search(t):
+            return "香港保险/香港储蓄相关评论必须保持正面、理性、建设性的长期主义立场，禁止使用「后悔/都是坑/根本动不了/劝退」等负面表述；请重写或跳过该帖"
     lim = {"comment": 200, "reply": 200, "post": 1000}[kind]
     if len(t) > lim:
         return f"太长了（{len(t)} 字，上限 {lim}）"
@@ -542,7 +618,7 @@ def create_draft(store, kind: str, text: str, target_url: str = "", target_title
     why = can_act(store, kind, for_draft=True)
     if why:
         return {"error": why}
-    why = check_text(store, kind, text, title)
+    why = check_text(store, kind, text, title, target_title=target_title, target_excerpt=target_excerpt)
     if why:
         return {"error": why}
     if kind != "post" and not (target_url or "").strip():
@@ -552,6 +628,13 @@ def create_draft(store, kind: str, text: str, target_url: str = "", target_title
     if parent_id and store._x("SELECT id FROM xhs_drafts WHERE owner_id=? AND parent_id=? AND status NOT IN ('failed','skipped')",
                               (owner_id, parent_id)):
         return {"error": "该评论已有回复或待处理草稿"}
+    if kind == "comment":
+        nid = _note_id_of(target_url)
+        if nid and store._x(
+            "SELECT id FROM xhs_drafts WHERE kind='comment' AND target_url LIKE ? AND status NOT IN ('failed','skipped') LIMIT 1",
+            (f"%/{nid}%",),
+        ):
+            return {"error": "这篇笔记已经起草过评论了，换一篇笔记再写，不要对同一篇笔记重复起草"}
     status = "approved" if (auto or approved) else "pending"
     row = store.insert("xhs_drafts", {
         "kind": kind, "status": status, "target_url": (target_url or "")[:500], "target_title": (target_title or "")[:120],
@@ -643,83 +726,119 @@ def in_window(s: dict, now: Optional[float] = None) -> bool:
 
 
 def plan_day(s: dict, now: float, rng: Optional[random.Random] = None) -> list[float]:
-    """Random session start times for the rest of today's window: 2-6 sessions depending on the caps, at least
-    35 minutes apart, each jittered, so nothing runs on a fixed clock."""
+    """Stratified random session start times spread across today's active window (e.g. 09:30-22:30):
+    defaults to 4-7 random sessions per day, spread across uneven buckets with random minutes/seconds
+    and >= 45 min spacing so nothing ever runs on a fixed clock or burns the whole day in one shot."""
     rng = rng or random.Random()
     a, b = _window(s, local(now))
     if now >= b:
         a, b = _window(s, local(now) + timedelta(days=1))
-    start = max(a, now + rng.uniform(120, 900))
-    if start >= b - 600:
+    start = max(a, now + rng.uniform(180, 1200))
+    if start >= b - 900:
         return []
     caps = s.get("caps") or {}
     load = sum(int(caps.get(k, 0)) for k in KINDS if (s.get("actions") or {}).get(k))
     if load <= 0:
         return []
-    n = 2 + min(4, load // 15) + rng.choice((0, 0, 1))
-    span = b - 600 - start
-    n = max(1, min(n, int(span // (35 * 60)) + 1))
+    sc = s.get("schedule") or DEFAULTS["schedule"]
+    smin = max(1, min(10, int(sc.get("sessions_min", 4))))
+    smax = max(smin, min(12, int(sc.get("sessions_max", 7))))
+    span = b - 900 - start
+    min_gap = 45 * 60
+    max_fit = max(1, int(span // min_gap) + 1)
+    # Scale down gracefully if only part of the day's window remains
+    full_span = max(3600.0, (b - a) - 900.0)
+    frac = min(1.0, span / full_span)
+    want_lo = max(1, int(round(smin * frac)))
+    want_hi = max(want_lo, int(round(smax * frac)))
+    n = min(max_fit, rng.randint(want_lo, want_hi))
+    if n <= 1:
+        return [start + rng.uniform(0, min(span, 1800))]
+    # Stratified buckets across [start, b - 900] with random jitter inside each bucket
+    bucket = span / n
     times: list[float] = []
-    for _ in range(n * 20):
-        if len(times) >= n:
-            break
-        t = start + rng.random() * span
-        if all(abs(t - x) >= 35 * 60 for x in times):
-            times.append(t)
+    for i in range(n):
+        lo = start + i * bucket + (bucket * 0.08 if i > 0 else 0)
+        hi = start + (i + 1) * bucket - (bucket * 0.08 if i < n - 1 else 0)
+        if times:
+            lo = max(lo, times[-1] + min_gap)
+        if lo > hi:
+            if times and times[-1] + min_gap <= b - 900:
+                times.append(min(b - 900, times[-1] + min_gap + rng.uniform(0, 600)))
+            continue
+        times.append(rng.uniform(lo, hi))
     return sorted(times)
 
 
-def add_soon_slot(store, now: Optional[float] = None) -> None:
-    """Approved drafts are sent at the next session; if none is due within the hour, add one 5-25 min from now."""
-    now = now or time.time()
-    s = settings(store)
-    if not s.get("enabled") or pause_state(store, now):
-        return
-    t = now + random.uniform(300, 1500)
-    if not in_window(s, t):
-        return
-    plan = store.kv_get("xhs_plan") or {}
-    slots = [x for x in plan.get("slots") or [] if x > now]
-    if any(x - now < 3600 for x in slots):
-        return
-    plan.setdefault("day", day_key(now))
-    plan["slots"] = sorted(slots + [t])
-    store.kv_set("xhs_plan", plan)
-
-
-def session_prompt(store, rng: Optional[random.Random] = None, slots_left: int = 1) -> tuple[str, int, int]:
-    """-> (prompt, max_steps, timeout_s) for one session with a random length and a random share of today's work."""
+def session_slice(store, rng: Optional[random.Random] = None, slots_left: int = 1, manual: bool = False) -> dict[str, int]:
+    """Compute a natural, human-sized per-session target slice from today's randomized daily budget.
+    Never dumps the full day's budget into a single session — even on manual runs."""
     rng = rng or random.Random()
     s = settings(store)
-    left = max(1, slots_left)
-    targets = {}
+    sc = s.get("schedule") or DEFAULTS["schedule"]
+    smin = max(2, int(sc.get("sessions_min", 4)))
+    # Even if triggered manually (slots_left=1), treat it as 1 slice out of >= 3 sessions
+    effective_slots = max(slots_left, max(3, smin - 1)) if manual else max(1, slots_left)
+    per_session_max = {"like": 7, "comment": 2, "reply": 5}
+    out: dict[str, int] = {}
     for k in ("like", "comment", "reply"):
-        r = remaining(store, k, include_reserved=k != "like") if s["actions"].get(k) else 0
-        targets[k] = 0 if r <= 0 else max(1, min(r, round(r / left * rng.uniform(0.6, 1.5))))
+        if not (s.get("actions") or {}).get(k):
+            out[k] = 0
+            continue
+        r = budget_remaining(store, k, include_reserved=k != "like")
+        if r <= 0:
+            out[k] = 0
+            continue
+        if effective_slots == 1:
+            out[k] = min(r, per_session_max[k])
+        else:
+            share = r / effective_slots * rng.uniform(0.65, 1.35)
+            # For comments, occasionally do 0 on browse+like-only sessions when several slots remain
+            if k == "comment" and effective_slots >= 3 and r < effective_slots and rng.random() < 0.3:
+                out[k] = 0
+            else:
+                out[k] = max(1, min(r, per_session_max[k], int(round(share)) or 1))
+    return out
+
+
+def session_prompt(store, rng: Optional[random.Random] = None, slots_left: int = 1,
+                   targets: Optional[dict[str, int]] = None) -> tuple[str, int, int]:
+    """-> (prompt, max_steps, timeout_s) for one short, human-like nurture session."""
+    rng = rng or random.Random()
+    if targets is None:
+        targets = session_slice(store, rng=rng, slots_left=slots_left)
     approved = [d for d in drafts(store, "approved", 50) if not d.get("social_id")]
-    minutes = rng.choice((12, 15, 20, 25, 30, 40))
-    steps = int(minutes * 3.2)
-    lines = [f"【技能：{SKILL_ID}】小红书互动养号会话（这次大约 {minutes} 分钟，到时就收尾，不要拖长）。",
+    minutes = rng.choice((8, 10, 12, 15, 18))
+    steps = max(34, min(56, int(minutes * 3.0) + 10))
+    lines = [f"【技能：{SKILL_ID}】小红书互动养号会话（本轮轻度互动约 {minutes} 分钟，完成本轮小目标立即收尾，不要拖长，更不要一次把当天额度刷满）。",
              "重要规则：",
              "1. 严禁使用 BrowserOS（禁止 bos_*），也不要用 browser_navigate 或在地址栏打字输网址（容易丢字符搜成 Google）！",
-             "2. 浏览列表必须用 xhs_browse(keyword)（直接返回笔记标题与链接），打开某篇笔记阅读正文必须用 xhs_open(url)，点赞直接调用 xhs_like(post_url, post_title)（它会自动用 9222 Chrome CDP 精准点亮红心并核验）；",
-             "3. 如果某篇笔记返回 404 /「当前笔记暂时无法浏览」/「请打开小红书App扫码查看」/ skipped=true，这只是单篇笔记仅限 App 查看或已失效，不是账号风控！绝对不要调用 xhs_warning，直接跳过这篇继续打开下一篇笔记；",
-             "4. 不要在 /notification 通知页反复点旧卡片死循环（如果点 1 次打不开就跳过）；如果未登录主站，直接 done 说明即可，绝不发起桌面接管。",
-             "先调用 xhs_status 看设置、今日剩余额度、暂停状态和已批准待发送的草稿。"]
+             "2. 浏览列表必须用 xhs_browse(keyword)（直接返回笔记标题与完整链接），打开某篇笔记阅读正文必须用 xhs_open(url)，点赞直接调用 xhs_like(post_url, post_title)（自动通过 9222 Chrome CDP 真实点亮红心并核验）；调用 xhs_draft 时必须传入完整的 target_url（绝对不要截断 xsec_token），同一篇笔记只起草 1 条评论。",
+             "3. 【垂直领域铁律】本账号严格只围绕 xhs_status.keywords 与 persona 对应的垂直领域互动！绝对不要受全局用户记忆中的其他兴趣影响（严禁搜索、点赞或评论 AI 编程、VibeCoding、开发技术、Docker、游戏、泛娱乐等无关内容）。每次浏览都从 xhs_status.keywords 里挑选 2-3 个关键词调用 xhs_browse(keyword)。",
+             "4. 【正面建设性立场铁律】本账号面向内地客户做香港保险、香港储蓄与家庭长期规划的正面口碑建设：凡涉及香港保险、香港储蓄险、多币种配置、香港医疗与教育的笔记，评论必须正面、理性、建设性、体现长期主义视角（例如肯定多币种分散、长期复利、保单规划灵活性，或从「长钱长配、短钱留活」的角度理性交流）；严禁写负面劝退/踩坑/唱衰言论（如「后悔了」「都是坑」「前五年根本动不了」「别买」等）——遇到情绪化唱衰的帖子直接跳过不评论；同时严格合规，不硬推销、不留任何联系方式。",
+             "5. 如果某篇笔记返回 404 /「当前笔记暂时无法浏览」/「请打开小红书App扫码查看」/ skipped=true，这只是单篇笔记仅限 App 查看或已删除，不是账号风控！绝对不要调用 xhs_warning，直接跳过这篇继续打开下一篇笔记。",
+             "6. 不要在 /notification 通知页反复点旧卡片死循环（如果打开 1 次没有新评论就直接跳过）；如果未登录主站，直接 done 说明即可，绝不发起桌面接管。",
+             "先调用 xhs_status 看设置、今日随机浮动目标、本轮小目标和待发送草稿。"]
+    s_now = settings(store)
+    focus = (s_now.get("nurture_focus") or "").strip()
+    if focus:
+        lines.append(f"【本周复盘调整·优先抓流量的热点养号方向】：{focus}")
     if approved:
-        lines.append(f"先处理 {len(approved)} 条已批准的草稿：对每条调用 xhs_begin，按返回的内容发出，然后 xhs_sent。")
+        lines.append(f"先处理 {len(approved)} 条已批准的草稿：对每条评论/回复直接调用 xhs_send_approved(id)（一键通过 9222 Chrome CDP 打开笔记、精准输入并点击发送核验）。")
     goals = []
-    if targets["reply"]:
-        goals.append(f"看我笔记下的新评论，最多起草 {targets['reply']} 条回复")
-    if targets["like"]:
-        goals.append(f"浏览兴趣相近的笔记，真正读过后最多点赞 {targets['like']} 篇")
-    if targets["comment"]:
-        goals.append(f"挑最多 {targets['comment']} 篇真正有话可说的笔记起草评论")
+    if targets.get("like"):
+        goals.append(f"浏览兴趣相近的笔记，真正读过后点赞 {targets['like']} 篇（达到即止）")
+    if targets.get("comment"):
+        goals.append(f"挑 {targets['comment']} 篇真正有话可说的笔记起草评论（达到即止）")
+    if targets.get("reply"):
+        goals.append(f"顺手看一眼通知页，若我笔记下有新评论则最多起草 {targets['reply']} 条回复（无新评论直接跳过）")
     rng.shuffle(goals)
     if goals:
-        lines.append("这次的目标（不必做满，宁少勿滥，顺序随意）：" + "；".join(goals) + "。")
-    lines.append("所有评论/回复草稿最后一起用 xhs_review 送审，审批通过的再发出。遇到验证码、验证、频繁提示或账号警告立即调用 xhs_warning 并结束。")
-    return "\n".join(lines), steps, minutes * 60 + 300
+        lines.append("本轮小目标（分批次模拟真人，完成即收尾，绝对不要超额）：" + "；".join(goals) + "。")
+    else:
+        lines.append("今日随机目标已达成，本次只需处理待发草稿（如有）后直接调用 done 收尾即可。")
+    lines.append("本轮评论/回复草稿最后一起用 xhs_review 送审，完成后直接调用 done 结束（本任务不需要写任何文件或代码）。遇到验证码、验证、频繁提示或账号警告立即调用 xhs_warning 并结束。")
+    return "\n".join(lines), steps, minutes * 60 + 240
 
 
 def active_xhs_task(store, sessions=None) -> Optional[dict]:
@@ -771,8 +890,26 @@ def live_xhs_task(sessions) -> bool:
     return bool(st._x("SELECT id FROM tasks WHERE source=? AND status='queued' LIMIT 1", (SOURCE,)))
 
 
+def add_soon_slot(store, now: Optional[float] = None) -> None:
+    """Approved drafts are sent immediately via CDP when possible; if queued, ensure a slot exists soon."""
+    now = now or time.time()
+    s = settings(store)
+    if not s.get("enabled") or pause_state(store, now):
+        return
+    t = now + random.uniform(300, 1500)
+    if not in_window(s, t):
+        return
+    plan = store.kv_get("xhs_plan") or {}
+    slots = [x for x in plan.get("slots") or [] if x > now]
+    if any(x - now < 3600 for x in slots):
+        return
+    plan.setdefault("day", day_key(now))
+    plan["slots"] = sorted(slots + [t])
+    store.kv_set("xhs_plan", plan)
+
+
 async def start_session(store, sessions, reason: str = "", slots_left: int = 1, title: str = "", *,
-                        require_login_check: bool = True) -> dict:
+                        require_login_check: bool = True, manual: bool = False) -> dict:
     mid = machine_of(store)
     if not mid:
         raise RuntimeError("没有可用的电脑")
@@ -794,9 +931,15 @@ async def start_session(store, sessions, reason: str = "", slots_left: int = 1, 
             raise
         except Exception:
             pass
-    prompt, steps, secs = session_prompt(store, slots_left=slots_left)
-    return await sessions.submit(prompt, mid, source=SOURCE, max_steps=steps, timeout_s=secs,
-                                 title=title or "📕 小红书互动养号")
+    targets = session_slice(store, slots_left=slots_left, manual=manual)
+    prompt, steps, secs = session_prompt(store, slots_left=slots_left, targets=targets)
+    res = await sessions.submit(prompt, mid, source=SOURCE, max_steps=steps, timeout_s=secs,
+                                title=title or "📕 小红书互动养号")
+    tid = (res.get("task") or {}).get("id") if isinstance(res, dict) else None
+    if tid:
+        task_state(tid)["session_limits"] = dict(targets)
+        task_state(tid)["session_done"] = {"like": 0, "comment": 0, "reply": 0}
+    return res
 
 
 async def tick(sched, now: Optional[float] = None) -> Optional[dict]:
@@ -811,9 +954,12 @@ async def tick(sched, now: Optional[float] = None) -> Optional[dict]:
     s = settings(store)
     if not s.get("enabled") or pause_state(store, now):
         return None
+    # Ensure today's randomized daily target budget is rolled
+    daily_budget(store, now)
     plan = store.kv_get("xhs_plan") or {}
     if plan.get("day") != day_key(now):
-        plan = {"day": day_key(now), "slots": plan_day(s, now)}
+        slots_new = plan_day(s, now)
+        plan = {"day": day_key(now), "slots": slots_new, "total": len(slots_new), "done": 0}
         store.kv_set("xhs_plan", plan)
     slots = sorted(plan.get("slots") or [])
     due = [x for x in slots if x <= now]
@@ -823,6 +969,14 @@ async def tick(sched, now: Optional[float] = None) -> Optional[dict]:
         plan["slots"] = [x for x in slots if x > now]
         store.kv_set("xhs_plan", plan)
         return None
+    # If today's randomized floating targets are all fulfilled (and no approved drafts waiting), rest for the day
+    has_work = any(budget_remaining(store, k, include_reserved=k != "like", now=now) > 0
+                   for k in ("like", "comment", "reply") if (s.get("actions") or {}).get(k))
+    has_approved = any(not d.get("social_id") for d in drafts(store, "approved", 20))
+    if not has_work and not has_approved:
+        plan["slots"] = []
+        store.kv_set("xhs_plan", plan)
+        return None
     mid = machine_of(store)
     if live_xhs_task(sessions) or (mid and sessions.busy_session(mid)):
         # the computer is busy: try again a little later, still inside the window
@@ -830,10 +984,11 @@ async def tick(sched, now: Optional[float] = None) -> Optional[dict]:
         store.kv_set("xhs_plan", plan)
         return None
     plan["slots"] = [x for x in slots if x > now]
+    plan["done"] = int(plan.get("done") or 0) + 1
     plan["last"] = now
     store.kv_set("xhs_plan", plan)
     try:
-        return await start_session(store, sessions, slots_left=len(plan["slots"]) + 1)
+        return await start_session(store, sessions, slots_left=len(plan["slots"]) + 1, manual=False)
     except Exception as e:  # noqa: BLE001
         log.warning("xhs nurture session skipped: %s", e)
         return None
@@ -852,10 +1007,107 @@ def is_xhs_task(task) -> bool:
 
 
 def task_state(task_id: str) -> dict:
-    return _STATE.setdefault(task_id, {"armed": None, "like_tokens": [], "typed": False, "stopped": False})
+    return _STATE.setdefault(task_id, {"armed": None, "like_tokens": [], "typed": False, "stopped": False, "url_by_nid": {}})
 
 
 _STATE: dict[str, dict] = {}
+_SEND_LOCK: Optional[asyncio.Lock] = None
+
+
+def _send_lock() -> asyncio.Lock:
+    global _SEND_LOCK
+    if _SEND_LOCK is None:
+        _SEND_LOCK = asyncio.Lock()
+    return _SEND_LOCK
+
+
+def _note_id_of(url: str) -> str:
+    m = NOTE_ID_RE.search(url or "")
+    return m.group(1) if m else ""
+
+
+def _remember_url(state: dict, url: str) -> None:
+    nid = _note_id_of(url)
+    if not nid or not url:
+        return
+    cache = state.setdefault("url_by_nid", {})
+    prev = cache.get(nid) or ""
+    if len(url) >= len(prev):
+        cache[nid] = url
+
+
+def _heal_url(state: dict, url: str) -> str:
+    nid = _note_id_of(url)
+    if not nid:
+        return url
+    cached = (state.get("url_by_nid") or {}).get(nid) or ""
+    return cached if len(cached) > len(url or "") else url
+
+
+async def send_approved_draft(store, sessions, notifier, did: str, task_id: str = "xhs-auto-send") -> dict:
+    """Deterministically send one approved Xiaohongshu comment/reply via local VM 9222 Chrome CDP."""
+    ensure_tables(store)
+    async with _send_lock():
+        d = store.get("xhs_drafts", did)
+        if not d:
+            return {"ok": False, "error": "草稿不存在"}
+        if d["status"] != "approved":
+            return {"ok": False, "error": f"草稿状态为 {d['status']}，无需发送"}
+        if d["kind"] not in ("comment", "reply"):
+            return {"ok": False, "error": "仅支持评论/回复自动发送"}
+        if d.get("social_id"):
+            return {"ok": False, "error": "运营中心任务由独立发布流处理"}
+        why = can_act(store, d["kind"])
+        if why:
+            return {"ok": False, "error": why}
+        if d["kind"] == "reply" and not d.get("parent_id"):
+            with store.lock, store.db:
+                store.db.execute("UPDATE xhs_drafts SET status='failed', note=? WHERE id=? AND status='approved'",
+                                 ("缺少原评论 ID（无法精确定位回复），已跳过", did))
+            return {"ok": False, "error": "缺少原评论 ID，无法自动回复"}
+        mid = d.get("machine") or machine_of(store)
+        if not mid:
+            return {"ok": False, "error": "没有可用的电脑"}
+        if not ledger.claim(store, d, task_id):
+            return {"ok": False, "error": "草稿已被领取或超出今日额度"}
+        try:
+            comp = sessions.computer(mid)
+            payload = {
+                "target_url": d["target_url"],
+                "text": d["text"],
+                "kind": d["kind"],
+                "parent_id": d.get("parent_id") or "",
+            }
+            b64 = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
+            res = await probe(comp, "send_comment", b64, timeout=45)
+        except Exception as e:  # noqa: BLE001
+            ledger.settle(store, did, task_id, "failed", note=f"CDP 通信异常: {str(e)[:120]}")
+            return {"ok": False, "error": str(e)[:160]}
+        st_page = res.get("state") or ""
+        if st_page in WARN_KINDS:
+            await trigger_pause(store, notifier, st_page, " ".join(res.get("alerts") or [])[:200],
+                                res.get("url") or d["target_url"], sessions=sessions, task_id=task_id)
+            ledger.settle(store, did, task_id, "uncertain" if res.get("sent") else "failed",
+                          note=f"触发页面限制 ({st_page})")
+            return {"ok": False, "state": st_page, "error": res.get("error") or f"触发 {st_page}"}
+        if res.get("ok") and res.get("sent"):
+            note = "已通过 CDP 发出并核实上墙" if res.get("verified") else "已通过 CDP 发出"
+            ledger.settle(store, did, task_id, "sent", res.get("url") or d["target_url"], note)
+            log.info("xhs comment sent via CDP: %s (%s)", did, note)
+            return {"ok": True, "sent": True, "verified": bool(res.get("verified")), "id": did, "note": note}
+        err = res.get("error") or "自动发送失败"
+        ledger.settle(store, did, task_id, "failed", note=err[:240])
+        log.warning("xhs comment send failed: %s -> %s", did, err)
+        return {"ok": False, "sent": False, "id": did, "error": err}
+
+
+async def _dispatch_approved_batch(store, sessions, notifier, dids: list[str]) -> None:
+    for did in dids:
+        try:
+            await send_approved_draft(store, sessions, notifier, did)
+            await asyncio.sleep(2.5)
+        except Exception as e:  # noqa: BLE001
+            log.warning("xhs auto-dispatch %s failed: %s", did, e)
 
 
 def _schema(name: str, desc: str, props: dict, req: list) -> dict:
@@ -896,8 +1148,11 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
         s = settings(store)
         stt, snap = await check_page(store, notifier, computer, sessions, task.id, sub="state_main")
         out = {"persona": s["persona"], "keywords": s["keywords"], "tone": s["tone"], "actions": s["actions"],
-               "auto_reply": s["auto_reply"], "caps": s["caps"], "done_today": counts(store),
-               "remaining": {k: remaining(store, k, include_reserved=k != "like") for k in KINDS},
+               "auto_reply": s["auto_reply"], "caps": s["caps"], "daily_budget": daily_budget(store),
+               "done_today": counts(store),
+               "remaining": {k: budget_remaining(store, k, include_reserved=k != "like") for k in KINDS},
+               "session_limits": st.get("session_limits") or {},
+               "session_done": st.get("session_done") or {},
                "paused": pause_state(store), "page": stt, "page_url": snap.get("url"),
                "visible_comments": snap.get("visible_comments", [])[:10] if snap.get("owner") and snap.get("author") == snap.get("owner") else [],
                "approved_to_send": [{"id": d["id"], "kind": d["kind"], "target_url": d["target_url"],
@@ -911,12 +1166,21 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
             out["NEED_LOGIN"] = "本地 VM Chrome 尚未登录小红书主站，不要调用 request_takeover，直接调用 done 提示用户在运营工作台点「打开主站扫码」即可。"
         return json.dumps(out, ensure_ascii=False)
 
-    @tool("xhs_browse", "Open xiaohongshu.com search/explore feed directly via 9222 Chrome CDP (never types in address bar) "
-          "and return a clean JSON list of visible notes (title, author, likes, url). Pass keyword='' for explore feed.",
-          {"keyword": {"type": "string", "description": "搜索关键词，留空打开推荐发现页"}}, [], max_result=3200)
+    @tool("xhs_browse", "Open xiaohongshu.com search feed directly via 9222 Chrome CDP (never types in address bar) "
+          "and return a clean JSON list of visible notes (title, author, likes, full url). ONLY use keywords matching "
+          "xhs_status.keywords (the account's vertical); never search off-topic tech/AI/entertainment keywords.",
+          {"keyword": {"type": "string", "description": "从 xhs_status.keywords 选择的垂直领域搜索关键词"}}, [], max_result=3200)
     async def xhs_browse(a: dict) -> str:
+        s = settings(store)
+        allowed_kws = [k.strip() for k in (s.get("keywords") or []) if str(k).strip()]
         kw = str(a.get("keyword") or "").strip()[:40]
-        res = await probe(computer, "feed", kw, timeout=25)
+        profile_txt = " ".join(allowed_kws) + " " + str(s.get("persona") or "")
+        if kw and OFF_TOPIC_KW_RE.search(kw) and not OFF_TOPIC_KW_RE.search(profile_txt):
+            return (f"REFUSED: 关键词「{kw}」偏离当前账号垂直定位！严禁搜索 AI编程/开发/泛娱乐 等无关内容"
+                    f"（不要把全局用户记忆带入小红书养号），请仅从 xhs_status.keywords（{', '.join(allowed_kws[:8]) or '港漂, 香港储蓄险, 香港教育'}）中选择。")
+        if not kw and allowed_kws:
+            kw = random.choice(allowed_kws)
+        res = await probe(computer, "feed", kw, timeout=30)
         st_page = res.get("state") or classify(res)
         if st_page in WARN_KINDS:
             await trigger_pause(store, notifier, st_page, res.get("url", ""), res.get("url", ""), sessions=sessions, task_id=task.id)
@@ -926,15 +1190,19 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
             st["stopped"] = True
             store.kv_set("xhs_nurture_note", "小红书主站未登录，请在运营工作台点「打开主站扫码」登录一次")
             return "NEED_LOGIN: 小红书主站未登录，不要发起接管，直接 done 提示用户扫码。"
-        return json.dumps({"url": res.get("url", ""), "items": res.get("items") or []}, ensure_ascii=False)
+        items = res.get("items") or []
+        for it in items:
+            _remember_url(st, it.get("url") or "")
+        return json.dumps({"keyword": kw, "url": res.get("url", ""), "items": items}, ensure_ascii=False)
 
     @tool("xhs_open", "Navigate 9222 Chrome directly to a xiaohongshu.com note URL via CDP and return its title, author, "
           "full body description, and visible comments so you can truly read it before liking or commenting.",
           {"url": {"type": "string"}}, ["url"], max_result=3200)
     async def xhs_open(a: dict) -> str:
-        u = str(a.get("url") or "").strip()
+        u = _heal_url(st, str(a.get("url") or "").strip())
         if not u.startswith("http") or "xiaohongshu.com" not in u:
             return "REFUSED: 请提供完整的 https://www.xiaohongshu.com/... 链接"
+        _remember_url(st, u)
         res = await probe(computer, "nav_main", u, timeout=25)
         st_page = res.get("state") or classify(res)
         if st_page == "unavailable" or res.get("skipped"):
@@ -951,37 +1219,70 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
             st["stopped"] = True
             store.kv_set("xhs_nurture_note", "小红书主站未登录，请在运营工作台点「打开主站扫码」登录一次")
             return "NEED_LOGIN: 小红书主站未登录，不要发起接管，直接 done 提示用户扫码。"
+        final_url = _heal_url(st, res.get("url") or u)
+        _remember_url(st, final_url)
         return json.dumps({
-            "url": res.get("url", u),
-            "title": res.get("title", ""),
-            "author": res.get("author", ""),
+            "url": final_url,
+            "title": res.get("note_title") or res.get("title", ""),
+            "author": res.get("author_name") or res.get("author", ""),
+            "author_id": res.get("author", ""),
             "description": (res.get("description") or "")[:1200],
             "comments": (res.get("comments") or [])[:8],
             "visible_comments": (res.get("visible_comments") or [])[:8],
         }, ensure_ascii=False)
 
-    @tool("xhs_like", "Like the currently opened xiaohongshu note via 9222 Chrome CDP (verifies heart icon in DOM) and "
-          "counts toward today's like cap. Always call xhs_open(post_url) first to read the note before liking.",
+    @tool("xhs_like", "Like the currently opened xiaohongshu note via 9222 Chrome CDP (verifies heart SVG icon toggled to #liked) "
+          "and counts toward today's like cap. Always call xhs_open(post_url) first to read the note before liking.",
           {"post_url": {"type": "string"}, "post_title": {"type": "string"}}, ["post_url"])
     async def xhs_like(a: dict) -> str:
         why = can_act(store, "like")
         if why:
             return f"REFUSED: {why}。不要点赞。"
+        slim = (st.get("session_limits") or {}).get("like")
+        sdone = int((st.get("session_done") or {}).get("like", 0))
+        if slim is not None and sdone >= int(slim):
+            return f"REFUSED: 本轮养号点赞小目标已完成（{sdone}/{slim}，分批模拟真人更安全），请勿继续点赞，直接进入送审或 done 收尾。"
+        if slim is not None and budget_remaining(store, "like") <= 0:
+            return "REFUSED: 今日随机浮动点赞目标已达成（刻意不打满上限，规避 AI 特征），请直接收尾。"
         bad = await page_ok()
         if bad:
             return bad
-        url = str(a.get("post_url") or "")
+        url = _heal_url(st, str(a.get("post_url") or ""))
         if store._x("SELECT id FROM xhs_actions WHERE kind='like' AND target_url=? LIMIT 1", (url[:500],)):
             return "REFUSED: 这篇笔记已经点过赞了。"
         click_res = await probe(computer, "click_like", timeout=15)
-        if click_res.get("ok") is False:
-            return f"FAILED: 当前页面未找到可点击的点赞爱心按钮（{click_res.get('reason') or click_res.get('error') or '请先用 xhs_open 打开笔记详情页'}），本次未计入额度。"
+        if click_res.get("ok") is False or (click_res.get("ok") is True and not click_res.get("liked")):
+            return (f"FAILED: 点赞未生效（{click_res.get('reason') or click_res.get('error') or '请先用 xhs_open 打开笔记详情页'}），"
+                    "本次未计入额度。")
+        if click_res.get("ok") is True and click_res.get("already_liked"):
+            return f"OK: 这篇笔记本来就已点过赞（未重复消耗额度），继续浏览下一篇即可。"
         record(store, "like", target_url=url, task_id=task.id)
         st["like_tokens"].append(time.time())
-        if click_res.get("ok") is True and click_res.get("liked"):
-            note = "（本来就已赞过）" if click_res.get("already_liked") else "（已通过 CDP 真实点亮红心）"
-            return f"OK: 点赞成功{note}，今日剩余 {remaining(store, 'like')} 个，无需再手动点爱心，继续阅读下一篇即可。"
+        if slim is not None:
+            st.setdefault("session_done", {})["like"] = sdone + 1
+            left_s = max(0, int(slim) - (sdone + 1))
+            if click_res.get("ok") is True:
+                return f"OK: 已通过 CDP 真实点亮红心并核验成功（本轮已完成 {sdone + 1}/{slim}，本轮还剩 {left_s} 个）。"
+            return f"OK: 可以点赞这一篇（本轮已完成 {sdone + 1}/{slim}）。"
+        if click_res.get("ok") is True:
+            return f"OK: 已通过 CDP 真实点亮红心并核验成功（今日剩余 {remaining(store, 'like')} 个），继续阅读下一篇即可。"
         return f"OK: 可以点赞这一篇（今日剩余 {remaining(store, 'like')} 个）。点一次爱心，然后继续正常浏览。"
+
+    @tool("xhs_send_approved", "Deterministically send ONE approved comment/reply draft via 9222 Chrome CDP "
+          "(opens target_url, types exact approved text, clicks 发送, verifies comment appeared, and records it as sent). "
+          "Use this instead of manual clicking for approved comments/replies.",
+          {"id": {"type": "string"}}, ["id"])
+    async def xhs_send_approved(a: dict) -> str:
+        did = str(a.get("id") or "").strip()
+        if not did:
+            return "REFUSED: 缺少草稿 id"
+        r = await send_approved_draft(store, sessions, notifier, did, task_id=task.id)
+        if r.get("state") in WARN_KINDS:
+            st["stopped"] = True
+            return f"STOP: 发送时触发 {r['state']}，已暂停 24 小时，立即 done。"
+        if r.get("ok"):
+            return f"OK: 草稿 {did} 已成功发出（{r.get('note', '')}），无需再调用 xhs_sent。"
+        return f"FAILED: 草稿 {did} 未能发出（{r.get('error', '')}），已记录状态，继续处理下一条即可。"
 
     @tool("xhs_draft", "Save a draft for the user to approve. kind=comment (on someone else's post), reply (to a comment on "
           "the user's own post) or post (a new note). Write it fresh from THIS post's actual content and the persona/tone, "
@@ -993,20 +1294,31 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
            "media": {"type": "array", "items": {"type": "string"}, "description": "post images/video paths on this computer"}},
           ["kind", "text"])
     async def xhs_draft(a: dict) -> str:
-        if a.get("kind") == "post" and ledger.managed(store, task.machine_id):
+        k_draft = str(a.get("kind") or "")
+        if k_draft == "post" and ledger.managed(store, task.machine_id):
             return "REFUSED: 笔记发布已合并到运营工作台，请从运营中心创建并发布；本会话仅用于点赞、评论和回复互动"
+        if k_draft in ("comment", "reply"):
+            slim = (st.get("session_limits") or {}).get(k_draft)
+            sdone = int((st.get("session_done") or {}).get(k_draft, 0))
+            if slim is not None and sdone >= int(slim):
+                return f"REFUSED: 本轮「{KIND_CN[k_draft]}」小目标已完成（{sdone}/{slim}，分批模拟真人更安全），请直接调用 xhs_review 送审收尾。"
+            if slim is not None and budget_remaining(store, k_draft, include_reserved=True) <= 0:
+                return f"REFUSED: 今日「{KIND_CN[k_draft]}」随机浮动目标已达成（刻意不打满上限），请直接送审收尾。"
         parent = str(a.get("parent_id") or "")[:100]
-        snap = await probe(computer, "state_main") if a.get("kind") == "reply" else {}
+        snap = await probe(computer, "state_main") if k_draft == "reply" else {}
         owner = str(snap.get("owner") or "")
         question = next((r["content"] for r in snap.get("visible_comments", []) if r["comment_id"] == parent), "")
         verified = (classify(snap) == "ok" and question and not REVIEW.search(question)
                     and ledger.parent(snap, a.get("target_url") or "", parent, owner))
-        r = create_draft(store, str(a.get("kind") or ""), str(a.get("text") or ""), a.get("target_url") or "",
+        healed_url = _heal_url(st, str(a.get("target_url") or ""))
+        r = create_draft(store, k_draft, str(a.get("text") or ""), healed_url,
                          a.get("target_title") or "", a.get("target_excerpt") or "", a.get("target_author") or "",
                          a.get("title") or "", [str(m) for m in (a.get("media") or [])], task_id=task.id,
                          parent_id=parent, owner_id=owner, verified_parent=verified, machine=task.machine_id)
         if r.get("error"):
             return f"REFUSED: {r['error']}"
+        if k_draft in ("comment", "reply") and (st.get("session_limits") or {}).get(k_draft) is not None:
+            st.setdefault("session_done", {})[k_draft] = int((st.get("session_done") or {}).get(k_draft, 0)) + 1
         d = r["draft"]
         if d["status"] == "approved":
             return f"SAVED {d['id']} (auto-approved reply: call xhs_begin with this id to send it)"
@@ -1063,12 +1375,19 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
             _waiters.pop(task.id, None)
         rows = [store.get("xhs_drafts", i) for i in ids_set]
         ok_rows = [r for r in rows if r and r["status"] == "approved"]
+        sent_rows = [r for r in rows if r and r["status"] in ("sent", "sending")]
         skip_rows = [r for r in rows if r and r["status"] == "skipped"]
         wait_rows = [r for r in rows if r and r["status"] == "pending"]
+        next_hint = (
+            "对每条 approved 的评论/回复直接调用 xhs_send_approved(id) 一键发出并核验；already_sent 的已由系统自动发出无需重发；skipped 的不要发。"
+            if ok_rows else
+            ("所有已批准草稿均已由系统自动发出，无需重复发送，直接调用 done 收尾即可。" if sent_rows else "没有待发草稿，可直接调用 done 收尾。")
+        )
         return json.dumps({"approved": [{"id": r["id"], "kind": r["kind"], "target_url": r["target_url"],
                                          "edited": r["text"] != r["original_text"]} for r in ok_rows],
+                           "already_sent": [r["id"] for r in sent_rows],
                            "skipped": [r["id"] for r in skip_rows], "still_pending": [r["id"] for r in wait_rows],
-                           "next": "对每条 approved 调用 xhs_begin，按返回的原文发出，再 xhs_sent。skipped 的不要发。"},
+                           "next": next_hint},
                           ensure_ascii=False)
 
     @tool("xhs_begin", "Arm ONE approved draft for sending. Returns the exact text (and title/media for a post) to type. "
@@ -1121,7 +1440,8 @@ def task_tools(store, notifier, task, computer, confirm, sessions=None) -> dict:
         if not arm or arm["id"] != did:
             return "REFUSED: 这条草稿没有用 xhs_begin 打开。"
         st["armed"] = None
-        state, snap = await check_page(store, notifier, computer, sessions, task.id)
+        state, snap = await check_page(store, notifier, computer, sessions, task.id,
+                                       sub="state_main" if arm["kind"] != "post" else "state")
         verified = state == "ok" and st.get("typed") and st.get("submitted") and ledger.verified(arm, snap)
         status = "sent" if verified else "uncertain"
         if not ledger.settle(store, did, task.id, status, snap.get("url", "") if verified else "", "" if verified else "未核实，禁止自动重发"):
@@ -1382,15 +1702,25 @@ def guard(executor, store, state: dict, notifier=None, computer=None, sessions=N
 def overview(store, sessions=None) -> dict:
     ensure_tables(store)
     s = settings(store)
-    plan = store.kv_get("xhs_plan") or {}
     now = time.time()
+    # Ensure today's randomized daily budget and multi-slot random schedule are ready to display
+    budget = daily_budget(store, now)
+    plan = store.kv_get("xhs_plan") or {}
+    if s.get("enabled") and not pause_state(store, now) and plan.get("day") != day_key(now):
+        slots_new = plan_day(s, now)
+        plan = {"day": day_key(now), "slots": slots_new, "total": len(slots_new), "done": 0}
+        store.kv_set("xhs_plan", plan)
     ms = store.machines()
+    next_slots = [x for x in sorted(plan.get("slots") or []) if x > now]
     return {"settings": s, "managed": ledger.managed(store, machine_of(store)), "machine_id": machine_of(store), "default_machine": default_machine(store),
             "nurture_note": store.kv_get("xhs_nurture_note") or "",
             "active_task": active_xhs_task(store, sessions),
             "machines": [{"id": m["id"], "name": m.get("name") or m["id"], "cloud": (m.get("provider") or "") == "instabox"} for m in ms],
-            "counts": counts(store), "caps": s["caps"], "pause": pause_state(store),
-            "next_runs": [x for x in sorted(plan.get("slots") or []) if x > now][:6], "in_window": in_window(s),
+            "counts": counts(store), "caps": s["caps"], "daily_budget": budget,
+            "sessions_today": int(plan.get("total") or (int(plan.get("done") or 0) + len(next_slots))),
+            "sessions_done": int(plan.get("done") or 0),
+            "pause": pause_state(store),
+            "next_runs": next_slots[:8], "in_window": in_window(s),
             "uncertain": [x for x in drafts(store, "uncertain") if not x["social_id"]],
             "pending": drafts(store, "pending", 100),
             "approved": [x for x in drafts(store, "approved", 50) if not x["social_id"]],
@@ -1425,17 +1755,29 @@ def mount(app, store, sessions, notifier, auth) -> None:
 
     @app.post("/api/xhs/drafts/batch", dependencies=dep)
     async def xhs_batch(body: dict):
+        action = str((body or {}).get("action") or "approve")
         out = []
+        to_send: list[str] = []
         for did in (body or {}).get("ids") or []:
-            out.append(decide(store, str(did), str(body.get("action") or "approve")))
-        return {"results": out}
+            r = decide(store, str(did), action)
+            out.append(r)
+            d = r.get("draft")
+            if action == "approve" and d and d.get("kind") in ("comment", "reply") and not d.get("social_id"):
+                to_send.append(d["id"])
+        if to_send and not pause_state(store):
+            asyncio.create_task(_dispatch_approved_batch(store, sessions, notifier, to_send))
+        return {"results": out, "dispatching": to_send}
 
     @app.post("/api/xhs/drafts/{did}", dependencies=dep)
     async def xhs_decide(did: str, body: dict):
-        r = decide(store, did, str((body or {}).get("action") or "edit"), body.get("text"), body.get("title"))
+        action = str((body or {}).get("action") or "edit")
+        r = decide(store, did, action, body.get("text"), body.get("title"))
         if r.get("error"):
             raise HTTPException(400, r["error"])
-        return r["draft"]
+        d = r["draft"]
+        if action == "approve" and d.get("kind") in ("comment", "reply") and not d.get("social_id") and not pause_state(store):
+            asyncio.create_task(_dispatch_approved_batch(store, sessions, notifier, [d["id"]]))
+        return d
 
     @app.post("/api/xhs/post", dependencies=dep)
     async def xhs_post(body: dict):
@@ -1475,7 +1817,10 @@ def mount(app, store, sessions, notifier, auth) -> None:
         if live_xhs_task(sessions):
             raise HTTPException(409, "已经有一个小红书互动养号会话在进行")
         try:
-            return await start_session(store, sessions)
+            plan = store.kv_get("xhs_plan") or {}
+            now = time.time()
+            left = len([x for x in (plan.get("slots") or []) if x > now]) + 1
+            return await start_session(store, sessions, slots_left=left, manual=True)
         except (RuntimeError, KeyError) as e:
             raise HTTPException(409, str(e))
 

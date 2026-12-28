@@ -134,6 +134,10 @@ def classify(text: str, signals: Optional[dict] = None, context: Optional[str] =
     plain = strip_negated(t)
     own_code = bool(re.search(r"脚本|代码|源码|函数|接口|\.py\b|\.js\b|\.ts\b|css|html|网页|页面|前端|后端|程序|仓库|repo", plain, re.I))
     skills = non_dev_skill(t)
+    # Social / browser-automation skills (e.g. 【技能：xhs】) are NEVER source-code dev_fix tasks,
+    # even when their rules mention words like "程序员" or "页面".
+    if any(s.lower() in ("xhs", "social", "douyin", "wechat", "小红书运营") for s in skills):
+        return {"intent": OTHER, "forced": False, "reasons": ["运营技能：" + "、".join(skills)[:40] + "（不是改代码）"]}
     if skills and not own_code:   # v3.9.44: the picked skill does the job (officecli edits the .docx itself)
         return {"intent": OTHER, "forced": False, "reasons": ["选了技能：" + "、".join(skills)[:40] + "（不是改代码）"]}
     if DOC_WORK.search(SKILL_TAG.sub(" ", plain)) and not own_code and not STRONG.search(plain):

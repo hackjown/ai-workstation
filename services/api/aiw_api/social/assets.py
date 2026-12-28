@@ -10,6 +10,7 @@ import math
 import re
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import httpx
@@ -1087,199 +1088,503 @@ def _wrap_px(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> list[str
     return lines or [""]
 
 
-def render_xhs_cover_image(bg_bytes: bytes, cover_title: str, subtitle: str = "",
-                           account_name: str = "", total_slides: int = 4) -> bytes:
-    """Render a crisp 1080x1440 (3:4) Xiaohongshu Kinfolk-style cover with typo-free Pillow CJK typography."""
+XHS_THEME_PALETTES: dict[str, dict] = {
+    "apple_memo": {
+        "bg": (251, 250, 246),
+        "card_bg": (255, 255, 255),
+        "border": (232, 228, 218),
+        "rule": (238, 232, 216),
+        "accent": (214, 152, 24),
+        "accent_soft": (255, 242, 178),
+        "pill_bg": (255, 243, 192),
+        "pill_fg": (152, 102, 12),
+        "head": (28, 28, 30),
+        "body": (54, 54, 58),
+        "muted": (142, 142, 147),
+        "dark": False,
+        "tag": "< 备忘录",
+    },
+    "magazine_ink": {
+        "bg": (244, 241, 234),
+        "card_bg": (250, 248, 243),
+        "border": (32, 46, 40),
+        "rule": (196, 190, 178),
+        "accent": (184, 74, 47),
+        "accent_soft": (236, 224, 216),
+        "pill_bg": (26, 42, 36),
+        "pill_fg": (244, 241, 234),
+        "head": (22, 34, 30),
+        "body": (48, 52, 50),
+        "muted": (118, 122, 118),
+        "dark": False,
+        "tag": "DUAL-CITY JOURNAL",
+    },
+    "obsidian_gold": {
+        "bg": (17, 19, 24),
+        "card_bg": (26, 30, 38),
+        "border": (196, 160, 102),
+        "rule": (58, 54, 46),
+        "accent": (218, 178, 112),
+        "accent_soft": (52, 44, 30),
+        "pill_bg": (56, 46, 28),
+        "pill_fg": (234, 198, 134),
+        "head": (246, 240, 228),
+        "body": (212, 206, 194),
+        "muted": (148, 142, 130),
+        "dark": True,
+        "tag": "PRIVATE NOTES",
+    },
+    "cobalt_bauhaus": {
+        "bg": (246, 248, 252),
+        "card_bg": (255, 255, 255),
+        "border": (208, 220, 242),
+        "rule": (214, 224, 244),
+        "accent": (22, 62, 148),
+        "accent_soft": (228, 237, 255),
+        "pill_bg": (22, 62, 148),
+        "pill_fg": (255, 255, 255),
+        "head": (18, 30, 58),
+        "body": (44, 54, 74),
+        "muted": (110, 124, 150),
+        "dark": False,
+        "tag": "FIELD BRIEF",
+    },
+    "film_diary": {
+        "bg": (246, 244, 238),
+        "card_bg": (253, 252, 249),
+        "border": (218, 214, 204),
+        "rule": (222, 218, 208),
+        "accent": (176, 104, 62),
+        "accent_soft": (242, 232, 222),
+        "pill_bg": (40, 38, 36),
+        "pill_fg": (246, 242, 232),
+        "head": (34, 32, 30),
+        "body": (64, 60, 56),
+        "muted": (132, 126, 118),
+        "dark": False,
+        "tag": "PORTRA 400 · 35MM",
+    },
+    "warm_editorial": {
+        "bg": (247, 243, 236),
+        "card_bg": (255, 253, 249),
+        "border": (222, 212, 196),
+        "rule": (228, 219, 205),
+        "accent": (184, 107, 25),
+        "accent_soft": (244, 232, 212),
+        "pill_bg": (244, 232, 212),
+        "pill_fg": (166, 94, 18),
+        "head": (32, 30, 27),
+        "body": (45, 42, 38),
+        "muted": (128, 118, 104),
+        "dark": False,
+        "tag": "EDITORIAL NOTE",
+    },
+}
+
+
+def _fit_photo(bg_bytes: bytes, w: int, h: int) -> Image.Image | None:
+    if not bg_bytes:
+        return None
+    try:
+        src = Image.open(io.BytesIO(bg_bytes)).convert("RGB")
+        sw, sh = src.size
+        scale = max(w / max(1, sw), h / max(1, sh))
+        nw, nh = max(w, int(sw * scale)), max(h, int(sh * scale))
+        src = src.resize((nw, nh), Image.LANCZOS)
+        left, top = (nw - w) // 2, (nh - h) // 2
+        return src.crop((left, top, left + w, top + h)).convert("RGBA")
+    except Exception:
+        return None
+
+
+def render_xhs_pure_photo(bg_bytes: bytes, caption: str = "", subtitle: str = "",
+                          account_name: str = "", *, style: str = "film_diary",
+                          slide_no: int = 1, total_slides: int = 1) -> bytes:
+    """Render an authentic pure-photography 1080x1440 (3:4) Xiaohongshu slide with ZERO template boxes.
+    - `film_diary`: clean 35mm gallery matte white border with tiny whisper-quiet film caption underneath;
+    - All other styles: 100% full-bleed raw candid photography (zero text, zero boxes, zero watermarks!)."""
     W, H = 1080, 1440
-    if bg_bytes:
-        try:
-            src = Image.open(io.BytesIO(bg_bytes)).convert("RGB")
-            sw, sh = src.size
-            scale = max(W / max(1, sw), H / max(1, sh))
-            nw, nh = max(W, int(sw * scale)), max(H, int(sh * scale))
-            src = src.resize((nw, nh), Image.LANCZOS)
-            left, top = (nw - W) // 2, (nh - H) // 2
-            base = src.crop((left, top, left + W, top + H)).convert("RGBA")
-        except Exception:
-            base = None
-    else:
-        base = None
+    st = style if style in XHS_THEME_PALETTES else "film_diary"
+    th = XHS_THEME_PALETTES[st]
 
+    if st == "film_diary":
+        canvas = Image.new("RGB", (W, H), (248, 246, 241))
+        draw = ImageDraw.Draw(canvas)
+        pad_x, pad_top, foot_h = 52, 56, 170
+        pw, ph = W - pad_x * 2, H - pad_top - foot_h
+        photo = _fit_photo(bg_bytes, pw, ph)
+        if photo is None:
+            photo = Image.new("RGBA", (pw, ph), (46, 52, 58, 255))
+        canvas.paste(photo.convert("RGB"), (pad_x, pad_top))
+        f_cap = _load_cjk_font(30, style="serif")
+        f_meta = _load_cjk_font(22, style="sans")
+        ty = pad_top + ph + 32
+        if caption.strip():
+            draw.text((pad_x, ty), _wrap_px(draw, caption.strip(), f_cap, pw)[0], font=f_cap, fill=(36, 34, 32))
+            ty += 44
+        left_meta = (subtitle.strip() or account_name or "双城手记").strip()
+        right_meta = f"{slide_no:02d} / {total_slides:02d}" if total_slides > 1 else "35MM"
+        draw.text((pad_x, ty + 4), left_meta, font=f_meta, fill=(138, 132, 124))
+        draw.text((W - pad_x - draw.textlength(right_meta, font=f_meta), ty + 4), right_meta, font=f_meta, fill=(176, 104, 62))
+        out = io.BytesIO()
+        canvas.save(out, format="JPEG", quality=93, optimize=True)
+        return out.getvalue()
+
+    # Pure unobstructed full-bleed candid photography (most authentic Xiaohongshu look!)
+    photo = _fit_photo(bg_bytes, W, H)
+    if photo is None:
+        photo = Image.new("RGBA", (W, H), th["bg"] + (255,))
+    out = io.BytesIO()
+    photo.convert("RGB").save(out, format="JPEG", quality=93, optimize=True)
+    return out.getvalue()
+
+
+def render_xhs_cover_image(bg_bytes: bytes, cover_title: str, subtitle: str = "",
+                           account_name: str = "", total_slides: int = 4, *,
+                           style: str = "warm_editorial", minimal: bool = False,
+                           slide_no: int = 1) -> bytes:
+    """Render a crisp 1080x1440 (3:4) Xiaohongshu cover with genuinely distinct layouts per style
+    (no repetitive outer frame/header template). When `minimal=True`, delegates to pure photography."""
+    if minimal:
+        return render_xhs_pure_photo(
+            bg_bytes,
+            caption=cover_title if style == "film_diary" else "",
+            subtitle=subtitle,
+            account_name=account_name,
+            style=style,
+            slide_no=slide_no,
+            total_slides=total_slides,
+        )
+    W, H = 1080, 1440
+    st = style if style in XHS_THEME_PALETTES else "warm_editorial"
+    th = XHS_THEME_PALETTES[st]
+
+    # 1. Film diary: polaroid/35mm gallery frame with subtle serif title
+    if st == "film_diary":
+        return render_xhs_pure_photo(
+            bg_bytes, caption=cover_title, subtitle=subtitle, account_name=account_name,
+            style="film_diary", slide_no=slide_no, total_slides=total_slides,
+        )
+
+    # 2. Apple memo cover: unboxed iOS Notes screenshot style (even when chosen on carousel_guide!)
+    if st == "apple_memo":
+        return render_xhs_text_cover(cover_title, subtitle, [], account_name, total_slides, style="apple_memo")
+
+    # 3. Cobalt Bauhaus: bold graphic viral split — top bold cobalt headline block + bottom clean full-bleed photo
+    if st == "cobalt_bauhaus":
+        canvas = Image.new("RGB", (W, H), (22, 62, 148))
+        draw = ImageDraw.Draw(canvas)
+        f_title = _load_cjk_font(78, style="sans")
+        f_sub = _load_cjk_font(32, style="sans")
+        tlines = _wrap_px(draw, cover_title.strip() or "实测整理", f_title, W - 128)[:2]
+        y = 92
+        for ln in tlines:
+            draw.text((64, y), ln, font=f_title, fill=(255, 255, 255))
+            y += 96
+        if subtitle.strip():
+            sl = _wrap_px(draw, subtitle.strip(), f_sub, W - 128)[:1]
+            draw.text((64, y + 10), sl[0], font=f_sub, fill=(255, 224, 130))
+            y += 62
+        photo_top = max(360, y + 36)
+        photo_h = H - photo_top
+        photo = _fit_photo(bg_bytes, W, photo_h)
+        if photo is not None:
+            canvas.paste(photo.convert("RGB"), (0, photo_top))
+        out = io.BytesIO()
+        canvas.save(out, format="JPEG", quality=92, optimize=True)
+        return out.getvalue()
+
+    # 4. Full-bleed viral photography cover (obsidian_gold, magazine_ink, warm_editorial):
+    # clean breathing photograph, big punchy Xiaohongshu headline — ZERO boxed borders, ZERO `ISSUE 01/06` bars!
+    base = _fit_photo(bg_bytes, W, H)
     if base is None:
-        base = Image.new("RGBA", (W, H), (36, 48, 62, 255))
-        d0 = ImageDraw.Draw(base)
-        for y in range(H):
-            t = y / H
-            r = int(46 + (22 - 46) * t)
-            g = int(60 + (32 - 60) * t)
-            b = int(76 + (46 - 76) * t)
-            d0.line([(0, y), (W, y)], fill=(r, g, b, 255))
+        base = Image.new("RGBA", (W, H), (*th["bg"], 255))
 
-    # Smooth atmospheric scrim for effortless text contrast
     scrim = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     sd = ImageDraw.Draw(scrim)
-    for y in range(int(H * 0.42), H):
-        t = max(0.0, (y - H * 0.42) / (H * 0.58))
-        alpha = int(195 * (t ** 1.35))
-        sd.line([(0, y), (W, y)], fill=(14, 18, 24, alpha))
-    for y in range(0, 180):
-        t = 1.0 - y / 180.0
-        sd.line([(0, y), (W, y)], fill=(14, 18, 24, int(90 * t)))
+    if st == "obsidian_gold":
+        # Dramatic dark cinematic gradient on lower half with sculptural centered gold-accent typography
+        for y in range(int(H * 0.38), H):
+            t = max(0.0, (y - H * 0.38) / (H * 0.62))
+            sd.line([(0, y), (W, y)], fill=(10, 12, 16, int(225 * (t ** 1.2))))
+    else:
+        for y in range(int(H * 0.48), H):
+            t = max(0.0, (y - H * 0.48) / (H * 0.52))
+            sd.line([(0, y), (W, y)], fill=(12, 14, 18, int(195 * (t ** 1.3))))
     base = Image.alpha_composite(base, scrim)
     draw = ImageDraw.Draw(base)
 
-    # Subtle outer editorial frame
-    draw.rectangle([38, 38, W - 38, H - 38], outline=(245, 236, 220, 105), width=2)
-
-    f_eyebrow = _load_cjk_font(28, style="sans")
-    f_title = _load_cjk_font(76, style="serif")
+    f_title = _load_cjk_font(84, style="serif" if st != "magazine_ink" else "sans")
     f_sub = _load_cjk_font(34, style="sans")
-    f_foot = _load_cjk_font(26, style="sans")
+    tlines = _wrap_px(draw, cover_title.strip() or "双城生活笔记", f_title, W - 140)[:3]
+    slines = _wrap_px(draw, subtitle.strip(), f_sub, W - 140)[:2] if subtitle.strip() else []
+    block_h = len(tlines) * 108 + (24 + len(slines) * 48 if slines else 0)
+    y = H - 140 - block_h
 
-    # Top eyebrow bar
-    eyebrow = (account_name or "双城生活笔记").strip()
-    draw.text((78, 74), eyebrow, font=f_eyebrow, fill=(248, 240, 226, 230))
-    page_tag = f"01 / {total_slides:02d}"
-    pw = draw.textlength(page_tag, font=f_eyebrow)
-    draw.text((W - 78 - pw, 74), page_tag, font=f_eyebrow, fill=(242, 212, 162, 235))
-
-    # Lower editorial title block
-    tlines = _wrap_px(draw, cover_title.strip() or "双城生活笔记", f_title, W - 160)[:3]
-    slines = _wrap_px(draw, subtitle.strip(), f_sub, W - 160)[:2] if subtitle.strip() else []
-    block_h = len(tlines) * 102 + (26 + len(slines) * 50 if slines else 0)
-    y = H - 185 - block_h
-
-    # Warm gold accent rule above title
-    draw.rectangle([78, y - 28, 166, y - 22], fill=(232, 185, 114, 240))
-    for ln in tlines:
-        draw.text((80, y + 3), ln, font=f_title, fill=(0, 0, 0, 130))
-        draw.text((78, y), ln, font=f_title, fill=(252, 248, 240, 255))
-        y += 102
-
-    if slines:
-        y += 16
-        for ln in slines:
-            draw.text((78, y), ln, font=f_sub, fill=(236, 224, 204, 238))
-            y += 50
-
-    hint = "左滑看干货清单 →" if total_slides > 1 else "理性记录 · 长期主义"
-    hw = draw.textlength(hint, font=f_foot)
-    draw.text((W - 78 - hw, H - 96), hint, font=f_foot, fill=(238, 214, 174, 225))
+    if st == "obsidian_gold":
+        # Centered sculptural editorial title
+        draw.line([(W // 2 - 48, y - 30), (W // 2 + 48, y - 30)], fill=(218, 178, 112, 240), width=4)
+        for ln in tlines:
+            lw = draw.textlength(ln, font=f_title)
+            draw.text(((W - lw) / 2, y + 3), ln, font=f_title, fill=(0, 0, 0, 140))
+            draw.text(((W - lw) / 2, y), ln, font=f_title, fill=(250, 244, 232, 255))
+            y += 108
+        if slines:
+            y += 14
+            for ln in slines:
+                lw = draw.textlength(ln, font=f_sub)
+                draw.text(((W - lw) / 2, y), ln, font=f_sub, fill=(224, 198, 146, 240))
+                y += 48
+    else:
+        # Clean left-aligned viral big-word cover with subtle highlighter pill on subtitle (zero outer frame!)
+        for i, ln in enumerate(tlines):
+            if st == "magazine_ink" and i == 0:
+                lw = draw.textlength(ln, font=f_title)
+                draw.rectangle([68, y + 66, min(W - 68, 76 + lw), y + 86], fill=(184, 74, 47, 210))
+            draw.text((72, y + 4), ln, font=f_title, fill=(0, 0, 0, 150))
+            draw.text((70, y), ln, font=f_title, fill=(255, 253, 248, 255))
+            y += 108
+        if slines:
+            y += 14
+            for ln in slines:
+                draw.text((70, y), ln, font=f_sub, fill=(242, 234, 220, 242))
+                y += 48
 
     out = io.BytesIO()
-    base.convert("RGB").save(out, format="JPEG", quality=92, optimize=True)
+    base.convert("RGB").save(out, format="JPEG", quality=93, optimize=True)
+    return out.getvalue()
+
+
+def render_xhs_text_cover(cover_title: str, subtitle: str = "", bullets: list[str] | None = None,
+                          account_name: str = "", total_slides: int = 4, *,
+                          style: str = "apple_memo") -> bytes:
+    """Render an authentic, unboxed pure-typography 1080x1440 (3:4) Xiaohongshu cover:
+    - `apple_memo`: real iPhone Notes screenshot aesthetic (unboxed white page + yellow highlighter marker);
+    - `cobalt_bauhaus`: viral full-bleed Klein-blue oversized big-word poster;
+    - `obsidian_gold`: ultra-clean dark luxury statement poster;
+    - `magazine_ink` / `warm_editorial`: unboxed literary editorial typography."""
+    W, H = 1080, 1440
+    st = style if style in XHS_THEME_PALETTES else "apple_memo"
+    th = XHS_THEME_PALETTES[st]
+
+    if st == "cobalt_bauhaus":
+        # Viral full-bleed Klein-blue big-word poster!
+        img = Image.new("RGB", (W, H), (20, 56, 140))
+        draw = ImageDraw.Draw(img)
+        f_title = _load_cjk_font(104 if len(cover_title.strip()) <= 14 else 88, style="sans")
+        f_sub = _load_cjk_font(40, style="sans")
+        f_meta = _load_cjk_font(26, style="sans")
+        tlines = _wrap_px(draw, cover_title.strip() or "说几句大实话", f_title, W - 150)[:4]
+        step = 132 if len(cover_title.strip()) <= 14 else 112
+        y = 260
+        for i, ln in enumerate(tlines):
+            if i == len(tlines) - 1:
+                lw = draw.textlength(ln, font=f_title)
+                draw.rectangle([72, y + step - 42, min(W - 72, 84 + lw), y + step - 14], fill=(240, 194, 58))
+            draw.text((76, y), ln, font=f_title, fill=(255, 255, 255))
+            y += step
+        if subtitle.strip():
+            y += 42
+            for ln in _wrap_px(draw, subtitle.strip(), f_sub, W - 150)[:3]:
+                draw.text((76, y), ln, font=f_sub, fill=(214, 228, 255))
+                y += 58
+        draw.text((76, H - 96), (account_name or "").strip(), font=f_meta, fill=(168, 194, 245))
+        if total_slides > 1:
+            hint = "往左滑 →"
+            draw.text((W - 76 - draw.textlength(hint, font=f_meta), H - 96), hint, font=f_meta, fill=(255, 222, 118))
+        out = io.BytesIO()
+        img.save(out, format="JPEG", quality=93, optimize=True)
+        return out.getvalue()
+
+    img = Image.new("RGB", (W, H), (254, 254, 252) if st == "apple_memo" else th["bg"])
+    draw = ImageDraw.Draw(img)
+    f_eyebrow = _load_cjk_font(28, style="sans")
+    f_title = _load_cjk_font(86 if len(cover_title.strip()) <= 16 else 74, style="sans" if st == "apple_memo" else "serif")
+    f_sub = _load_cjk_font(38, style="sans")
+    f_bul = _load_cjk_font(34, style="sans")
+    f_foot = _load_cjk_font(26, style="sans")
+
+    if st == "apple_memo":
+        # Authentic unboxed iOS Notes screenshot chrome (no outer frames, no cards!)
+        draw.text((54, 58), "< 备忘录", font=f_eyebrow, fill=(220, 162, 24))
+        dots = "···"
+        draw.text((W - 54 - draw.textlength(dots, font=f_eyebrow), 58), dots, font=f_eyebrow, fill=(220, 162, 24))
+        stamp = time.strftime("%m月%d日  %H:%M")
+        sw = draw.textlength(stamp, font=f_foot)
+        draw.text(((W - sw) / 2, 128), stamp, font=f_foot, fill=(158, 158, 164))
+        y = 228
+    else:
+        y = 260
+        if st == "obsidian_gold":
+            draw.line([(84, 180), (196, 180)], fill=th["accent"], width=4)
+        elif st == "magazine_ink":
+            draw.line([(84, 150), (W - 84, 150)], fill=th["head"], width=4)
+            draw.line([(84, 160), (W - 84, 160)], fill=th["head"], width=1)
+            y = 230
+
+    tlines = _wrap_px(draw, cover_title.strip() or "说点实话", f_title, W - 168)[:4]
+    line_step = 114 if len(cover_title.strip()) <= 16 else 98
+    for i, ln in enumerate(tlines):
+        if st == "apple_memo" and i == len(tlines) - 1:
+            lw = draw.textlength(ln, font=f_title)
+            draw.rounded_rectangle([78, y + 50, min(W - 78, 92 + lw), y + 92], radius=8, fill=(255, 240, 156))
+        draw.text((84, y), ln, font=f_title, fill=th["head"])
+        y += line_step
+
+    y += 34
+    if subtitle.strip():
+        slines = _wrap_px(draw, subtitle.strip(), f_sub, W - 168)[:3]
+        for ln in slines:
+            draw.text((84, y), ln, font=f_sub, fill=th["muted"] if st == "apple_memo" else th["body"])
+            y += 58
+        y += 32
+
+    preview = [b.strip() for b in (bullets or []) if b and b.strip()][:4]
+    if preview and y < H - 240:
+        draw.line([(84, y), (W - 84, y)], fill=th["rule"], width=2)
+        y += 40
+        for b in preview:
+            if y + 54 > H - 140:
+                break
+            bln = _wrap_px(draw, b, f_bul, W - 210)[0]
+            draw.ellipse([88, y + 14, 100, y + 26], fill=th["accent"])
+            draw.text((120, y), bln, font=f_bul, fill=th["body"])
+            y += 68
+
+    if total_slides > 1:
+        hint = "左滑看完整记录 →" if st == "apple_memo" else "继续阅读 →"
+        draw.text((W - 84 - draw.textlength(hint, font=f_foot), H - 88), hint, font=f_foot, fill=th["accent"])
+
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=93, optimize=True)
     return out.getvalue()
 
 
 def render_xhs_info_card(slide_no: int, total_slides: int, heading: str, bullets: list[str],
-                         account_name: str = "") -> bytes:
-    """Render a clean 1080x1440 (3:4) Kinfolk/editorial checklist card for Xiaohongshu carousel slides 2..N.
-    Supports rich `关键词：具体实操细节` two-tier typography with adaptive spacing so detailed guides never clip."""
+                         account_name: str = "", *, style: str = "warm_editorial") -> bytes:
+    """Render an authentic, UNBOXED 1080x1440 (3:4) Xiaohongshu text slide with zero clunky `rounded_rectangle` boxes.
+    Every style uses clean airy editorial typography, highlighter strokes, or minimalist hairline dividers."""
     W, H = 1080, 1440
-    img = Image.new("RGB", (W, H), (247, 243, 236))
+    st = style if style in XHS_THEME_PALETTES else "warm_editorial"
+    th = XHS_THEME_PALETTES[st]
+    bg_col = (254, 254, 252) if st == "apple_memo" else th["bg"]
+    img = Image.new("RGB", (W, H), bg_col)
     draw = ImageDraw.Draw(img)
 
-    # Fine editorial border
-    draw.rectangle([38, 38, W - 38, H - 38], outline=(222, 212, 196), width=2)
-
     f_eyebrow = _load_cjk_font(26, style="sans")
-    f_head = _load_cjk_font(54, style="serif")
-    f_num = _load_cjk_font(28, style="sans")
-    f_foot = _load_cjk_font(25, style="sans")
+    f_head = _load_cjk_font(58, style="sans" if st in ("apple_memo", "cobalt_bauhaus") else "serif")
+    f_foot = _load_cjk_font(24, style="sans")
 
-    # Header bar
-    draw.text((84, 76), f"PART {slide_no:02d}", font=f_eyebrow, fill=(184, 107, 25))
-    pg = f"{slide_no:02d} / {total_slides:02d}"
-    draw.text((W - 84 - draw.textlength(pg, font=f_eyebrow), 76), pg, font=f_eyebrow, fill=(138, 126, 110))
-    draw.line([(84, 122), (W - 84, 122)], fill=(228, 219, 205), width=2)
+    # Minimal clean top chrome — NO outer borders, NO `PART 02` template box!
+    if st == "apple_memo":
+        draw.text((64, 60), "< 备忘录", font=f_eyebrow, fill=(220, 162, 24))
+        pg = f"{slide_no}/{total_slides}"
+        draw.text((W - 64 - draw.textlength(pg, font=f_eyebrow), 60), pg, font=f_eyebrow, fill=(168, 168, 174))
+        y = 148
+    elif st == "cobalt_bauhaus":
+        draw.rectangle([0, 0, W, 16], fill=th["accent"])
+        pg = f"{slide_no:02d} / {total_slides:02d}"
+        draw.text((W - 84 - draw.textlength(pg, font=f_eyebrow), 68), pg, font=f_eyebrow, fill=th["accent"])
+        y = 136
+    elif st == "magazine_ink":
+        draw.line([(84, 96), (W - 84, 96)], fill=th["head"], width=3)
+        pg = f"{slide_no:02d} / {total_slides:02d}"
+        draw.text((W - 84 - draw.textlength(pg, font=f_eyebrow), 56), pg, font=f_eyebrow, fill=th["muted"])
+        y = 138
+    else:
+        pg = f"{slide_no:02d} / {total_slides:02d}"
+        draw.text((W - 84 - draw.textlength(pg, font=f_eyebrow), 68), pg, font=f_eyebrow, fill=th["muted"])
+        y = 136
 
-    # Slide title
-    hlines = _wrap_px(draw, heading.strip() or f"重点清单 {slide_no - 1}", f_head, W - 168)[:2]
-    y = 154
+    # Clean bold heading
+    hlines = _wrap_px(draw, heading.strip() or f"要点整理", f_head, W - 168)[:2]
     for ln in hlines:
-        draw.text((84, y), ln, font=f_head, fill=(32, 30, 27))
-        y += 72
-    draw.rectangle([84, y + 8, 172, y + 14], fill=(196, 124, 38))
-    y += 42
+        draw.text((84, y), ln, font=f_head, fill=th["head"])
+        y += 76
+    if st == "cobalt_bauhaus":
+        draw.rectangle([84, y + 10, 196, y + 18], fill=(224, 90, 71))
+    else:
+        draw.line([(84, y + 14), (W - 84, y + 14)], fill=th["rule"], width=2)
+    y += 54
 
-    # Bullet cards with adaptive font sizing so 3-4 dense practical tips fit cleanly above the footer
+    # Flowing UNBOXED typographic sections (zero rounded rectangles!)
     items = [b.strip() for b in (bullets or []) if b and b.strip()][:4]
     if not items:
         items = ["把复杂的事拆解成清晰的长期节奏，一步一步走稳。"]
-    avail_h = H - 144 - y
-    gap = 20
+    avail_h = H - 132 - y
     avg_len = sum(len(it) for it in items) / max(1, len(items))
-    body_sz = 28 if (len(items) >= 4 and avg_len > 55) else (30 if avg_len > 48 else 32)
-    label_sz = body_sz + 2
-    line_h = int(body_sz * 1.48)
-    f_label = _load_cjk_font(label_sz, style="serif")
+    body_sz = 31 if (len(items) >= 4 and avg_len > 52) else (33 if avg_len > 45 else 35)
+    label_sz = body_sz + 3
+    line_h = int(body_sz * 1.56)
+    f_label = _load_cjk_font(label_sz, style="sans" if st in ("apple_memo", "cobalt_bauhaus") else "serif")
     f_body = _load_cjk_font(body_sz, style="sans")
 
-    # Pre-parse each bullet into optional bold lead label + detail body
+    left_pad = 114 if st in ("cobalt_bauhaus", "magazine_ink") else 84
+    text_w = W - left_pad - 84
     parsed: list[tuple[str, list[str]]] = []
-    text_w = W - 278
     for text in items:
         m = re.match(r"^([^：:\n]{2,18})[：:]\s*(.+)$", text)
         if m and len(m.group(2).strip()) >= 8:
-            lead = m.group(1).strip()
-            detail = m.group(2).strip()
-            dlines = _wrap_px(draw, detail, f_body, text_w)[:5]
-            parsed.append((lead, dlines))
+            lead, detail = m.group(1).strip(), m.group(2).strip()
+            parsed.append((lead, _wrap_px(draw, detail, f_body, text_w)[:5]))
         else:
-            dlines = _wrap_px(draw, text, f_body, text_w)[:5]
-            parsed.append(("", dlines))
+            parsed.append(("", _wrap_px(draw, text, f_body, text_w)[:5]))
 
-    # Measure total desired height and scale smoothly if needed
-    def _card_height(lead: str, dlines: list[str]) -> int:
-        content_h = (int(label_sz * 1.45) + 6 if lead else 0) + len(dlines) * line_h
-        return max(118, 44 + content_h)
+    gap = 42
+    def _blk_h(lead: str, dlines: list[str]) -> int:
+        return (int(label_sz * 1.5) + 8 if lead else 0) + len(dlines) * line_h
 
-    heights = [_card_height(ld, dl) for ld, dl in parsed]
+    heights = [_blk_h(ld, dl) for ld, dl in parsed]
     total_need = sum(heights) + gap * max(0, len(items) - 1)
-    if total_need > avail_h and avail_h > 0:
-        # Gently trim excess lines from the longest cards so nothing ever clips the footer
-        while total_need > avail_h:
-            longest = max(range(len(parsed)), key=lambda i: len(parsed[i][1]))
-            if len(parsed[longest][1]) <= 2:
-                break
-            ld, dl = parsed[longest]
-            dl = dl[:-1]
-            dl[-1] = dl[-1].rstrip("，,、；; ") + "…"
-            parsed[longest] = (ld, dl)
-            heights = [_card_height(a, b) for a, b in parsed]
+    while total_need > avail_h and avail_h > 0:
+        longest = max(range(len(parsed)), key=lambda i: len(parsed[i][1]))
+        if len(parsed[longest][1]) <= 2:
+            gap = max(24, gap - 6)
             total_need = sum(heights) + gap * max(0, len(items) - 1)
-
-    for idx, ((lead, dlines), card_h) in enumerate(zip(parsed, heights), start=1):
-        x0, x1 = 84, W - 84
-        if y + card_h > H - 134:
-            card_h = max(96, H - 134 - y)
-        draw.rounded_rectangle([x0, y, x1, y + card_h], radius=20, fill=(255, 253, 249), outline=(230, 221, 207), width=2)
-        # Number pill
-        px0, py0 = x0 + 24, y + 24
-        draw.rounded_rectangle([px0, py0, px0 + 60, py0 + 44], radius=13, fill=(244, 232, 212))
-        num_s = f"{idx:02d}"
-        nw = draw.textlength(num_s, font=f_num)
-        draw.text((px0 + (60 - nw) / 2, py0 + 6), num_s, font=f_num, fill=(166, 94, 18))
-        ty = y + 22
-        if lead:
-            draw.text((x0 + 104, ty), lead, font=f_label, fill=(154, 84, 16))
-            ty += int(label_sz * 1.45) + 4
-        for ln in dlines:
-            if ty + body_sz > y + card_h - 10:
+            if gap <= 24:
                 break
-            draw.text((x0 + 104, ty), ln, font=f_body, fill=(45, 42, 38))
-            ty += line_h
-        y += card_h + gap
+            continue
+        ld, dl = parsed[longest]
+        dl = dl[:-1]
+        dl[-1] = dl[-1].rstrip("，,、；; ") + "…"
+        parsed[longest] = (ld, dl)
+        heights = [_blk_h(a, b) for a, b in parsed]
+        total_need = sum(heights) + gap * max(0, len(items) - 1)
 
-    # Footer
-    draw.line([(84, H - 122), (W - 84, H - 122)], fill=(228, 219, 205), width=2)
-    left_foot = (account_name or "Joe的琼港双城记").strip()
-    right_foot = "收藏备用 · 评论区聊聊" if slide_no >= total_slides else "向左滑看下一页 →"
-    draw.text((84, H - 96), left_foot, font=f_foot, fill=(128, 118, 104))
-    draw.text((W - 84 - draw.textlength(right_foot, font=f_foot), H - 96), right_foot, font=f_foot, fill=(166, 94, 18))
+    for idx, ((lead, dlines), bh) in enumerate(zip(parsed, heights), start=1):
+        if y + 60 > H - 120:
+            break
+        if st == "cobalt_bauhaus":
+            draw.rectangle([84, y + 6, 92, y + bh - 6], fill=th["accent"])
+        elif st == "magazine_ink":
+            draw.rectangle([84, y + 6, 90, y + bh - 6], fill=th["accent"])
+        ty = y
+        if lead:
+            if st == "apple_memo":
+                lw = draw.textlength(lead, font=f_label)
+                draw.rounded_rectangle([left_pad - 4, ty + int(label_sz * 0.56), min(W - 84, left_pad + lw + 8), ty + label_sz + 8], radius=6, fill=(255, 240, 156))
+                draw.text((left_pad, ty), lead, font=f_label, fill=th["head"])
+            elif st == "obsidian_gold":
+                draw.text((left_pad, ty), f"0{idx}  {lead}", font=f_label, fill=th["accent"])
+            else:
+                draw.text((left_pad, ty), lead, font=f_label, fill=th["accent"] if st != "warm_editorial" else th["head"])
+            ty += int(label_sz * 1.5) + 6
+        for ln in dlines:
+            if ty + body_sz > H - 110:
+                break
+            draw.text((left_pad, ty), ln, font=f_body, fill=th["body"])
+            ty += line_h
+        y = ty + gap
+        if idx < len(parsed) and st in ("apple_memo", "obsidian_gold", "warm_editorial") and y - gap // 2 < H - 120:
+            draw.line([(84, y - gap // 2), (W - 84, y - gap // 2)], fill=th["rule"], width=1)
+
+    # Whisper-quiet footer
+    right_foot = "" if slide_no >= total_slides else "→"
+    if right_foot:
+        draw.text((W - 84 - draw.textlength(right_foot, font=f_foot), H - 78), right_foot, font=f_foot, fill=th["muted"])
 
     out = io.BytesIO()
-    img.save(out, format="JPEG", quality=92, optimize=True)
+    img.save(out, format="JPEG", quality=93, optimize=True)
     return out.getvalue()
 
 
@@ -1333,12 +1638,160 @@ class Library:
             Path(f.name).replace(dest)
         return key
 
+    async def _gen_xhs_photo(self, visual_desc: str, title: str, style: str, *, visual_blueprint: str = "") -> bytes:
+        from agent_runtime import image_edit
+        aesthetic_hint = {
+            "film_diary": "真实iPhone/35mm胶片随手拍纪实感、柔和自然光、有生活气息、不摆拍",
+            "obsidian_gold": "深沉克制的高级城市/建筑/室内光影、暗调电影感氛围",
+            "magazine_ink": "纪实生活摄影构图、自然日光通透、真实生活场景细节",
+            "cobalt_bauhaus": "现代城市建筑与明快光影、干净利落的色彩对比",
+            "apple_memo": "自然清爽的现代日常随手拍摄影",
+            "warm_editorial": "温暖自然光生活实景摄影、松弛有呼吸感",
+        }.get(style, "真实自然光日常随手拍摄影")
+        extra_art = f"参考爆款画面气质：{visual_blueprint}。" if visual_blueprint else ""
+        bg_prompt = (
+            f"创作一张 3:4 竖版无文字、无水印的真实实景摄影照片：{visual_desc or f'契合主题《{title}》的真实生活场景'}。"
+            f"{extra_art}视觉气质：{aesthetic_hint}。画面真实自然像真人手机/相机现场实拍，严禁在画面中生成任何文字、字母、水印、Logo 或拼贴。"
+        )
+        try:
+            out, _ = await image_edit.generate_chain(self.studio.image_cfg({}), bg_prompt, "3:4", 1, 180, [])
+            return await asyncio.to_thread(image_edit.to_png, out[0])
+        except Exception as e:
+            log.warning("xhs photo gen failed, falling back to themed canvas: %s", e)
+            return b""
+
+    def rerender_xhs_slides(self, slides: list[dict], *, fmt: str, style: str, cover_title: str,
+                            account_name: str, raw_photos: list[str] | None = None) -> list[str]:
+        """Synchronously re-render XHS slides in any of the 6 visual themes using cached raw photos (0 image credits)."""
+        raw_list = list(raw_photos or [])
+        def _load_raw(idx: int) -> bytes:
+            if idx < len(raw_list) and raw_list[idx]:
+                try:
+                    p = self.path(raw_list[idx])
+                    if p.is_file():
+                        return p.read_bytes()
+                except Exception:
+                    pass
+            return b""
+
+        total = len(slides)
+        eff_cover = (cover_title or (slides[0].get("title") if slides else "") or "双城生活笔记").strip()
+        slide_keys: list[str] = []
+        if fmt == "text_card":
+            cov_bytes = render_xhs_text_cover(
+                eff_cover, slides[0].get("subtitle") or "", slides[0].get("bullets") or [],
+                account_name, total, style=style,
+            )
+            slide_keys.append(self.save(cov_bytes))
+            for idx, sl in enumerate(slides[1:], start=2):
+                card = render_xhs_info_card(
+                    idx, total, sl.get("title") or f"重点 {idx - 1}",
+                    sl.get("bullets") or [], account_name, style=style,
+                )
+                slide_keys.append(self.save(card))
+        elif fmt == "diary_note":
+            s0 = slides[0] if slides else {"title": eff_cover, "subtitle": ""}
+            pic = render_xhs_cover_image(
+                _load_raw(0), eff_cover, s0.get("subtitle") or "",
+                account_name, 1, style=style, minimal=True, slide_no=1,
+            )
+            slide_keys.append(self.save(pic))
+        elif fmt == "photo_story":
+            # Full-photo story: ALL slides are pure real-life photography (zero boxed covers or text walls!)
+            for idx, sl in enumerate(slides[:4], start=1):
+                bg = _load_raw(idx - 1) or _load_raw(0)
+                t_txt = eff_cover if idx == 1 else (sl.get("title") or "")
+                pic = render_xhs_pure_photo(
+                    bg,
+                    caption=t_txt if style == "film_diary" else "",
+                    subtitle=sl.get("subtitle") or "",
+                    account_name=account_name,
+                    style=style,
+                    slide_no=idx,
+                    total_slides=min(len(slides), 4),
+                )
+                slide_keys.append(self.save(pic))
+        else:
+            # carousel_guide
+            s0 = slides[0] if slides else {"title": eff_cover, "subtitle": ""}
+            cov = render_xhs_cover_image(
+                _load_raw(0), eff_cover, s0.get("subtitle") or "",
+                account_name, total, style=style, minimal=False, slide_no=1,
+            )
+            slide_keys.append(self.save(cov))
+            for idx, sl in enumerate(slides[1:], start=2):
+                card = render_xhs_info_card(
+                    idx, total, sl.get("title") or f"重点 {idx - 1}",
+                    sl.get("bullets") or [], account_name, style=style,
+                )
+                slide_keys.append(self.save(card))
+        return slide_keys
+
+    async def _gen_viral_clone_slide(
+        self,
+        ref_cover_bytes: bytes,
+        *,
+        page_no: int,
+        total_pages: int,
+        title: str,
+        subtitle: str,
+        bullets: list[str],
+        visual_desc: str,
+        visual_blueprint: str,
+        pure_photo: bool = False,
+    ) -> bytes:
+        """True AI-native viral style replication: pass the real viral post's cover image as `refs` to Nano Banana /
+        Gemini Image so it replicates the viral post's REAL layout, palette, typography feel & atmosphere while
+        100% replacing all content, Chinese text & scenes with our own original topic."""
+        from agent_runtime import image_edit
+        is_cover = page_no == 1
+        bp_line = f"- 原爆款视觉基因：{visual_blueprint}\n" if visual_blueprint else ""
+        sub_line = f"- 副标题/补充角标：「{subtitle}」\n" if subtitle else ""
+        vis_line = f"- 本页视觉/场景元素：{visual_desc}\n" if visual_desc else ""
+        if pure_photo:
+            bp_hint = f"视觉特征：{visual_blueprint}。" if visual_blueprint else ""
+            prompt = (
+                "参考图是一篇高赞小红书实拍帖的真实视觉参考。请严格学习参考图的自然光影、色调氛围、真实手机/相机随手拍构图感，"
+                f"创作一张 3:4 竖版 100% 全新原创实景照片：{visual_desc or title}。{bp_hint}"
+                "画面必须完全原创，绝不照抄参考图里的原人物或原场景，画面中不加任何文字或水印。"
+            )
+        elif is_cover:
+            prompt = (
+                "参考图是一篇小红书真实高赞爆款的封面图。请你**高度复刻参考图的整体视觉设计风格、构图比例、配色方案、质感与排版布局气质**，"
+                "但将全部画面主体与中文文案 **100% 替换为我方全新原创内容**（严禁保留参考图中的任何原文字、原作者水印、Logo 或原人物）：\n"
+                f"- 全新封面主标题（请清晰、美观、准确地排入画面，不写错别字）：「{title}」\n"
+                f"{sub_line}"
+                f"- 全新原创背景/主体画面：{visual_desc or title}\n"
+                f"{bp_line}"
+                "输出一张 3:4 竖版、高级真实、一眼抓人的小红书原创爆款封面图。"
+            )
+        else:
+            b_txt = "\n".join(f"• {b}" for b in (bullets or [])[:4])
+            bul_line = f"- 本页需清晰排版的重点干货（中文准确无错字，层次清晰呼吸感强）：\n{b_txt}\n" if b_txt else ""
+            cont_line = f"- 视觉延续指引：{visual_blueprint}" if visual_blueprint else ""
+            prompt = (
+                f"参考图是一篇小红书高赞爆款的视觉风格参考。请保持与第 1 页封面高度一致的视觉基因、配色、字体气质与清爽留白，"
+                f"创作这套爆款笔记的第 {page_no}/{total_pages} 页原创内页图（3:4 竖版，绝不套死生硬的圆角方框模板，也不保留参考图的原文字或水印）：\n"
+                f"- 本页核心标题：「{title}」\n"
+                f"{vis_line}{bul_line}{cont_line}"
+            )
+        try:
+            out, _ = await image_edit.generate_chain(
+                self.studio.image_cfg({}), prompt, "3:4", 1, 180, [ref_cover_bytes] if ref_cover_bytes else [],
+            )
+            return await asyncio.to_thread(image_edit.to_png, out[0])
+        except Exception as e:
+            log.warning("viral clone slide %d gen failed: %s", page_no, e)
+            return b""
+
     async def render_with_meta(self, platform, title, script, *, video_seconds=30, persona_photos=None,
                                account_name="", style="auto", voice_profile="male", topic="", recent_styles=None,
-                               cover_title="", cta_question=None, cta_label="评论区聊聊") -> tuple[str, dict]:
+                               cover_title="", cta_question=None, cta_label="评论区聊聊",
+                               xhs_format="carousel_guide", xhs_style="warm_editorial",
+                               visual_blueprint="", ref_cover_key="", viral_render_mode="") -> tuple[str, dict]:
         from agent_runtime import image_edit, video_gen
         async with self.sem:
-            if platform == "douyin":
+            if platform == "douyin" or (platform == "xhs" and xhs_format == "short_video"):
                 cfg = self.studio.cfg().get("video")
                 if not cfg:
                     raise ValueError("请配置视频工作台的生视频接口，或上传现成视频")
@@ -1347,7 +1800,7 @@ class Library:
                     p = self.path(key)
                     if p.is_file():
                         refs.append(p.read_bytes())
-                clips, clip_sec, _ = video_plan(int(video_seconds or 30))
+                clips, clip_sec, _ = (2, 10, 34) if platform == "xhs" else video_plan(int(video_seconds or 30))
                 segments = split_video_segments(script, clips)
                 model = video_gen.model_for(cfg["model"], clip_sec, "portrait", len(refs))
                 chosen_style = pick_video_style(style, topic=topic, title=cover_title or title, recent_styles=recent_styles)
@@ -1411,20 +1864,16 @@ class Library:
                         )
                         qc = await inspect_clip_audio(raw, spoken, voice_profile, self.store, self.secrets)
                         if qc.get("checked"):
-                            log.info("douyin clip %d attempt %d QC: ok=%s score=%s wrong_gender=%s rep=%s mis=%s cuts=%s",
+                            log.info("clip %d attempt %d QC: ok=%s score=%s wrong_gender=%s rep=%s mis=%s cuts=%s",
                                      idx + 1, attempt + 1, qc["ok"], qc["score"], qc.get("wrong_gender"),
                                      qc.get("repeated"), qc.get("mispronounced"), qc.get("remove_ranges"))
 
-                        # Surgical auto-edit: if repeated dialogue is detected with clear time ranges
-                        # (and no unrecoverable mispronunciation / whole-clip gender error), cut it out cleanly!
                         rep_ranges = [r for r in (qc.get("remove_ranges") or []) if r.get("kind") == "repeat"]
                         if (qc.get("checked") and qc.get("repeated") and rep_ranges
                                 and not qc.get("wrong_gender") and not qc.get("mispronounced")):
                             spliced, cuts = await asyncio.to_thread(splice_remove_ranges, raw, rep_ranges)
                             if cuts:
                                 qc2 = await inspect_clip_audio(spliced, spoken, voice_profile, self.store, self.secrets)
-                                log.info("douyin clip %d post-splice QC: cuts=%s ok=%s score=%s",
-                                         idx + 1, cuts, qc2.get("ok"), qc2.get("score"))
                                 if qc2.get("score", 999) < qc.get("score", 999):
                                     raw, qc = spliced, qc2
                                     cut_desc = ",".join(f"{a:.1f}-{b:.1f}s" for a, b in cuts)
@@ -1435,7 +1884,6 @@ class Library:
                         if qc.get("ok", True):
                             break
 
-                    # Final safety cleanup on best attempt if localized repeat/wrong_gender ranges remain
                     rem_ranges = best_qc.get("remove_ranges") or []
                     if best_qc.get("checked") and not best_qc.get("ok", True) and rem_ranges:
                         spliced, cuts = await asyncio.to_thread(splice_remove_ranges, best_raw, rem_ranges)
@@ -1465,7 +1913,7 @@ class Library:
                     style=chosen_style, account_name=account_name, cta_question=eff_q, cta_label=cta_label,
                 )
                 final_key = await asyncio.to_thread(self.save, styled_mp4, True)
-                return final_key, {
+                out_meta = {
                     "raw_asset": raw_key,
                     "video_meta": meta,
                     "video_style": chosen_style,
@@ -1475,39 +1923,112 @@ class Library:
                     "spoken_lines": spoken_list,
                     "qc_notes": qc_notes,
                 }
+                if platform == "xhs":
+                    out_meta["xhs_format"] = "short_video"
+                    out_meta["xhs_visual_style"] = chosen_style
+                return final_key, out_meta
             if platform == "xhs":
                 from .content import parse_xhs_slides
+                fmt = xhs_format or "carousel_guide"
                 slides = parse_xhs_slides(script, title, script)
-                total = len(slides)
-                s0 = slides[0]
-                visual_desc = s0.get("visual") or f"温暖高级的静奢生活方式实景摄影，契合主题《{title}》"
-                bg_prompt = (
-                    f"创作一张 3:4 竖版无文字、无水印的 Kinfolk/Monocle 杂志风实景摄影背景图：{visual_desc}。"
-                    "画面构图简洁留白、自然光线通透高级，严禁出现任何文字、字母、水印、Logo 或拼贴。"
-                )
-                bg_bytes = b""
-                try:
-                    out, _ = await image_edit.generate_chain(self.studio.image_cfg({}), bg_prompt, "3:4", 1, 180, [])
-                    bg_bytes = await asyncio.to_thread(image_edit.to_png, out[0])
-                except Exception as e:
-                    log.warning("xhs cover photo gen failed, falling back to editorial gradient: %s", e)
+                if fmt == "diary_note":
+                    slides = slides[:1]
+                elif fmt == "photo_story":
+                    slides = slides[:4]
 
-                eff_cover = (cover_title or s0.get("title") or title).strip()
-                slide_keys: list[str] = []
-                cov_png = await asyncio.to_thread(
-                    render_xhs_cover_image, bg_bytes, eff_cover, s0.get("subtitle") or "", account_name, total,
+                # Load original viral post's cover image if doing TRUE AI-native viral_clone!
+                ref_cover_bytes = b""
+                if ref_cover_key:
+                    try:
+                        rp = self.path(ref_cover_key)
+                        if rp.is_file():
+                            ref_cover_bytes = rp.read_bytes()
+                    except Exception:
+                        ref_cover_bytes = b""
+
+                eff_cover = (cover_title or (slides[0].get("title") if slides else "") or title).strip()
+                if xhs_style == "viral_clone" and ref_cover_bytes and viral_render_mode != "pure_memo_clone":
+                    # TRUE AI-native viral replication (NOT our 6 fixed Pillow templates!)
+                    pure_p = (viral_render_mode == "pure_photo_clone") or (fmt in ("photo_story", "diary_note"))
+                    target_slides = slides[:4]
+                    total_p = len(target_slides)
+                    tasks = []
+                    for i, sl in enumerate(target_slides, start=1):
+                        t_i = eff_cover if i == 1 else (sl.get("title") or f"要点 {i - 1}")
+                        tasks.append(self._gen_viral_clone_slide(
+                            ref_cover_bytes,
+                            page_no=i,
+                            total_pages=total_p,
+                            title=t_i,
+                            subtitle=sl.get("subtitle") or "",
+                            bullets=sl.get("bullets") or [],
+                            visual_desc=sl.get("visual") or "",
+                            visual_blueprint=visual_blueprint,
+                            pure_photo=pure_p,
+                        ))
+                    gen_imgs = await asyncio.gather(*tasks)
+                    cloned_keys: list[str] = []
+                    fallback_style = "film_diary" if pure_p else "magazine_ink"
+                    for i, (sl, rb) in enumerate(zip(target_slides, gen_imgs), start=1):
+                        if rb:
+                            cloned_keys.append(await asyncio.to_thread(self.save, rb))
+                        elif i == 1:
+                            fb = await asyncio.to_thread(
+                                render_xhs_cover_image, b"", eff_cover, sl.get("subtitle") or "",
+                                account_name, total_p, style=fallback_style, minimal=pure_p, slide_no=1,
+                            )
+                            cloned_keys.append(await asyncio.to_thread(self.save, fb))
+                        else:
+                            fb = await asyncio.to_thread(
+                                render_xhs_info_card, i, total_p, sl.get("title") or f"要点 {i - 1}",
+                                sl.get("bullets") or [], account_name, style=fallback_style,
+                            )
+                            cloned_keys.append(await asyncio.to_thread(self.save, fb))
+                    if cloned_keys:
+                        return cloned_keys[0], {
+                            "carousel_assets": cloned_keys,
+                            "slide_count": len(cloned_keys),
+                            "xhs_format": fmt,
+                            "xhs_visual_style": "viral_clone",
+                            "render_engine": "ai_native_viral_clone",
+                            "xhs_cover_title": eff_cover,
+                            "xhs_raw_photos": cloned_keys,
+                        }
+
+                vst = xhs_style if xhs_style in XHS_THEME_PALETTES else "warm_editorial"
+                raw_photo_keys: list[str] = []
+                if fmt == "text_card":
+                    raw_photo_keys = []
+                elif fmt == "photo_story":
+                    vis_list = [
+                        (sl.get("visual") or sl.get("title") or f"真实生活摄影场景，契合《{title}》第{i}页")
+                        for i, sl in enumerate(slides, 1)
+                    ]
+                    raw_bytes_list = await asyncio.gather(*(self._gen_xhs_photo(v, title, vst, visual_blueprint=visual_blueprint) for v in vis_list))
+                    for rb in raw_bytes_list:
+                        raw_photo_keys.append(await asyncio.to_thread(self.save, rb) if rb else "")
+                else:
+                    s0 = slides[0]
+                    rb = await self._gen_xhs_photo(s0.get("visual") or f"契合主题《{title}》的真实质感场景", title, vst, visual_blueprint=visual_blueprint)
+                    raw_photo_keys = [await asyncio.to_thread(self.save, rb) if rb else ""]
+
+                slide_keys = await asyncio.to_thread(
+                    self.rerender_xhs_slides,
+                    slides,
+                    fmt=fmt,
+                    style=vst,
+                    cover_title=eff_cover,
+                    account_name=account_name,
+                    raw_photos=raw_photo_keys,
                 )
-                slide_keys.append(await asyncio.to_thread(self.save, cov_png))
-                for idx, sl in enumerate(slides[1:], start=2):
-                    card_png = await asyncio.to_thread(
-                        render_xhs_info_card, idx, total, sl.get("title") or f"重点 {idx - 1}",
-                        sl.get("bullets") or [], account_name,
-                    )
-                    slide_keys.append(await asyncio.to_thread(self.save, card_png))
                 return slide_keys[0], {
                     "carousel_assets": slide_keys,
                     "slide_count": len(slide_keys),
+                    "xhs_format": fmt,
+                    "xhs_visual_style": vst,
+                    "render_engine": "preset_unboxed",
                     "xhs_cover_title": eff_cover,
+                    "xhs_raw_photos": raw_photo_keys,
                 }
             out, _ = await image_edit.generate_chain(self.studio.image_cfg({}),
                 f"创作一张无水印的原创文章封面，主题《{title}》。{script[:700]}",
@@ -1517,10 +2038,12 @@ class Library:
 
     async def render(self, platform, title, script, *, video_seconds=30, persona_photos=None,
                      account_name="", style="auto", voice_profile="male", topic="", recent_styles=None,
-                     cover_title="", cta_question=None, cta_label="评论区聊聊") -> str:
+                     cover_title="", cta_question=None, cta_label="评论区聊聊",
+                     xhs_format="carousel_guide", xhs_style="warm_editorial") -> str:
         key, _ = await self.render_with_meta(
             platform, title, script, video_seconds=video_seconds, persona_photos=persona_photos,
             account_name=account_name, style=style, voice_profile=voice_profile, topic=topic,
             recent_styles=recent_styles, cover_title=cover_title, cta_question=cta_question, cta_label=cta_label,
+            xhs_format=xhs_format, xhs_style=xhs_style,
         )
         return key

@@ -333,3 +333,204 @@ async def test_missed_slot_and_bad_material(ctx):
     with pytest.raises(ValueError, match="素材已变化"):
         s.lib.check([k], verify=True)
 
+
+async def test_daily_plan_waits_for_slot_and_city_scope_guard(ctx):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from aiw_api.social.content import _local_depth_issues
+    s, _c = ctx
+    a = account(s, platform="xhs", mode="assist", generate=True, slot="18:00", tz="Asia/Shanghai")
+    tz = ZoneInfo("Asia/Shanghai")
+    # 00:01 and 17:59 must NOT trigger daily plan generation
+    t_midnight = datetime(2026, 12, 28, 0, 1, 0, tzinfo=tz).timestamp()
+    t_before = datetime(2026, 12, 28, 17, 59, 0, tzinfo=tz).timestamp()
+    t_at_slot = datetime(2026, 12, 28, 18, 0, 5, tzinfo=tz).timestamp()
+    spawned = []
+    s.spawn = lambda k, fn, *args: spawned.append(k)
+    s.last = 0
+    await s.tick(t_midnight)
+    s.last = 0
+    await s.tick(t_before)
+    assert not any(k.startswith("plan:") for k in spawned), spawned
+    s.last = 0
+    await s.tick(t_at_slot)
+    assert ("plan:" + a["id"]) in spawned
+
+    # General HK topic must flag hardcoded "回海口", while Haikou-specific topic allows it
+    sample = {"title": "香港办卡清单", "text": "晚班机21:00回海口 " + "实操细节" * 160 + " #香港办卡 #香港银行卡 #香港出行 #港卡攻略", "script": ""}
+    iss_gen = _local_depth_issues("xhs", sample, topic="第一次去香港办银行卡避坑清单")
+    assert any("回海口" in x for x in iss_gen)
+    iss_hk = _local_depth_issues("xhs", sample, topic="海口飞香港1小时往返攻略")
+    assert not any("回海口" in x for x in iss_hk)
+
+
+async def test_weekly_review_closed_loop_updates_creation_and_xhs_nurture(ctx, monkeypatch):
+    import json
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from aiw_api import xhs
+    from aiw_api.social import service as soc_service
+    s, c = ctx
+    s.s.upsert_machine(dict(id="me", name="me", provider="local", provider_vm_id="", agent_endpoint=""))
+    a = account(s, platform="xhs", mode="assist", generate=True, slot="18:00", tz="Asia/Shanghai", machine="me")
+
+    async def fake_research(*args, **kwargs):
+        return {"summary": "本周小红书热议：2026香港储蓄险分红实现率公布、香港银行低额结存费调整", "queries": ["q"], "sources": []}
+
+    class ReviewLLM:
+        async def complete(self, system, prompt, limit):
+            return json.dumps({
+                "headline": "实操清单类收藏率高，下周聚焦香港储蓄险分红实现率与开户新规",
+                "diagnosis": ["海口直飞清单曝光偏低但实操价值高，需强化通用痛点标题"],
+                "hot_trends": ["2026香港储蓄险分红实现率", "汇丰One低额结存费避坑"],
+                "next_week_topics": ["2026香港储蓄险分红实现率怎么看", "香港银行卡免管理费最新攻略"],
+                "creation_adjustments": ["标题优先用具体数字+结果承诺", "正文强化香港与内地对比表格"],
+                "nurture_keywords": ["港险分红实现率", "香港储蓄险", "香港开户", "AI编程"],
+                "nurture_focus": "本周重点在港险分红实现率、香港开户最新政策的高赞新帖下用长期主义视角专业互动",
+                "knowledge_additions": ["香港分红实现率在哪查 => 各家香港保司官网每年会公开历史分红实现率报告"],
+            }, ensure_ascii=False)
+
+    monkeypatch.setattr(soc_service, "research_topic", fake_research)
+    s.llm = lambda mode: ReviewLLM()
+    s.channels.xhs_browser_metrics = lambda acc: asyncio.sleep(0, result=[])
+
+    res = (await c.post(f"accounts/{a['id']}/review", json={"auto_apply": True})).raise_for_status().json()
+    assert res["applied"]["creation_updated"] is True
+    assert res["applied"]["nurture_updated"] is True
+    assert "2026香港储蓄险分红实现率怎么看" in res["applied"]["topics_added"]
+    # Strategy brief persisted for compose()
+    brief = s.s.kv_get(f"social_strategy_brief:{a['id']}")
+    assert "标题优先用具体数字" in brief
+    # XHS nurture focus + hot keywords updated, AND off-topic "AI编程" filtered out!
+    xs = xhs.settings(s.s)
+    assert "港险分红实现率" in xs["keywords"]
+    assert "AI编程" not in xs["keywords"]
+    assert "分红实现率" in xs["nurture_focus"]
+    # Weekly schedule check: Monday 22:00 must NOT trigger weekly report; Sunday 21:05 MUST trigger it
+    tz = ZoneInfo("Asia/Shanghai")
+    spawned = []
+    s.spawn = lambda k, fn, *args: spawned.append(k)
+    s.last = 0
+    await s.tick(datetime(2026, 12, 28, 22, 5, 0, tzinfo=tz).timestamp())   # Monday
+    assert not any(k.startswith("report:") for k in spawned)
+    s.last = 0
+    await s.tick(datetime(2026, 12, 27, 21, 5, 0, tzinfo=tz).timestamp())   # Sunday 21:05
+    assert ("report:" + a["id"]) in spawned
+
+
+async def test_xhs_viral_radar_multi_format_and_instant_restyle(ctx, monkeypatch):
+    import json
+    from aiw_api.social import assets as soc_assets, service as soc_service, viral as soc_viral
+
+    # 1. Verify all 6 distinct XHS visual themes render valid 1080x1440 JPEGs
+    for st in soc_viral.VALID_STYLES:
+        b1 = soc_assets.render_xhs_text_cover("为什么香港银行卡总被拒", "5个真实踩坑细节", ["地址证明：必须是住宅账单"], "Joe的琼港双城记", 4, style=st)
+        b2 = soc_assets.render_xhs_cover_image(b"", "中环午后实拍", "周三·香港", "Joe的琼港双城记", 3, style=st, minimal=(st == "film_diary"))
+        b3 = soc_assets.render_xhs_info_card(2, 4, "核心避坑清单", ["网点选择：优先荃湾或旺角分行，比中环好约得多"], "Joe的琼港双城记", style=st)
+        assert b1[:2] == b"\xff\xd8" and b2[:2] == b"\xff\xd8" and b3[:2] == b"\xff\xd8"
+
+    # 2. Verify format rotation never repeats last format and throttles short_video
+    f1 = soc_viral.pick_xhs_format("auto", topic="香港银行卡开户避坑", recent_formats=["carousel_guide"], has_video_studio=True)
+    assert f1 != "carousel_guide" and f1 != "short_video"
+    f_no_vid = soc_viral.pick_xhs_format("auto", topic="为什么香港开户总被拒", recent_formats=["text_card", "photo_story", "short_video", "diary_note"], has_video_studio=True)
+    assert f_no_vid != "short_video"
+
+    # 3. End-to-end viral scan -> remix text_card -> 1s 0-credit restyle to obsidian_gold
+    s, c = ctx
+    s.s.upsert_machine(dict(id="me", name="me", provider="local", provider_vm_id="", agent_endpoint=""))
+    a = account(s, platform="xhs", mode="assist", render=True, machine="me")
+
+    async def fake_scrape(*args, **kwargs):
+        return ([{
+            "title": "在香港体检一次才明白，为什么大家愿意多跑一趟",
+            "author": "港漂大表姐",
+            "url": "https://www.xiaohongshu.com/explore/abc123",
+            "likes": 2480,
+            "collects": 1320,
+            "comments_count": 96,
+            "media_type": "image",
+            "image_count": 4,
+            "description": "纯文字备忘录把预约流程和隐形避坑讲透了…",
+            "top_comments": ["请问怎么预约最省心？"],
+        }], "已抓取模拟高赞热帖 1 篇")
+
+    async def fake_research(*args, **kwargs):
+        return {"summary": "香港私立医院体检需工作日提前预约", "queries": ["q"], "sources": []}
+
+    class MultiLLM:
+        async def complete(self, system, prompt, limit):
+            if "爆款内容拆解师" in system:
+                return json.dumps({"blueprints": [{
+                    "ref_title": "在香港体检一次才明白，为什么大家愿意多跑一趟",
+                    "ref_author": "港漂大表姐",
+                    "likes": 2480,
+                    "collects": 1320,
+                    "format": "text_card",
+                    "visual_style": "apple_memo",
+                    "why_viral": "纯苹果备忘录大字报真实感极强，直接对比体验差异引发高收藏",
+                    "hook_formula": "反差体验 + 真实细节数字",
+                    "layout_structure": "首图备忘录金句封面 + 3张对比清单卡",
+                    "tone_rhythm": "克制说人话，结尾问读者卡在哪步",
+                    "adaptation_guide": "用苹果备忘录大字报拆解香港私立医院预约动线与避坑",
+                    "suggested_topic": "带父母去香港私立医院体检：预约与当天动线实测",
+                }]}, ensure_ascii=False)
+            if "事实核查员" in system:
+                return json.dumps({"ok": True, "issues": []})
+            body = (
+                "很多人第一次带父母去香港私立医院体检，最怕流程不透明、现场排队两小时也不知道找谁。"
+                "我陪家人实地走过两次，把提前预约、工作日时间窗口、报告解读和当天交通动线整理成这份纯干货备忘录，照着走基本不踩坑。\n\n"
+                "第一，预约一定要排周一到周五工作日，提前两周在官网或官方电话确认项目清单和空腹要求，周六下午和周日多数诊室不接综合体检。\n"
+                "第二，当天动线建议早上九点前到达，空腹抽血和影像检查连着做，中午在附近清淡简餐，下午再听医生一对一解读指标，不要把行程塞太满。\n"
+                "第三，资料准备带上过往两年的体检报告对照，医生能直接看出变化趋势，避免重复检查花冤枉钱；同时预留弹性返程时间，不要卡死最后一班返程航班或高铁。\n"
+                "第四，沟通时重点问清楚哪些项目当场出结果、哪些需要几天后发电子报告，以及后续复查怎么衔接。\n\n"
+                "你准备带家人去香港体检时，最担心哪一步流程？\n"
+                "#香港体检 #香港私立医院 #家庭健康规划 #双城生活"
+            )
+            script = (
+                "【第1页·大字封面】\n标题：带父母去香港体检：这4步别踩坑\n副标题：工作日预约+当天动线实测备忘录\n\n"
+                "【第2页】\n小标题：提前两周预约要点\n"
+                "- 工作日安排：务必选周一至周五上午，避开周末休诊与排队高峰\n"
+                "- 带旧报告对照：携带近两年内地体检报告，方便医生横向对比趋势\n\n"
+                "【第3页】\n小标题：当天动线与报告衔接\n"
+                "- 上午空腹集中做：抽血与影像排在上午，下午从容听医生逐项解读\n"
+                "- 留足返程缓冲：别卡最后一班返程航班或高铁，预留2小时机动时间"
+            )
+            return json.dumps({"title": "带父母去香港体检：4步避坑备忘录", "text": body, "script": script}, ensure_ascii=False)
+
+    monkeypatch.setattr(soc_viral, "_scrape_live_xhs_top_notes", fake_scrape)
+    monkeypatch.setattr(soc_service, "research_topic", fake_research)
+    s.llm = lambda mode: MultiLLM()
+
+    scan = (await c.post(f"accounts/{a['id']}/viral-scan", json={"keyword": "香港体检"})).raise_for_status().json()
+    assert len(scan["added"]) == 1
+    vid = scan["added"][0]["id"]
+    assert scan["added"][0]["format"] == "text_card"
+    assert scan["added"][0]["visual_style"] == "apple_memo"
+
+    gen = (await c.post("generate", json={
+        "accounts": [a["id"]],
+        "topic": "带父母去香港私立医院体检：预约与当天动线实测",
+        "viral_id": vid,
+        "xhs_format": "auto",
+        "xhs_style": "auto",
+    })).raise_for_status().json()
+    jid = gen["results"][0]["id"]
+    j = s.job(jid)
+    assert j["receipt"]["xhs_format"] == "text_card"
+    assert j["receipt"]["xhs_visual_style"] == "apple_memo"
+    assert j["receipt"]["viral_ref"]["id"] == vid
+    assert len(j["assets"]) == 3 and all(k.endswith(".jpg") for k in j["assets"])
+
+    # Instant 0-credit restyle to obsidian_gold
+    restyled = (await c.post(f"jobs/{jid}/restyle", json={"style": "obsidian_gold", "cover_title": "香港体检4步避坑"})).raise_for_status().json()
+    assert restyled["receipt"]["xhs_visual_style"] == "obsidian_gold"
+    assert restyled["receipt"]["xhs_cover_title"] == "香港体检4步避坑"
+    assert restyled["assets"] != j["assets"]
+
+    # Edit images: delete last slide & reorder cover via PUT /jobs/{jid}/assets
+    edited = (await c.put(f"jobs/{jid}/assets", json={"assets": [restyled["assets"][1], restyled["assets"][0]]})).raise_for_status().json()
+    assert len(edited["assets"]) == 2
+    assert edited["assets"][0] == restyled["assets"][1]
+    assert edited["receipt"]["slide_count"] == 2
+
+

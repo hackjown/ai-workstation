@@ -254,6 +254,7 @@ def test_classify_page_states():
     assert xhs.classify({**ok, "alerts": ["操作太频繁，请稍后再试"]}) == "rate_limit"
     assert xhs.classify({**ok, "alerts": ["你的账号存在违规行为，评论功能已被限制"]}) == "account_warning"
     assert xhs.classify({**ok, "alerts": ["扫码登录 使用小红书APP扫码"]}) == "login"
+    assert xhs.classify({**ok, "alerts": ["登录后查看搜索结果 手机号登录 +86 获取验证码 登录"]}) == "login"
     assert xhs.classify({"error": "devtools not reachable"}) == "no_browser"
 
 
@@ -383,3 +384,78 @@ async def test_api_settings_queue_and_pause(tmp_path):
         assert (await c.post("/api/xhs/run")).status_code == 409
         await c.delete("/api/xhs/pause")
         assert (await c.get("/api/xhs")).json()["pause"] is None
+
+
+async def test_vertical_lock_positive_stance_and_url_healing(store):
+    xhs.save_settings(store, {"persona": "琼港双城生活与香港保险家庭长期规划", "keywords": "港漂,香港储蓄险,香港教育"})
+    full_url = "https://www.xiaohongshu.com/explore/6b30fcb1000000001300814d?xsec_token=ABkBX_MoLONGFULLTOKEN123456=&xsec_source=pc_search"
+    comp = Computer({"ok": True, "state": "ok", "url": "https://www.xiaohongshu.com/search_result?keyword=港漂",
+                     "items": [{"note_id": "6b30fcb1000000001300814d", "title": "港漂三年真实储蓄规划", "url": full_url}]})
+    _t, tl, _ = tools_for(store, comp)
+    # 1. Off-topic AI coding search is refused
+    refused = await tl["xhs_browse"]({"keyword": "AI编程"})
+    assert refused.startswith("REFUSED") and "垂直" in refused
+    # 2. On-topic search caches full URL with intact xsec_token
+    ok_feed = json.loads(await tl["xhs_browse"]({"keyword": "港漂"}))
+    assert ok_feed["items"][0]["url"] == full_url
+    # 3. Negative dissuading comment on HK savings insurance is refused
+    neg = await tl["xhs_draft"]({
+        "kind": "comment",
+        "text": "前五年根本动不了，后悔了，都是坑千万别买！",
+        "target_title": "香港储蓄险真实体验",
+        "target_url": "https://www.xiaohongshu.com/explore/6b30fcb1000000001300814d?xsec_token=ABkBX_Mo",
+    })
+    assert neg.startswith("REFUSED") and "正面" in neg
+    # 4. Positive constructive comment is accepted AND truncated target_url is automatically healed to full_url!
+    pos = await tl["xhs_draft"]({
+        "kind": "comment",
+        "text": "关键是把长钱和短钱分开配置，长期闲钱放在多币种储蓄里做复利，时间越长优势越明显。",
+        "target_title": "香港储蓄险真实体验",
+        "target_url": "https://www.xiaohongshu.com/explore/6b30fcb1000000001300814d?xsec_token=ABkBX_Mo",
+    })
+    assert pos.startswith("SAVED")
+    did = pos.split()[1]
+    assert store.get("xhs_drafts", did)["target_url"] == full_url
+    # 5. Duplicate comment on the same note_id is refused
+    dup = await tl["xhs_draft"]({
+        "kind": "comment",
+        "text": "另一条完全不同的补充想法，看看是否会被同一笔记去重拦下。",
+        "target_title": "香港储蓄险真实体验",
+        "target_url": full_url,
+    })
+    assert dup.startswith("REFUSED") and "重复" in dup
+
+
+def test_anti_ai_floating_budget_multi_sessions_and_no_dev_fix(store):
+    import random
+    from agent_runtime import intent as _intent
+    xhs.save_settings(store, {
+        "caps": {"like": 30, "comment": 8, "reply": 20, "post": 0},
+        "window": {"start": "09:30", "end": "22:30"},
+        "schedule": {"sessions_min": 4, "sessions_max": 7, "float_min": 55, "float_max": 90},
+    })
+    # 1. Daily budget floats strictly below ceiling and varies by RNG seed
+    seen_likes = set()
+    for seed in range(1, 15):
+        store.kv_set("xhs_daily_budget", {})
+        b = xhs.daily_budget(store, rng=random.Random(seed))
+        assert 16 <= b["like"] <= 27
+        assert 4 <= b["comment"] <= 7
+        assert 11 <= b["reply"] <= 18
+        seen_likes.add(b["like"])
+    assert len(seen_likes) >= 3
+    # 2. Multi-session planning across 09:30-22:30 produces 4-7 spread slots (>= 45 min apart)
+    s = xhs.settings(store)
+    morning = xhs.local().replace(hour=9, minute=0, second=0, microsecond=0).timestamp()
+    slots = xhs.plan_day(s, morning, rng=random.Random(42))
+    assert 4 <= len(slots) <= 7
+    assert all(b - a >= 45 * 60 for a, b in zip(slots, slots[1:]))
+    # 3. Single session slice NEVER burns the whole day's budget (even when manual=True)
+    sl = xhs.session_slice(store, rng=random.Random(7), slots_left=1, manual=True)
+    assert 1 <= sl["like"] <= 7
+    assert 0 <= sl["comment"] <= 2
+    assert 1 <= sl["reply"] <= 5
+    # 4. session_prompt is NEVER misclassified as dev_fix
+    prompt, _steps, _secs = xhs.session_prompt(store, rng=random.Random(7), slots_left=4)
+    cl = _intent.classify(prompt)
+    assert cl["intent"] != "dev_fix", f"misclassified xhs prompt: {cl}"

@@ -115,6 +115,10 @@ class WS:
 
     def eval(self, expr: str, timeout: float = 10):
         res = self.call("Runtime.evaluate", {"expression": expr, "returnByValue": True}, timeout=timeout)
+        if res.get("exceptionDetails"):
+            ex = res["exceptionDetails"]
+            msg = (ex.get("exception") or {}).get("description") or ex.get("text") or "JS exception"
+            raise RuntimeError(str(msg)[:240])
         return (res.get("result") or {}).get("value")
 
     def click_xy(self, x: float, y: float):
@@ -173,9 +177,6 @@ STATE_JS = r"""
       return r.width >= 80 && r.height >= 80;
     });
 
-  const qr = [...document.querySelectorAll('[class*="qrcode"], [class*="qr-code"], img[class*="qr"]')].some(vis) ||
-    /扫码登录|打开小红书.*扫一扫|APP扫码/.test(bodyText.slice(0, 1200));
-
   const uid = el => (el?.href || '').split('/user/profile/')[1]?.split('?')[0] || '';
   let owner = uid(document.querySelector('a[href*="/user/profile/"].active-user, .user-avatar a[href*="/user/profile/"], .user.side-bar-component a[href*="/user/profile/"], .user-info .avatar-parent[href*="/user/profile/"]'));
   let owner_red_id = '';
@@ -211,8 +212,47 @@ STATE_JS = r"""
     } catch (_) {}
   }
 
+  const sidebarLoginBtn = [...document.querySelectorAll('.side-bar button, .side-bar a, .side-bar-component button, .login-btn')].some(el => vis(el) && /^登录$/.test(T(el)));
+  const qr = [...document.querySelectorAll('[class*="qrcode"], [class*="qr-code"], img[class*="qr"]')].some(vis) ||
+    /扫码登录|打开小红书.*扫一扫|APP扫码|登录后查看搜索结果/.test(bodyText.slice(0, 1200)) ||
+    (!owner && sidebarLoginBtn && !location.hostname.includes('creator.'));
+
   const author = uid(document.querySelector('#noteContainer .author a[href*="/user/profile/"], .author-wrapper a[href*="/user/profile/"]'));
-  const description = T(document.querySelector('#detail-desc, .note-content .desc') || {});
+  const author_name = T(document.querySelector('#noteContainer .author-wrapper .username, .author-wrapper .username, #noteContainer .author .name, .author-wrapper .name') || {}).slice(0, 60);
+  const note_title = T(document.querySelector('#detail-title, #noteContainer .title, .note-content .title') || {}).slice(0, 120);
+  const description = T(document.querySelector('#detail-desc, #noteContainer .desc, .note-content .desc, .note-scroller .desc') || {});
+  // Detect note media format & engagement metrics for viral pattern learning
+  const noteScope = document.querySelector('#noteContainer, .note-container, .note-detail-mask') || document;
+  const hasVideo = [...noteScope.querySelectorAll('video')].some(vis);
+  const media_type = hasVideo ? 'video' : 'image';
+  let image_count = 0;
+  const fracEl = noteScope.querySelector('.fraction, [class*="fraction"]');
+  const fracM = T(fracEl || {}).match(/(\d+)\s*\/\s*(\d+)/);
+  if (fracM) {
+    image_count = parseInt(fracM[2], 10) || 0;
+  } else if (!hasVideo) {
+    const slides = noteScope.querySelectorAll('.swiper-slide:not(.swiper-slide-duplicate), [class*="slider-item"], .img-container img');
+    image_count = slides.length || (noteScope.querySelector('img[src*="xhscdn"]') ? 1 : 0);
+  }
+  const parseMetric = s => {
+    const m = String(s || '').replace(/,/g, '').trim().match(/^(\d+(?:\.\d+)?)\s*(万|w|k|千)?$/i);
+    if (!m) return 0;
+    let v = parseFloat(m[1]);
+    const u = (m[2] || '').toLowerCase();
+    if (u === '万' || u === 'w') v *= 10000;
+    else if (u === 'k' || u === '千') v *= 1000;
+    return Math.round(v);
+  };
+  const engageScope = noteScope.querySelector('.engage-bar, .interact-container, .interaction-container') || noteScope;
+  const note_likes = parseMetric(T(engageScope.querySelector('.like-wrapper .count, [class*="like"] .count') || {}));
+  const note_collects = parseMetric(T(engageScope.querySelector('.collect-wrapper .count, [class*="collect"] .count') || {}));
+  const note_comments_count = parseMetric(T(engageScope.querySelector('.chat-wrapper .count, [class*="chat"] .count') || {}));
+  const coverImg = noteScope.querySelector('.swiper-slide:not(.swiper-slide-duplicate) img[src*="xhscdn"], img[src*="xhscdn"]');
+  const cover_url = (coverImg && (coverImg.currentSrc || coverImg.src)) ? String(coverImg.currentSrc || coverImg.src).slice(0, 400) : '';
+  const slide_urls = [...noteScope.querySelectorAll('.swiper-slide:not(.swiper-slide-duplicate) img[src*="xhscdn"], .img-container img[src*="xhscdn"]')]
+    .map(im => String(im.currentSrc || im.src || '').slice(0, 400))
+    .filter((u, i, arr) => u && arr.indexOf(u) === i)
+    .slice(0, 4);
   const id = el => el?.id?.replace(/^comment-/, '') || '';
   const rows = [...document.querySelectorAll('.comment-item[id]')].filter(vis).slice(0, 100);
   const comments = rows.map(id), mine = [], answered = [];
@@ -232,35 +272,65 @@ STATE_JS = r"""
       answered: answered.includes(id(el))
     }));
 
-  // Scrape works on creator.xiaohongshu.com/new/note-manager
+  // Scrape works + real views/comments/likes/favorites/shares on creator.xiaohongshu.com/new/note-manager
   const works = [];
   if (location.href.includes('creator.xiaohongshu.com') && /note-manager|note\/list/.test(location.href)) {
-    const cards = [...document.querySelectorAll('[class*="note-item"], [class*="note-card"], .note, tr')].filter(vis).slice(0, 30);
+    const parseNum = s => {
+      const m = String(s || '').replace(/,/g, '').trim().match(/^(\d+(?:\.\d+)?)\s*(万|w|k|千)?$/i);
+      if (!m) return null;
+      let v = parseFloat(m[1]);
+      const u = (m[2] || '').toLowerCase();
+      if (u === '万' || u === 'w') v *= 10000;
+      else if (u === 'k' || u === '千') v *= 1000;
+      return Math.round(v);
+    };
+    const cards = [...document.querySelectorAll('.note-card, [class*="note-item"], tr')].filter(vis).slice(0, 30);
     for (const card of cards) {
       const txt = T(card);
       if (!txt || txt.length < 4) continue;
-      const titleEl = card.querySelector('[class*="title"], .title, a[href*="/explore/"], a[href*="note"]');
+      const titleEl = card.querySelector('.note-card__title, [class*="title"], .title, a[href*="/explore/"], a[href*="note"]');
       const title = T(titleEl || card).slice(0, 120);
       const a = card.querySelector('a[href*="/explore/"]');
       const href = a ? a.href : '';
+      let item_id = '';
       const idM = href.match(/\/explore\/([a-f0-9]+)/i);
-      const item_id = idM ? idM[1] : '';
+      if (idM) item_id = idM[1];
+      if (!item_id) {
+        try {
+          const imp = card.getAttribute('data-impression') || '';
+          const nm = imp.match(/"noteId"\s*:\s*"([a-f0-9]{16,32})"/i);
+          if (nm) item_id = nm[1];
+        } catch (_) {}
+      }
+      const statEls = [...card.querySelectorAll('.note-card__stat')];
+      const nums = statEls.map(el => parseNum(T(el))).filter(v => v !== null);
       const isDraft = /草稿/.test(txt);
       const isReview = /审核中|发布中|处理中/.test(txt);
-      if (title && !works.some(w => w.title === title)) {
-        works.push({
+      if (title && !works.some(w => (item_id && w.item_id === item_id) || w.title === title)) {
+        const w = {
           item_id,
-          url: href,
+          url: href || (item_id ? ('https://www.xiaohongshu.com/explore/' + item_id) : ''),
           title,
           status: isDraft ? 'draft' : (isReview ? 'reviewing' : 'published'),
-        });
+        };
+        // Verified Xiaohongshu Creator Center .note-card__stat order: [views, comments, likes, favorites, shares]
+        if (nums.length >= 4) {
+          w.views = nums[0];
+          w.comments = nums[1];
+          w.likes = nums[2];
+          w.favorites = nums[3];
+          if (nums.length >= 5) w.shares = nums[4];
+        }
+        works.push(w);
       }
     }
   }
 
   return JSON.stringify({
-    owner, owner_red_id, owner_name, author, description, comments, mine, answered, replying,
-    visible_comments, works, url: location.href, title: (document.title || '').slice(0, 120),
+    owner, owner_red_id, owner_name, author, author_name, note_title, description,
+    media_type, image_count, note_likes, note_collects, note_comments_count, cover_url, slide_urls,
+    comments, mine, answered, replying,
+    visible_comments, works, url: location.href, title: (note_title || document.title || '').slice(0, 120),
     alerts, text: bodyText.slice(0, 3500), captcha_frame: captcha, qr_login: qr,
   });
 })()
@@ -326,9 +396,15 @@ def _classify_snap(snap: dict) -> str:
     if (re.search(r"/404(?:\b|\?)|error_code=300031", url, re.I)
             or re.search(r"当前笔记暂时无法浏览|你访问的页面不见了|请打开小红书\s*App\s*扫码查看|该笔记已被删除|笔记不见了", f"{head} {body[:600]}", re.I)):
         return "unavailable"
+    if (re.search(r"/login|/signin", url, re.I)
+            or re.search(r"登录后查看|扫码登录|登录小红书|请先登录|手机号登录|可用.{0,8}小红书.{0,8}扫码", head)
+            or snap.get("qr_login")):
+        return "login"
     if re.search(r"接收短信|短信验证|手机验证|实名认证|身份验证|为确保是本人操作|请输入当前手机号", head):
         return "verify"
-    if re.search(r"captcha|verify|sec\.", url, re.I) or re.search(r"安全验证|滑动验证|滑块|拼图|验证码|人机验证|拖动滑块", head) or snap.get("captcha_frame"):
+    if (re.search(r"captcha|verify|sec\.", url, re.I)
+            or re.search(r"安全验证|滑动验证|滑块|拼图|人机验证|拖动滑块|(?:输入|填写|图形|安全)验证码", head)
+            or snap.get("captcha_frame")):
         return "captcha"
     if re.search(r"操作过于频繁|操作频繁|频率过快|请稍后再试|触发频控|风控", head):
         return "rate_limit"
@@ -340,8 +416,6 @@ def _classify_snap(snap: dict) -> str:
         return "rate_limit"
     if re.search(r"拖动滑块完成拼图|请完成安全验证", body):
         return "captcha"
-    if re.search(r"/login|/signin", url, re.I) or re.search(r"扫码登录|登录小红书|请先登录", head) or snap.get("qr_login"):
-        return "login"
     return "ok"
 
 
@@ -923,9 +997,13 @@ def main():
                 ws.eval("(() => { try { window.onbeforeunload = null; } catch(_) {} })()", timeout=3)
                 if "/note-manager" not in (ws.eval("location.href") or ""):
                     ws.call("Page.navigate", {"url": manage_url}, timeout=15)
-                    time.sleep(3.5)
-                else:
+                for _ in range(8):
                     time.sleep(1.0)
+                    snap = _probe_state(ws)
+                    if snap.get("works") or _classify_snap(snap) != "ok":
+                        break
+                print(json.dumps(snap, ensure_ascii=False))
+                return
             except Exception:
                 pass
             print(json.dumps(_probe_state(ws), ensure_ascii=False))
@@ -960,7 +1038,7 @@ def main():
         snap["tabs"] = len(main_tabs)
         print(json.dumps(snap, ensure_ascii=False))
         return
-    if cmd in ("nav_main", "feed", "click_like"):
+    if cmd in ("nav_main", "feed", "viral_feed", "click_like", "send_comment"):
         try:
             with urllib.request.urlopen(CDP + "/json/list", timeout=4) as r:  # noqa: S310
                 tabs = json.loads(r.read().decode())
@@ -1022,14 +1100,30 @@ def main():
                 except Exception:
                     pass
             if not opened_in_page:
+                # Prefer /explore/<nid>?... over /search_result/<nid>?... to avoid SPA redirect destroying JS context
+                nav_url = target
+                if nid_m and "/search_result/" in nav_url:
+                    nav_url = nav_url.replace("/search_result/", "/explore/", 1)
                 try:
-                    ws.call("Page.navigate", {"url": target}, timeout=16)
+                    ws.call("Page.navigate", {"url": nav_url}, timeout=16)
                 except Exception as e:
                     print(json.dumps({"ok": False, "error": str(e)[:200]}, ensure_ascii=False))
                     return
-                time.sleep(2.8)
-            snap = _probe_state(ws)
-            st = _classify_snap(snap)
+                time.sleep(1.8)
+            # Poll up to ~8s for SPA hydration so xhs_open returns real note_title / description / comments
+            snap = {}
+            st = "ok"
+            for attempt in range(8):
+                if attempt > 0:
+                    time.sleep(0.9)
+                snap = _probe_state(ws)
+                if snap.get("error"):
+                    continue
+                st = _classify_snap(snap)
+                if st != "ok":
+                    break
+                if snap.get("note_title") or snap.get("description") or snap.get("visible_comments") or "/notification" in (snap.get("url") or ""):
+                    break
             if st == "unavailable":
                 # Auto-close or step back so the tab doesn't sit stuck on /404
                 try:
@@ -1040,12 +1134,12 @@ def main():
                 print(json.dumps({"ok": False, "skipped": True, "state": "unavailable", "url": snap.get("url", target),
                                   "reason": "当前笔记暂时无法浏览（404 / 仅限App查看），已自动返回，请跳过这篇"}, ensure_ascii=False))
                 return
-            snap["ok"] = True
+            snap["ok"] = not bool(snap.get("error"))
             snap["state"] = st
             snap["opened_in_page"] = opened_in_page
             print(json.dumps(snap, ensure_ascii=False))
             return
-        if cmd == "feed":
+        if cmd in ("feed", "viral_feed"):
             kw = (sys.argv[2] if len(sys.argv) > 2 else "").strip()
             url = (
                 "https://www.xiaohongshu.com/search_result?keyword=" + quote(kw) + "&source=web_search_result_notes"
@@ -1056,7 +1150,6 @@ def main():
             except Exception as e:
                 print(json.dumps({"ok": False, "error": str(e)[:200]}, ensure_ascii=False))
                 return
-            time.sleep(3.2)
             FEED_JS = r"""
             (() => {
               const vis = el => {
@@ -1083,27 +1176,110 @@ def main():
                 const titleEl = card.querySelector('.title, a.title, [class*="title"], span');
                 const authorEl = card.querySelector('.author .name, [class*="author"] [class*="name"], [class*="nickname"]');
                 const likeEl = card.querySelector('.like-wrapper .count, [class*="like"] .count, [class*="count"]');
+                const isVideo = Boolean(card.querySelector('.play-icon, [class*="play-icon"], video, use[href*="play"]'));
                 const title = T(titleEl || card).slice(0, 80);
                 if (!title) continue;
+                const likesTxt = T(likeEl || {}).slice(0, 20);
+                const lm = likesTxt.replace(/,/g, '').match(/^(\d+(?:\.\d+)?)\s*(万|w|k|千)?$/i);
+                let likesNum = 0;
+                if (lm) {
+                  likesNum = parseFloat(lm[1]);
+                  const u = (lm[2] || '').toLowerCase();
+                  if (u === '万' || u === 'w') likesNum *= 10000;
+                  else if (u === 'k' || u === '千') likesNum *= 1000;
+                  likesNum = Math.round(likesNum);
+                }
+                const coverImg = card.querySelector('img');
+                const coverUrl = (coverImg && (coverImg.currentSrc || coverImg.src)) ? String(coverImg.currentSrc || coverImg.src).slice(0, 400) : '';
                 out.push({
                   note_id,
                   title,
                   author: T(authorEl || {}).slice(0, 40),
-                  likes: T(likeEl || {}).slice(0, 20),
+                  likes: likesTxt,
+                  likes_num: likesNum,
+                  is_video: isVideo,
+                  cover_url: coverUrl,
                   url: href
                 });
-                if (out.length >= 12) break;
+                if (out.length >= 24) break;
               }
               return JSON.stringify({url: location.href, items: out});
             })()
             """
-            snap = _probe_state(ws)
-            st = _classify_snap(snap)
-            try:
-                fdata = json.loads(ws.eval(FEED_JS, timeout=10) or "{}")
-            except Exception:
-                fdata = {"url": snap.get("url") or url, "items": []}
-            print(json.dumps({"ok": st == "ok", "state": st, "url": fdata.get("url") or url, "items": fdata.get("items") or []}, ensure_ascii=False))
+            # Poll up to 11s so Xiaohongshu search results hydrate past gray skeleton cards
+            snap = {}
+            st = "ok"
+            fdata = {"url": url, "items": []}
+            for attempt in range(11):
+                time.sleep(1.0 if attempt > 0 else 1.8)
+                snap = _probe_state(ws)
+                st = _classify_snap(snap)
+                if st != "ok":
+                    break
+                try:
+                    fdata = json.loads(ws.eval(FEED_JS, timeout=10) or "{}")
+                except Exception:
+                    fdata = {"url": snap.get("url") or url, "items": []}
+                if fdata.get("items"):
+                    break
+
+            sort_applied = "default"
+            if cmd == "viral_feed" and st == "ok" and kw:
+                # Click Xiaohongshu's "筛选" -> "最多点赞" to surface genuine high-like viral posts!
+                FIND_FILTER_JS = r"""
+                (() => {
+                  const vis = el => { if(!el) return false; const r=el.getBoundingClientRect(); return r.width>18 && r.height>14 && r.top<360; };
+                  const T = el => (el && (el.innerText || el.textContent) || '').replace(/\s+/g, '').trim();
+                  const f = [...document.querySelectorAll('div,span,button')].find(el => vis(el) && T(el) === '筛选');
+                  if (!f) return JSON.stringify({ok: false});
+                  const r = f.getBoundingClientRect();
+                  return JSON.stringify({ok: true, x: r.left + r.width/2, y: r.top + r.height/2});
+                })()
+                """
+                FIND_POPULAR_JS = r"""
+                (() => {
+                  const vis = el => { if(!el) return false; const r=el.getBoundingClientRect(); return r.width>24 && r.height>14; };
+                  const T = el => (el && (el.innerText || el.textContent) || '').replace(/\s+/g, '').trim();
+                  const el = [...document.querySelectorAll('div,span,li,button,a')].find(e => vis(e) && T(e) === '最多点赞');
+                  if (!el) return JSON.stringify({ok: false});
+                  const r = el.getBoundingClientRect();
+                  return JSON.stringify({ok: true, x: r.left + r.width/2, y: r.top + r.height/2});
+                })()
+                """
+                try:
+                    fpos = json.loads(ws.eval(FIND_FILTER_JS, timeout=6) or "{}")
+                    if fpos.get("ok"):
+                        # Hover + click 筛选 so popover opens reliably in Xiaohongshu Vue UI
+                        ws.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": fpos["x"], "y": fpos["y"]}, timeout=3)
+                        time.sleep(0.45)
+                        ppos = json.loads(ws.eval(FIND_POPULAR_JS, timeout=6) or "{}")
+                        if not ppos.get("ok"):
+                            ws.click_xy(fpos["x"], fpos["y"])
+                            time.sleep(0.55)
+                            ppos = json.loads(ws.eval(FIND_POPULAR_JS, timeout=6) or "{}")
+                        if ppos.get("ok"):
+                            ws.click_xy(ppos["x"], ppos["y"])
+                            sort_applied = "最多点赞"
+                            time.sleep(2.4)
+                            # Re-read sorted viral cards + one gentle scroll for deeper pool
+                            try:
+                                f1 = json.loads(ws.eval(FEED_JS, timeout=10) or "{}")
+                                items_map = {it["note_id"] or it["url"]: it for it in (f1.get("items") or [])}
+                                ws.eval("window.scrollBy(0, 880)", timeout=4)
+                                time.sleep(1.2)
+                                f2 = json.loads(ws.eval(FEED_JS, timeout=10) or "{}")
+                                for it in (f2.get("items") or []):
+                                    items_map.setdefault(it["note_id"] or it["url"], it)
+                                if items_map:
+                                    fdata["items"] = sorted(items_map.values(), key=lambda x: int(x.get("likes_num") or 0), reverse=True)
+                                    fdata["url"] = f2.get("url") or f1.get("url") or fdata.get("url")
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+            print(json.dumps({"ok": st == "ok", "state": st, "sort_applied": sort_applied,
+                              "url": fdata.get("url") or snap.get("url") or url,
+                              "items": fdata.get("items") or []}, ensure_ascii=False))
             return
         if cmd == "click_like":
             LIKE_JS = r"""
@@ -1114,14 +1290,13 @@ def main():
                 const cs = getComputedStyle(el);
                 return r.width > 8 && r.height > 8 && cs.visibility !== 'hidden' && cs.display !== 'none';
               };
-              const scope = document.querySelector('#noteContainer, .note-detail-mask, .interaction-container, .engage-bar-container, .engage-bar') || document;
+              const scope = document.querySelector('#noteContainer, .note-container, .note-detail-mask, .interaction-container, .engage-bar-container, .engage-bar') || document;
               const sels = [
+                '.engage-bar .interact-container .like-wrapper',
                 '.interact-container .like-wrapper',
                 '.engage-bar .like-wrapper',
-                '.like-wrapper.like-active',
                 '.like-wrapper',
-                '[class*="like-wrapper"]',
-                '[class*="like-lottie"]'
+                '[class*="like-wrapper"]'
               ];
               let btn = null;
               for (const s of sels) {
@@ -1129,14 +1304,21 @@ def main():
                 if (cand.length) { btn = cand[0]; break; }
               }
               if (!btn) return JSON.stringify({ok: false, reason: 'like_button_not_found', url: location.href});
-              const cls = (btn.className || '') + ' ' + (btn.parentElement?.className || '');
-              const svg = btn.querySelector('svg, use');
-              const href = svg ? (svg.getAttribute('xlink:href') || svg.getAttribute('href') || '') : '';
-              const already = /active|liked/i.test(cls) || /liked/i.test(href);
-              const r = btn.getBoundingClientRect();
+              // On Xiaohongshu Web, even UNLIKED buttons have class "like-wrapper like-active"!
+              // True liked state is indicated by <use href="#liked"> (vs unliked "#like_b" / "#like") or red SVG color.
+              const useEl = btn.querySelector('use');
+              const svgEl = btn.querySelector('svg');
+              const href = (useEl ? (useEl.getAttribute('href') || useEl.getAttribute('xlink:href') || '') : '').trim().toLowerCase();
+              const cls = (btn.className || '');
+              const already = href === '#liked' || /#liked\b/.test(href) || /\bis-liked\b|\bliked\b/i.test(cls);
+              const targetEl = (svgEl && vis(svgEl)) ? svgEl : btn;
+              const r = targetEl.getBoundingClientRect();
+              const cnt = (btn.querySelector('.count')?.textContent || '').trim();
               return JSON.stringify({
                 ok: true,
                 already_liked: already,
+                use_href: href,
+                count: cnt,
                 x: Math.round(r.left + r.width / 2),
                 y: Math.round(r.top + r.height / 2),
                 url: location.href
@@ -1151,24 +1333,245 @@ def main():
                 print(json.dumps(info, ensure_ascii=False))
                 return
             if info.get("already_liked"):
-                print(json.dumps({"ok": True, "liked": True, "already_liked": True, "url": info.get("url", "")}, ensure_ascii=False))
+                print(json.dumps({"ok": True, "liked": True, "already_liked": True,
+                                  "use_href": info.get("use_href", ""), "url": info.get("url", "")}, ensure_ascii=False))
                 return
             cx, cy = float(info["x"]), float(info["y"])
             ws.click_xy(cx, cy)
-            time.sleep(0.9)
+            time.sleep(1.0)
             try:
                 after = json.loads(ws.eval(LIKE_JS, timeout=8) or "{}")
             except Exception:
                 after = {}
+            if not after.get("already_liked"):
+                # Retry click once in case modal focus absorbed the first click
+                ws.click_xy(cx, cy)
+                time.sleep(1.0)
+                try:
+                    after = json.loads(ws.eval(LIKE_JS, timeout=8) or "{}")
+                except Exception:
+                    after = {}
+            toggled = bool(after.get("already_liked"))
             print(json.dumps({
-                "ok": True,
-                "liked": bool(after.get("already_liked", True)),
+                "ok": toggled,
+                "liked": toggled,
                 "already_liked": False,
+                "before_href": info.get("use_href", ""),
+                "after_href": after.get("use_href", ""),
+                "reason": "" if toggled else f"click_did_not_toggle (href={after.get('use_href', '')})",
                 "url": after.get("url") or info.get("url", ""),
             }, ensure_ascii=False))
             return
+        if cmd == "send_comment":
+            raw = sys.argv[2] if len(sys.argv) > 2 else ""
+            try:
+                payload = json.loads(base64.b64decode(raw).decode("utf-8"))
+            except Exception as e:
+                print(json.dumps({"ok": False, "sent": False, "error": f"invalid payload: {e}"}, ensure_ascii=False))
+                return
+            target = str(payload.get("target_url") or "").strip()
+            text = str(payload.get("text") or "").strip()
+            kind = str(payload.get("kind") or "comment").strip()
+            parent_id = str(payload.get("parent_id") or "").strip()
+            if not target.startswith("http") or "xiaohongshu.com" not in target:
+                print(json.dumps({"ok": False, "sent": False, "error": "缺少有效的 target_url"}, ensure_ascii=False))
+                return
+            if not text:
+                print(json.dumps({"ok": False, "sent": False, "error": "评论内容为空"}, ensure_ascii=False))
+                return
+            # Navigate to target note if not already open on that note
+            cur_url = ws.eval("location.href") or ""
+            nid_m = re.search(r"/(?:explore|search_result|discovery/item)/([a-f0-9]{16,32})", target, re.I)
+            nid = nid_m.group(1) if nid_m else ""
+            already_on = bool(nid and nid in cur_url and ws.eval("!!document.querySelector('#noteContainer, .note-container, .engage-bar')"))
+            if not already_on:
+                opened_in_page = False
+                if nid:
+                    CLICK_CARD_JS = (
+                        "((nid) => {"
+                        "  const closeBtn = document.querySelector('.close-circle, .close-box, [class*=\"close-mask\"]');"
+                        "  if (closeBtn && closeBtn.getBoundingClientRect().width > 0) closeBtn.click();"
+                        "  const a = [...document.querySelectorAll('a[href]')].find(el => (el.getAttribute('href')||'').includes(nid) && el.getBoundingClientRect().width > 20 && el.getBoundingClientRect().height > 20);"
+                        "  if (!a) return JSON.stringify({ok:false});"
+                        "  a.scrollIntoView({block:'center'});"
+                        "  const r = a.getBoundingClientRect();"
+                        "  return JSON.stringify({ok:true, x:r.left+r.width/2, y:r.top+r.height/2});"
+                        f"}})({json.dumps(nid)})"
+                    )
+                    try:
+                        cpos = json.loads(ws.eval(CLICK_CARD_JS, timeout=6) or "{}")
+                        if cpos.get("ok"):
+                            time.sleep(0.25)
+                            ws.click_xy(cpos["x"], cpos["y"])
+                            time.sleep(2.4)
+                            opened_in_page = True
+                    except Exception:
+                        pass
+                if not opened_in_page:
+                    try:
+                        ws.call("Page.navigate", {"url": target}, timeout=16)
+                    except Exception as e:
+                        print(json.dumps({"ok": False, "sent": False, "error": f"打开笔记失败: {e}"}, ensure_ascii=False))
+                        return
+                    time.sleep(3.0)
+            snap = _probe_state(ws)
+            st = _classify_snap(snap)
+            if st == "unavailable":
+                try:
+                    ws.eval("(() => { try { history.back(); } catch(_) {} })()", timeout=4)
+                except Exception:
+                    pass
+                print(json.dumps({"ok": False, "sent": False, "state": "unavailable", "url": snap.get("url", target),
+                                  "error": "目标笔记暂时无法浏览（404 / 仅限App查看 / 链接 token 已失效）"}, ensure_ascii=False))
+                return
+            if st != "ok":
+                print(json.dumps({"ok": False, "sent": False, "state": st, "url": snap.get("url", target),
+                                  "alerts": snap.get("alerts") or [], "error": f"页面状态异常: {st}"}, ensure_ascii=False))
+                return
+            # If replying to a specific comment, click its 回复 button first
+            if kind == "reply" and parent_id:
+                REPLY_BTN_JS = (
+                    "((pid) => {"
+                    "  const row = document.getElementById('comment-' + pid) || document.querySelector('[id*=\"' + pid + '\"]');"
+                    "  if (!row) return JSON.stringify({ok:false, reason:'comment_not_found'});"
+                    "  row.scrollIntoView({block:'center'});"
+                    "  const btn = row.querySelector('.reply, .reply-icon, [class*=\"reply\"]') || [...row.querySelectorAll('span,div,button')].find(x => (x.innerText||'').trim()==='回复');"
+                    "  if (!btn) return JSON.stringify({ok:false, reason:'reply_btn_not_found'});"
+                    "  const r = btn.getBoundingClientRect();"
+                    "  return JSON.stringify({ok:true, x:Math.round(r.left+r.width/2), y:Math.round(r.top+r.height/2)});"
+                    f"}})({json.dumps(parent_id)})"
+                )
+                rpos = json.loads(ws.eval(REPLY_BTN_JS, timeout=6) or "{}")
+                if not rpos.get("ok"):
+                    print(json.dumps({"ok": False, "sent": False, "error": f"找不到目标回复评论 ({rpos.get('reason', '')})"}, ensure_ascii=False))
+                    return
+                ws.click_xy(rpos["x"], rpos["y"])
+                time.sleep(0.6)
+            # Activate comment input box
+            ACTIVATE_BOX_JS = r"""
+            (() => {
+              const vis = el => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                const cs = getComputedStyle(el);
+                return r.width > 12 && r.height > 12 && cs.visibility !== 'hidden' && cs.display !== 'none';
+              };
+              const scope = document.querySelector('#noteContainer, .note-container, .engage-bar-container, .engage-bar') || document;
+              const trigger = scope.querySelector('.engage-bar .inner-when-not-active, .inner-when-not-active, .not-active');
+              if (vis(trigger)) {
+                const r = trigger.getBoundingClientRect();
+                return JSON.stringify({ok: true, mode: 'trigger', x: Math.round(r.left+r.width/2), y: Math.round(r.top+r.height/2)});
+              }
+              const ta = scope.querySelector('#content-textarea, p.content-input[contenteditable="true"], [contenteditable="true"]');
+              if (vis(ta)) {
+                const r = ta.getBoundingClientRect();
+                return JSON.stringify({ok: true, mode: 'textarea', x: Math.round(r.left+r.width/2), y: Math.round(r.top+r.height/2)});
+              }
+              return JSON.stringify({ok: false, reason: 'comment_box_not_found'});
+            })()
+            """
+            bpos = json.loads(ws.eval(ACTIVATE_BOX_JS, timeout=8) or "{}")
+            if not bpos.get("ok"):
+                print(json.dumps({"ok": False, "sent": False, "error": "找不到评论输入框（可能该笔记已关闭评论）"}, ensure_ascii=False))
+                return
+            ws.click_xy(bpos["x"], bpos["y"])
+            time.sleep(0.55)
+            # Ensure #content-textarea is focused, clear any leftover, insert exact approved text
+            TA_POS_JS = r"""
+            (() => {
+              const ta = document.querySelector('#content-textarea, p.content-input[contenteditable="true"], .engage-bar [contenteditable="true"]');
+              if (!ta) return JSON.stringify({ok: false});
+              ta.focus();
+              const r = ta.getBoundingClientRect();
+              return JSON.stringify({ok: true, x: Math.round(r.left+Math.min(40, r.width/2)), y: Math.round(r.top+r.height/2), cur: (ta.innerText||'').trim()});
+            })()
+            """
+            tpos = json.loads(ws.eval(TA_POS_JS, timeout=6) or "{}")
+            if not tpos.get("ok"):
+                print(json.dumps({"ok": False, "sent": False, "error": "评论输入区未激活"}, ensure_ascii=False))
+                return
+            ws.click_xy(tpos["x"], tpos["y"])
+            time.sleep(0.15)
+            if tpos.get("cur"):
+                ws.select_all_delete()
+            ws.insert_text(text)
+            time.sleep(0.5)
+            got_txt = (ws.eval("(() => (document.querySelector('#content-textarea, p.content-input[contenteditable=\"true\"]')?.innerText || '').trim())()") or "").strip()
+            if not got_txt:
+                print(json.dumps({"ok": False, "sent": False, "error": "评论文字未能输入到输入框"}, ensure_ascii=False))
+                return
+            # Locate and click enabled 发送 button
+            SEND_BTN_JS = r"""
+            (() => {
+              const scope = document.querySelector('.engage-bar-container, .engage-bar, #noteContainer') || document;
+              const btns = [...scope.querySelectorAll('button, .btn')].filter(b => {
+                const r = b.getBoundingClientRect();
+                const t = (b.innerText || '').replace(/\s+/g, '');
+                return r.width > 20 && r.height > 14 && (t === '发送' || /\bsubmit\b/.test(b.className || ''));
+              });
+              if (!btns.length) return JSON.stringify({ok: false, reason: 'send_btn_not_found'});
+              const b = btns[0];
+              const disabled = !!b.disabled || b.getAttribute('aria-disabled') === 'true' || /\bgray\b|\bdisabled\b/.test(b.className || '');
+              const r = b.getBoundingClientRect();
+              return JSON.stringify({ok: true, disabled, x: Math.round(r.left+r.width/2), y: Math.round(r.top+r.height/2)});
+            })()
+            """
+            spos = json.loads(ws.eval(SEND_BTN_JS, timeout=6) or "{}")
+            if not spos.get("ok") or spos.get("disabled"):
+                time.sleep(0.6)
+                spos = json.loads(ws.eval(SEND_BTN_JS, timeout=6) or "{}")
+            if not spos.get("ok") or spos.get("disabled"):
+                print(json.dumps({"ok": False, "sent": False, "error": "发送按钮不可用或未找到"}, ensure_ascii=False))
+                return
+            ws.click_xy(spos["x"], spos["y"])
+            # Wait and verify comment appeared in DOM (or input cleared with no error toast)
+            norm_needle = re.sub(r"\s+", "", text)[:16]
+            verified = False
+            cleared = False
+            toast = ""
+            snap_after = {}
+            st_after = "ok"
+            for _ in range(5):
+                time.sleep(1.0)
+                snap_after = _probe_state(ws)
+                st_after = _classify_snap(snap_after)
+                if st_after in ("captcha", "verify", "rate_limit", "account_warning"):
+                    print(json.dumps({"ok": False, "sent": True, "verified": False, "state": st_after,
+                                      "alerts": snap_after.get("alerts") or [], "error": f"发送后触发 {st_after}"}, ensure_ascii=False))
+                    return
+                alerts_txt = " ".join(snap_after.get("alerts") or [])
+                if any(k in alerts_txt for k in ("失败", "违规", "禁言", "频繁", "敏感", "不能")):
+                    toast = alerts_txt[:160]
+                    print(json.dumps({"ok": False, "sent": False, "verified": False, "toast": toast,
+                                      "error": f"小红书提示：{toast}"}, ensure_ascii=False))
+                    return
+                dom_check = json.loads(ws.eval(
+                    f"(() => {{"
+                    f"  const needle = {json.dumps(norm_needle)};"
+                    f"  const items = [...document.querySelectorAll('.comment-item .content, .note-text, [class*=\"comment\"] .content')].map(x => (x.innerText||'').replace(/\\s+/g,''));"
+                    f"  const found = !!needle && items.some(s => s.includes(needle));"
+                    f"  const ta = document.querySelector('#content-textarea');"
+                    f"  const empty = !ta || !(ta.innerText || '').trim();"
+                    f"  return JSON.stringify({{found, empty}});"
+                    f"}})()"
+                ) or "{}")
+                if dom_check.get("found"):
+                    verified = True
+                    cleared = True
+                    break
+                if dom_check.get("empty"):
+                    cleared = True
+            print(json.dumps({
+                "ok": bool(verified or cleared),
+                "sent": bool(verified or cleared),
+                "verified": bool(verified),
+                "cleared": bool(cleared),
+                "url": snap_after.get("url") or target,
+                "toast": toast,
+            }, ensure_ascii=False))
+            return
     if cmd != "state":
-        print(json.dumps({"error": "usage: probe.py [state|state_main|nav_main|feed|click_like|open|publish|wf_upload|wf_fill|wf_submit|check_manage]"}))
+        print(json.dumps({"error": "usage: probe.py [state|state_main|nav_main|feed|click_like|send_comment|open|publish|wf_upload|wf_fill|wf_submit|check_manage]"}))
         return
 
     try:

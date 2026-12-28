@@ -36,6 +36,8 @@ class Guarded(APIRoute):
             except (Manual, Rejected, ValueError) as e:
                 raise HTTPException(409, str(e)[:240] if type(e) in (Manual, Rejected, ValueError) else "输入格式不正确") from None
             except Exception:
+                import logging as _logging
+                _logging.getLogger("aiw.social").exception("social route failed: %s", request.url.path)
                 raise HTTPException(502, "上游任务失败，请检查模型、权限或账号状态") from None
         return run
 
@@ -74,10 +76,17 @@ class Plan(Form):
     style: str = Field(default="", max_length=24)
     cover_title: str = Field(default="", max_length=60)
     cta_label: str = Field(default="评论区聊聊", max_length=20)
+    xhs_format: str = Field(default="auto", max_length=24)
+    xhs_style: str = Field(default="auto", max_length=24)
+    viral_id: str = Field(default="", max_length=32)
 
 
 class Restyle(Form):
-    style: Literal["auto", "editorial", "cinema", "magazine", "highlight", "gallery", "minimal"] = "auto"
+    style: Literal[
+        "auto", "viral_clone",
+        "editorial", "cinema", "magazine", "highlight", "gallery", "minimal",
+        "apple_memo", "magazine_ink", "obsidian_gold", "cobalt_bauhaus", "film_diary", "warm_editorial",
+    ] = "auto"
     cover_title: str = Field(default="", max_length=60)
     cta_question: str = Field(default="", max_length=60)
     cta_label: str = Field(default="评论区聊聊", max_length=20)
@@ -92,6 +101,10 @@ class InlineEdit(Form):
     title: str = Field(min_length=1, max_length=120)
     text: str = Field(min_length=1, max_length=16000)
     kind: Literal["", "post", "draft"] = ""
+
+
+class AssetsEdit(Form):
+    assets: list[str] = Field(min_length=1, max_length=18)
 
 
 class ScheduleBody(Form):
@@ -157,6 +170,7 @@ def mount(app, auth, chat):
                         "total": total,
                         "updated_at": trow.get("updated_at") or 0,
                     }
+        from . import viral as _viral
         return {"accounts": [service.public(x) for x in aa], "account": aid,
                 "machines": [{"id": m["id"], "name": m["name"], "provider": m.get("provider") or ""} for m in s.machines()],
                 "jobs": jobs, "comments": service.comments(aid),
@@ -164,6 +178,7 @@ def mount(app, auth, chat):
                 "runs": s._x("SELECT * FROM social_runs WHERE account=? ORDER BY created_at DESC LIMIT 30", (aid,)),
                 "watches": s._x("SELECT * FROM social_watches WHERE account=?", (aid,)),
                 "scheduler": state.settings.scheduler_enabled,
+                "viral_refs": _viral.list_viral_refs(s, aid) if (a and a["platform"] == "xhs") else [],
                 "report": service.report(a, time.time()) if a else {}}
 
     @router.post("/accounts")
@@ -181,6 +196,50 @@ def mount(app, auth, chat):
             raise ValueError("请先处理排期和审核中的任务，再更换应用")
         s.kv_set("social_oauth:"+aid, None)
         service.channels.connect(a, body.client, body.secret.get_secret_value())
+        return {"ok": True}
+
+    @router.post("/accounts/{aid}/sync-metrics")
+    async def sync_metrics(aid: str):
+        a = service.account(aid)
+        warn = await service.gather_metrics(a, time.time())
+        return {"ok": True, "warning": warn or "", "report": service.report(a, time.time())}
+
+    @router.post("/accounts/{aid}/review")
+    async def run_review(aid: str, body: dict | None = None):
+        b = body or {}
+        auto_apply = bool(b.get("auto_apply", True))
+        return await service.run_weekly_review(aid, time.time(), auto_apply=auto_apply)
+
+    @router.post("/accounts/{aid}/review/apply")
+    async def apply_review(aid: str, body: dict | None = None):
+        b = body or {}
+        return {
+            "ok": True,
+            "applied": service.apply_weekly_review(
+                aid,
+                apply_topics=bool(b.get("apply_topics", True)),
+                apply_creation=bool(b.get("apply_creation", True)),
+                apply_nurture=bool(b.get("apply_nurture", True)),
+                apply_knowledge=bool(b.get("apply_knowledge", True)),
+            ),
+            "report": service.report(service.account(aid), time.time()),
+        }
+
+    @router.post("/accounts/{aid}/viral-scan")
+    async def viral_scan(aid: str, body: dict | None = None):
+        b = body or {}
+        return await service.scan_viral(
+            aid,
+            keyword=str(b.get("keyword") or "").strip(),
+            topic=str(b.get("topic") or "").strip(),
+            limit=max(1, min(int(b.get("limit") or 3), 4)),
+        )
+
+    @router.delete("/accounts/{aid}/viral/{vid}")
+    async def viral_delete(aid: str, vid: str):
+        from . import viral as _viral
+        service.account(aid)
+        _viral.delete_viral_ref(s, aid, vid)
         return {"ok": True}
 
     @router.post("/accounts/{aid}/probe")
@@ -333,6 +392,7 @@ def mount(app, auth, chat):
                 j = await service.generate(
                     a, body.topic, body.source, body.due, campaign,
                     style=body.style, cover_title=body.cover_title, cta_label=body.cta_label,
+                    xhs_format=body.xhs_format, xhs_style=body.xhs_style, viral_id=body.viral_id,
                 )
                 results.append({"account": a["name"], "id": j["id"], "note": j.get("note") or ""})
             except Exception as e:
@@ -362,6 +422,10 @@ def mount(app, auth, chat):
     @router.put("/jobs/{jid}/inline")
     async def inline_edit_job(jid: str, body: InlineEdit):
         return service.inline_edit(jid, title=body.title, text=body.text, kind=body.kind)
+
+    @router.put("/jobs/{jid}/assets")
+    async def edit_job_assets(jid: str, body: AssetsEdit):
+        return service.update_assets(jid, body.assets)
 
     @router.post("/jobs/{jid}/publish-now")
     async def publish_now_job(jid: str):

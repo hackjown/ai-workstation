@@ -22,6 +22,45 @@ const socialOpen = (() => {
     gallery:"极简画廊线框（细白描双线框 + 雅致宋体）",
     minimal:"极简纯净电影（无装饰轻盈宋体 + 纯净字幕）"
   };
+  const xhsFormats = {
+    auto:"AI 智能多形式轮换（图文/全文字/全图为主·偶尔视频）",
+    photo_story:"全图实景组图（3–4 张电影/胶片氛围摄影）",
+    text_card:"全文字大字报 / 备忘录（高冲击纯排版·无配图）",
+    carousel_guide:"多图干货卡片（封面 + 重点拆解）",
+    diary_note:"极简氛围单图 + 走心第一人称长文",
+    short_video:"偶尔口播短视频（20 秒真人出镜·低频穿插）"
+  };
+  const xhsFmtShort = {
+    photo_story:"全图实景",
+    text_card:"全文字大字报",
+    carousel_guide:"干货卡片",
+    diary_note:"极简单图",
+    short_video:"口播短视频"
+  };
+  const xhsStyles = {
+    auto:"AI 智能匹配（有爆款原图则真复刻画风，否则多风格轮换）",
+    viral_clone:"真·复刻原爆款画风与结构（AI 看图直出同款）",
+    apple_memo:"苹果备忘录极简风（纯白+黄荧光高亮）",
+    magazine_ink:"静奢报刊杂志风（墨绿刊头+新闻纸格）",
+    obsidian_gold:"黑金高净值质感风（曜石黑+香槟金）",
+    cobalt_bauhaus:"克莱因蓝包豪斯风（深海蓝+现代几何）",
+    film_diary:"胶片电影日记风（35mm 白边相框）",
+    warm_editorial:"暖米手账画册风（温润米纸+琥珀）"
+  };
+  const xhsStyleShort = {
+    viral_clone:"真·复刻原爆款画风",
+    apple_memo:"苹果备忘录风",
+    magazine_ink:"静奢报刊风",
+    obsidian_gold:"黑金高净值风",
+    cobalt_bauhaus:"克莱因蓝风",
+    film_diary:"胶片日记风",
+    warm_editorial:"暖米画册风"
+  };
+  const viralRenderLabel = {
+    ai_native_clone:"AI 看图直出同款画风",
+    pure_photo_clone:"纯实拍同色调复刻",
+    pure_memo_clone:"无框纯文字备忘录复刻"
+  };
 
   const e = esc, req = (method,p="",body) => api(method,path+p,body);
   const date = ts => ts ? new Date(ts*1000).toLocaleString("zh-CN",{hour12:false}) : "—";
@@ -68,7 +107,7 @@ const socialOpen = (() => {
   };
 
   let root, data, a, xhsData=null, curPlat="douyin", tab="studio", stage="drafts", fresh=false, showCreate=false, createMode="ai",
-      ideas=[], timer=null, pollTimer=null, busy=false, openSchedId="";
+      ideas=[], timer=null, pollTimer=null, busy=false, openSchedId="", selViralId="", selXhsFmt="auto", selXhsStyle="auto";
 
   const q = s => root?.querySelector(s);
   const job = id => (data?.jobs||[]).find(j=>j.id===id);
@@ -220,6 +259,11 @@ const socialOpen = (() => {
   /* Creation panel (AI Studio or Manual) */
   function createPanel() {
     if(!showCreate) return "";
+    const vrefs=data?.viral_refs||[];
+    const viralOpts=Object.fromEntries([
+      ["","自动匹配未复刻的爆款基因（无则按智能轮换）"],
+      ...vrefs.map(r=>[r.id,`${xhsFmtShort[r.format]||r.format} · ${xhsStyleShort[r.visual_style]||r.visual_style}｜${(r.ref_title||"").slice(0,22)}${r.likes?` (${r.likes}赞)`:""}`])
+    ]);
     return `<section class="soc-card" style="border-color:var(--acc)">
       <div class="soc-card-hd">
         <h3>${createMode==="ai"?"新建作品（AI 选题制作）":"手写新建作品"}</h3>
@@ -234,14 +278,20 @@ const socialOpen = (() => {
         ${line("选题参考",choices(btn("ideas","查看 AI 资讯热点")+btn("pick","采用推荐选题"))+'<div id="socialTrends"></div>')}
         ${field("topic","选题","","text","","留空自动从账号选题库挑选最佳选题")}
         ${area("source","创作资料（可选）","",3,"补充具体事实、经历或参考要点")}
+        ${a.platform==="xhs"?`
+          ${line("小红书帖子形式",`<select aria-label="小红书帖子形式" name="xhs_format">${opt(xhsFormats,selXhsFmt||"auto")}</select>`,"智能轮换会自动在全图实景 / 全文字大字报 / 干货卡片 / 极简单图间切换，口播视频默认低频克制")}
+          ${line("视觉风格模板",`<select aria-label="视觉风格模板" name="xhs_style">${opt(xhsStyles,selXhsStyle||"auto")}</select>`,"成稿后可在待精修区 1 秒免积分任意切换 6 套独特风格")}
+          ${vrefs.length?line("对标爆款经验",`<select aria-label="对标爆款经验" name="viral_id">${opt(viralOpts,selViralId||"")}</select>`,"只学习爆款的形式、标题钩子与叙事节奏，100% 原创写我方题材"):""}
+          ${field("cover_title","封面大标题（可选）","","text","maxlength=40","留空自动提炼吸睛封面金句")}
+        `:""}
         ${a.platform==="douyin"?line("封面与字幕风格",`<select aria-label="封面与字幕风格" name="style">${opt(vstyles,a.video_style||"auto")}</select>`,"生成后可在工作台 3 秒免积分任意切换 6 套风格")+field("cover_title","封面大标题（可选）","","text","maxlength=60","留空自动用标题；可填更简短吸睛的封面金句")+field("cta_label","结尾互动按钮","评论区聊聊","text","maxlength=16"):""}
         <div id="socGenProgress" hidden>
           <div class="soc-gen-steps">
             ${a.platform==="xhs"
               ?`<div class="soc-gen-step" data-gs="1">1. 联网查实操攻略</div>
-                <div class="soc-gen-step" data-gs="2">2. 写深度图文+逻辑质检</div>
-                <div class="soc-gen-step" data-gs="3">3. 生成 3:4 封面实景图</div>
-                <div class="soc-gen-step" data-gs="4">4. 排版 4–6 页干货卡片</div>`
+                <div class="soc-gen-step" data-gs="2">2. 按选定形式写稿+质检</div>
+                <div class="soc-gen-step" data-gs="3">3. 生成实景素材 / 排版</div>
+                <div class="soc-gen-step" data-gs="4">4. 保存待精修作品</div>`
               :a.platform==="wechat"
               ?`<div class="soc-gen-step" data-gs="1">1. 联网调研实操资料</div>
                 <div class="soc-gen-step" data-gs="2">2. 撰写长文+逻辑质检</div>
@@ -265,12 +315,49 @@ const socialOpen = (() => {
     </section>`;
   }
 
+  /* Compact thumbnail strip + upload/replace/delete/set-cover controls for editable drafts */
+  function assetEditor(j) {
+    const id=j.id, list=j.assets||[];
+    const hasMp4=list.some(k=>k.endsWith(".mp4"));
+    if(hasMp4){
+      return `<div class="soc-row" style="margin-top:6px;gap:6px">
+        <button type="button" class="btn sm" data-op="asset_replace_vid" data-id="${e(id)}">上传替换视频</button>
+        <input type="file" hidden accept="video/mp4" data-asset-file="replace_vid" data-id="${e(id)}">
+      </div>`;
+    }
+    const canDel=list.length>1;
+    const thumbs=list.map((k,i)=>{
+      const src=path+"/assets/"+encodeURIComponent(k);
+      return `<div style="position:relative;width:54px;flex:0 0 54px;border-radius:7px;overflow:hidden;border:1px solid var(--bd);background:rgba(255,255,255,.03)">
+        <img src="${src}" alt="图 ${i+1}" data-op="asset_jump" data-id="${e(id)}" data-idx="${i}" style="width:54px;height:72px;object-fit:cover;display:block;cursor:pointer">
+        <span style="position:absolute;left:3px;top:3px;font-size:10px;line-height:1;padding:2px 4px;border-radius:4px;background:rgba(0,0,0,.72);color:#fff">${i===0?"封面":"#"+(i+1)}</span>
+        ${canDel?`<button type="button" title="删除第 ${i+1} 张" data-op="asset_del" data-id="${e(id)}" data-idx="${i}" style="position:absolute;right:2px;top:2px;width:18px;height:18px;border:none;border-radius:99px;background:rgba(190,38,38,.9);color:#fff;font-size:12px;line-height:1;cursor:pointer;padding:0;display:flex;align-items:center;justify-content:center">×</button>`:""}
+        ${i>0?`<button type="button" title="设为第1张封面" data-op="asset_cover" data-id="${e(id)}" data-idx="${i}" style="position:absolute;left:0;right:0;bottom:0;border:none;background:rgba(0,0,0,.68);color:#f3d299;font-size:10px;line-height:1.5;cursor:pointer;padding:1px 0">设封面</button>`:""}
+      </div>`;
+    }).join("");
+    return `<div style="margin-top:8px;display:flex;flex-direction:column;gap:6px">
+      ${list.length?`<div style="display:flex;gap:6px;flex-wrap:wrap">${thumbs}</div>`:""}
+      <div class="soc-row" style="gap:6px;flex-wrap:wrap">
+        <button type="button" class="btn sm" data-op="asset_add" data-id="${e(id)}">+ 上传图片</button>
+        ${list.length?`<button type="button" class="btn sm" data-op="asset_replace" data-id="${e(id)}">替换当前图</button>`:""}
+        <input type="file" hidden accept="image/jpeg,image/png,image/webp" multiple data-asset-file="add" data-id="${e(id)}">
+        <input type="file" hidden accept="image/jpeg,image/png,image/webp" data-asset-file="replace" data-id="${e(id)}">
+      </div>
+    </div>`;
+  }
+
   /* Unified Studio card for editable drafts (待精修) */
   function editableCard(j) {
     const id=j.id, s=j.status;
     const hasMp4=(j.assets||[]).some(k=>k.endsWith(".mp4"));
     const curStyle=j.receipt?.video_style||"";
-    const styleLabel=curStyle?(vstyles[curStyle]||curStyle).split("（")[0]:"";
+    const curXhsFmt=j.receipt?.xhs_format||"";
+    const curXhsStyle=j.receipt?.xhs_visual_style||"";
+    const viralInfo=j.receipt?.viral_ref||null;
+    const styleLabel=hasMp4
+      ?(curStyle?(vstyles[curStyle]||curStyle).split("（")[0]:"")
+      :(curXhsStyle?(xhsStyleShort[curXhsStyle]||curXhsStyle):"");
+    const fmtLabel=curXhsFmt?(xhsFmtShort[curXhsFmt]||curXhsFmt):"";
     const tags=tagsOf(j.text), body=bodyOf(j.text);
     const showSched=openSchedId===id;
     const defaultSched=localTime(Math.floor(Date.now()/1000)+3600);
@@ -278,14 +365,32 @@ const socialOpen = (() => {
     const platName=platform[a.platform]||"平台";
     return `<article class="soc-card" data-card="${e(id)}">
       <div class="soc-card-hd">
-        ${tag(states[s])}${styleLabel?tag(styleLabel):""}${(j.assets||[]).length>1?tag(`${j.assets.length} 张图集`):""}${(j.receipt?.research_queries||[]).length?tag("已联网核实"):""}
+        ${tag(states[s])}${fmtLabel?tag(fmtLabel):""}${styleLabel?tag(styleLabel):""}${(j.assets||[]).length>1?tag(`${j.assets.length} 张图集`):""}${(j.receipt?.research_queries||[]).length?tag("已联网核实"):""}${viralInfo?.ref_title?tag("复刻爆款风格"):""}
         <h3>${e(j.title||kinds[j.kind])}</h3>
         <small class="soc-push">${kinds[j.kind]} · 更新于 ${date(j.updated||j.created_at)}</small>
       </div>
+      ${viralInfo?.ref_title?(()=>{
+        const covUrl=viralInfo.ref_cover_asset?(path+"/assets/"+encodeURIComponent(viralInfo.ref_cover_asset)):"";
+        const isClone=j.receipt?.render_engine==="ai_native_viral_clone"||curXhsStyle==="viral_clone";
+        return `<div style="display:flex;gap:10px;align-items:center;font-size:12.5px;color:var(--mute);background:rgba(255,255,255,.025);border:1px solid var(--bd);border-radius:8px;padding:8px 11px">
+          ${covUrl?`<div class="soc-carousel-wrap" data-imgs="${e(JSON.stringify([covUrl]))}" style="flex:0 0 46px"><img src="${covUrl}" alt="原爆款封面" data-op="zoom" data-idx="0" style="width:46px;height:62px;object-fit:cover;border-radius:6px;cursor:zoom-in;border:1px solid var(--bd)"></div>`:""}
+          <div style="flex:1;min-width:0;line-height:1.5">
+            <div class="soc-row" style="gap:6px;flex-wrap:wrap">
+              <span>对标爆款：</span><b style="color:var(--fg)">${e(viralInfo.ref_title)}</b>
+              ${viralInfo.viral_tier?tag(viralInfo.viral_tier):""}
+              ${viralInfo.likes?`<small style="color:var(--acc);font-weight:600">${e(viralInfo.likes)} 赞${viralInfo.collects?` · ${e(viralInfo.collects)} 藏`:""}</small>`:""}
+              ${tag(isClone?"AI 看图直出原爆款画风":"无框预设风格排版")}
+              ${viralInfo.ref_url?`<a href="${e(viralInfo.ref_url)}" target="_blank" rel="noopener" style="color:var(--acc);font-weight:600;text-decoration:underline;margin-left:auto">打开原爆款帖子对比 ↗</a>`:""}
+            </div>
+            ${viralInfo.why_viral?`<div style="margin-top:2px;font-size:12px">${e(viralInfo.why_viral)}</div>`:""}
+          </div>
+        </div>`;
+      })():""}
       ${j.note?`<p class="soc-warn">${e(j.note)}</p>`:""}
       <div class="soc-split">
         <div class="soc-media">
           ${mediaEl(j.assets,false)}
+          ${assetEditor(j)}
           ${hasMp4?`<details style="margin-top:4px"><summary>换封面风格 / 标题（3 秒免积分）</summary>
             <form data-form="restyle" data-id="${e(id)}" class="soc-editor" style="margin-top:8px">
               <div class="soc-field"><label>风格模板</label><select name="style">${opt(vstyles,curStyle||"auto")}</select></div>
@@ -293,7 +398,12 @@ const socialOpen = (() => {
               <div class="soc-field"><label>结尾问句（留空自动）</label><input name="cta_question" value="${e(j.receipt?.cta_question||"")}" maxlength="60"></div>
               <div class="soc-field"><label>结尾按钮</label><input name="cta_label" value="${e(j.receipt?.cta_label||"评论区聊聊")}" maxlength="16"></div>
               <button class="btn sm primary" type="submit">立即 3 秒重压</button>
-            </form></details>`:""}
+            </form></details>`:(a.platform==="xhs"?`<details style="margin-top:4px"><summary>换视觉风格 / 封面标题（1 秒免积分）</summary>
+            <form data-form="restyle" data-id="${e(id)}" class="soc-editor" style="margin-top:8px">
+              <div class="soc-field"><label>视觉风格</label><select name="style">${opt(xhsStyles,curXhsStyle||"auto")}</select></div>
+              <div class="soc-field"><label>封面大标题</label><input name="cover_title" value="${e(j.receipt?.xhs_cover_title||j.title)}" maxlength="40"></div>
+              <button class="btn sm primary" type="submit">立即 1 秒换风格</button>
+            </form></details>`:"")}
         </div>
         <form class="soc-editor" data-form="inline" data-id="${e(id)}">
           <div class="soc-field">
@@ -342,6 +452,7 @@ const socialOpen = (() => {
     const tags=tagsOf(j.text), body=bodyOf(j.text);
     const styleLabel=j.receipt?.video_style?(vstyles[j.receipt.video_style]||j.receipt.video_style).split("（")[0]:"";
     const pubUrl=j.receipt?.url||"";
+    const viralInfo=j.receipt?.viral_ref||null;
     const mstr=Object.entries(labels).filter(([k])=>j.metrics?.[k]!=null).map(([k,t])=>`${t} ${j.metrics[k]}`).join(" · ");
     return `<article class="soc-card" data-card="${e(id)}">
       <div class="soc-card-hd">
@@ -349,6 +460,7 @@ const socialOpen = (() => {
         <h3>${e(j.title||kinds[j.kind])}</h3>
         <small class="soc-push">${s==="scheduled"?"计划于 "+date(j.due):"更新于 "+date(j.updated||j.created_at)}</small>
       </div>
+      ${viralInfo?.ref_title?`<div class="soc-row" style="font-size:12px;color:var(--mute);padding:6px 10px;border:1px solid var(--bd);border-radius:8px"><span>对标爆款：<b>${e(viralInfo.ref_title)}</b>${viralInfo.likes?` (${e(viralInfo.likes)}赞)`:""}</span><span class="soc-push"></span>${viralInfo.ref_url?`<a href="${e(viralInfo.ref_url)}" target="_blank" rel="noopener" style="color:var(--acc);text-decoration:underline">打开原帖 ↗</a>`:""}</div>`:""}
       ${s!=="scheduled"?stepper(j):""}
       ${j.note?`<div class="soc-warn"><b>${isVerify?"需要你在本地 VM 完成验证":"提示"}</b>：${e(j.note)}${j.receipt?.verify_detail?`<div style="margin-top:4px;opacity:.9;font-size:12px">页面提示：${e(j.receipt.verify_detail)}</div>`:""}</div>`:""}
       ${s==="uncertain"&&!j.note&&j.receipt?.evidence?`<div class="soc-warn">${e(j.receipt.evidence)}</div>`:""}
@@ -379,14 +491,21 @@ const socialOpen = (() => {
   function xhsNurtureStrip() {
     if(a?.platform!=="xhs") return "";
     const o=xhsData;
-    const s=o?.settings||{enabled:false,caps:{like:30,comment:8,reply:20},actions:{like:true,comment:true,reply:true},window:{start:"09:00",end:"22:00"}};
+    const s=o?.settings||{enabled:false,caps:{like:30,comment:8,reply:20},actions:{like:true,comment:true,reply:true},window:{start:"09:30",end:"22:30"},schedule:{sessions_min:4,sessions_max:7,float_min:55,float_max:90}};
     const c=o?.counts||{like:0,comment:0,reply:0};
+    const b=o?.daily_budget||s.caps||{like:30,comment:8,reply:20};
     const p=o?.pause;
     const act=o?.active_task||null;
     const actLabels={running:"养号运行中",queued:"养号排队中",waiting:"养号等待中",waiting_input:"养号等待处理",waiting_confirm:"养号待确认",takeover:"养号等待接管"};
-    const next=(o?.next_runs||[]).slice(0,3).map(t=>new Date(t*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})).join("、");
+    const next=(o?.next_runs||[]).slice(0,6).map(t=>new Date(t*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})).join("、");
     const pend=(o?.pending||[]).length;
     const chip=p?tag("风控暂停中"):(act?`<span class="soc-live-pill"><span class="soc-live-dot"></span><span>${e(actLabels[act.status]||"养号运行中")}${act.step?` · 第 ${act.step} 步`:""}</span></span>`:(s.enabled?tag("自动养号开启"):tag("手动养号")));
+    const fmtQ=(done,target,cap)=>target&&target<cap?`<b>${done||0}/${target}</b> <small>(上限${cap})</small>`:`<b>${done||0}/${cap}</b>`;
+    const schedTxt=act
+      ?`当前任务 ${e(act.id)}（启动于 ${date(act.started_at)}），页面自动刷新进度`
+      :(s.enabled
+        ?(next?`今日随机分 ${o?.sessions_today||((o?.sessions_done||0)+(o?.next_runs||[]).length)} 批 · 剩余时段：${next}`:"今日随机养号批次已完成")
+        :"定时养号未开启（可点右侧手动跑或去配置开启）");
     return `<section class="soc-card" style="padding:12px 16px;gap:10px">
       <div class="soc-row">
         <strong>互动养号（点赞 / 评论别人 / 浏览）</strong>${chip}
@@ -397,12 +516,62 @@ const socialOpen = (() => {
         ${btn("nav","配置养号","account")}
       </div>
       <div class="soc-row" style="font-size:13px;color:var(--mute);gap:14px">
-        <span>今日点赞 <b>${c.like||0}/${s.caps?.like??30}</b></span>
-        <span>评论别人 <b>${c.comment||0}/${s.caps?.comment??8}</b></span>
-        <span>回复评论 <b>${c.reply||0}/${s.caps?.reply??20}</b></span>
-        <span>${act?`当前任务 ${e(act.id)}（启动于 ${date(act.started_at)}），页面自动刷新进度`:(s.enabled?(next?"下次自动："+next:"今日计划已完成"):"定时养号未开启（可点右侧手动跑或去配置开启）")}</span>
+        <span>今日点赞 ${fmtQ(c.like,b.like,s.caps?.like??30)}</span>
+        <span>评论别人 ${fmtQ(c.comment,b.comment,s.caps?.comment??8)}</span>
+        <span>回复评论 ${fmtQ(c.reply,b.reply,s.caps?.reply??20)}</span>
+        <span>${schedTxt}</span>
       </div>
       ${o?.nurture_note?`<div class="soc-warn" style="margin:0">${e(o.nurture_note)}</div>`:""}
+    </section>`;
+  }
+
+  function xhsViralRadar() {
+    if(a?.platform!=="xhs") return "";
+    const refs=data?.viral_refs||[];
+    return `<section class="soc-card" style="padding:12px 16px;gap:10px">
+      <div class="soc-row">
+        <strong>爆款雷达 · 按「最多点赞」抓真爆款 &amp; 看图复刻画风</strong>
+        ${tag(refs.length?`已沉淀 ${refs.length} 套爆款基因`:"待抓取")}
+        <span class="soc-push"></span>
+        <form data-form="viral_scan" class="soc-row" style="gap:8px;margin:0">
+          <input name="keyword" type="text" placeholder="建议输大词抓千赞爆款，如：香港体检 / 香港银行卡" style="width:270px;padding:6px 10px;font-size:12.5px">
+          <button type="submit" class="btn sm primary">按最多点赞抓爆款</button>
+        </form>
+      </div>
+      ${refs.length?`<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:10px">
+        ${refs.slice(0,6).map(r=>{
+          const covUrl=r.ref_cover_asset?(path+"/assets/"+encodeURIComponent(r.ref_cover_asset)):"";
+          const tier=r.viral_tier||(r.likes>=1000?"千赞爆款":(r.likes>=300?"高赞爆款":(r.likes>=100?"百赞热帖":"低赞参考")));
+          const rmodeTxt=viralRenderLabel[r.render_mode]||(covUrl?"AI 看图直出同款画风":(xhsStyleShort[r.visual_style]||r.visual_style));
+          return `<div style="border:1px solid var(--bd);border-radius:10px;padding:10px 12px;background:rgba(255,255,255,.02);display:flex;flex-direction:column;gap:8px">
+          <div style="display:flex;gap:10px;align-items:flex-start">
+            ${covUrl?`<div class="soc-carousel-wrap" data-imgs="${e(JSON.stringify([covUrl]))}" style="flex:0 0 64px"><img src="${covUrl}" alt="原爆款封面" data-op="zoom" data-idx="0" style="width:64px;height:85px;object-fit:cover;border-radius:7px;cursor:zoom-in;border:1px solid var(--bd)"></div>`:""}
+            <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:5px">
+              <div class="soc-row" style="gap:5px;flex-wrap:wrap">
+                ${tag(tier)}
+                ${tag(xhsFmtShort[r.format]||r.format)}
+                ${r.likes?`<small style="color:var(--acc);font-weight:600">${e(r.likes)} 赞${r.collects?` · ${e(r.collects)} 藏`:""}</small>`:""}
+                ${r.image_count?`<small style="color:var(--mute)">${e(r.image_count)}图</small>`:""}
+              </div>
+              <div style="font-weight:600;font-size:13px;line-height:1.4">${e(r.ref_title||r.keyword)}</div>
+              <div class="soc-row" style="gap:8px;font-size:11.5px;color:var(--mute)">
+                <span>制作方式：<b style="color:var(--fg)">${e(rmodeTxt)}</b></span>
+                ${r.ref_url?`<a href="${e(r.ref_url)}" target="_blank" rel="noopener" style="color:var(--acc);font-weight:600;text-decoration:underline;margin-left:auto">查看原帖 ↗</a>`:""}
+              </div>
+            </div>
+          </div>
+          ${r.vision_cover_analysis?`<div style="font-size:12px;color:var(--mute);line-height:1.45"><b>原封面视觉：</b>${e(r.vision_cover_analysis)}</div>`:""}
+          ${r.why_viral?`<div style="font-size:12px;color:var(--mute);line-height:1.45"><b>爆款原因：</b>${e(r.why_viral)}</div>`:""}
+          ${r.adaptation_guide?`<div style="font-size:12px;color:var(--fg);opacity:.9;line-height:1.45"><b>同款打法：</b>${e(r.adaptation_guide)}</div>`:""}
+          <div class="soc-row" style="margin-top:auto;padding-top:4px">
+            ${btn("remix_viral",covUrl&&r.render_mode!=="pure_memo_clone"?"AI 直出同款画风创作":"按同款结构创作",r.id,true)}
+            ${r.used_count?`<small style="color:var(--mute)">已复刻 ${r.used_count} 次</small>`:""}
+            <span class="soc-push"></span>
+            ${btn("del_viral","移除",r.id)}
+          </div>
+        </div>`;
+        }).join("")}
+      </div>`:`<div style="font-size:12.5px;color:var(--mute)">点击右侧「按最多点赞抓爆款」，系统会自动在本地 VM 小红书点击「筛选 → 最多点赞」抓真正的高赞大爆款，下载原帖封面并由 Vision 模型看图拆解画风，点击卡片上「查看原帖 ↗」可随时核对，制作时直接喂给生图模型复刻原爆款画风（不套死固定模板）。</div>`}
     </section>`;
   }
 
@@ -420,7 +589,7 @@ const socialOpen = (() => {
       <div class="soc-row">${btn("open_vm","打开 VM 桌面", "", true)}${btn("resume_guard","解除风控暂停")}</div>
     </div>`:"";
 
-    return `${guard}${xhsNurtureStrip()}${createPanel()}
+    return `${guard}${xhsNurtureStrip()}${xhsViralRadar()}${createPanel()}
       <div class="soc-stages">
         <button type="button" class="soc-stage ${stage==="drafts"?"on":""}" data-op="stage" data-id="drafts"><span>① 待精修</span><b>${buckets.drafts.length}</b></button>
         <button type="button" class="soc-stage ${stage==="active"?"on":""} ${buckets.active.length?"alert":""}" data-op="stage" data-id="active"><span>② 发布中 / 需处理</span><b>${buckets.active.length}</b></button>
@@ -483,20 +652,23 @@ const socialOpen = (() => {
           ${x.guard_paused?btn("resume_guard","解除风控暂停"):""}
         </div></div></section>`:""}
       ${plat==="xhs"&&x.id?(()=>{
-        const ns=xhsData?.settings||{enabled:false,keywords:[],tone:"真诚、口语化、简短，像普通用户聊天",caps:{like:30,comment:8,reply:20},actions:{like:true,comment:true,reply:true},window:{start:"09:00",end:"22:00"},auto_reply:false};
+        const ns=xhsData?.settings||{enabled:false,keywords:[],tone:"真诚、口语化、简短，像普通用户聊天",caps:{like:30,comment:8,reply:20},actions:{like:true,comment:true,reply:true},window:{start:"09:30",end:"22:30"},schedule:{sessions_min:4,sessions_max:7,float_min:55,float_max:90},auto_reply:false};
+        const sc=ns.schedule||{sessions_min:4,sessions_max:7,float_min:55,float_max:90};
         return `<form class="grp" data-form="xhs_nurture">
           <div class="grp-h"><h2>互动养号设置（点赞 / 评论别人 / 浏览）</h2>${tag(ns.enabled?"已开启":"手动模式")}</div>
           <div class="grp-d">自动复用上方小红书账号的人设、本地 VM 电脑和风控暂停状态；发布笔记统一走上方工作台，这里只管日常互动养号。</div>
           <div class="rows">
-            ${line("自动定时养号",tick("enabled","在活跃时段内随机安排养号会话",ns.enabled),"关闭时仅手动点「立即养号一次」才运行")}
+            ${line("自动定时养号",tick("enabled","在活跃时段内随机分批安排养号会话",ns.enabled),"关闭时仅手动点「立即养号一次」才运行")}
             ${field("keywords","兴趣关键词（可选）",(ns.keywords||[]).join("，"),"text","","逗号分隔，留空自动沿用上方候选选题")}
             ${field("tone","互动评论语气",ns.tone||"真诚、口语化、简短，像普通用户聊天")}
             ${line("允许互动动作",choices(tick("act_like","点赞",ns.actions?.like!==false)+tick("act_comment","评论别人（需审核）",ns.actions?.comment!==false)+tick("act_reply","回复评论",ns.actions?.reply!==false)+tick("auto_reply","回复评论免审核",!!ns.auto_reply)))}
-            ${field("cap_like","每日点赞上限",ns.caps?.like??30,"number","min=0 max=100")}
+            ${field("cap_like","每日点赞上限",ns.caps?.like??30,"number","min=0 max=100","实际每天按下方浮动比例随机执行，不打满上限")}
             ${field("cap_comment","每日评论别人上限",ns.caps?.comment??8,"number","min=0 max=30")}
             ${field("cap_reply","每日回复评论上限",ns.caps?.reply??20,"number","min=0 max=60")}
-            ${line("活跃时段",`<div class="soc-row"><input aria-label="开始时间" name="w_start" type="time" value="${e(ns.window?.start||"09:00")}" style="width:auto"> <span>至</span> <input aria-label="结束时间" name="w_end" type="time" value="${e(ns.window?.end||"22:00")}" style="width:auto"></div>`)}
-            <div class="savebar"><span class="note">保存立即生效，只操作本地 VM 9222 Chrome。</span>${btn("xhs_run","立即养号一次")}${submit("保存养号设置")}</div>
+            ${line("活跃时段",`<div class="soc-row"><input aria-label="开始时间" name="w_start" type="time" value="${e(ns.window?.start||"09:30")}" style="width:auto"> <span>至</span> <input aria-label="结束时间" name="w_end" type="time" value="${e(ns.window?.end||"22:30")}" style="width:auto"></div>`,"每天在该时段内打散成多个随机时间点，每次间隔 ≥45 分钟，绝不一次跑完当天额度")}
+            ${line("每日分批次数",`<div class="soc-row"><input aria-label="最少次数" name="s_min" type="number" min="1" max="10" value="${e(sc.sessions_min??4)}" style="width:78px"> <span>至</span> <input aria-label="最多次数" name="s_max" type="number" min="1" max="12" value="${e(sc.sessions_max??7)}" style="width:78px"> <span>次 / 天</span></div>`,"每天随机抽取执行次数与随机分钟，每批只做少量互动（3–7 赞、0–2 评）即收尾")}
+            ${line("每日目标浮动",`<div class="soc-row"><input aria-label="最低浮动" name="f_min" type="number" min="20" max="100" value="${e(sc.float_min??55)}" style="width:78px"> <span>% 至</span> <input aria-label="最高浮动" name="f_max" type="number" min="20" max="100" value="${e(sc.float_max??90)}" style="width:78px"> <span>%</span></div>`,"每天在上限基础上随机浮动目标（默认 55%–90%），避免每天机械打满上限被判 AI 自动运营")}
+            <div class="savebar"><span class="note">保存立即重排今日随机批次与浮动目标，只操作本地 VM 9222 Chrome。</span>${btn("xhs_run","立即养号一次")}${submit("保存养号设置")}</div>
           </div></form>`;
       })():""}
       ${x.id&&x.platform!=="xhs"&&!dyBrowser?`<form class="grp" data-form="bind">
@@ -518,7 +690,7 @@ const socialOpen = (() => {
           <div class="soc-row">${tag(d.kind==="reply"?"回复评论":"评论别人")}${d.target_url?`<a href="${e(d.target_url)}" target="_blank" rel="noopener">${e(d.target_title||d.target_url)}</a>`:`<strong>${e(d.target_title||"小红书笔记")}</strong>`}</div>
           ${d.target_excerpt?`<div class="soc-sub">${e(d.target_excerpt)}</div>`:""}
           ${area("text","评论内容",d.text||"",2)}
-          <div class="soc-row">${submit("通过并排队发送")}${btn("xhs_skip","跳过",d.id)}</div></form>`).join("")||empty("暂无待审核的养号评论草稿")}</div></section>`;
+          <div class="soc-row">${submit("通过并立即发出")}${btn("xhs_skip","跳过",d.id)}</div></form>`).join("")||empty("暂无待审核的养号评论草稿")}</div></section>`;
     })():"";
     return `${xhsNurtureInbox}<form data-form="watch" class="grp">${heading("跟踪作品评论")}
       <div class="rows">${field("post",hint,"","text","required")}
@@ -535,22 +707,65 @@ const socialOpen = (() => {
 
   function reportView() {
     const r=data.report||{};
+    const rv=r.weekly_review||null;
     const posts=(data.jobs||[]).filter(j=>j.status==="published"&&j.kind==="post");
-    return `<section class="grp">${heading("本周运营复盘")}<div class="grp-d">${e(r.summary||"")}</div>
+    const isXhs=a?.platform==="xhs";
+    const listHtml=(arr,emptyTxt)=>(arr&&arr.length)?`<ul style="margin:6px 0 0;padding-left:18px;display:flex;flex-direction:column;gap:6px;font-size:13.5px;line-height:1.55">${arr.map(x=>`<li>${e(x)}</li>`).join("")}</ul>`:`<div class="soc-sub">${emptyTxt}</div>`;
+    return `<section class="grp">
+      <div class="grp-h">
+        <h2>周复盘与下周方向调整</h2>
+        <div class="soc-row">
+          ${btn("sync_metrics","同步最新数据")}
+          ${btn("run_review","立即深度复盘并调整方向","",true)}
+        </div>
+      </div>
+      <div class="grp-d">${e(rv?.headline||r.summary||"")} · 系统每 4 小时后台静默同步双平台数据，每周日 21:00 自动结合本周数据与全网热点完成周复盘并调整下周制作与养号方向（随时可点右上角手动触发）。</div>
       <div class="rows" style="padding:12px 16px"><div class="ops-meter">
         ${metric("近 7 天已发",r.week||0,r.target||3)}
         ${metric("浏览",r.metrics?.views||0)}
         ${metric("点赞",r.metrics?.likes||0)}
+        ${metric("收藏",r.metrics?.favorites||0)}
         ${metric("评论",r.metrics?.comments||0)}
       </div></div></section>
-      <section class="grp">${heading("推荐选题排序")}<div class="rows">${(r.ranking||[]).map(x=>`<div class="soc-row soc-item">
+      <section class="grp">
+        <div class="grp-h"><h2>当前生效的下周执行方向</h2>${r.strategy_brief||r.xhs_nurture_focus?tag("已自动生效"):tag("待首次复盘")}</div>
+        <div class="rows">
+          <div class="soc-item" style="display:flex;flex-direction:column;gap:6px">
+            <strong>内容制作指导（下次 AI 创作自动执行）</strong>
+            <div class="soc-copy" style="white-space:pre-wrap;font-size:13px">${e(r.strategy_brief||"尚未生成下周制作指令，点击上方「立即深度复盘并调整方向」即可结合本周数据与实时热点自动生成。")}</div>
+          </div>
+          ${isXhs?`<div class="soc-item" style="display:flex;flex-direction:column;gap:6px">
+            <strong>小红书养号热点方向（下轮养号自动执行）</strong>
+            <div class="soc-copy" style="white-space:pre-wrap;font-size:13px">${e(r.xhs_nurture_focus||"尚未生成热点养号方向，复盘后将自动聚焦最热垂类话题。")}</div>
+            ${(r.xhs_keywords||[]).length?`<div class="soc-row" style="flex-wrap:wrap;gap:6px;margin-top:4px">${r.xhs_keywords.map(k=>tag(k)).join("")}</div>`:""}
+          </div>`:""}
+        </div>
+      </section>
+      ${rv?`<section class="grp">
+        <div class="grp-h">
+          <h2>AI 深度周复盘详情${rv.generated_at?` · ${date(rv.generated_at)}`:""}</h2>
+          <div class="soc-row">${rv.applied_at?tag("已同步至选题/创作/养号"):""}${btn("apply_review","重新应用到下周方向")}</div>
+        </div>
+        <div class="rows">
+          <div class="soc-item"><strong>1. 本周数据归因与诊断</strong>${listHtml(rv.diagnosis,"暂无归因")}</div>
+          <div class="soc-item"><strong>2. 当前全网垂类热点与流量趋势</strong>${listHtml(rv.hot_trends,"暂无热点")}</div>
+          <div class="soc-item"><strong>3. 下周制作方向调整指令</strong>${listHtml(rv.creation_adjustments,"暂无制作调整")}</div>
+          ${isXhs?`<div class="soc-item"><strong>4. 下周养号互动与抓流量策略</strong><div class="soc-sub" style="margin-top:6px;color:var(--fg)">${e(rv.nurture_focus||"")}</div>${(rv.nurture_keywords||[]).length?`<div class="soc-row" style="flex-wrap:wrap;gap:6px;margin-top:8px">${rv.nurture_keywords.map(k=>tag("#"+k)).join("")}</div>`:""}</div>`:""}
+          <div class="soc-item"><strong>${isXhs?"5":"4"}. 下周高潜力选题建议（已自动加入候选选题首位）</strong>
+            <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">${(rv.next_week_topics||[]).map(t=>`<div class="soc-row">
+              <span>${e(t)}</span><span class="soc-push"></span>${btn("use_topic","以此选题创作",t,true)}
+            </div>`).join("")||`<div class="soc-sub">暂无新选题</div>`}</div>
+          </div>
+        </div>
+      </section>`:""}
+      <section class="grp">${heading("候选选题排序")}<div class="rows">${(r.ranking||[]).map(x=>`<div class="soc-row soc-item">
         <strong>${e(x.topic)}</strong><small>评分 ${x.score} · 互动 ${x.interactions}</small><span class="soc-push"></span>
         ${btn("use_topic","以此选题创作",x.topic,true)}</div>`).join("")||empty("请先在账号设置中填写候选选题")}</div></section>
-      <section class="grp">${heading("近期操作流水")}<div class="rows">${(data.events||[]).slice(0,20).map(x=>`<div class="soc-row soc-item">
-        <small>${date(x.created_at)}</small>${tag(states[x.action]||x.action)}<span>${e(x.note)}</span></div>`).join("")||empty("暂无记录")}</div></section>
       <section class="grp">${heading("已发布作品数据")}<div class="rows">${posts.slice(0,12).map(j=>`<div class="soc-row soc-item">
-        <strong>${e(j.title)}</strong><small>${Object.entries(labels).filter(([k])=>j.metrics?.[k]!=null).map(([k,t])=>`${t} ${j.metrics[k]}`).join(" · ")||"未录入数据"}</small>
-        <span class="soc-push"></span>${btn("metrics","录入数据",j.id)}</div>`).join("")||empty("暂无已发布作品")}</div></section>`;
+        <strong>${e(j.title)}</strong><small>${Object.entries(labels).filter(([k])=>j.metrics?.[k]!=null).map(([k,t])=>`${t} ${j.metrics[k]}`).join(" · ")||"等待同步（点右上角「同步最新数据」）"}</small>
+        <span class="soc-push"></span>${btn("metrics","手动补录",j.id)}</div>`).join("")||empty("暂无已发布作品")}</div></section>
+      <section class="grp">${heading("近期操作流水")}<div class="rows">${(data.events||[]).slice(0,20).map(x=>`<div class="soc-row soc-item">
+        <small>${date(x.created_at)}</small>${tag(states[x.action]||x.action)}<span>${e(x.note)}</span></div>`).join("")||empty("暂无记录")}</div></section>`;
   }
 
   function schedulePolling() {
@@ -693,12 +908,16 @@ const socialOpen = (() => {
       case "generate":{
         const targets=f.getAll("targets");if(!targets.length)throw Error("请选择目标账号");
         const targetPlats=targets.map(tid=>data.accounts.find(x=>x.id===tid)?.platform).filter(Boolean);
-        const hasVideo=targetPlats.includes("douyin");
-        const onlyXhs=targetPlats.length>0&&targetPlats.every(p=>p==="xhs");
+        const hasVideo=targetPlats.includes("douyin")||(v.xhs_format==="short_video");
+        const onlyXhs=targetPlats.length>0&&targetPlats.every(p=>p==="xhs")&&v.xhs_format!=="short_video";
         const prog=form.querySelector("#socGenProgress");
         if(prog){
           const labels=onlyXhs
-            ?["1. 联网查实操攻略","2. 写深度图文+逻辑质检","3. 生成 3:4 封面实景图","4. 排版 4–6 页干货卡片"]
+            ?(v.xhs_format==="text_card"
+              ?["1. 联网查实操攻略","2. 写高冲击金句大字报","3. 渲染纯排版视觉卡","4. 保存待精修作品"]
+              :v.xhs_format==="photo_story"
+              ?["1. 联网查实操攻略","2. 写纪实图文+分镜","3. 并发生成多张实景图","4. 胶片/杂志画框合成"]
+              :["1. 联网查实操攻略","2. 按选定形式写稿+质检","3. 生成实景素材 / 排版","4. 保存待精修作品"])
             :hasVideo
             ?["1. 联网调研与写脚本","2. 生成多段视频","3. 语音质检/剪重复","4. 压制封面与字幕"]
             :["1. 联网调研实操资料","2. 撰写长文+逻辑质检","3. 生成封面配图","4. 保存待精修稿"];
@@ -721,21 +940,28 @@ const socialOpen = (() => {
           const st=onlyXhs?(sec<8?1:(sec<24?2:(sec<38?3:4))):(sec<10?1:(sec<75?2:(sec<105?3:4)));
           setStep(st);
           if(btnEl) btnEl.textContent=`制作中 (${sec}s)…`;
-          const desc=onlyXhs?"含互联网实操检索 + 深度图文与常识质检 + 4–6 页卡片生成":(hasVideo?"含联网调研 + 多段视频生成 + 语音质检 + 封面压制":"含联网调研 + 深度长文与逻辑质检");
+          const desc=onlyXhs?"含互联网实操检索 + 爆款风格写稿与质检 + 多形式视觉渲染":(hasVideo?"含联网调研 + 多段视频生成 + 语音质检 + 封面压制":"含联网调研 + 深度长文与逻辑质检");
           notice(`正在制作待精修作品（已用 ${sec} 秒，${desc}）…`,0);
         },1000);
         let r;
         try{
           r=await req("POST","/generate",{
             accounts:targets,topic:v.topic||"",source:v.source||"",due:0,
-            style:v.style||"",cover_title:v.cover_title||"",cta_label:v.cta_label||"评论区聊聊"
+            style:v.style||"",cover_title:v.cover_title||"",cta_label:v.cta_label||"评论区聊聊",
+            xhs_format:v.xhs_format||"auto",xhs_style:v.xhs_style||"auto",viral_id:v.viral_id||""
           });
         }finally{clearInterval(iv);if(btnEl)btnEl.textContent=oldLabel;}
         const fail=r.results.filter(x=>x.error).map(x=>x.account+" · "+x.error);
         if(fail.length===r.results.length)throw Error(fail.join("，"));
-        showCreate=false;tab="studio";stage="drafts";
+        showCreate=false;selViralId="";selXhsFmt="auto";selXhsStyle="auto";tab="studio";stage="drafts";
         await reload(targets[r.results.findIndex(x=>x.id)]);
-        notice("✅ 已生成待精修作品，现在可以在下方直接改标题/话题/换封面或一键发布！",12000);return;
+        notice("✅ 已生成待精修作品，现在可以在下方直接改标题/话题/1 秒换视觉风格或一键发布！",12000);return;
+      }
+      case "viral_scan":{
+        notice("正在抓取同赛道高赞热帖并 AI 拆解爆款形式、标题钩子与风格经验（约 15–35 秒）…",0);
+        const r=await req("POST","/accounts/"+a.id+"/viral-scan",{keyword:(v.keyword||"").trim(),limit:3});
+        await reload(a.id,true);
+        notice(`🔥 ${r.source_note||"已完成爆款拆解"}，新增 ${(r.added||[]).length} 套可复刻爆款风格！`,14000);return;
       }
       case "write":{
         const text=mergeTags(v.text||"", v.hashtags||"");
@@ -750,11 +976,12 @@ const socialOpen = (() => {
         msg="已保存修改（含标题、正文与 #话题）";break;
       }
       case "restyle":{
-        notice("正在 3 秒免积分重压封面与字幕…",0);
+        const isXhsImg=a?.platform==="xhs"&&!(job(form.dataset.id)?.assets||[]).some(k=>k.endsWith(".mp4"));
+        notice(isXhsImg?"正在 1 秒免积分重排视觉风格与封面…":"正在 3 秒免积分重压封面与字幕…",0);
         await req("POST","/jobs/"+form.dataset.id+"/restyle",{
           style:v.style||"auto",cover_title:v.cover_title||"",cta_question:v.cta_question||"",cta_label:v.cta_label||"评论区聊聊"
         });
-        msg="已换好新封面风格与标题，可直接预览视频";break;
+        msg=isXhsImg?"已切换新的视觉风格与封面，可直接预览":"已换好新封面风格与标题，可直接预览视频";break;
       }
       case "schedule":{
         const due=v.due?Date.parse(v.due)/1000:0;
@@ -775,15 +1002,16 @@ const socialOpen = (() => {
           keywords:(v.keywords||"").trim(),
           tone:(v.tone||"").trim(),
           auto_reply:f.has("auto_reply"),
-          window:{start:v.w_start||"09:00",end:v.w_end||"22:00"},
+          window:{start:v.w_start||"09:30",end:v.w_end||"22:30"},
+          schedule:{sessions_min:Number(v.s_min||4),sessions_max:Number(v.s_max||7),float_min:Number(v.f_min||55),float_max:Number(v.f_max||90)},
           caps:{like:Number(v.cap_like||0),comment:Number(v.cap_comment||0),reply:Number(v.cap_reply||0),post:0},
           actions:{like:f.has("act_like"),comment:f.has("act_comment"),reply:f.has("act_reply"),post:false}
         });
-        msg="已保存小红书互动养号设置";break;
+        msg="已保存小红书互动养号设置并重排今日随机批次";break;
       }
       case "xhs_draft":{
         await api("POST","/api/xhs/drafts/"+form.dataset.id,{action:"approve",text:(v.text||"").trim()});
-        msg="已通过该条评论，将在下次养号会话发出";break;
+        msg="已通过该条评论，正在通过本地 VM Chrome 立即发出";break;
       }
       case "reply":await req("POST","/comments/"+form.dataset.id+"/reply",{text:v.text});msg="已加入待审核回复";break;
     }
@@ -830,6 +1058,52 @@ const socialOpen = (() => {
         if(ind) ind.textContent=`${nxt+1} / ${urls.length}`;
         return;
       }
+      case "asset_jump":{
+        const cardEl=b.closest("[data-card]");
+        const wrap=cardEl?.querySelector(".soc-media .soc-carousel-wrap");
+        const car=wrap?.querySelector(".soc-carousel");
+        const idx=Number(b.dataset.idx||0);
+        if(car&&car.clientWidth){
+          car.scrollTo({left:idx*car.clientWidth,behavior:"smooth"});
+          const ind=wrap.querySelector("[data-slide-ind]");
+          const urls=JSON.parse(wrap.dataset.imgs||"[]");
+          if(ind&&urls.length) ind.textContent=`${idx+1} / ${urls.length}`;
+        }
+        return;
+      }
+      case "asset_del":{
+        const idx=Number(b.dataset.idx||0);
+        const list=[...(j?.assets||[])];
+        if(list.length<=1) throw Error("至少需保留 1 张图片");
+        if(!confirm(`确认删除第 ${idx+1} 张图片？`)) return;
+        list.splice(idx,1);
+        notice("正在更新图片列表…",0);
+        await req("PUT","/jobs/"+id+"/assets",{assets:list});
+        await reload(a?.id,true);
+        notice(`已删除第 ${idx+1} 张图片（剩余 ${list.length} 张）`);
+        return;
+      }
+      case "asset_cover":{
+        const idx=Number(b.dataset.idx||0);
+        const list=[...(j?.assets||[])];
+        if(idx<=0||idx>=list.length) return;
+        const [picked]=list.splice(idx,1);
+        list.unshift(picked);
+        notice("正在调整为第 1 张封面…",0);
+        await req("PUT","/jobs/"+id+"/assets",{assets:list});
+        await reload(a?.id,true);
+        notice("已将该图片设为封面（第 1 张）");
+        return;
+      }
+      case "asset_add":
+      case "asset_replace":
+      case "asset_replace_vid":{
+        const mode=op==="asset_add"?"add":(op==="asset_replace"?"replace":"replace_vid");
+        const cardEl=b.closest("[data-card]");
+        const inp=cardEl?.querySelector(`input[data-asset-file="${mode}"]`);
+        if(inp){ inp.value=""; inp.click(); }
+        return;
+      }
       case "add":fresh=true;return render();
       case "toggle_create":showCreate=!showCreate;return render();
       case "cmode":createMode=id;return render();
@@ -839,6 +1113,24 @@ const socialOpen = (() => {
         if(typeof go==="function")go("chat");
         if(typeof openThread==="function")await openThread(id);
         return;
+      case "remix_viral":{
+        const vr=(data?.viral_refs||[]).find(r=>r.id===id);
+        if(!vr) return;
+        selViralId=vr.id;
+        selXhsFmt=vr.format||"auto";
+        selXhsStyle=(vr.ref_cover_asset&&vr.render_mode!=="pure_memo_clone")?"viral_clone":(vr.visual_style||"auto");
+        tab="studio";showCreate=true;createMode="ai";render();
+        if(q("[name=topic]")&&vr.suggested_topic) q("[name=topic]").value=vr.suggested_topic;
+        const modeHint=selXhsStyle==="viral_clone"?"AI 看图直出原爆款画风":(xhsStyleShort[selXhsStyle]||selXhsStyle);
+        notice(`已加载爆款基因「${vr.ref_title}」（${xhsFmtShort[vr.format]||vr.format} · ${modeHint}），确认选题后点开始制作即可！`,10000);
+        return;
+      }
+      case "del_viral":{
+        await req("DELETE","/accounts/"+a.id+"/viral/"+id);
+        await reload(a?.id,true);
+        notice("已移除该条爆款参考");
+        return;
+      }
       case "use_topic":
         tab="studio";showCreate=true;createMode="ai";render();
         if(q("[name=topic]")) q("[name=topic]").value=id;
@@ -961,6 +1253,31 @@ const socialOpen = (() => {
         notice("已跳过该条评论草稿");
         return;
       }
+      case "sync_metrics":{
+        notice("正在通过本地 VM 9222 Chrome 同步创作者中心最新数据…",0);
+        const r=await req("POST","/accounts/"+a.id+"/sync-metrics");
+        await reload(a?.id,true);
+        notice(r.warning?("同步提示："+r.warning):"已同步最新作品浏览/点赞/收藏/评论数据",10000);
+        return;
+      }
+      case "run_review":{
+        notice("正在同步数据 + 检索本周垂类热点 + 生成 AI 深度周复盘并自动调整下周方向（约 20–40 秒）…",0);
+        const r=await req("POST","/accounts/"+a.id+"/review",{auto_apply:true});
+        await reload(a?.id,true);
+        const ap=r.applied||{};
+        const msg=["深度周复盘已完成"];
+        if((ap.topics_added||[]).length) msg.push(`新增 ${ap.topics_added.length} 个热点选题`);
+        if(ap.creation_updated) msg.push("已更新下周制作方向");
+        if(ap.nurture_updated) msg.push("已更新小红书养号热词与方向");
+        notice(msg.join(" · "),14000);
+        return;
+      }
+      case "apply_review":{
+        const r=await req("POST","/accounts/"+a.id+"/review/apply",{apply_topics:true,apply_creation:true,apply_nurture:true,apply_knowledge:true});
+        await reload(a?.id,true);
+        notice("已将周复盘结论同步到下周候选选题、制作指令与养号方向",10000);
+        return;
+      }
       case "resume_guard":{
         await req("POST","/accounts/"+a.id+"/resume-guard");
         await reload(a?.id,true);notice("已解除风控暂停");return;
@@ -988,6 +1305,43 @@ const socialOpen = (() => {
       root.onclick=ev=>{const b=ev.target.closest("[data-op]");if(b){ev.preventDefault();task(()=>click(b))}};
       root.onsubmit=ev=>{ev.preventDefault();task(()=>send(ev.target))};
       root.onchange=ev=>{
+        if(ev.target.dataset?.assetFile){
+          const inp=ev.target;
+          const mode=inp.dataset.assetFile;
+          const jid=inp.dataset.id;
+          const files=[...(inp.files||[])].filter(x=>x&&x.size);
+          if(!files.length||!jid) return;
+          task(async()=>{
+            const curJob=job(jid);
+            const list=[...(curJob?.assets||[])];
+            const isVid=mode==="replace_vid";
+            notice(`正在上传 ${files.length} 个本地素材…`,0);
+            const uploaded=[];
+            for(const file of files){
+              const r=await fetch(path+"/assets"+(isVid?"?video=true":""),{method:"POST",headers:{...H(),"Content-Type":file.type||"application/octet-stream"},body:file});
+              const body=await r.json().catch(()=>({detail:"上传失败"}));
+              if(!r.ok) throw Error(body.detail||"上传失败");
+              uploaded.push(body.asset);
+            }
+            let nextAssets;
+            if(isVid){
+              nextAssets=[uploaded[0]];
+            } else if(mode==="replace"){
+              const cardEl=inp.closest("[data-card]");
+              const car=cardEl?.querySelector(".soc-media .soc-carousel");
+              const curIdx=car&&car.clientWidth?Math.round(car.scrollLeft/car.clientWidth):0;
+              const idx=Math.max(0,Math.min(curIdx,list.length-1));
+              list[idx]=uploaded[0];
+              nextAssets=list;
+            } else {
+              nextAssets=[...list,...uploaded].slice(0,18);
+            }
+            await req("PUT","/jobs/"+jid+"/assets",{assets:nextAssets});
+            await reload(a?.id,true);
+            notice(isVid?"已替换为本地新视频":(mode==="replace"?"已替换当前图片":`已上传并添加 ${uploaded.length} 张图片（共 ${nextAssets.length} 张）`));
+          });
+          return;
+        }
         if(ev.target.name==="platform"){
           const sm=q("#socMachine"); if(sm) sm.hidden=ev.target.value==="wechat";
           if(sm?.hidden&&q("[name=machine]")) q("[name=machine]").value="";
